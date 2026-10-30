@@ -161,15 +161,16 @@ impl InProgressArray for InProgressBooleanArray {
             )));
         }
 
-        if filter.uses_sparse_indices() {
+        // Without a mask to compress with, the precomputed strategy is faster
+        let Some(filter_mask) = filter.filter_mask() else {
             let filtered = filter.filter(source.as_ref())?;
             self.append_array(filtered.as_boolean());
             return Ok(());
-        }
+        };
 
         let source = source.as_boolean();
         // Read values and mask in aligned words even when the source is sliced.
-        let filter_chunks = filter.filter_mask().bit_chunks();
+        let filter_chunks = filter_mask.bit_chunks();
         let source_values = source.values();
         let source_value_chunks = BitChunks::new(
             source_values.values(),
