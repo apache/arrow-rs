@@ -12,7 +12,7 @@ use arrow::util::bench_util::*;
 use arrow::util::test_util::seedable_rng;
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{Field, UnionFields};
-use arrow_select::minify::minify;
+use arrow_select::minify::{compacted_size, minify, row_sizes};
 use rand::RngExt;
 use rand::seq::SliceRandom;
 use std::hint;
@@ -23,8 +23,22 @@ const PARENT: usize = 100_000;
 /// Rows in each slice.
 const SLICE: usize = 8192;
 
+/// Benchmarks `minify`, `compacted_size` and `row_sizes` on `array`.
 fn bench(c: &mut Criterion, name: &str, array: &dyn Array) {
-    c.bench_function(name, |b| b.iter(|| hint::black_box(minify(array).unwrap())));
+    c.bench_function(&format!("minify {name}"), |b| {
+        b.iter(|| hint::black_box(minify(array).unwrap()))
+    });
+    c.bench_function(&format!("compacted_size {name}"), |b| {
+        b.iter(|| hint::black_box(compacted_size(array).unwrap()))
+    });
+    let mut sizes = vec![0; array.len()];
+    c.bench_function(&format!("row_sizes {name}"), |b| {
+        b.iter(|| {
+            sizes.fill(0);
+            row_sizes(array, &mut sizes).unwrap();
+            hint::black_box(&sizes);
+        })
+    });
 }
 
 /// Slices `SLICE` rows out of the middle of `array`.
@@ -89,25 +103,36 @@ fn random_dense_union(len: usize) -> UnionArray {
 
 fn add_benchmark(c: &mut Criterion) {
     let ints = create_primitive_array::<Int32Type>(PARENT, 0.1);
-    bench(c, "minify i32 slice", mid(&ints).as_ref());
+    bench(c, "i32 slice", mid(&ints).as_ref());
+
+    let bools = create_boolean_array(PARENT, 0.1, 0.5);
+    bench(c, "boolean slice", mid(&bools).as_ref());
+
+    let fixed = create_fsb_array(PARENT, 0.1, 16);
+    bench(c, "fixed size binary slice", mid(&fixed).as_ref());
+
+    let fsl = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Int32, true)),
+        4,
+        Arc::new(create_primitive_array::<Int32Type>(4 * PARENT, 0.1)),
+        None,
+    );
+    bench(c, "fixed size list<i32> slice", mid(&fsl).as_ref());
 
     let strings = create_string_array::<i32>(PARENT, 0.0);
-    bench(c, "minify utf8 slice no nulls", mid(&strings).as_ref());
+    bench(c, "utf8 slice no nulls", mid(&strings).as_ref());
     let null_ranges = strings_with_null_ranges(PARENT);
-    bench(
-        c,
-        "minify utf8 slice null ranges",
-        mid(&null_ranges).as_ref(),
-    );
+    bench(c, "utf8 slice null ranges", mid(&null_ranges).as_ref());
 
     let views = create_string_view_array_with_max_len(PARENT, 0.1, 64);
+    bench(c, "utf8view slice", mid(&views).as_ref());
     let sparse = arrow_select::take::take(
         &views,
         &UInt32Array::from_iter_values((0..SLICE as u32).map(|i| i * 12)),
         None,
     )
     .unwrap();
-    bench(c, "minify utf8view sparse", sparse.as_ref());
+    bench(c, "utf8view sparse", sparse.as_ref());
 
     let field = Arc::new(Field::new_list_field(DataType::Utf8, true));
     let lists = ListArray::new(
@@ -116,7 +141,7 @@ fn add_benchmark(c: &mut Criterion) {
         Arc::new(create_string_array::<i32>(PARENT, 0.1)),
         Some(NullBuffer::from_iter((0..PARENT / 4).map(|i| i % 7 != 0))),
     );
-    bench(c, "minify list<utf8> slice", mid(&lists).as_ref());
+    bench(c, "list<utf8> slice", mid(&lists).as_ref());
 
     let offsets: ScalarBuffer<i32> = (0..PARENT as i32)
         .rev()
@@ -130,24 +155,32 @@ fn add_benchmark(c: &mut Criterion) {
         Arc::new(create_primitive_array::<Int32Type>(PARENT, 0.0)),
         None,
     );
-    bench(c, "minify listview slice", mid(&list_views).as_ref());
+    bench(c, "listview slice", mid(&list_views).as_ref());
 
     let union = dense_union(PARENT);
-    bench(c, "minify dense union slice", mid(&union).as_ref());
+    bench(c, "dense union slice", mid(&union).as_ref());
 
     let dict_values = create_string_array::<i32>(PARENT, 0.0);
     let keys = Int32Array::from_iter_values((0..PARENT as i32).map(|i| i % 1000));
     let dict = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(dict_values)).unwrap();
-    bench(
-        c,
-        "minify dictionary<utf8> few referenced",
-        mid(&dict).as_ref(),
-    );
+    bench(c, "dictionary<utf8> few referenced", mid(&dict).as_ref());
+
+    let struct_array = StructArray::from(vec![
+        (
+            Arc::new(Field::new("i", DataType::Int64, true)),
+            Arc::new(create_primitive_array::<Int64Type>(PARENT, 0.1)) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("s", DataType::Utf8, true)),
+            Arc::new(create_string_array::<i32>(PARENT, 0.1)) as ArrayRef,
+        ),
+    ]);
+    bench(c, "struct<i64, utf8> slice", mid(&struct_array).as_ref());
 
     let run_ends = Int32Array::from_iter_values((1..=PARENT as i32 / 4).map(|i| i * 4));
     let run_values = create_primitive_array::<Int64Type>(PARENT / 4, 0.1);
     let runs = RunArray::<Int32Type>::try_new(&run_ends, &run_values).unwrap();
-    bench(c, "minify run end encoded slice", mid(&runs).as_ref());
+    bench(c, "run end encoded slice", mid(&runs).as_ref());
 
     // Like `concat` of one-row arrays: 1000 fully used data buffers of 20 bytes
     let views = StringViewArray::new(
@@ -157,7 +190,7 @@ fn add_benchmark(c: &mut Criterion) {
             .collect::<Vec<_>>(),
         None,
     );
-    bench(c, "minify utf8view 1000 small buffers", &views);
+    bench(c, "utf8view 1000 small buffers", &views);
 
     let struct_fields = Fields::from(vec![
         Field::new("i", DataType::Int32, true),
@@ -177,17 +210,17 @@ fn add_benchmark(c: &mut Criterion) {
         Arc::new(structs),
         Some(NullBuffer::from_iter((0..PARENT / 4).map(|i| i % 7 != 0))),
     );
-    bench(c, "minify list<struct> slice", mid(&struct_lists).as_ref());
+    bench(c, "list<struct> slice", mid(&struct_lists).as_ref());
 
     let minimal = minify(mid(&lists).as_ref()).unwrap();
-    bench(c, "minify list<utf8> already minimal", minimal.as_ref());
+    bench(c, "list<utf8> already minimal", minimal.as_ref());
     let minimal = minify(mid(&null_ranges).as_ref()).unwrap();
-    bench(c, "minify utf8 already minimal", minimal.as_ref());
+    bench(c, "utf8 already minimal", minimal.as_ref());
 
     let large = strings_with_null_ranges(4 * 1024 * 1024);
     bench(
         c,
-        "minify utf8 4M rows null ranges",
+        "utf8 4M rows null ranges",
         &large.slice(1, large.len() - 2),
     );
 }
@@ -201,18 +234,18 @@ fn add_extra(c: &mut Criterion) {
         arrow_select::take::take(a, &idx, None).unwrap()
     };
     let ints = Int32Array::from_iter_values(0..1_000_000);
-    bench(c, "minify i32 1M already minimal", &ints);
+    bench(c, "i32 1M already minimal", &ints);
 
     let big = create_string_array::<i32>(10_000_000, 0.1);
     let small = big.slice(5_000_000, 100);
-    bench(c, "minify utf8 slice 100 of 10M", &small);
+    bench(c, "utf8 slice 100 of 10M", &small);
     c.bench_function("take utf8 slice 100 of 10M", |b| {
         b.iter(|| hint::black_box(take_all(&small)))
     });
 
     let views = create_string_view_array_with_max_len(1_000_000, 0.1, 64);
     let slice = views.slice(500_000, 1000);
-    bench(c, "minify utf8view slice 1000 of 1M", &slice);
+    bench(c, "utf8view slice 1000 of 1M", &slice);
     c.bench_function("gc utf8view slice 1000 of 1M", |b| {
         b.iter(|| hint::black_box(slice.gc()))
     });
@@ -221,7 +254,7 @@ fn add_extra(c: &mut Criterion) {
     });
 
     let compact = minify(&views).unwrap();
-    bench(c, "minify utf8view 1M already minimal", compact.as_ref());
+    bench(c, "utf8view 1M already minimal", compact.as_ref());
     let compact = compact.as_string_view().clone();
     c.bench_function("gc utf8view 1M already minimal", |b| {
         b.iter(|| hint::black_box(compact.gc()))
@@ -234,7 +267,7 @@ fn add_extra(c: &mut Criterion) {
         None,
     )
     .unwrap();
-    bench(c, "minify utf8view 1M reversed", rev.as_ref());
+    bench(c, "utf8view 1M reversed", rev.as_ref());
     let revs = rev.as_string_view().clone();
     c.bench_function("gc utf8view 1M reversed", |b| {
         b.iter(|| hint::black_box(revs.gc()))
@@ -246,7 +279,7 @@ fn add_extra(c: &mut Criterion) {
     rand_indices.shuffle(&mut rng);
     let rand_views =
         arrow_select::take::take(&compact, &UInt32Array::from(rand_indices), None).unwrap();
-    bench(c, "minify utf8view 1M random", rand_views.as_ref());
+    bench(c, "utf8view 1M random", rand_views.as_ref());
 
     // One data buffer per row
     let bufs: Vec<Buffer> = (0..10_000)
@@ -256,9 +289,9 @@ fn add_extra(c: &mut Criterion) {
         .map(|i| builder::make_view(bufs[i as usize].as_slice(), i, 0))
         .collect();
     let many = StringViewArray::try_new(v.into(), bufs, None).unwrap();
-    bench(c, "minify utf8view 10k buffers", &many);
+    bench(c, "utf8view 10k buffers", &many);
     let many_slice = many.slice(5000, 100);
-    bench(c, "minify utf8view 10k buffers slice 100", &many_slice);
+    bench(c, "utf8view 10k buffers slice 100", &many_slice);
     c.bench_function("gc utf8view 10k buffers slice 100", |b| {
         b.iter(|| hint::black_box(many_slice.gc()))
     });
@@ -270,7 +303,7 @@ fn add_extra(c: &mut Criterion) {
     )
     .unwrap();
     let dslice = dict.slice(500_000, 100);
-    bench(c, "minify dictionary 1M values slice 100", &dslice);
+    bench(c, "dictionary 1M values slice 100", &dslice);
     c.bench_function("garbage_collect_dictionary 1M values slice 100", |b| {
         b.iter(|| {
             hint::black_box(arrow_select::dictionary::garbage_collect_dictionary(&dslice).unwrap())
@@ -279,11 +312,7 @@ fn add_extra(c: &mut Criterion) {
 
     let n = 1_000_000;
     let union = dense_union(n);
-    bench(
-        c,
-        "minify dense union slice 100 of 1M",
-        &union.slice(n / 2, 100),
-    );
+    bench(c, "dense union slice 100 of 1M", &union.slice(n / 2, 100));
 }
 
 /// Benchmarks covering follow-up optimization and feature work:
@@ -304,11 +333,7 @@ fn add_followups(c: &mut Criterion) {
         None,
     );
     let minimal_list_views = minify(&ordered_list_views).unwrap();
-    bench(
-        c,
-        "minify listview already minimal",
-        minimal_list_views.as_ref(),
-    );
+    bench(c, "listview already minimal", minimal_list_views.as_ref());
 
     let rand_offsets: ScalarBuffer<i32> = (0..PARENT)
         .map(|_| rng.random_range(0..PARENT as i32 - 8))
@@ -321,17 +346,13 @@ fn add_followups(c: &mut Criterion) {
         Arc::new(create_primitive_array::<Int32Type>(PARENT, 0.0)),
         None,
     );
-    bench(c, "minify listview random", mid(&rand_list_views).as_ref());
+    bench(c, "listview random", mid(&rand_list_views).as_ref());
 
     // Ordered (already minimal) and random dense Union
     let minimal_union = minify(&dense_union(PARENT)).unwrap();
-    bench(
-        c,
-        "minify dense union already minimal",
-        minimal_union.as_ref(),
-    );
+    bench(c, "dense union already minimal", minimal_union.as_ref());
     let rand_union = random_dense_union(PARENT);
-    bench(c, "minify dense union random", mid(&rand_union).as_ref());
+    bench(c, "dense union random", mid(&rand_union).as_ref());
 
     // Hidden rows: Struct (no nulls vs. 50% nulls hiding non-empty strings)
     let struct_fields = Fields::from(vec![
@@ -347,7 +368,7 @@ fn add_followups(c: &mut Criterion) {
         None,
     ))
     .unwrap();
-    bench(c, "minify struct no nulls", struct_no_nulls.as_ref());
+    bench(c, "struct no nulls", struct_no_nulls.as_ref());
 
     let struct_with_nulls = StructArray::new(
         struct_fields,
@@ -357,7 +378,7 @@ fn add_followups(c: &mut Criterion) {
         ],
         Some(NullBuffer::from_iter((0..SLICE).map(|i| i % 2 == 0))),
     );
-    bench(c, "minify struct with null rows", &struct_with_nulls);
+    bench(c, "struct with null rows", &struct_with_nulls);
 
     // Hidden rows: FixedSizeList with 50% null parent rows
     let fsl = FixedSizeListArray::new(
@@ -366,7 +387,7 @@ fn add_followups(c: &mut Criterion) {
         Arc::new(create_string_array::<i32>(SLICE * 4, 0.0)),
         Some(NullBuffer::from_iter((0..SLICE).map(|i| i % 2 == 0))),
     );
-    bench(c, "minify fixed size list with null rows", &fsl);
+    bench(c, "fixed size list with null rows", &fsl);
 
     // Hidden rows: SparseUnion where half of the string child rows are unselected
     let sparse_fields = UnionFields::try_new(
@@ -387,14 +408,14 @@ fn add_followups(c: &mut Criterion) {
         ],
     )
     .unwrap();
-    bench(c, "minify sparse union", &sparse_union);
+    bench(c, "sparse union", &sparse_union);
 
     // Dictionary: duplicate values vs. already-unique minimal values
     let dup_values =
         StringArray::from_iter_values((0..1000).map(|i| format!("value_{:04}", i % 64)));
     let dup_keys = Int32Array::from_iter_values((0..SLICE as i32).map(|i| i % 1000));
     let dup_dict = DictionaryArray::<Int32Type>::try_new(dup_keys, Arc::new(dup_values)).unwrap();
-    bench(c, "minify dictionary<utf8> duplicate values", &dup_dict);
+    bench(c, "dictionary<utf8> duplicate values", &dup_dict);
 
     let uniq_values = StringArray::from_iter_values((0..1000).map(|i| format!("value_{i:06}")));
     let uniq_keys = Int32Array::from_iter_values((0..SLICE as i32).map(|i| i % 1000));
@@ -403,7 +424,7 @@ fn add_followups(c: &mut Criterion) {
             .unwrap();
     bench(
         c,
-        "minify dictionary<utf8> unique already minimal",
+        "dictionary<utf8> unique already minimal",
         uniq_dict.as_ref(),
     );
 
@@ -411,23 +432,19 @@ fn add_followups(c: &mut Criterion) {
     let ree_ends = Int32Array::from_iter_values((1..=SLICE as i32 / 4).map(|i| i * 4));
     let eq_run_vals = Int64Array::from_iter_values((0..SLICE / 4).map(|i| (i / 4) as i64));
     let eq_runs = RunArray::<Int32Type>::try_new(&ree_ends, &eq_run_vals).unwrap();
-    bench(c, "minify run end encoded adjacent equal runs", &eq_runs);
+    bench(c, "run end encoded adjacent equal runs", &eq_runs);
 
     let distinct_run_vals = Int64Array::from_iter_values(0..(SLICE / 4) as i64);
     let minimal_runs =
         minify(&RunArray::<Int32Type>::try_new(&ree_ends, &distinct_run_vals).unwrap()).unwrap();
-    bench(
-        c,
-        "minify run end encoded already minimal",
-        minimal_runs.as_ref(),
-    );
+    bench(c, "run end encoded already minimal", minimal_runs.as_ref());
 
     // Shared byte views: 4,096 rows pointing at one 4 KiB slice (gc vs. minify)
     let shared_buf = Buffer::from_vec(vec![b'a'; 4096]);
     let shared_view = builder::make_view(shared_buf.as_slice(), 0, 0);
     let shared_views =
         StringViewArray::try_new(vec![shared_view; 4096].into(), vec![shared_buf], None).unwrap();
-    bench(c, "minify utf8view shared views", &shared_views);
+    bench(c, "utf8view shared views", &shared_views);
     c.bench_function("gc utf8view shared views", |b| {
         b.iter(|| hint::black_box(shared_views.gc()))
     });
