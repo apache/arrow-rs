@@ -471,6 +471,7 @@ dependencies = [
  "memchr",
  "num-traits",
  "rand",
+ "rstest",
  "ryu",
  "serde",
  "serde_core",
