@@ -367,6 +367,7 @@ dependencies = [
  "criterion",
  "half",
  "rand",
+ "rstest",
 ]
 
 [[package]]
