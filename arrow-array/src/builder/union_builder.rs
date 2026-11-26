@@ -131,7 +131,7 @@ impl FieldData {
 /// assert_eq!(union.value_offset(1), 1);
 /// assert_eq!(union.value_offset(2), 2);
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UnionBuilder {
     /// The current number of slots in the array
     len: usize,
@@ -142,6 +142,13 @@ pub struct UnionBuilder {
     /// Builder to keep track of offsets (`None` for sparse unions)
     value_offset_builder: Option<Int32BufferBuilder>,
     initial_capacity: usize,
+}
+
+// Kept manual: a derived `Default` would leave `value_offset_builder` as `None`, i.e. a sparse builder.
+impl Default for UnionBuilder {
+    fn default() -> Self {
+        Self::new_dense()
+    }
 }
 
 impl UnionBuilder {
@@ -174,6 +181,15 @@ impl UnionBuilder {
             type_id_builder: Int8BufferBuilder::new(capacity),
             value_offset_builder: None,
             initial_capacity: capacity,
+        }
+    }
+
+    /// Returns an empty builder with the same layout and initial capacity as `self`.
+    fn empty_like(&self) -> Self {
+        if self.value_offset_builder.is_some() {
+            Self::with_capacity_dense(self.initial_capacity)
+        } else {
+            Self::with_capacity_sparse(self.initial_capacity)
         }
     }
 
@@ -356,8 +372,9 @@ impl ArrayBuilder for UnionBuilder {
 
     /// Builds the array
     fn finish(&mut self) -> ArrayRef {
-        // Even simpler - just move the builder using mem::take and replace with default
-        let builder = std::mem::take(self);
+        // Keep the union layout: the replacement has to be chosen from the current layout, not from `Default`.
+        let replacement = self.empty_like();
+        let builder = std::mem::replace(self, replacement);
 
         // Since UnionBuilder controls all invariants, this should never fail
         Arc::new(builder.build().unwrap())
@@ -441,6 +458,55 @@ mod tests {
         assert_eq!(int_array2.value(1), 4);
         assert_eq!(float_array2.value(0), 3.0);
         assert_eq!(float_array2.value(1), 5.0);
+    }
+
+    #[test]
+    fn test_union_builder_finish_preserves_layout() {
+        let mut dense = UnionBuilder::new_dense();
+        dense.append::<Int32Type>("a", 1).unwrap();
+        let array = dense.finish();
+        let union = array.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert!(union.offsets().is_some());
+
+        dense.append::<Int32Type>("a", 2).unwrap();
+        dense.append::<Float64Type>("b", 3.0).unwrap();
+        let array = dense.finish();
+        let union = array.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(union.type_ids(), &[0, 1]);
+        assert_eq!(union.offsets().unwrap().as_ref(), &[0, 0]);
+        assert_eq!(union.child(0).as_primitive::<Int32Type>().value(0), 2);
+        assert_eq!(union.child(1).as_primitive::<Float64Type>().value(0), 3.0);
+
+        let mut sparse = UnionBuilder::new_sparse();
+        sparse.append::<Int32Type>("a", 1).unwrap();
+        let array = sparse.finish();
+        let union = array.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert!(union.offsets().is_none());
+
+        sparse.append::<Int32Type>("a", 2).unwrap();
+        sparse.append::<Float64Type>("b", 3.0).unwrap();
+        let array = sparse.finish();
+        let union = array.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(union.type_ids(), &[0, 1]);
+        assert!(union.offsets().is_none());
+        let int_array = union.child(0).as_primitive::<Int32Type>();
+        assert_eq!(int_array.value(0), 2);
+        assert!(int_array.is_null(1));
+        let float_array = union.child(1).as_primitive::<Float64Type>();
+        assert!(float_array.is_null(0));
+        assert_eq!(float_array.value(1), 3.0);
+    }
+
+    #[test]
+    fn test_union_builder_default_is_dense() {
+        let mut builder = UnionBuilder::default();
+        builder.append::<Int32Type>("a", 1).unwrap();
+        builder.append::<Float64Type>("b", 3.0).unwrap();
+
+        let array = builder.finish();
+        let union = array.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(union.type_ids(), &[0, 1]);
+        assert_eq!(union.offsets().unwrap().as_ref(), &[0, 0]);
     }
 
     #[test]
