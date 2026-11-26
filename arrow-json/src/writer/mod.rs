@@ -2830,20 +2830,13 @@ mod tests {
         assert_eq!(values.value(2), "b");
     }
 
-    fn non_finite_floats_batch() -> RecordBatch {
-        let values = [
-            Some(f64::NAN),
-            Some(f64::INFINITY),
-            Some(f64::NEG_INFINITY),
-            Some(1.5),
-            None,
-        ];
+    fn non_finite_floats_batch(values: &[Option<f64>]) -> RecordBatch {
         let f16s: Float16Array = values.iter().map(|v| v.map(half::f16::from_f64)).collect();
         let f32s: Float32Array = values.iter().map(|v| v.map(|v| v as f32)).collect();
         let f64s = Float64Array::from(values.to_vec());
         let list = ListArray::new(
             Arc::new(Field::new_list_field(DataType::Float64, true)),
-            OffsetBuffer::from_lengths([1; 5]),
+            OffsetBuffer::from_lengths(vec![1; values.len()]),
             Arc::new(f64s.clone()),
             None,
         );
@@ -2878,11 +2871,19 @@ mod tests {
 
     #[test]
     fn test_writer_non_finite_floats() {
-        let batch = non_finite_floats_batch();
+        let batch = non_finite_floats_batch(&[
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(-f64::NAN),
+            Some(1.5),
+            None,
+        ]);
 
         assert_json_eq(
             &write_non_finite_floats(&batch, false),
             r#"{"f16":null,"f32":null,"f64":null,"list":[null]}
+{"f16":null,"f32":null,"f64":null,"list":[null]}
 {"f16":null,"f32":null,"f64":null,"list":[null]}
 {"f16":null,"f32":null,"f64":null,"list":[null]}
 {"f16":1.5,"f32":1.5,"f64":1.5,"list":[1.5]}
@@ -2895,6 +2896,7 @@ mod tests {
             r#"{"f16":"NaN","f32":"NaN","f64":"NaN","list":["NaN"]}
 {"f16":"Infinity","f32":"Infinity","f64":"Infinity","list":["Infinity"]}
 {"f16":"-Infinity","f32":"-Infinity","f64":"-Infinity","list":["-Infinity"]}
+{"f16":"NaN","f32":"NaN","f64":"NaN","list":["NaN"]}
 {"f16":1.5,"f32":1.5,"f64":1.5,"list":[1.5]}
 {"f16":null,"f32":null,"f64":null,"list":[null]}
 "#,
@@ -2903,7 +2905,14 @@ mod tests {
 
     #[test]
     fn test_non_finite_floats_roundtrip() {
-        let batch = non_finite_floats_batch();
+        // -NaN is written as "NaN" and so is not bit-identical after a roundtrip.
+        let batch = non_finite_floats_batch(&[
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(1.5),
+            None,
+        ]);
         let buf = write_non_finite_floats(&batch, true);
 
         let read: Vec<RecordBatch> = ReaderBuilder::new(batch.schema())
