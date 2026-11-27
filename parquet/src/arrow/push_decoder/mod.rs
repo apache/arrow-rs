@@ -226,8 +226,12 @@ pub enum RequestGranularity {
     ///   [`ArrowReaderOptions::with_page_index_policy`]). The decoder
     ///   requests the full column chunk for all columns without an offset
     ///   index.
-    /// * A [`RowFilter`] is evaluated on the full row group first, as with
-    ///   [`Self::RowGroup`]. Only the output is decoded one batch at a time.
+    /// * The decoder splits the selected rows of a row group into windows of
+    ///   `batch_size` rows. For each window, it evaluates the [`RowFilter`]
+    ///   predicates in order, then decodes the output. Each of these steps
+    ///   requests only the pages that hold rows of the window. A predicate
+    ///   can remove rows, so a batch can contain the rows of more than one
+    ///   window.
     /// * In one row group, use only the method that started the row group
     ///   ([`ParquetPushDecoder::try_decode`] or
     ///   [`ParquetPushDecoder::try_next_reader`]). The other method returns an
@@ -512,8 +516,9 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
 /// row group, and it holds these bytes until the row group ends.
 ///
 /// With [`RequestGranularity::Batch`], the decoder requests only the pages of
-/// the next batch, so each batch needs one round trip if the caller pushes
-/// only the requested ranges. The decoder holds the pushed pages of a row
+/// the next window of `batch_size` rows. If the caller pushes only the
+/// requested ranges, a window needs up to one round trip for each predicate
+/// and one for the output. The decoder holds the pushed pages of a row
 /// group until the row group ends. See [`Self::buffered_bytes`].
 #[derive(Debug)]
 pub struct ParquetPushDecoder {
