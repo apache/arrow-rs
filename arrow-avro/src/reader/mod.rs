@@ -1398,7 +1398,8 @@ impl<R: BufRead> Reader<R> {
     /// and a batch may also span multiple blocks.
     fn read(&mut self) -> Result<Option<RecordBatch>, AvroError> {
         'outer: while !self.finished && !self.decoder.batch_is_full() {
-            while self.block_cursor == self.block_data.len() {
+            // Bytes left in a block after its last record are not decoded.
+            while self.block_count == 0 {
                 let buf = self.reader.fill_buf()?;
                 if buf.is_empty() {
                     self.finished = true;
@@ -1430,13 +1431,11 @@ impl<R: BufRead> Reader<R> {
                 }
             }
             // Decode as many rows as will fit in the current batch
-            if self.block_cursor < self.block_data.len() {
-                let (consumed, records_decoded) = self
-                    .decoder
-                    .decode_block(&self.block_data[self.block_cursor..], self.block_count)?;
-                self.block_cursor += consumed;
-                self.block_count -= records_decoded;
-            }
+            let (consumed, records_decoded) = self
+                .decoder
+                .decode_block(&self.block_data[self.block_cursor..], self.block_count)?;
+            self.block_cursor += consumed;
+            self.block_count -= records_decoded;
         }
         self.decoder.flush_block()
     }
@@ -1446,7 +1445,14 @@ impl<R: BufRead> Iterator for Reader<R> {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.read().map_err(ArrowError::from).transpose()
+        if self.finished {
+            return None;
+        }
+        let result = self.read();
+        if result.is_err() {
+            self.finished = true;
+        }
+        result.map_err(ArrowError::from).transpose()
     }
 }
 
