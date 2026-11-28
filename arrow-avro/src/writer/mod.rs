@@ -2181,8 +2181,8 @@ mod tests {
         let run_ends = Int32Array::from(vec![3, 5, 7, 8]);
         let run_values = Int32Array::from(vec![Some(1), Some(2), None, Some(3)]);
         let base = RunArray::<Int32Type>::try_new(&run_ends, &run_values)?;
-        let offset = 1usize;
-        let length = 6usize;
+        let offset = 3usize;
+        let length = 5usize;
         let base_values = base.values().as_primitive::<Int32Type>();
         let mut logical_window: Vec<Option<i32>> = Vec::with_capacity(length);
         for i in offset..offset + length {
@@ -2195,41 +2195,11 @@ mod tests {
             logical_window.push(v);
         }
 
-        fn compress_run_ends_i32(vals: &[Option<i32>]) -> (Int32Array, Int32Array) {
-            if vals.is_empty() {
-                return (Int32Array::new_null(0), Int32Array::new_null(0));
-            }
-            let mut run_ends_out: Vec<i32> = Vec::new();
-            let mut run_vals_out: Vec<Option<i32>> = Vec::new();
-            let mut cur = vals[0];
-            let mut len = 1i32;
-            for v in &vals[1..] {
-                if *v == cur {
-                    len += 1;
-                } else {
-                    let last_end = run_ends_out.last().copied().unwrap_or(0);
-                    run_ends_out.push(last_end + len);
-                    run_vals_out.push(cur);
-                    cur = *v;
-                    len = 1;
-                }
-            }
-            let last_end = run_ends_out.last().copied().unwrap_or(0);
-            run_ends_out.push(last_end + len);
-            run_vals_out.push(cur);
-            (
-                Int32Array::from(run_ends_out),
-                Int32Array::from(run_vals_out),
-            )
-        }
-        let (owned_run_ends, owned_run_values) = compress_run_ends_i32(&logical_window);
-        let owned_slice = RunArray::<Int32Type>::try_new(&owned_run_ends, &owned_run_values)?;
-        let field = Field::new("x", owned_slice.data_type().clone(), true);
+        let sliced = base.slice(offset, length);
+        let field = Field::new("x", sliced.data_type().clone(), true);
         let schema = Schema::new(vec![field]);
-        let batch = RecordBatch::try_new(
-            Arc::new(schema.clone()),
-            vec![Arc::new(owned_slice.clone()) as ArrayRef],
-        )?;
+        let batch =
+            RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(sliced) as ArrayRef])?;
         let mut writer = AvroWriter::new(Vec::<u8>::new(), schema.clone())?;
         writer.write(&batch)?;
         writer.finish()?;
@@ -2408,8 +2378,10 @@ mod tests {
         )?;
         let field = Field::new("x", ree.data_type().clone(), true);
         let schema = Schema::new(vec![field]);
-        let batch =
-            RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(ree) as ArrayRef])?;
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(ree.slice(3, 3)) as ArrayRef],
+        )?;
         let mut writer = AvroWriter::new(Vec::<u8>::new(), schema.clone())?;
         writer.write(&batch)?;
         writer.finish()?;
@@ -2419,10 +2391,29 @@ mod tests {
         let batches = reader.collect::<Result<Vec<_>, _>>()?;
         let out = arrow::compute::concat_batches(&out_schema, &batches).expect("concat output");
         assert_eq!(out.num_columns(), 1);
-        assert_eq!(out.num_rows(), 6);
+        assert_eq!(out.num_rows(), 3);
         assert_eq!(out.schema().field(0).data_type(), &DataType::Int32);
         let got = out.column(0).as_primitive::<Int32Type>();
-        let expected = Int32Array::from(vec![Some(1), Some(1), Some(2), Some(2), None, None]);
+        let expected = Int32Array::from(vec![Some(2), None, None]);
+        assert_eq!(got, &expected);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "avro_custom_types"))]
+    #[test]
+    fn test_run_end_encoded_nullable_struct_child_roundtrip_writer_feature_off()
+    -> Result<(), AvroError> {
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        let run_ends = Int32Array::from(vec![2, 3, 5]);
+        let run_values = StringArray::from(vec![Some("a"), None, Some("c")]);
+        let ree = arrow_array::RunArray::<Int32Type>::try_new(&run_ends, &run_values)?;
+        let fields = Fields::from(vec![Field::new("r", ree.data_type().clone(), true)]);
+        let nested = StructArray::new(fields.clone(), vec![Arc::new(ree) as ArrayRef], None);
+        let schema = Schema::new(vec![Field::new("s", DataType::Struct(fields), false)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(nested) as ArrayRef])?;
+        let out = roundtrip_ocf(&batch)?;
+        let got = out.column(0).as_struct().column(0).as_string::<i32>();
+        let expected = StringArray::from(vec![Some("a"), Some("a"), None, Some("c"), Some("c")]);
         assert_eq!(got, &expected);
         Ok(())
     }
