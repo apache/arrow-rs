@@ -713,6 +713,11 @@ impl<'a> FieldEncoder<'a> {
                 }
             },
         };
+        #[cfg(not(feature = "avro_custom_types"))]
+        let nullability = match plan {
+            FieldPlan::RunEndEncoded { .. } => None,
+            _ => nullability,
+        };
         // Compute the effective null state from writer-declared nullability and data nulls.
         let null_state = match nullability {
             None => NullState::NonNullable,
@@ -883,17 +888,10 @@ impl RecordEncoder {
             let array = arrays.get(arrow_index).ok_or_else(|| {
                 AvroError::SchemaError(format!("Column index {arrow_index} out of range"))
             })?;
-            #[cfg(not(feature = "avro_custom_types"))]
-            let site_nullability = match &col_plan.plan {
-                FieldPlan::RunEndEncoded { .. } => None,
-                _ => col_plan.nullability,
-            };
-            #[cfg(feature = "avro_custom_types")]
-            let site_nullability = col_plan.nullability;
             out.push(FieldEncoder::make_encoder(
                 array.as_ref(),
                 &col_plan.plan,
-                site_nullability,
+                col_plan.nullability,
             )?);
         }
         Ok(out)
@@ -2315,6 +2313,7 @@ type Decimal256Encoder<'a> = DecimalEncoder<'a, 32, Decimal256Array>;
 struct RunEncodedEncoder<'a, R: RunEndIndexType> {
     ends_slice: &'a [<R as ArrowPrimitiveType>::Native],
     base: usize,
+    offset: usize,
     len: usize,
     values: FieldEncoder<'a>,
     // Cached run index used for sequential scans of rows [0..n)
@@ -2331,12 +2330,22 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
     fn new(arr: &'a RunArray<R>, values: FieldEncoder<'a>) -> Self {
         let ends = arr.run_ends();
         let base = ends.get_start_physical_index();
+        let offset = ends.offset();
         let slice = ends.values();
-        let len = ends.len();
-        let cur_end = if len == 0 { 0 } else { slice[base].as_usize() };
+        let len = if ends.is_empty() {
+            0
+        } else {
+            ends.get_end_physical_index() + 1 - base
+        };
+        let cur_end = if len == 0 {
+            0
+        } else {
+            slice[base].as_usize() - offset
+        };
         Self {
             ends_slice: slice,
             base,
+            offset,
             len,
             values,
             cur_run: 0,
@@ -2354,7 +2363,7 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
         // Move forward across run boundaries until idx falls within cur_end
         while self.cur_run + 1 < self.len && idx >= self.cur_end {
             self.cur_run += 1;
-            self.cur_end = self.ends_slice[self.base + self.cur_run].as_usize();
+            self.cur_end = self.ends_slice[self.base + self.cur_run].as_usize() - self.offset;
         }
         if idx < self.cur_end {
             Ok(())
@@ -2371,7 +2380,7 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
         self.advance_to_row(idx)?;
         // For REE values, the value for any logical row within a run is at
         // the physical index of that run.
-        self.values.encode(out, self.cur_run)
+        self.values.encode(out, self.base + self.cur_run)
     }
 }
 
