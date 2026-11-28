@@ -1577,6 +1577,51 @@ mod test {
         assert!(err.to_string().contains("sync marker"), "{err}");
     }
 
+    /// An OCF for `schema` with one block holding `count` records encoded in `payload`.
+    fn ocf_with_block(schema: &Schema, count: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = write_ocf(schema, &[]);
+        let sync = bytes[bytes.len() - 16..].to_vec();
+        // Zig-zag encoding of the small block count and size longs.
+        bytes.push(count * 2);
+        bytes.push(payload.len() as u8 * 2);
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&sync);
+        bytes
+    }
+
+    #[test]
+    fn test_block_trailing_bytes_are_ignored() {
+        // One record (the int 1) followed by an extra byte.
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let bytes = ocf_with_block(&schema, 1, &[0x02, 0x00]);
+        let reader = ReaderBuilder::new().build(Cursor::new(bytes)).unwrap();
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(batches.len(), 1);
+        let col = batches[0].column(0).as_primitive::<Int32Type>();
+        assert_eq!(col, &Int32Array::from(vec![1]));
+    }
+
+    #[test]
+    fn test_block_decode_error_ends_reader() {
+        // Two records declared, only one present.
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let bytes = ocf_with_block(&schema, 2, &[0x02]);
+        let mut reader = ReaderBuilder::new().build(Cursor::new(bytes)).unwrap();
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(matches!(err, ArrowError::AvroError(_)), "{err}");
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn test_block_of_zero_byte_records() {
+        let schema = Schema::new(vec![Field::new("n", DataType::Null, false)]);
+        let bytes = ocf_with_block(&schema, 2, &[]);
+        let reader = ReaderBuilder::new().build(Cursor::new(bytes)).unwrap();
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 2);
+    }
+
     fn read_file_strict(
         path: &str,
         batch_size: usize,
