@@ -2419,6 +2419,71 @@ mod tests {
     }
 
     #[test]
+    fn test_sliced_list_and_map_values_roundtrip_writer() -> Result<(), AvroError> {
+        use arrow::util::display::array_value_to_string;
+        use arrow_array::{LargeListArray, ListArray, MapArray};
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::Fields;
+        let run_ends = Int32Array::from(vec![2, 3, 6, 8]);
+        let run_values = StringArray::from(vec!["x", "y", "z", "w"]);
+        let ree: ArrayRef = Arc::new(arrow_array::RunArray::<Int32Type>::try_new(
+            &run_ends,
+            &run_values,
+        )?);
+        let booleans: ArrayRef = Arc::new(BooleanArray::from(vec![
+            true, true, false, true, false, false,
+        ]));
+        for values in [ree.slice(2, 4), booleans.slice(2, 4)] {
+            let item = Arc::new(Field::new("item", values.data_type().clone(), false));
+            let list = ListArray::new(
+                item.clone(),
+                OffsetBuffer::from_lengths([2, 2]),
+                values.clone(),
+                None,
+            );
+            let large_list = LargeListArray::new(
+                item,
+                OffsetBuffer::from_lengths([2, 2]),
+                values.clone(),
+                None,
+            );
+            let entries = StructArray::new(
+                Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", values.data_type().clone(), false),
+                ]),
+                vec![
+                    Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                    values,
+                ],
+                None,
+            );
+            let map = MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::from_lengths([2, 2]),
+                entries,
+                None,
+                false,
+            );
+            let batch = RecordBatch::try_from_iter([
+                ("l", Arc::new(list) as ArrayRef),
+                ("ll", Arc::new(large_list) as ArrayRef),
+                ("m", Arc::new(map) as ArrayRef),
+            ])?;
+            let out = roundtrip_ocf(&batch)?;
+            for (input, output) in batch.columns().iter().zip(out.columns()) {
+                for row in 0..batch.num_rows() {
+                    assert_eq!(
+                        array_value_to_string(output, row)?,
+                        array_value_to_string(input, row)?
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     // TODO: avoid requiring snappy for this file
     #[cfg(feature = "snappy")]
     fn test_nullable_impala_roundtrip() -> Result<(), AvroError> {
