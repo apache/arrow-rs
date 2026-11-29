@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::InProgressArray;
+use super::{InProgressArray, copy_array};
 use crate::concat::concat;
 use crate::filter::FilterPredicate;
 use arrow_array::{Array, ArrayRef};
@@ -27,6 +27,8 @@ pub(crate) struct GenericInProgressArray {
 
     /// The number of bytes the arrays in [`Self::buffered_arrays`] takes
     total_size_of_non_shared_buffers: usize,
+    /// Should the finished array own its buffers. See [`InProgressArray::start_array`]
+    compact: bool,
 }
 
 impl GenericInProgressArray {
@@ -37,6 +39,7 @@ impl GenericInProgressArray {
             buffered_arrays: vec![],
             total_size_of_non_shared_buffers: 0,
             source_data_referenced_in_buffers: false,
+            compact: false,
         }
     }
 }
@@ -78,16 +81,24 @@ impl InProgressArray for GenericInProgressArray {
         Ok(())
     }
 
+    fn start_array(&mut self, _rows: usize, compact: bool) {
+        self.compact = compact;
+    }
+
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
-        // Concatenate all buffered arrays into a single array, which uses 2x
-        // peak memory
-        let array = concat(
-            &self
-                .buffered_arrays
-                .iter()
-                .map(|array| array.as_ref())
-                .collect::<Vec<_>>(),
-        )?;
+        let array = match self.buffered_arrays.as_slice() {
+            // `concat` returns a single array as it is, sharing the source's buffers
+            [array] if self.compact => copy_array(array.as_ref())?,
+            // Concatenate all buffered arrays into a single array, which uses 2x
+            // peak memory
+            _ => concat(
+                &self
+                    .buffered_arrays
+                    .iter()
+                    .map(|array| array.as_ref())
+                    .collect::<Vec<_>>(),
+            )?,
+        };
         self.buffered_arrays.clear();
         self.total_size_of_non_shared_buffers = 0;
         self.source_data_referenced_in_buffers = false;
