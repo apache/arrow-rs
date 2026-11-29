@@ -232,6 +232,10 @@ pub struct BatchCoalescer {
     completed: VecDeque<RecordBatch>,
     /// Biggest coalesce batch size. See [`Self::with_biggest_coalesce_batch_size`]
     biggest_coalesce_batch_size: Option<usize>,
+    /// Target bytes of each output batch. See [`Self::with_target_batch_bytes`]
+    target_batch_bytes: Option<usize>,
+    /// Bytes of the buffered rows, each counted as its share of the batch it came from
+    buffered_bytes: usize,
 }
 
 impl BatchCoalescer {
@@ -278,6 +282,8 @@ impl BatchCoalescer {
             completed: VecDeque::with_capacity(1),
             buffered_rows: 0,
             biggest_coalesce_batch_size: None,
+            target_batch_bytes: None,
+            buffered_bytes: 0,
         }
     }
 
@@ -310,6 +316,30 @@ impl BatchCoalescer {
     /// See [`Self::with_biggest_coalesce_batch_size`] for details
     pub fn set_biggest_coalesce_batch_size(&mut self, limit: Option<usize>) {
         self.biggest_coalesce_batch_size = limit;
+    }
+
+    /// Set a target for the bytes of each output batch (default `None`)
+    ///
+    /// If `Some(target)`, an output batch is also completed once the rows buffered
+    /// for it reach `target` bytes, so batches of wide rows hold fewer than
+    /// `target_batch_size` rows and their buffers are allocated for those rows only.
+    ///
+    /// A row counts as an equal share of the batch it arrived in, measured with
+    /// [`ArrayData::get_slice_memory_size`]. An output batch can therefore pass the
+    /// target when the rows of an input batch differ in size, and a row larger than
+    /// the target is a batch of its own.
+    ///
+    /// [`ArrayData::get_slice_memory_size`]: arrow_data::ArrayData::get_slice_memory_size
+    pub fn with_target_batch_bytes(mut self, target: Option<usize>) -> Self {
+        self.target_batch_bytes = target;
+        self
+    }
+
+    /// Get the current target for the bytes of each output batch
+    ///
+    /// See [`Self::with_target_batch_bytes`] for details
+    pub fn target_batch_bytes(&self) -> Option<usize> {
+        self.target_batch_bytes
     }
 
     /// Return the schema of the output batches
@@ -491,9 +521,15 @@ impl BatchCoalescer {
             "push_batch_with_index requires caller-validated non-null, in-bounds indices",
         );
 
+        let bytes_per_row = self.bytes_per_row(&batch);
         let mut offset = 0;
         while offset < indices.len() {
-            let room = self.target_batch_size - self.buffered_rows;
+            let room = self.remaining_rows(bytes_per_row);
+            if room == 0 {
+                self.finish_buffered_batch()?;
+                continue;
+            }
+            self.start_batch(room);
             let take_n = (indices.len() - offset).min(room);
             let sliced;
             let chunk: &UInt32Array = if offset == 0 && take_n == indices.len() {
@@ -509,8 +545,9 @@ impl BatchCoalescer {
                 unsafe { in_progress.copy_rows_by_indices(column, chunk)? };
             }
             self.buffered_rows += take_n;
+            self.buffered_bytes += take_n * bytes_per_row;
             offset += take_n;
-            if self.buffered_rows >= self.target_batch_size {
+            if take_n == room {
                 self.finish_buffered_batch()?;
             }
         }
@@ -712,9 +749,15 @@ impl BatchCoalescer {
             return Ok(());
         }
 
+        let bytes_per_row = self.bytes_per_row(&batch);
+        let within_target_bytes = self
+            .target_batch_bytes
+            .is_none_or(|target| bytes_per_row.saturating_mul(batch_size) <= target);
+
         // Large batch optimization: bypass coalescing for oversized batches
         if let Some(limit) = self.biggest_coalesce_batch_size
             && batch_size > limit
+            && within_target_bytes
         {
             // Case 1: No buffered data - emit large batch directly
             // Example: [] + [1200] → output [1200], buffer []
@@ -756,36 +799,30 @@ impl BatchCoalescer {
                 in_progress.set_source(Some(array));
             });
 
-        // If pushing this batch would exceed the target batch size,
-        // finish the current batch and start a new one
+        // Copy the rows into the current batch, finishing it and starting a
+        // new one each time it reaches the target batch size or bytes
         let mut offset = 0;
-        while num_rows > (self.target_batch_size - self.buffered_rows) {
-            let remaining_rows = self.target_batch_size - self.buffered_rows;
-            debug_assert!(remaining_rows > 0);
+        while num_rows > 0 {
+            let remaining_rows = self.remaining_rows(bytes_per_row);
+            if remaining_rows == 0 {
+                self.finish_buffered_batch()?;
+                continue;
+            }
+            self.start_batch(remaining_rows);
 
-            // Copy remaining_rows from each array
+            let rows = remaining_rows.min(num_rows);
             for in_progress in &mut self.in_progress_arrays {
-                in_progress.copy_rows(offset, remaining_rows)?;
+                in_progress.copy_rows(offset, rows)?;
             }
 
-            self.buffered_rows += remaining_rows;
-            offset += remaining_rows;
-            num_rows -= remaining_rows;
+            self.buffered_rows += rows;
+            self.buffered_bytes += rows * bytes_per_row;
+            offset += rows;
+            num_rows -= rows;
 
-            self.finish_buffered_batch()?;
-        }
-
-        // Add any the remaining rows to the buffer
-        self.buffered_rows += num_rows;
-        if num_rows > 0 {
-            for in_progress in &mut self.in_progress_arrays {
-                in_progress.copy_rows(offset, num_rows)?;
+            if rows == remaining_rows {
+                self.finish_buffered_batch()?;
             }
-        }
-
-        // If we have reached the target batch size, finalize the buffered batch
-        if self.buffered_rows >= self.target_batch_size {
-            self.finish_buffered_batch()?;
         }
 
         // clear in progress sources (to allow the memory to be freed)
@@ -837,6 +874,7 @@ impl BatchCoalescer {
         };
 
         self.buffered_rows = 0;
+        self.buffered_bytes = 0;
         self.completed.push_back(batch);
         Ok(())
     }
@@ -874,6 +912,46 @@ impl BatchCoalescer {
 }
 
 impl BatchCoalescer {
+    /// Bytes each row of `batch` counts as against the byte target, zero without one
+    fn bytes_per_row(&self, batch: &RecordBatch) -> usize {
+        if self.target_batch_bytes.is_none() || batch.num_rows() == 0 {
+            return 0;
+        }
+        let bytes: usize = batch
+            .columns()
+            .iter()
+            .map(|column| {
+                column
+                    .to_data()
+                    .get_slice_memory_size()
+                    .unwrap_or_else(|_| column.get_array_memory_size())
+            })
+            .sum();
+        bytes.div_ceil(batch.num_rows())
+    }
+
+    /// Rows of `bytes_per_row` bytes each that the current batch has room for
+    fn remaining_rows(&self, bytes_per_row: usize) -> usize {
+        let rows = self.target_batch_size - self.buffered_rows;
+        match self.target_batch_bytes {
+            Some(target) if bytes_per_row > 0 => {
+                let fitting = target.saturating_sub(self.buffered_bytes) / bytes_per_row;
+                // An empty batch takes a row whatever its size
+                rows.min(fitting.max(usize::from(self.buffered_rows == 0)))
+            }
+            _ => rows,
+        }
+    }
+
+    /// Before the first rows of a batch cut by bytes are copied, allocate it for `rows` rows
+    fn start_batch(&mut self, rows: usize) {
+        if self.buffered_rows == 0 && self.target_batch_bytes.is_some() {
+            for in_progress in &mut self.in_progress_arrays {
+                in_progress.set_batch_size(rows);
+            }
+        }
+    }
+
     fn filter_predicate_for_batch(
         batch: &RecordBatch,
         mut filter_builder: FilterBuilder,
@@ -922,7 +1000,9 @@ impl BatchCoalescer {
         let exceeds_coalesce_limit = self
             .biggest_coalesce_batch_size
             .is_some_and(|limit| selected_count > limit);
-        let does_not_fit_buffer = selected_count > self.target_batch_size - self.buffered_rows;
+        let bytes_per_row = self.bytes_per_row(&batch);
+        let remaining_rows = self.remaining_rows(bytes_per_row);
+        let does_not_fit_buffer = selected_count > remaining_rows;
         let should_materialize_filter = exceeds_coalesce_limit
             || self.has_non_specialized_filter_columns
             || does_not_fit_buffer
@@ -938,12 +1018,14 @@ impl BatchCoalescer {
 
         let (_schema, arrays, _num_rows) = batch.into_parts();
 
+        self.start_batch(remaining_rows);
         for (in_progress, array) in self.in_progress_arrays.iter_mut().zip(arrays) {
             in_progress.copy_rows_by_filter_from(array, predicate)?;
         }
 
         self.buffered_rows += selected_count;
-        if self.buffered_rows >= self.target_batch_size {
+        self.buffered_bytes += selected_count * bytes_per_row;
+        if selected_count == remaining_rows {
             self.finish_buffered_batch()?;
         }
 
@@ -1098,6 +1180,9 @@ trait InProgressArray: std::fmt::Debug + Send + Sync {
         self.set_source(None);
         result
     }
+
+    /// Set the number of rows to allocate for when the next array is started
+    fn set_batch_size(&mut self, _batch_size: usize) {}
 
     /// Finish the currently in-progress array and return it as an `ArrayRef`
     fn finish(&mut self) -> Result<ArrayRef, ArrowError>;
@@ -2690,6 +2775,190 @@ mod tests {
         let array = Int32Array::from_iter_values(0..num_rows as i32);
         RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap()
     }
+    /// A batch of `num_rows` rows of `num_columns` Int64 columns: 8 bytes a value
+    fn create_wide_batch(num_rows: usize, num_columns: usize) -> RecordBatch {
+        let fields = (0..num_columns)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+            .collect::<Vec<_>>();
+        let columns = (0..num_columns)
+            .map(|i| {
+                let values = (0..num_rows as i64).map(|row| row * num_columns as i64 + i as i64);
+                Arc::new(Int64Array::from_iter_values(values)) as ArrayRef
+            })
+            .collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    /// Finish `coalescer` and return every batch it completed
+    fn finish_and_drain(coalescer: &mut BatchCoalescer) -> Vec<RecordBatch> {
+        coalescer.finish_buffered_batch().unwrap();
+        std::iter::from_fn(|| coalescer.next_completed_batch()).collect()
+    }
+
+    fn num_rows(batches: &[RecordBatch]) -> Vec<usize> {
+        batches.iter().map(|batch| batch.num_rows()).collect()
+    }
+
+    #[test]
+    fn test_target_batch_bytes_cuts_wide_rows() {
+        // 16 columns of 8 bytes are 128 bytes a row, so 6400 bytes hold 50 rows
+        let batch = create_wide_batch(1000, 16);
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 400).with_target_batch_bytes(Some(6400));
+        coalescer.push_batch(batch.clone()).unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![50; 20]);
+        for column in output.iter().flat_map(|batch| batch.columns()) {
+            // allocated for the 50 rows, not for target_batch_size
+            assert_eq!(column.get_buffer_memory_size(), 400);
+        }
+        assert_eq!(concat_batches(&batch.schema(), &output).unwrap(), batch);
+    }
+
+    #[test]
+    fn test_target_batch_bytes_coalesces_across_batches() {
+        let batch = create_wide_batch(30, 16);
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 400).with_target_batch_bytes(Some(6400));
+        for _ in 0..5 {
+            coalescer.push_batch(batch.clone()).unwrap();
+        }
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![50, 50, 50]);
+        let input = vec![batch.clone(); 5];
+        assert_eq!(
+            concat_batches(&batch.schema(), &output).unwrap(),
+            concat_batches(&batch.schema(), &input).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_target_batch_bytes_row_larger_than_target() {
+        let batch = create_wide_batch(3, 16);
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 400).with_target_batch_bytes(Some(100));
+        coalescer.push_batch(batch.clone()).unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![1, 1, 1]);
+        assert_eq!(concat_batches(&batch.schema(), &output).unwrap(), batch);
+    }
+
+    #[test]
+    fn test_target_batch_bytes_narrow_rows_reach_target_batch_size() {
+        let batch = create_wide_batch(1000, 1);
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 400).with_target_batch_bytes(Some(6400));
+        coalescer.push_batch(batch.clone()).unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![400, 400, 200]);
+        assert_eq!(output[0].column(0).get_buffer_memory_size(), 3200);
+    }
+
+    #[test]
+    fn test_target_batch_bytes_follows_row_width_of_each_batch() {
+        let fields = vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ];
+        let schema = Arc::new(Schema::new(fields));
+        let batch_of = |rows: usize, payload: &str| {
+            let ids = Int64Array::from_iter_values(0..rows as i64);
+            let payloads = StringArray::from_iter_values(std::iter::repeat_n(payload, rows));
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(payloads)])
+                .unwrap()
+        };
+        // 13 bytes of id and offsets a row, and 1000 more with the payload
+        let narrow = batch_of(100, "");
+        let wide = batch_of(100, &"x".repeat(1000));
+        let mut coalescer =
+            BatchCoalescer::new(Arc::clone(&schema), 400).with_target_batch_bytes(Some(10_000));
+        coalescer.push_batch(narrow.clone()).unwrap();
+        coalescer.push_batch(wide.clone()).unwrap();
+        coalescer.push_batch(narrow.clone()).unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        // the narrow rows and the 8 wide ones that fit with them, then 9 wide rows a batch
+        assert_eq!(
+            num_rows(&output),
+            [vec![108], vec![9; 10], vec![102]].concat()
+        );
+        assert_eq!(
+            concat_batches(&schema, &output).unwrap(),
+            concat_batches(&schema, &[narrow.clone(), wide, narrow]).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_target_batch_bytes_splits_batch_over_biggest_coalesce_batch_size() {
+        let batch = create_wide_batch(1000, 16);
+        let mut coalescer = BatchCoalescer::new(batch.schema(), 400)
+            .with_biggest_coalesce_batch_size(Some(200))
+            .with_target_batch_bytes(Some(6400));
+        coalescer.push_batch(batch.clone()).unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![50; 20]);
+
+        // within the byte target the batch still passes through
+        let mut coalescer = BatchCoalescer::new(batch.schema(), 400)
+            .with_biggest_coalesce_batch_size(Some(200))
+            .with_target_batch_bytes(Some(128_000));
+        coalescer.push_batch(batch).unwrap();
+        assert_eq!(num_rows(&finish_and_drain(&mut coalescer)), vec![1000]);
+    }
+
+    #[test]
+    fn test_target_batch_bytes_with_filter() {
+        let batch = create_wide_batch(1000, 16);
+        let sparse = BooleanArray::from_iter((0..1000).map(|row| Some(row % 40 == 0)));
+        let dense = BooleanArray::from_iter((0..1000).map(|row| Some(row % 2 == 0)));
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 400).with_target_batch_bytes(Some(6400));
+        coalescer
+            .push_batch_with_filter(batch.clone(), &sparse)
+            .unwrap();
+        coalescer
+            .push_batch_with_filter(batch.clone(), &sparse)
+            .unwrap();
+        coalescer
+            .push_batch_with_filter(batch.clone(), &dense)
+            .unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![50; 11]);
+        for column in output.iter().flat_map(|batch| batch.columns()) {
+            assert!(column.get_buffer_memory_size() <= 800);
+        }
+        let expected =
+            [&sparse, &sparse, &dense].map(|filter| filter_record_batch(&batch, filter).unwrap());
+        assert_eq!(
+            concat_batches(&batch.schema(), &output).unwrap(),
+            concat_batches(&batch.schema(), &expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_target_batch_bytes_with_indices() {
+        let batch = create_wide_batch(1000, 16);
+        let indices = UInt32Array::from_iter_values((0..1000).step_by(8));
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 400).with_target_batch_bytes(Some(6400));
+        coalescer
+            .push_batch_with_indices(batch.clone(), &indices)
+            .unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![50, 50, 25]);
+        assert_eq!(
+            concat_batches(&batch.schema(), &output).unwrap(),
+            take_record_batch(&batch, &indices).unwrap()
+        );
+    }
+
     #[test]
     fn test_biggest_coalesce_batch_size_none_default() {
         // Test that default behavior (None) coalesces all batches
