@@ -951,6 +951,22 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         Ok(())
     }
 
+    fn source_bytes(&self, source: &dyn Array) -> usize {
+        let s = source.as_byte_view::<B>();
+        let used_bytes = s.total_buffer_bytes_used();
+        let buffer_bytes = s.data_buffers().iter().map(|buffer| buffer.capacity());
+        let buffer_bytes = buffer_bytes.sum::<usize>();
+        // The values of a sparse source are copied, and the buffers of a dense one shared
+        let value_bytes = if buffer_bytes > used_bytes.saturating_mul(2) {
+            used_bytes
+        } else {
+            buffer_bytes
+        };
+        size_of_val(s.views().as_ref())
+            + s.nulls().map_or(0, |nulls| nulls.len().div_ceil(8))
+            + value_bytes
+    }
+
     fn start_array(&mut self, rows: usize, compact: bool) {
         self.batch_size = rows;
         self.nulls = NullBufferBuilder::new(rows);

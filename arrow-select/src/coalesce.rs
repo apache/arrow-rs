@@ -358,7 +358,9 @@ impl BatchCoalescer {
     /// A row counts as an equal share of the batch it arrived in, measured with
     /// [`ArrayData::get_slice_memory_size`]. An output batch can therefore pass the
     /// target when the rows of an input batch differ in size, and a row larger than
-    /// the target is a batch of its own.
+    /// the target is a batch of its own. The data buffers of a view column count as
+    /// the bytes of its values if those use less than half of them, since such
+    /// values are copied.
     ///
     /// A batch whose buffers hold more than `target` bytes is copied even if it
     /// is over the limit of [`Self::with_biggest_coalesce_batch_size`].
@@ -958,12 +960,9 @@ impl BatchCoalescer {
         let batch_bytes = if self.target_batch_bytes.is_none() || batch_rows == 0 {
             0
         } else {
-            let column_bytes = batch.columns().iter().map(|column| {
-                column
-                    .to_data()
-                    .get_slice_memory_size()
-                    .unwrap_or_else(|_| column.get_array_memory_size())
-            });
+            let columns = self.in_progress_arrays.iter().zip(batch.columns());
+            let column_bytes =
+                columns.map(|(in_progress, column)| in_progress.source_bytes(column.as_ref()));
             column_bytes.sum()
         };
         RowBytes {
@@ -1230,6 +1229,13 @@ trait InProgressArray: std::fmt::Debug + Send + Sync {
         let result = self.copy_rows(0, indices.len());
         self.set_source(None);
         result
+    }
+
+    /// Bytes that `source` counts as against a byte target
+    fn source_bytes(&self, source: &dyn Array) -> usize {
+        let data = source.to_data();
+        data.get_slice_memory_size()
+            .unwrap_or_else(|_| source.get_array_memory_size())
     }
 
     /// Called before the first rows of each array are copied.
@@ -3078,18 +3084,15 @@ mod tests {
 
     #[test]
     fn test_target_batch_bytes_splits_views_into_owned_buffers() {
-        // the strings fill their buffer, then a quarter of it
-        for (buffer_bytes, expected_rows) in [
-            (32_768, [vec![56; 4], vec![32]].concat()),
-            (131_072, [vec![15; 17], vec![1]].concat()),
-        ] {
+        // the strings fill their buffer, then a quarter of it: 144 bytes a row either way
+        for buffer_bytes in [32_768, 131_072] {
             let batch = string_view_batch(buffer_bytes);
             let mut coalescer =
                 BatchCoalescer::new(batch.schema(), 8192).with_target_batch_bytes(Some(8192));
             coalescer.push_batch(batch.clone()).unwrap();
 
             let output = finish_and_drain(&mut coalescer);
-            assert_eq!(num_rows(&output), expected_rows);
+            assert_eq!(num_rows(&output), vec![56, 56, 56, 56, 32]);
             for cut in &output {
                 assert_eq!(data_buffer_capacities(cut), vec![128 * cut.num_rows()]);
                 assert!(!shares_data_buffer(cut, &batch));
