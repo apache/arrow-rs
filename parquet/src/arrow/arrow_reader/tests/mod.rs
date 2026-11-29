@@ -249,6 +249,23 @@ fn create_test_selection(
 }
 
 #[test]
+fn test_row_group_index_out_of_bounds() {
+    let testdata = arrow::util::test_util::parquet_test_data();
+    let path = format!("{testdata}/alltypes_plain.parquet");
+    let test_file = File::open(path).unwrap();
+
+    let err = ParquetRecordBatchReaderBuilder::try_new(test_file)
+        .unwrap()
+        .with_row_groups(vec![0, 1])
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Parquet error: Row group index 1 out of bounds for file with 1 row groups"
+    );
+}
+
+#[test]
 fn test_batch_size_overallocate() {
     let testdata = arrow::util::test_util::parquet_test_data();
     // `alltypes_plain.parquet` only have 8 rows
