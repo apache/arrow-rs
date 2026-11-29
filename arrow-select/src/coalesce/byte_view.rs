@@ -258,6 +258,37 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         view_buffer_size: usize,
         buffers: &[Buffer],
     ) {
+        // SAFETY: the caller guarantees the views and buffers are valid.
+        unsafe {
+            self.append_views_and_copy_strings_with_max_buffer_size(
+                views,
+                view_buffer_size,
+                buffers,
+                i32::MAX as usize,
+            )
+        }
+    }
+
+    /// As [`Self::append_views_and_copy_strings`], filling no buffer past
+    /// `max_buffer_size`, so that the offset of every string fits in its view.
+    ///
+    /// # Safety
+    ///
+    /// [`B::validate`](ByteViewType::validate) must succeed for `views` and
+    /// `buffers`.
+    unsafe fn append_views_and_copy_strings_with_max_buffer_size(
+        &mut self,
+        views: &[u128],
+        view_buffer_size: usize,
+        buffers: &[Buffer],
+        max_buffer_size: usize,
+    ) {
+        if view_buffer_size > max_buffer_size {
+            // SAFETY: the caller guarantees the views and buffers are valid.
+            unsafe { self.append_views_and_copy_strings_split(views, buffers, max_buffer_size) };
+            return;
+        }
+
         // Note: the calculations below are designed to avoid any reallocations
         // of the current buffer, and to only allocate new buffers when
         // necessary, which is critical for performance.
@@ -272,7 +303,11 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
 
         // If there is a current buffer with enough space, append the views and
         // copy the strings into the existing buffer.
-        let mut remaining_capacity = current.capacity() - current.len();
+        let room = current
+            .capacity()
+            .min(max_buffer_size)
+            .saturating_sub(current.len());
+        let mut remaining_capacity = room;
         if view_buffer_size <= remaining_capacity {
             // SAFETY: the caller guarantees the views and buffers are valid.
             unsafe { self.append_views_and_copy_strings_inner(views, current, buffers) };
@@ -298,7 +333,7 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         }
 
         let first_views = &views[0..num_view_to_current];
-        let string_bytes_to_copy = current.capacity() - current.len() - remaining_capacity;
+        let string_bytes_to_copy = room - remaining_capacity;
         let remaining_view_buffer_size = view_buffer_size - string_bytes_to_copy;
 
         // SAFETY: `first_views` is a subset of the caller-validated views.
@@ -312,6 +347,54 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         let new_buffer = self.buffer_source.next_buffer(remaining_view_buffer_size);
         // SAFETY: `remaining_views` is a subset of the caller-validated views.
         unsafe { self.append_views_and_copy_strings_inner(remaining_views, new_buffer, buffers) };
+    }
+
+    /// Appends `views` in runs whose strings fit in `max_buffer_size`, each
+    /// run in a buffer of its own. A string longer than that is a run by itself.
+    ///
+    /// # Safety
+    ///
+    /// [`B::validate`](ByteViewType::validate) must succeed for `views` and
+    /// `buffers`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn append_views_and_copy_strings_split(
+        &mut self,
+        views: &[u128],
+        buffers: &[Buffer],
+        max_buffer_size: usize,
+    ) {
+        let mut run_start = 0;
+        let mut run_bytes = 0;
+        for (index, view) in views.iter().enumerate() {
+            let value_bytes = buffer_bytes(view);
+            if run_bytes > 0 && run_bytes + value_bytes > max_buffer_size {
+                self.finish_current();
+                let run_buffer = self.buffer_source.next_buffer(run_bytes);
+                // SAFETY: the run is a subset of the caller-validated views.
+                unsafe {
+                    self.append_views_and_copy_strings_inner(
+                        &views[run_start..index],
+                        run_buffer,
+                        buffers,
+                    )
+                };
+                run_start = index;
+                run_bytes = 0;
+            }
+            run_bytes += value_bytes;
+        }
+        self.finish_current();
+        let run_buffer = self.buffer_source.next_buffer(run_bytes);
+        // SAFETY: the run is a subset of the caller-validated views.
+        unsafe {
+            self.append_views_and_copy_strings_inner(&views[run_start..], run_buffer, buffers)
+        };
+    }
+
+    /// Bytes of the `rows` views and validity bits that are copied from `source`
+    fn copied_bytes(source: &GenericByteViewArray<B>, rows: usize) -> usize {
+        rows * size_of::<u128>() + source.nulls().map_or(0, |_| rows.div_ceil(8))
     }
 
     /// Append views to self.views, copying data from the buffers into
@@ -601,6 +684,14 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
     }
 }
 
+/// Bytes that the value of `view` takes in a data buffer: none if it is inline
+fn buffer_bytes(view: &u128) -> usize {
+    match *view as u32 {
+        len if len > MAX_INLINE_VIEW_LEN => len as usize,
+        _ => 0,
+    }
+}
+
 /// Returns the total size of the selected non-inline values, or `None` if a
 /// value exceeds `max_buffer_size` or the total overflows `usize`.
 ///
@@ -709,11 +800,7 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
 
         // A compact array shares the buffers of a source only if it takes all its rows
         if self.compact && len < s.len() {
-            let value_lens = views.iter().map(|view| *view as u32);
-            let used_bytes = value_lens
-                .filter(|value_len| *value_len > MAX_INLINE_VIEW_LEN)
-                .map(|value_len| value_len as usize)
-                .sum();
+            let used_bytes = views.iter().map(buffer_bytes).sum();
             // SAFETY: `views` and `buffers` come from the same valid byte-view array.
             unsafe { self.append_views_and_copy_strings(views, used_bytes, buffers) };
             self.source = Some(source);
@@ -953,18 +1040,53 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
 
     fn source_bytes(&self, source: &dyn Array) -> usize {
         let s = source.as_byte_view::<B>();
-        let used_bytes = s.total_buffer_bytes_used();
-        let buffer_bytes = s.data_buffers().iter().map(|buffer| buffer.capacity());
-        let buffer_bytes = buffer_bytes.sum::<usize>();
-        // The values of a sparse source are copied, and the buffers of a dense one shared
-        let value_bytes = if buffer_bytes > used_bytes.saturating_mul(2) {
-            used_bytes
-        } else {
-            buffer_bytes
+        let buffers = s.data_buffers().iter().map(|buffer| buffer.capacity());
+        let value_bytes = match buffers.sum::<usize>() {
+            0 => 0,
+            buffers => {
+                let used_bytes = s.total_buffer_bytes_used();
+                if buffers > used_bytes.saturating_mul(2) {
+                    used_bytes
+                } else {
+                    // A dense source shares its buffers if it is taken whole, and
+                    // a part of it copies its values, one for each view of them
+                    buffers.max(used_bytes)
+                }
+            }
         };
-        size_of_val(s.views().as_ref())
-            + s.nulls().map_or(0, |nulls| nulls.len().div_ceil(8))
-            + value_bytes
+        Self::copied_bytes(s, s.len()) + value_bytes
+    }
+
+    fn source_bytes_by_filter(&self, source: &dyn Array, filter: &FilterPredicate) -> usize {
+        let s = source.as_byte_view::<B>();
+        let views = s.views();
+        let mut value_bytes = 0;
+        match filter.selection() {
+            _ if s.data_buffers().is_empty() => {}
+            FilterSelection::None => {}
+            FilterSelection::All { len } => {
+                value_bytes = views[..len].iter().map(buffer_bytes).sum();
+            }
+            FilterSelection::Slices(slices) => slices.for_each(|(start, end)| {
+                value_bytes += views[start..end].iter().map(buffer_bytes).sum::<usize>();
+            }),
+            FilterSelection::Indices(indices) => {
+                indices.for_each(|index| value_bytes += buffer_bytes(&views[index]));
+            }
+        }
+        Self::copied_bytes(s, filter.count()) + value_bytes
+    }
+
+    fn source_bytes_by_indices(&self, source: &dyn Array, indices: &UInt32Array) -> usize {
+        let s = source.as_byte_view::<B>();
+        let views = s.views();
+        let value_bytes = if s.data_buffers().is_empty() {
+            0
+        } else {
+            let selected = indices.values().iter().map(|index| &views[*index as usize]);
+            selected.map(buffer_bytes).sum()
+        };
+        Self::copied_bytes(s, indices.len()) + value_bytes
     }
 
     fn start_array(&mut self, rows: usize, compact: bool) {
@@ -1328,6 +1450,42 @@ mod tests {
         for raw in &actual.views()[indices_a.len()..] {
             assert_eq!(ByteView::from(*raw).buffer_index, 1);
         }
+    }
+
+    #[test]
+    fn test_copy_strings_splits_buffers_at_max_buffer_size() {
+        let (array, _) = non_inline_array(8);
+        let source: ArrayRef = Arc::new(array);
+        let typed = source.as_binary_view();
+        let views = typed.views();
+        let max_buffer_size = 80;
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(16);
+        in_progress.nulls.append_n_non_nulls(views.len() + 2);
+        // SAFETY: the views and buffers come from the same valid byte-view array.
+        unsafe {
+            in_progress.append_views_and_copy_strings_with_max_buffer_size(
+                views,
+                typed.total_buffer_bytes_used(),
+                typed.data_buffers(),
+                max_buffer_size,
+            );
+            // two more values, which do not fit after the last ones
+            in_progress.append_views_and_copy_strings_with_max_buffer_size(
+                &views[..2],
+                views[..2].iter().map(buffer_bytes).sum(),
+                typed.data_buffers(),
+                max_buffer_size,
+            );
+        }
+        let actual = in_progress.finish().unwrap();
+
+        let expected = concat(&[source.as_ref(), source.slice(0, 2).as_ref()]).unwrap();
+        assert_eq!(actual.as_ref(), expected.as_ref());
+        let buffers = actual.as_binary_view().data_buffers();
+        assert_eq!(buffers.len(), 5);
+        assert!(buffers.iter().all(|buffer| buffer.len() <= max_buffer_size));
+        actual.to_data().validate_full().unwrap();
     }
 
     #[test]
