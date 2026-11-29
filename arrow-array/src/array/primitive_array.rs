@@ -1229,6 +1229,10 @@ unsafe impl<T: ArrowPrimitiveType> Array for PrimitiveArray<T> {
         self
     }
 
+    fn to_arc(&self) -> ArrayRef {
+        Arc::new(self.clone())
+    }
+
     fn to_data(&self) -> ArrayData {
         self.clone().into()
     }
@@ -1712,20 +1716,21 @@ impl<T: DecimalType + ArrowPrimitiveType> PrimitiveArray<T> {
                 self.scale()
             )));
         }
-        (0..self.len()).try_for_each(|idx| {
-            if self.is_valid(idx) {
-                let decimal = unsafe { self.value_unchecked(idx) };
-                T::validate_decimal_precision(decimal, precision, self.scale())
-            } else {
-                Ok(())
+        // A null slot can hold any value, so read the validity bit only for a value that
+        // doesn't fit
+        for (idx, &value) in self.values().iter().enumerate() {
+            if !T::is_valid_decimal_precision(value, precision) && self.is_valid(idx) {
+                return T::validate_decimal_precision(value, precision, self.scale());
             }
-        })
+        }
+        Ok(())
     }
 
     /// Validates the Decimal Array, if the value of slot is overflow for the specified precision, and
     /// will be casted to Null
     pub fn null_if_overflow_precision(&self, precision: u8) -> Self {
         self.unary_opt::<_, T>(|v| T::is_valid_decimal_precision(v, precision).then_some(v))
+            .with_data_type(self.data_type().clone())
     }
 
     /// Returns [`Self::value`] formatted as a string
@@ -1838,6 +1843,7 @@ mod tests {
     use crate::cast::downcast_array;
     use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
     use arrow_schema::TimeUnit;
+    use rstest::rstest;
 
     #[test]
     fn test_primitive_array_from_vec() {
@@ -2276,7 +2282,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "chrono-tz")]
+    #[cfg(any(feature = "chrono-tz", feature = "jiff"))]
     fn test_timestamp_with_named_tz_fmt_debug() {
         let arr: PrimitiveArray<TimestampMillisecondType> =
             TimestampMillisecondArray::from(vec![1546214400000, 1546214400000, -1546214400000])
@@ -2288,7 +2294,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "chrono-tz"))]
+    #[cfg(not(any(feature = "chrono-tz", feature = "jiff")))]
     fn test_timestamp_with_named_tz_fmt_debug() {
         let arr: PrimitiveArray<TimestampMillisecondType> =
             TimestampMillisecondArray::from(vec![1546214400000, 1546214400000, -1546214400000])
@@ -2325,7 +2331,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "chrono-tz")]
+    #[cfg(any(feature = "chrono-tz", feature = "jiff"))]
     fn test_timestamp_with_tz_with_daylight_saving_fmt_debug() {
         let arr: PrimitiveArray<TimestampMillisecondType> = TimestampMillisecondArray::from(vec![
             1647161999000,
@@ -2616,48 +2622,98 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::decimal32(Decimal32Type {})]
+    #[case::decimal64(Decimal64Type {})]
+    #[case::decimal128(Decimal128Type {})]
+    #[case::decimal256(Decimal256Type {})]
+    fn test_decimal_validate_precision_with_negative_scale<T: DecimalType>(
+        #[case] decimal_type: T,
+        #[values(i8::MIN, -2, -1, 0, 2)] scale: i8,
+    ) where
+        T::Native: From<i32>,
+    {
+        let _ = decimal_type;
+        let array = PrimitiveArray::<T>::from_iter(
+            [Some(-99), Some(0), Some(1), Some(99), None]
+                .into_iter()
+                .map(|v| v.map(T::Native::from)),
+        )
+        .with_precision_and_scale(2, scale)
+        .unwrap();
+        array.validate_decimal_precision(2).unwrap();
+
+        for value in [-100, 100] {
+            let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(value)])
+                .with_precision_and_scale(3, scale)
+                .unwrap();
+            assert!(array.validate_decimal_precision(2).is_err());
+        }
+    }
+
+    #[rstest]
+    #[case::decimal32(Decimal32Type {})]
+    #[case::decimal64(Decimal64Type {})]
+    #[case::decimal128(Decimal128Type {})]
+    #[case::decimal256(Decimal256Type {})]
+    fn test_decimal_negative_scale_error_message<T: DecimalType>(#[case] decimal_type: T)
+    where
+        T::Native: From<i32>,
+    {
+        let _ = decimal_type;
+        let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(100)])
+            .with_precision_and_scale(3, -2)
+            .unwrap();
+        assert_eq!(
+            array.validate_decimal_precision(2).unwrap_err().to_string(),
+            format!(
+                "Invalid argument error: 10000 is too large to store in a {} of precision 2. Max is 9900",
+                T::PREFIX
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::decimal32(Decimal32Type {})]
+    #[case::decimal64(Decimal64Type {})]
+    #[case::decimal128(Decimal128Type {})]
+    #[case::decimal256(Decimal256Type {})]
+    fn test_decimal_precision_less_than_scale<T: DecimalType>(#[case] decimal_type: T)
+    where
+        T::Native: From<i32>,
+    {
+        let _ = decimal_type;
+        let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(0)])
+            .with_precision_and_scale(2, 2)
+            .unwrap();
+        assert_eq!(
+            array.validate_decimal_precision(1).unwrap_err().to_string(),
+            "Invalid argument error: Decimal precision 1 is less than scale 2"
+        );
+    }
+
     #[test]
-    fn test_decimal_validate_precision_with_negative_scale() {
+    fn test_decimal_validate_precision_ignores_null_slots() {
         fn check<T: DecimalType>()
         where
             T::Native: From<i32>,
         {
-            for scale in [i8::MIN, -2, -1, 0, 2] {
-                let array = PrimitiveArray::<T>::from_iter(
-                    [Some(-99), Some(0), Some(1), Some(99), None]
-                        .into_iter()
-                        .map(|v| v.map(T::Native::from)),
-                )
-                .with_precision_and_scale(2, scale)
+            // Rows 1 and 3 are null and hold values that don't fit precision 3
+            let values = [1, -1000, 2, -2000, 3, 1000, 4].map(T::Native::from);
+            let nulls = NullBuffer::from(&[true, false, true, false, true, true, true]);
+            let array = PrimitiveArray::<T>::new(values.into_iter().collect(), Some(nulls))
+                .with_precision_and_scale(4, 0)
                 .unwrap();
-                array.validate_decimal_precision(2).unwrap();
-
-                for value in [-100, 100] {
-                    let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(value)])
-                        .with_precision_and_scale(3, scale)
-                        .unwrap();
-                    assert!(array.validate_decimal_precision(2).is_err());
-                }
+            let too_large = format!(
+                "Invalid argument error: 1000 is too large to store in a {} of precision 3. Max is 999",
+                T::PREFIX
+            );
+            for array in [array.clone(), array.slice(2, 5)] {
+                let error = array.validate_decimal_precision(3).unwrap_err();
+                assert_eq!(error.to_string(), too_large);
             }
-
-            let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(100)])
-                .with_precision_and_scale(3, -2)
-                .unwrap();
-            assert_eq!(
-                array.validate_decimal_precision(2).unwrap_err().to_string(),
-                format!(
-                    "Invalid argument error: 10000 is too large to store in a {} of precision 2. Max is 9900",
-                    T::PREFIX
-                )
-            );
-
-            let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(0)])
-                .with_precision_and_scale(2, 2)
-                .unwrap();
-            assert_eq!(
-                array.validate_decimal_precision(1).unwrap_err().to_string(),
-                "Invalid argument error: Decimal precision 1 is less than scale 2"
-            );
+            array.slice(0, 5).validate_decimal_precision(3).unwrap();
+            array.slice(1, 3).validate_decimal_precision(3).unwrap();
         }
 
         check::<Decimal32Type>();
@@ -2795,6 +2851,29 @@ mod tests {
         let result = array.null_if_overflow_precision(5);
         let expected = Decimal128Array::from(vec![None, Some(123), None, None]);
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_null_if_overflow_precision_keeps_data_type() {
+        let array = Decimal32Array::from(vec![99])
+            .with_precision_and_scale(2, 1)
+            .unwrap();
+        assert_eq!(array.null_if_overflow_precision(2), array);
+
+        let array = Decimal64Array::from(vec![99])
+            .with_precision_and_scale(2, 1)
+            .unwrap();
+        assert_eq!(array.null_if_overflow_precision(2), array);
+
+        let array = Decimal128Array::from(vec![99])
+            .with_precision_and_scale(2, 1)
+            .unwrap();
+        assert_eq!(array.null_if_overflow_precision(2), array);
+
+        let array = Decimal256Array::from(vec![i256::from(99)])
+            .with_precision_and_scale(2, 1)
+            .unwrap();
+        assert_eq!(array.null_if_overflow_precision(2), array);
     }
 
     #[test]
