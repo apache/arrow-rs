@@ -161,7 +161,7 @@ impl<'m> VariantMetadataView<'m> {
 /// # Example
 ///
 /// ```
-/// # use parquet_variant::{Variant, VariantBuilder, VariantMetadataView, VariantPath, VariantView};
+/// # use parquet_variant::{Variant, VariantBuilder, VariantMetadataView, VariantView};
 /// # use arrow_schema::ArrowError;
 /// # fn main() -> Result<(), ArrowError> {
 /// let mut builder = VariantBuilder::new();
@@ -172,8 +172,8 @@ impl<'m> VariantMetadataView<'m> {
 /// let (metadata, value) = builder.finish();
 ///
 /// let view = VariantView::try_new(VariantMetadataView::try_new(&metadata)?, &value)?;
-/// let path = VariantPath::try_from("scores[1]")?;
-/// let found = view.get_path(&path)?.expect("the path exists");
+/// let scores = view.get_field(b"scores")?.expect("the field exists");
+/// let found = scores.get_index(1)?.expect("the element exists");
 /// assert_eq!(found.try_to_variant()?, Variant::Int8(9));
 /// assert!(view.get_field(b"missing")?.is_none());
 /// # Ok(())
@@ -251,6 +251,26 @@ impl<'m, 'v> VariantView<'m, 'v> {
     /// Follows `path` from this value, or returns `None` if a step does not exist.
     ///
     /// A [`VariantPathElement::ListElement`] step does not exist, as in [`Variant::get_path`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use parquet_variant::{Variant, VariantBuilder, VariantMetadataView, VariantPath, VariantView};
+    /// # use arrow_schema::ArrowError;
+    /// # fn main() -> Result<(), ArrowError> {
+    /// let mut builder = VariantBuilder::new();
+    /// let mut object = builder.new_object();
+    /// object.new_list("scores").with_value(7i8).with_value(9i8).finish();
+    /// object.finish();
+    /// let (metadata, value) = builder.finish();
+    ///
+    /// let view = VariantView::try_new(VariantMetadataView::try_new(&metadata)?, &value)?;
+    /// let found = view.get_path(&VariantPath::try_from("scores[1]")?)?;
+    /// assert_eq!(found.map(|v| v.try_to_variant()).transpose()?, Some(Variant::Int8(9)));
+    /// assert!(view.get_path(&VariantPath::try_from("scores[2]")?)?.is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
     #[inline]
     pub fn get_path(&self, path: &[VariantPathElement<'_>]) -> Result<Option<Self>, ArrowError> {
         let mut current = *self;
