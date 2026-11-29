@@ -51,6 +51,8 @@ pub(crate) struct InProgressByteViewArray<B: ByteViewType> {
     last_indexed_source: Option<Weak<dyn Array>>,
     /// Position in `completed` where `last_indexed_source`'s buffers begin.
     last_indexed_starting_buffer: u32,
+    /// Should the array own its buffers. See [`InProgressArray::start_array`]
+    compact: bool,
 }
 
 struct Source {
@@ -90,6 +92,7 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
             size_of_completed_buffers_from_current_source: 0,
             last_indexed_source: None,
             last_indexed_starting_buffer: 0,
+            compact: false,
             buffer_source,
             _phantom: PhantomData,
         }
@@ -704,6 +707,19 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
             return Ok(());
         }
 
+        // A compact array shares the buffers of a source only if it takes all its rows
+        if self.compact && len < s.len() {
+            let value_lens = views.iter().map(|view| *view as u32);
+            let used_bytes = value_lens
+                .filter(|value_len| *value_len > MAX_INLINE_VIEW_LEN)
+                .map(|value_len| value_len as usize)
+                .sum();
+            // SAFETY: `views` and `buffers` come from the same valid byte-view array.
+            unsafe { self.append_views_and_copy_strings(views, used_bytes, buffers) };
+            self.source = Some(source);
+            return Ok(());
+        }
+
         // Copying the strings into a buffer can be time-consuming so
         // only do it if the array is sparse
         if source.need_gc {
@@ -783,11 +799,19 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         }
         // SAFETY: the views and buffers come from the same valid filtered array.
         unsafe {
-            self.append_views_and_update_buffer_index(
-                filtered.views(),
-                filtered.data_buffers(),
-                false,
-            )
+            if self.compact {
+                self.append_views_and_copy_strings(
+                    filtered.views(),
+                    filtered.total_buffer_bytes_used(),
+                    filtered.data_buffers(),
+                )
+            } else {
+                self.append_views_and_update_buffer_index(
+                    filtered.views(),
+                    filtered.data_buffers(),
+                    false,
+                )
+            }
         };
         Ok(())
     }
@@ -857,7 +881,7 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
                 .try_fold(0usize, |total, buffer| total.checked_add(buffer.capacity()));
             if let (Some(source_capacity), Some(compaction_threshold)) =
                 (source_capacity, selected_bytes.checked_mul(2))
-                && source_capacity > compaction_threshold
+                && (self.compact || source_capacity > compaction_threshold)
             {
                 // SAFETY: the caller validated every index against `typed.len()`,
                 // which equals `src_views.len()`, and both the views and buffers
@@ -927,8 +951,11 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         Ok(())
     }
 
-    fn set_batch_size(&mut self, batch_size: usize) {
-        self.batch_size = batch_size;
+    fn start_array(&mut self, rows: usize, compact: bool) {
+        self.batch_size = rows;
+        self.nulls = NullBufferBuilder::new(rows);
+        self.compact = compact;
+        self.buffer_source.exact = compact;
     }
 
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
@@ -972,17 +999,23 @@ const MAX_BLOCK_SIZE: usize = 1024 * 1024; // 1MiB
 #[derive(Debug)]
 struct BufferSource {
     current_size: usize,
+    /// Allocate `min_size` and no more, for an array cut by a byte target
+    exact: bool,
 }
 
 impl BufferSource {
     fn new() -> Self {
         Self {
             current_size: STARTING_BLOCK_SIZE,
+            exact: false,
         }
     }
 
     /// Return a new buffer, with a capacity of at least `min_size`
     fn next_buffer(&mut self, min_size: usize) -> Vec<u8> {
+        if self.exact {
+            return Vec::with_capacity(min_size);
+        }
         let size = self.next_size(min_size);
         Vec::with_capacity(size)
     }
