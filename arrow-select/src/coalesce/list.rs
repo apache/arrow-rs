@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::{InProgressArray, copy_array};
+use super::{InProgressArray, compact_array};
 use crate::concat::concat;
 use crate::filter::{FilterPredicate, FilterSelection};
 use crate::interleave::interleave;
@@ -146,7 +146,7 @@ impl InProgressArray for InProgressListArray {
         let result = match self.buffered_arrays.len() {
             0 => new_empty_array(&self.data_type),
             1 if self.compact && self.buffered_source_slice => {
-                copy_array(self.buffered_arrays[0].as_ref())?
+                compact_array(&self.buffered_arrays[0])?
             }
             1 => self.buffered_arrays.pop().unwrap(),
             _ => concat(
