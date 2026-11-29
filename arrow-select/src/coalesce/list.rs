@@ -31,8 +31,6 @@ pub(crate) struct InProgressListArray {
     source_data_referenced_in_buffers: bool,
     /// Memory retained by buffered arrays that is not counted by `source`.
     total_size_of_non_shared_buffers: usize,
-    /// Whether `buffered_arrays` holds a slice of a source.
-    buffered_source_slice: bool,
     /// Should the finished array own its buffers. See [`InProgressArray::start_array`].
     compact: bool,
 }
@@ -48,7 +46,6 @@ impl InProgressListArray {
             sparse_source_bytes: 0,
             source_data_referenced_in_buffers: false,
             total_size_of_non_shared_buffers: 0,
-            buffered_source_slice: false,
             compact: false,
         }
     }
@@ -97,7 +94,6 @@ impl InProgressArray for InProgressListArray {
             ArrowError::InvalidArgumentError("InProgressListArray source not set".into())
         })?;
         self.source_data_referenced_in_buffers = true;
-        self.buffered_source_slice = true;
         self.buffered_arrays.push(source.slice(offset, len));
         Ok(())
     }
@@ -145,9 +141,7 @@ impl InProgressArray for InProgressListArray {
         self.flush_sparse()?;
         let result = match self.buffered_arrays.len() {
             0 => new_empty_array(&self.data_type),
-            1 if self.compact && self.buffered_source_slice => {
-                compact_array(&self.buffered_arrays[0])?
-            }
+            1 if self.compact => compact_array(&self.buffered_arrays[0])?,
             1 => self.buffered_arrays.pop().unwrap(),
             _ => concat(
                 &self
@@ -160,7 +154,6 @@ impl InProgressArray for InProgressListArray {
         self.buffered_arrays.clear();
         self.total_size_of_non_shared_buffers = 0;
         self.source_data_referenced_in_buffers = false;
-        self.buffered_source_slice = false;
         Ok(result)
     }
 

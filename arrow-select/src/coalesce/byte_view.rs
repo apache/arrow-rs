@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::coalesce::{InProgressArray, append_gathered_nulls, check_filter_len};
+use crate::coalesce::{InProgressArray, RowBytes, append_gathered_nulls, check_filter_len};
 use crate::filter::{FilterPredicate, FilterSelection};
 use arrow_array::cast::AsArray;
 use arrow_array::types::ByteViewType;
@@ -390,11 +390,6 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         unsafe {
             self.append_views_and_copy_strings_inner(&views[run_start..], run_buffer, buffers)
         };
-    }
-
-    /// Bytes of the `rows` views and validity bits that are copied from `source`
-    fn copied_bytes(source: &GenericByteViewArray<B>, rows: usize) -> usize {
-        rows * size_of::<u128>() + source.nulls().map_or(0, |_| rows.div_ceil(8))
     }
 
     /// Append views to self.views, copying data from the buffers into
@@ -886,19 +881,11 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         }
         // SAFETY: the views and buffers come from the same valid filtered array.
         unsafe {
-            if self.compact {
-                self.append_views_and_copy_strings(
-                    filtered.views(),
-                    filtered.total_buffer_bytes_used(),
-                    filtered.data_buffers(),
-                )
-            } else {
-                self.append_views_and_update_buffer_index(
-                    filtered.views(),
-                    filtered.data_buffers(),
-                    false,
-                )
-            }
+            self.append_views_and_update_buffer_index(
+                filtered.views(),
+                filtered.data_buffers(),
+                false,
+            )
         };
         Ok(())
     }
@@ -968,7 +955,7 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
                 .try_fold(0usize, |total, buffer| total.checked_add(buffer.capacity()));
             if let (Some(source_capacity), Some(compaction_threshold)) =
                 (source_capacity, selected_bytes.checked_mul(2))
-                && (self.compact || source_capacity > compaction_threshold)
+                && source_capacity > compaction_threshold
             {
                 // SAFETY: the caller validated every index against `typed.len()`,
                 // which equals `src_views.len()`, and both the views and buffers
@@ -1038,55 +1025,28 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         Ok(())
     }
 
-    fn source_bytes(&self, source: &dyn Array) -> usize {
+    fn source_bytes(&self, source: &dyn Array) -> RowBytes {
         let s = source.as_byte_view::<B>();
+        let views = size_of_val(s.views().as_ref());
+        let validity = s.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
         let buffers = s.data_buffers().iter().map(|buffer| buffer.capacity());
-        let value_bytes = match buffers.sum::<usize>() {
+        let buffers = buffers.sum::<usize>();
+        let values = match buffers {
             0 => 0,
-            buffers => {
-                let used_bytes = s.total_buffer_bytes_used();
-                if buffers > used_bytes.saturating_mul(2) {
-                    used_bytes
-                } else {
-                    // A dense source shares its buffers if it is taken whole, and
-                    // a part of it copies its values, one for each view of them
-                    buffers.max(used_bytes)
-                }
-            }
+            _ => s.total_buffer_bytes_used(),
         };
-        Self::copied_bytes(s, s.len()) + value_bytes
-    }
-
-    fn source_bytes_by_filter(&self, source: &dyn Array, filter: &FilterPredicate) -> usize {
-        let s = source.as_byte_view::<B>();
-        let views = s.views();
-        let mut value_bytes = 0;
-        match filter.selection() {
-            _ if s.data_buffers().is_empty() => {}
-            FilterSelection::None => {}
-            FilterSelection::All { len } => {
-                value_bytes = views[..len].iter().map(buffer_bytes).sum();
-            }
-            FilterSelection::Slices(slices) => slices.for_each(|(start, end)| {
-                value_bytes += views[start..end].iter().map(buffer_bytes).sum::<usize>();
-            }),
-            FilterSelection::Indices(indices) => {
-                indices.for_each(|index| value_bytes += buffer_bytes(&views[index]));
-            }
-        }
-        Self::copied_bytes(s, filter.count()) + value_bytes
-    }
-
-    fn source_bytes_by_indices(&self, source: &dyn Array, indices: &UInt32Array) -> usize {
-        let s = source.as_byte_view::<B>();
-        let views = s.views();
-        let value_bytes = if s.data_buffers().is_empty() {
-            0
+        // Taken whole, a sparse source is copied and a dense one shares its buffers.
+        // A part of either is copied, with a value for each view of it
+        let whole_values = if buffers > values.saturating_mul(2) {
+            values
         } else {
-            let selected = indices.values().iter().map(|index| &views[*index as usize]);
-            selected.map(buffer_bytes).sum()
+            buffers
         };
-        Self::copied_bytes(s, indices.len()) + value_bytes
+        RowBytes {
+            whole_bytes: views + validity + whole_values,
+            split_bytes: views + validity + whole_values.max(values),
+            batch_rows: s.len(),
+        }
     }
 
     fn start_array(&mut self, rows: usize, compact: bool) {

@@ -2,12 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::{InProgressArray, RowBytes, array_bytes, compact_array};
+use super::{InProgressArray, compact_array};
 use crate::concat::concat;
 use crate::filter::FilterPredicate;
-use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, GenericListViewArray, OffsetSizeTrait};
-use arrow_schema::{ArrowError, DataType};
+use arrow_array::{Array, ArrayRef};
+use arrow_schema::ArrowError;
 
 /// Generic implementation for [`InProgressArray`] that works with any type of
 /// array.
@@ -44,20 +43,6 @@ impl GenericInProgressArray {
         }
     }
 }
-/// Bytes of the rows of `lists` with the values of every list, which a copy of
-/// the lists holds even where they share them
-fn list_view_bytes<O: OffsetSizeTrait>(lists: &GenericListViewArray<O>) -> usize {
-    let values = RowBytes {
-        batch_bytes: array_bytes(lists.values()),
-        batch_rows: lists.values().len(),
-    };
-    let copied_values = lists.sizes().iter().map(|size| size.as_usize());
-    size_of_val(lists.offsets().as_ref())
-        + size_of_val(lists.sizes().as_ref())
-        + lists.nulls().map_or(0, |nulls| nulls.len().div_ceil(8))
-        + values.of(copied_values.sum())
-}
-
 impl InProgressArray for GenericInProgressArray {
     fn set_source(&mut self, source: Option<ArrayRef>) {
         if let Some(old_source) = self.source.take() {
@@ -94,14 +79,6 @@ impl InProgressArray for GenericInProgressArray {
         self.total_size_of_non_shared_buffers += array.get_array_memory_size();
         self.buffered_arrays.push(array);
         Ok(())
-    }
-
-    fn source_bytes(&self, source: &dyn Array) -> usize {
-        match source.data_type() {
-            DataType::ListView(_) => list_view_bytes(source.as_list_view::<i32>()),
-            DataType::LargeListView(_) => list_view_bytes(source.as_list_view::<i64>()),
-            _ => array_bytes(source),
-        }
     }
 
     fn start_array(&mut self, _rows: usize, compact: bool) {
