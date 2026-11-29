@@ -28,8 +28,17 @@ impl DeltaByteArrayDecoder {
         let mut prefix_lengths = vec![0; num_prefix];
         assert_eq!(prefix.get(&mut prefix_lengths)?, num_prefix);
 
+        let prefix_end = prefix.get_offset();
+        if prefix_end > data.len() {
+            return Err(general_err!(
+                "Insufficient DELTA_BYTE_ARRAY data: prefix lengths end at byte {}, page has {}",
+                prefix_end,
+                data.len()
+            ));
+        }
+
         let mut suffix = DeltaBitPackDecoder::<Int32Type>::new();
-        suffix.set_data(data.slice(prefix.get_offset()..), 0)?;
+        suffix.set_data(data.slice(prefix_end..), 0)?;
 
         let num_suffix = suffix.values_left();
         let mut suffix_lengths = vec![0; num_suffix];
@@ -55,7 +64,7 @@ impl DeltaByteArrayDecoder {
             suffix_lengths,
             data,
             length_offset: 0,
-            data_offset: prefix.get_offset() + suffix.get_offset(),
+            data_offset: prefix_end + suffix.get_offset(),
             last_value: vec![],
         })
     }
@@ -149,6 +158,25 @@ mod tests {
         }
         page.extend_from_slice(payload);
         page.into()
+    }
+
+    #[test]
+    fn test_truncated_prefix_lengths() {
+        // The two deltas take 10 bits each, in a miniblock padded to 32 values.
+        // Cutting most of the padding leaves both decodable.
+        let mut encoder = DeltaBitPackEncoder::<Int32Type>::new();
+        encoder.put(&[0, 300, 0]).unwrap();
+        let prefixes = encoder.flush_buffer().unwrap();
+        let page = prefixes.slice(..prefixes.len() - 34);
+
+        let Err(err) = DeltaByteArrayDecoder::new(page) else {
+            panic!("expected error");
+        };
+        assert!(
+            err.to_string()
+                .contains("Insufficient DELTA_BYTE_ARRAY data: prefix lengths end at byte"),
+            "{err}"
+        );
     }
 
     #[test]
