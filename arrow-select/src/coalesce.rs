@@ -383,6 +383,11 @@ impl BatchCoalescer {
     /// Rows buffered before a target is set were not measured, so they are
     /// completed as a batch before more rows are added.
     ///
+    /// As without a target, completing a batch fails if a column cannot hold its
+    /// rows together, for example when they have more distinct values than the
+    /// keys of a dictionary can index. A target changes which rows are completed
+    /// together, so it can cause such a failure, or avoid one.
+    ///
     /// [`ArrayData::get_slice_memory_size`]: arrow_data::ArrayData::get_slice_memory_size
     pub fn with_target_batch_bytes(mut self, target: Option<usize>) -> Self {
         if self.target_batch_bytes.is_none() && target.is_some() && self.buffered_rows > 0 {
@@ -579,6 +584,7 @@ impl BatchCoalescer {
         );
 
         let mut max_gathered = usize::MAX;
+        let mut gather_failed = false;
         let mut offset = 0;
         while offset < indices.len() {
             let room = self.target_batch_size - self.buffered_rows;
@@ -602,6 +608,7 @@ impl BatchCoalescer {
                     Err(_) if take_n > 1 => {
                         self.finish_buffered_batch()?;
                         max_gathered = take_n / 2;
+                        gather_failed = true;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -610,10 +617,12 @@ impl BatchCoalescer {
                 // for every field in `batch.schema()`.
                 let taken = unsafe { RecordBatch::new_unchecked(batch.schema(), taken, take_n) };
                 self.push_batch(taken)?;
-                if max_gathered < usize::MAX {
+                if gather_failed {
                     self.finish_buffered_batch()?;
-                    max_gathered = usize::MAX;
+                    gather_failed = false;
                 }
+                // The rows after them are tried in gathers of twice as many each time
+                max_gathered = max_gathered.saturating_mul(2);
                 offset += take_n;
                 continue;
             }
