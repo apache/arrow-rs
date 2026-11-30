@@ -272,7 +272,6 @@ impl<T: ArrowPrimitiveType + Debug> InProgressArray for InProgressPrimitiveArray
 
     fn start_array(&mut self, rows: usize, _compact: bool) {
         self.batch_size = rows;
-        self.nulls = NullBufferBuilder::new(rows);
     }
 
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
@@ -303,6 +302,15 @@ mod tests {
     use crate::take::take;
     use arrow_array::types::Int32Type;
     use arrow_array::{BooleanArray, Int32Array, UInt32Array};
+
+    #[test]
+    fn test_start_array_allocates_for_its_rows() {
+        let mut in_progress = InProgressPrimitiveArray::<Int32Type>::new(8192, DataType::Int32);
+        in_progress.start_array(50, true);
+        in_progress.set_source(Some(Arc::new(Int32Array::from_iter_values(0..10))));
+        in_progress.copy_rows(0, 10).unwrap();
+        assert_eq!(in_progress.current.capacity(), 50);
+    }
 
     #[test]
     fn test_copy_rows_by_filter_index_iterator() {
