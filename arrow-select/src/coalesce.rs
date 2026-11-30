@@ -656,11 +656,12 @@ impl BatchCoalescer {
             }
             let rows = gathered.num_rows();
             self.push_batch(gathered)?;
-            if rows < max_rows {
-                // Nor could a batch hold these rows with the ones after them
+            offset += rows;
+            if gather_failed && offset < indices.len() {
+                // Nor could a batch hold the rows of two gathers, whether a larger
+                // gather failed or the byte target left some of these rows buffered
                 self.finish_buffered_batch()?;
             }
-            offset += rows;
         }
         Ok(())
     }
@@ -3682,6 +3683,44 @@ mod tests {
         assert_eq!(output[1], gathered(0, 1).unwrap());
         assert_eq!(output[2], gathered(1, 2).unwrap());
         assert_eq!(output[3], gathered(3, 29).unwrap());
+    }
+
+    #[test]
+    fn test_target_batch_bytes_completes_a_batch_cut_inside_a_gather_after_a_failed_one() {
+        // a list of one run of 12,000 values, whose run ends can count two of them,
+        // and an empty list beside 240 bytes of text
+        let run_ends = Int16Array::from(vec![12_000]);
+        let runs = RunArray::try_new(&run_ends, &Int32Array::from(vec![7])).unwrap();
+        let lists = ListArray::new(
+            Arc::new(Field::new_list_field(runs.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(std::iter::once(12_000).chain(std::iter::repeat_n(0, 15))),
+            Arc::new(runs),
+            None,
+        );
+        let wide = "x".repeat(240);
+        let text = (0..16).map(|row| if row == 1 { wide.as_str() } else { "" });
+        let batch = RecordBatch::try_from_iter([
+            ("lists", Arc::new(lists) as ArrayRef),
+            (
+                "text",
+                Arc::new(StringArray::from_iter_values(text)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let indices = UInt32Array::from(vec![0, 0, 0, 1, 0, 0, 0]);
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 3).with_target_batch_bytes(Some(256));
+        coalescer
+            .push_batch_with_indices(batch.clone(), &indices)
+            .unwrap();
+
+        // the third gather is of three rows, of which the byte target leaves the last
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![2, 2, 1, 2]);
+        for (cut, offset) in output.iter().zip([0, 2, 4, 5]) {
+            let gathered = indices.slice(offset, cut.num_rows());
+            assert_eq!(cut, &take_record_batch(&batch, &gathered).unwrap());
+        }
     }
 
     #[test]
