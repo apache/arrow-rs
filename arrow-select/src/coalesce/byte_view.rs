@@ -1052,6 +1052,7 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
 
     fn start_array(&mut self, rows: usize, compact: bool) {
         self.batch_size = rows;
+        self.nulls = NullBufferBuilder::new(rows);
         self.compact = compact;
         self.buffer_source.exact = compact;
     }
