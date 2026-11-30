@@ -356,7 +356,8 @@ impl BatchCoalescer {
     /// for it reach `target` bytes, so batches of wide rows hold fewer than
     /// `target_batch_size` rows. Their buffers are allocated for those rows and
     /// do not keep the buffers of an input batch alive for a part of its rows.
-    /// The exceptions, which stay shared with the input, are the values of a
+    /// An input taken whole keeps its buffers if they hold at most twice its
+    /// bytes. The exceptions, which stay shared with the input, are the values of a
     /// dictionary, a column with a list view in it, and views and dictionaries
     /// nested in another type.
     ///
@@ -3330,6 +3331,81 @@ mod tests {
             }
             assert_eq!(concat_batches(&batch.schema(), &output).unwrap(), batch);
         }
+    }
+
+    /// A batch of `rows` lists of 4 Int32 and structs of one Int64, each column's values
+    /// in a buffer with room for `capacity` rows
+    fn nested_batch(rows: usize, capacity: usize) -> RecordBatch {
+        let mut list_values = Vec::with_capacity(4 * capacity);
+        list_values.extend(0..4 * rows as i32);
+        let lists = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(4, rows)),
+            Arc::new(Int32Array::new(list_values.into(), None)),
+            None,
+        );
+        let mut struct_values = Vec::with_capacity(capacity);
+        struct_values.extend(0..rows as i64);
+        let structs = StructArray::new(
+            vec![Field::new("a", DataType::Int64, false)].into(),
+            vec![Arc::new(Int64Array::new(struct_values.into(), None)) as ArrayRef],
+            None,
+        );
+        RecordBatch::try_from_iter([
+            ("lists", Arc::new(lists) as ArrayRef),
+            ("structs", Arc::new(structs) as ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    /// For each column of `output`, true if it shares the values buffer of the column of `input`
+    fn shares_values(output: &RecordBatch, input: &RecordBatch) -> Vec<bool> {
+        let values = |column: &ArrayRef| column.to_data().child_data()[0].buffers()[0].as_ptr();
+        let columns = output.columns().iter().zip(input.columns());
+        columns
+            .map(|(output, input)| values(output) == values(input))
+            .collect()
+    }
+
+    #[test]
+    fn test_target_batch_bytes_shares_nested_columns_of_whole_batch() {
+        // room for half again as many rows, as a builder leaves
+        let batch = nested_batch(256, 384);
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 8192).with_target_batch_bytes(Some(100_000));
+        coalescer.push_batch(batch.clone()).unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(output, vec![batch.clone()]);
+        assert_eq!(shares_values(&output[0], &batch), vec![true, true]);
+    }
+
+    #[test]
+    fn test_target_batch_bytes_copies_whole_batch_of_larger_nested_buffers() {
+        let batch = nested_batch(256, 1024);
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 8192).with_target_batch_bytes(Some(100_000));
+        coalescer.push_batch(batch.clone()).unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(output, vec![batch.clone()]);
+        assert_eq!(shares_values(&output[0], &batch), vec![false, false]);
+    }
+
+    #[test]
+    fn test_target_batch_bytes_copies_nested_columns_of_a_cut_batch() {
+        // 28 bytes a row: the first batch takes 199 of the 256 rows
+        let batch = nested_batch(256, 256);
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 8192).with_target_batch_bytes(Some(5600));
+        coalescer.push_batch(batch.clone()).unwrap();
+
+        let output = finish_and_drain(&mut coalescer);
+        assert_eq!(num_rows(&output), vec![199, 57]);
+        for cut in &output {
+            assert_eq!(shares_values(cut, &batch), vec![false, false]);
+        }
+        assert_eq!(concat_batches(&batch.schema(), &output).unwrap(), batch);
     }
 
     #[test]
