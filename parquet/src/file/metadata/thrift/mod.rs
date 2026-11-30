@@ -356,6 +356,9 @@ const COL_META_ALL_REQUIRED: u16 = COL_META_TYPE
 // any are missing.
 fn validate_column_metadata(mask: u16) -> Result<()> {
     if mask != COL_META_ALL_REQUIRED {
+        if mask & COL_META_TYPE == 0 {
+            return Err(general_err!("Required field type is missing"));
+        }
         if mask & COL_META_ENCODINGS == 0 {
             return Err(general_err!("Required field encodings is missing"));
         }
@@ -399,6 +402,22 @@ fn read_encoding_stats_as_mask(prot: &mut ThriftSliceInputProtocol<'_>) -> Resul
         }
     }
     EncodingMask::try_new(mask)
+}
+
+fn read_non_negative_i64(prot: &mut ThriftSliceInputProtocol<'_>, field: &str) -> Result<i64> {
+    let value = i64::read_thrift(prot)?;
+    if value < 0 {
+        return Err(general_err!("Column {field} is negative {value}"));
+    }
+    Ok(value)
+}
+
+fn read_non_negative_i32(prot: &mut ThriftSliceInputProtocol<'_>, field: &str) -> Result<i32> {
+    let value = i32::read_thrift(prot)?;
+    if value < 0 {
+        return Err(general_err!("Column {field} is negative {value}"));
+    }
+    Ok(value)
 }
 
 // Decode `ColumnMetaData`. Returns a mask of all required fields that were observed.
@@ -453,10 +472,16 @@ fn read_column_metadata(
             break;
         }
         match field_ident.id {
-            // 1: type is never used, we can use the column descriptor
             1 => {
-                // read for error handling
-                Type::read_thrift(&mut *prot)?;
+                let ty = Type::read_thrift(&mut *prot)?;
+                if ty != column_descr.physical_type() {
+                    return Err(general_err!(
+                        "ColumnMetaData type {} does not match schema type {} for column {}",
+                        ty,
+                        column_descr.physical_type(),
+                        column_descr.path()
+                    ));
+                }
                 seen_mask |= COL_META_TYPE;
             }
             2 => {
@@ -469,27 +494,30 @@ fn read_column_metadata(
                 seen_mask |= COL_META_CODEC;
             }
             5 => {
-                column.num_values = i64::read_thrift(&mut *prot)?;
+                column.num_values = read_non_negative_i64(prot, "num_values")?;
                 seen_mask |= COL_META_NUM_VALUES;
             }
             6 => {
-                column.total_uncompressed_size = i64::read_thrift(&mut *prot)?;
+                column.total_uncompressed_size =
+                    read_non_negative_i64(prot, "total_uncompressed_size")?;
                 seen_mask |= COL_META_TOTAL_UNCOMP_SZ;
             }
             7 => {
-                column.total_compressed_size = i64::read_thrift(&mut *prot)?;
+                column.total_compressed_size =
+                    read_non_negative_i64(prot, "total_compressed_size")?;
                 seen_mask |= COL_META_TOTAL_COMP_SZ;
             }
             // 8: we don't expose this key value
             9 => {
-                column.data_page_offset = i64::read_thrift(&mut *prot)?;
+                column.data_page_offset = read_non_negative_i64(prot, "data_page_offset")?;
                 seen_mask |= COL_META_DATA_PAGE_OFFSET;
             }
             10 => {
-                column.index_page_offset = Some(i64::read_thrift(&mut *prot)?);
+                column.index_page_offset = Some(read_non_negative_i64(prot, "index_page_offset")?);
             }
             11 => {
-                column.dictionary_page_offset = Some(i64::read_thrift(&mut *prot)?);
+                column.dictionary_page_offset =
+                    Some(read_non_negative_i64(prot, "dictionary_page_offset")?);
             }
             12 if !skip_col_stats => {
                 column.statistics =
@@ -506,10 +534,12 @@ fn read_column_metadata(
                 }
             }
             14 => {
-                column.bloom_filter_offset = Some(i64::read_thrift(&mut *prot)?);
+                column.bloom_filter_offset =
+                    Some(read_non_negative_i64(prot, "bloom_filter_offset")?);
             }
             15 => {
-                column.bloom_filter_length = Some(i32::read_thrift(&mut *prot)?);
+                column.bloom_filter_length =
+                    Some(read_non_negative_i32(prot, "bloom_filter_length")?);
             }
             16 if !skip_size_stats => {
                 let val = SizeStatistics::read_thrift(&mut *prot)?;
@@ -2150,5 +2180,124 @@ pub(crate) mod tests {
             err.contains("exceeds remaining input length"),
             "expected a remaining-input bound error, got: {err}"
         );
+    }
+
+    fn make_single_column_descr(name: &str, physical_type: PhysicalType) -> Arc<ColumnDescriptor> {
+        use crate::schema::types::Type as SchemaType;
+
+        let schema_descr = SchemaDescriptor::new(Arc::new(
+            SchemaType::group_type_builder("schema")
+                .with_fields(vec![Arc::new(
+                    SchemaType::primitive_type_builder(name, physical_type)
+                        .build()
+                        .unwrap(),
+                )])
+                .build()
+                .unwrap(),
+        ));
+        schema_descr.column(0)
+    }
+
+    #[test]
+    fn test_read_column_metadata_rejects_type_mismatch() {
+        let int32_col = make_single_column_descr("a", PhysicalType::INT32);
+        let int64_col = make_single_column_descr("a", PhysicalType::INT64);
+
+        let col_meta = ColumnChunkMetaData::builder(int32_col).build().unwrap();
+        let buf = thrift_bytes(&col_meta);
+
+        let err = read_column_chunk(&buf, int64_col).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Parquet error: ColumnMetaData type INT32 does not match schema type INT64 for column \"a\""
+        );
+    }
+
+    #[test]
+    fn test_read_column_metadata_missing_type_is_error() {
+        use crate::basic::CompressionCodec;
+        use crate::parquet_thrift::{FieldType, WriteThriftField};
+
+        let col_descr = make_single_column_descr("a", PhysicalType::INT32);
+
+        let mut buf = Vec::new();
+        let mut w = ThriftCompactOutputProtocol::new(&mut buf);
+        // ColumnChunk field 2: file_offset
+        let last_id = 0i64.write_thrift_field(&mut w, 2, 0).unwrap();
+        // ColumnChunk field 3: meta_data (omit ColumnMetaData field 1: type)
+        w.write_field_begin(FieldType::Struct, 3, last_id).unwrap();
+        let mut meta_last_id = Vec::<Encoding>::new()
+            .write_thrift_field(&mut w, 2, 0)
+            .unwrap();
+        meta_last_id = CompressionCodec::UNCOMPRESSED
+            .write_thrift_field(&mut w, 4, meta_last_id)
+            .unwrap();
+        meta_last_id = 0i64.write_thrift_field(&mut w, 5, meta_last_id).unwrap();
+        meta_last_id = 0i64.write_thrift_field(&mut w, 6, meta_last_id).unwrap();
+        meta_last_id = 0i64.write_thrift_field(&mut w, 7, meta_last_id).unwrap();
+        0i64.write_thrift_field(&mut w, 9, meta_last_id).unwrap();
+        w.write_struct_end().unwrap();
+        w.write_struct_end().unwrap();
+
+        let err = read_column_chunk(&buf, col_descr).unwrap_err().to_string();
+        assert_eq!(err, "Parquet error: Required field type is missing");
+    }
+
+    #[test]
+    fn test_read_column_metadata_rejects_negative_fields() {
+        use crate::file::metadata::ColumnChunkMetaDataBuilder;
+
+        let col_descr = make_single_column_descr("a", PhysicalType::INT32);
+
+        type BuilderSetter = fn(ColumnChunkMetaDataBuilder, i128) -> ColumnChunkMetaDataBuilder;
+        let cases: &[(&str, i128, BuilderSetter)] = &[
+            ("num_values", i64::MIN as i128, |b, v| {
+                b.set_num_values(v as i64)
+            }),
+            ("total_uncompressed_size", i64::MIN as i128, |b, v| {
+                b.set_total_uncompressed_size(v as i64)
+            }),
+            ("total_compressed_size", i64::MIN as i128, |b, v| {
+                b.set_total_compressed_size(v as i64)
+            }),
+            ("data_page_offset", i64::MIN as i128, |b, v| {
+                b.set_data_page_offset(v as i64)
+            }),
+            ("index_page_offset", i64::MIN as i128, |b, v| {
+                b.set_index_page_offset(Some(v as i64))
+            }),
+            ("dictionary_page_offset", i64::MIN as i128, |b, v| {
+                b.set_dictionary_page_offset(Some(v as i64))
+            }),
+            ("bloom_filter_offset", i64::MIN as i128, |b, v| {
+                b.set_bloom_filter_offset(Some(v as i64))
+            }),
+            ("bloom_filter_length", i32::MIN as i128, |b, v| {
+                b.set_bloom_filter_length(Some(v as i32))
+            }),
+        ];
+
+        for &(field, min_val, set_field) in cases {
+            for &bad_val in &[-1, min_val] {
+                let bad_meta = set_field(ColumnChunkMetaData::builder(col_descr.clone()), bad_val)
+                    .build()
+                    .unwrap();
+                let buf = thrift_bytes(&bad_meta);
+                let err = read_column_chunk(&buf, col_descr.clone())
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(
+                    err,
+                    format!("Parquet error: Column {field} is negative {bad_val}")
+                );
+            }
+
+            let zero_meta = set_field(ColumnChunkMetaData::builder(col_descr.clone()), 0)
+                .build()
+                .unwrap();
+            let buf = thrift_bytes(&zero_meta);
+            let decoded = read_column_chunk(&buf, col_descr.clone()).unwrap();
+            assert_eq!(decoded, zero_meta);
+        }
     }
 }
