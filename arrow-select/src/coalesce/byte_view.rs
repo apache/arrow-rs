@@ -1046,12 +1046,12 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
             whole_bytes: views + validity + whole_values,
             split_bytes: views + validity + whole_values.max(values),
             batch_rows: s.len(),
+            ..Default::default()
         }
     }
 
     fn start_array(&mut self, rows: usize, compact: bool) {
         self.batch_size = rows;
-        self.nulls = NullBufferBuilder::new(rows);
         self.compact = compact;
         self.buffer_source.exact = compact;
     }
@@ -1410,6 +1410,26 @@ mod tests {
         for raw in &actual.views()[indices_a.len()..] {
             assert_eq!(ByteView::from(*raw).buffer_index, 1);
         }
+    }
+
+    #[test]
+    fn test_compact_copy_rows_copies_a_part_of_a_source_to_a_buffer_of_its_size() {
+        let (array, _) = non_inline_array(8);
+        let source: ArrayRef = Arc::new(array);
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(16);
+        in_progress.start_array(4, true);
+        in_progress.set_source(Some(Arc::clone(&source)));
+        in_progress.copy_rows(2, 3).unwrap();
+
+        let copied_views = &source.as_binary_view().views()[2..5];
+        let copied_bytes = copied_views.iter().map(buffer_bytes).sum::<usize>();
+        assert_eq!(
+            in_progress.current.as_ref().unwrap().capacity(),
+            copied_bytes
+        );
+        assert!(in_progress.completed.is_empty());
+        let actual = in_progress.finish().unwrap();
+        assert_eq!(actual.as_ref(), source.slice(2, 3).as_ref());
     }
 
     #[test]
