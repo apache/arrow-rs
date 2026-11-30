@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::{InProgressArray, compact_array};
+use super::{InProgressArray, array_bytes, compact_array};
 use crate::concat::concat;
 use crate::filter::FilterPredicate;
 use arrow_array::{Array, ArrayRef};
@@ -29,6 +29,8 @@ pub(crate) struct GenericInProgressArray {
     total_size_of_non_shared_buffers: usize,
     /// Should the finished array own its buffers. See [`InProgressArray::start_array`]
     compact: bool,
+    /// Does the last slice taken by `copy_rows` hold every row of its source
+    last_slice_is_whole: bool,
 }
 
 impl GenericInProgressArray {
@@ -40,6 +42,7 @@ impl GenericInProgressArray {
             total_size_of_non_shared_buffers: 0,
             source_data_referenced_in_buffers: false,
             compact: false,
+            last_slice_is_whole: false,
         }
     }
 }
@@ -65,6 +68,7 @@ impl InProgressArray for GenericInProgressArray {
         // No need to count the size of the array that was pushed to buffered_arrays
         // since the data is shared with the `source` memory that is already counted
         self.source_data_referenced_in_buffers = true;
+        self.last_slice_is_whole = offset == 0 && len == source.len();
         let array = source.slice(offset, len);
         self.buffered_arrays.push(array);
         Ok(())
@@ -87,8 +91,15 @@ impl InProgressArray for GenericInProgressArray {
 
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
         let array = match self.buffered_arrays.as_slice() {
-            // `concat` returns a single array as it is, sharing the source's buffers
-            [array] if self.compact => compact_array(array)?,
+            // `concat` returns a single array as it is, sharing the source's buffers. Under a
+            // target that is kept only for a whole source within twice its bytes, as views are
+            [array]
+                if self.compact
+                    && !(self.last_slice_is_whole
+                        && array.get_buffer_memory_size() <= 2 * array_bytes(array.as_ref())) =>
+            {
+                compact_array(array)?
+            }
             // Concatenate all buffered arrays into a single array, which uses 2x
             // peak memory
             _ => concat(
