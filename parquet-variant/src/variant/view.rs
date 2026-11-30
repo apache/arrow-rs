@@ -308,7 +308,7 @@ impl<'m, 'v> VariantView<'m, 'v> {
         Variant::try_new_with_metadata_and_shallow_validation(metadata, self.value)
     }
 
-    /// The exact encoding of this value, without any bytes that follow it.
+    /// Returns just the bytes that encode this value.
     pub fn bytes(&self) -> Result<&'v [u8], ArrowError> {
         let len = match self.basic_type() {
             VariantBasicType::Primitive => primitive_len(self.header, self.value)?,
