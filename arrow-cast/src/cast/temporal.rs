@@ -15,7 +15,7 @@ use num_traits::AsPrimitive;
 
 use crate::local_time::resolve_local_offset;
 
-use super::{CastOptions, time_unit_multiple, units_per_day};
+use super::CastOptions;
 
 /// Cast the array from interval year month to month day nano
 pub(crate) fn cast_interval_year_month_to_interval_month_day_nano(
@@ -405,4 +405,47 @@ pub(crate) fn adjust_timestamp_to_timezone<T: ArrowTimestampType>(
         })?
     };
     Ok(adjusted)
+}
+
+/// Number of `T` units in one day
+pub(crate) const fn units_per_day<T: ArrowTimestampType>() -> i64 {
+    SECONDS_IN_DAY * time_unit_multiple(&T::UNIT)
+}
+
+/// Get the time unit as a multiple of a second
+pub(crate) const fn time_unit_multiple(unit: &TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => MILLISECONDS,
+        TimeUnit::Microsecond => MICROSECONDS,
+        TimeUnit::Nanosecond => NANOSECONDS,
+    }
+}
+
+/// `DIVISOR` is a const parameter so that each division is by a constant, which the compiler
+/// replaces with a multiply and shifts even when the loops aren't inlined into this function
+pub(crate) fn cast_time64_to_time32<FROM, TO, const DIVISOR: i64>(
+    array: &dyn Array,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    FROM: ArrowPrimitiveType<Native = i64>,
+    TO: ArrowPrimitiveType<Native = i32>,
+{
+    let array = array.as_primitive::<FROM>();
+    let result = if cast_options.safe {
+        array.unary_opt::<_, TO>(|value| i32::try_from(value / DIVISOR).ok())
+    } else {
+        array.try_unary::<_, TO, _>(|value| {
+            let value = value / DIVISOR;
+            i32::try_from(value).map_err(|_| {
+                ArrowError::CastError(format!(
+                    "Can't cast value {value:?} to type {}",
+                    TO::DATA_TYPE
+                ))
+            })
+        })?
+    };
+
+    Ok(Arc::new(result))
 }
