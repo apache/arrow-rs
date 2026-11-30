@@ -367,12 +367,15 @@ impl BatchCoalescer {
     ///
     /// A row counts as an equal share of the batch it is pushed in, measured with
     /// [`ArrayData::get_slice_memory_size`]. An output batch can therefore pass the
-    /// target when the rows of a batch differ in size, and a row larger than the
-    /// target is a batch of its own. A view column is measured by what an output
-    /// batch keeps of it: its data buffers if the batch fits whole and they are
-    /// shared, and otherwise the value of every view, as each is copied. The
-    /// values of a dictionary of strings count once for each output batch. Rows
-    /// selected by a filter or indices are materialized before they are measured.
+    /// target when the rows of a batch differ in size, or when it takes a part of
+    /// a run of a run-end encoded column, whose value it keeps whole. A row larger
+    /// than the target is a batch of its own.
+    ///
+    /// A view column is measured by what an output batch keeps of it: its data
+    /// buffers if the batch fits whole and they are shared, and otherwise the
+    /// value of every view, as each is copied. The values of a dictionary of
+    /// strings count once for each output batch. Rows selected by a filter or
+    /// indices are materialized before they are measured.
     ///
     /// A batch whose buffers hold more than `target` bytes is copied even if it
     /// is over the limit of [`Self::with_biggest_coalesce_batch_size`].
@@ -605,6 +608,10 @@ impl BatchCoalescer {
                 // for every field in `batch.schema()`.
                 let taken = unsafe { RecordBatch::new_unchecked(batch.schema(), taken, take_n) };
                 self.push_batch(taken)?;
+                if max_gathered < usize::MAX {
+                    // Nor can a batch hold together the rows that an array cannot
+                    self.finish_buffered_batch()?;
+                }
                 offset += take_n;
                 continue;
             }
@@ -851,7 +858,6 @@ impl BatchCoalescer {
             // while allowing some controlled growth beyond the limit
         }
 
-        let row_bytes = self.row_bytes(&batch);
         let (_schema, arrays, mut num_rows) = batch.into_parts();
 
         // Validate column count matches the expected schema
@@ -862,6 +868,7 @@ impl BatchCoalescer {
                 self.in_progress_arrays.len()
             )));
         }
+        let row_bytes = self.row_bytes(&arrays, num_rows);
         self.in_progress_arrays
             .iter_mut()
             .zip(arrays)
@@ -992,14 +999,15 @@ impl BatchCoalescer {
 }
 
 impl BatchCoalescer {
-    /// What the rows of `batch` count as against the byte target, nothing without one
-    fn row_bytes(&self, batch: &RecordBatch) -> RowBytes {
+    /// What the `rows` rows of a batch of `columns` count as against the byte target,
+    /// nothing without one
+    fn row_bytes(&self, columns: &[ArrayRef], rows: usize) -> RowBytes {
         let mut row_bytes = RowBytes {
-            batch_rows: batch.num_rows(),
+            batch_rows: rows,
             ..Default::default()
         };
         if self.target_batch_bytes.is_some() {
-            for (in_progress, column) in self.in_progress_arrays.iter().zip(batch.columns()) {
+            for (in_progress, column) in self.in_progress_arrays.iter().zip(columns) {
                 let column_bytes = in_progress.source_bytes(column.as_ref());
                 row_bytes.whole_bytes += column_bytes.whole_bytes;
                 row_bytes.split_bytes += column_bytes.split_bytes;
@@ -3162,6 +3170,45 @@ mod tests {
     }
 
     #[test]
+    fn test_target_batch_bytes_allocates_pending_validity_for_expected_rows() {
+        // a null in each column: 28 bytes a row, so 146 rows are expected
+        let batch = RecordBatch::try_from_iter([
+            ("ints", Arc::new(Int64Array::from(vec![None])) as ArrayRef),
+            (
+                "bools",
+                Arc::new(BooleanArray::from(vec![None])) as ArrayRef,
+            ),
+            (
+                "views",
+                Arc::new(StringViewArray::from(vec![None::<&str>])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut coalescer =
+            BatchCoalescer::new(batch.schema(), 1_048_576).with_target_batch_bytes(Some(4096));
+        let empty_size = coalescer.size();
+        coalescer.push_batch(batch.clone()).unwrap();
+
+        // not three bitmaps of target_batch_size bits
+        assert!(coalescer.size() - empty_size < 2 * 4096);
+        assert_eq!(finish_and_drain(&mut coalescer), vec![batch]);
+    }
+
+    #[test]
+    fn test_target_batch_bytes_rejects_batch_of_other_columns() {
+        let batch = create_wide_batch(4, 2);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "c0",
+            DataType::Utf8View,
+            false,
+        )]));
+        let mut coalescer = BatchCoalescer::new(schema, 8192).with_target_batch_bytes(Some(4096));
+
+        let error = coalescer.push_batch(batch).unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+    }
+
+    #[test]
     fn test_target_batch_bytes_set_with_buffered_rows() {
         let batch = create_wide_batch(192, 1);
         let mut coalescer = BatchCoalescer::new(batch.schema(), 1024);
@@ -3570,8 +3617,7 @@ mod tests {
 
     #[test]
     fn test_target_batch_bytes_gathers_fewer_indices_if_an_array_cannot_hold_them() {
-        // a list of one run of 20,000 values, whose run ends cannot count two of them,
-        // beside 2048 bytes of text
+        // a list of one run of 20,000 values, whose run ends cannot count two of them
         let run_ends = Int16Array::from(vec![20_000]);
         let runs = RunArray::try_new(&run_ends, &Int32Array::from(vec![7])).unwrap();
         let lists = ListArray::new(
@@ -3580,15 +3626,10 @@ mod tests {
             Arc::new(runs),
             None,
         );
-        let text = StringArray::from(vec!["x".repeat(2048); 4]);
-        let batch = RecordBatch::try_from_iter([
-            ("lists", Arc::new(lists) as ArrayRef),
-            ("text", Arc::new(text) as ArrayRef),
-        ])
-        .unwrap();
+        let batch = RecordBatch::try_from_iter([("c0", Arc::new(lists) as ArrayRef)]).unwrap();
         let indices = UInt32Array::from(vec![0, 0]);
         let mut coalescer =
-            BatchCoalescer::new(batch.schema(), 2).with_target_batch_bytes(Some(3072));
+            BatchCoalescer::new(batch.schema(), 2).with_target_batch_bytes(Some(65_536));
         coalescer
             .push_batch_with_indices(batch.clone(), &indices)
             .unwrap();

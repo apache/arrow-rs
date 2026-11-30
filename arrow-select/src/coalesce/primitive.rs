@@ -272,6 +272,7 @@ impl<T: ArrowPrimitiveType + Debug> InProgressArray for InProgressPrimitiveArray
 
     fn start_array(&mut self, rows: usize, _compact: bool) {
         self.batch_size = rows;
+        self.nulls = NullBufferBuilder::new(rows);
     }
 
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
