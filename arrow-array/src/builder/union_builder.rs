@@ -356,8 +356,11 @@ impl ArrayBuilder for UnionBuilder {
 
     /// Builds the array
     fn finish(&mut self) -> ArrayRef {
-        // Even simpler - just move the builder using mem::take and replace with default
-        let builder = std::mem::take(self);
+        let empty = match self.value_offset_builder {
+            Some(_) => Self::with_capacity_dense(self.initial_capacity),
+            None => Self::with_capacity_sparse(self.initial_capacity),
+        };
+        let builder = std::mem::replace(self, empty);
 
         // Since UnionBuilder controls all invariants, this should never fail
         Arc::new(builder.build().unwrap())
@@ -441,6 +444,17 @@ mod tests {
         assert_eq!(int_array2.value(1), 4);
         assert_eq!(float_array2.value(0), 3.0);
         assert_eq!(float_array2.value(1), 5.0);
+    }
+
+    #[test]
+    fn test_union_builder_finish_preserves_mode() {
+        for mut builder in [UnionBuilder::new_dense(), UnionBuilder::new_sparse()] {
+            builder.append::<Int32Type>("a", 1).unwrap();
+            let first = builder.finish();
+            builder.append::<Int32Type>("a", 2).unwrap();
+            let second = builder.finish();
+            assert_eq!(first.data_type(), second.data_type());
+        }
     }
 
     #[test]
