@@ -370,7 +370,8 @@ impl BatchCoalescer {
     /// target when the rows of a batch differ in size, and a row larger than the
     /// target is a batch of its own. A view column is measured by what an output
     /// batch keeps of it: its data buffers if the batch fits whole and they are
-    /// shared, and otherwise the value of every view, as each is copied. Rows
+    /// shared, and otherwise the value of every view, as each is copied. The
+    /// values of a dictionary of strings count once for each output batch. Rows
     /// selected by a filter or indices are materialized before they are measured.
     ///
     /// A batch whose buffers hold more than `target` bytes is copied even if it
