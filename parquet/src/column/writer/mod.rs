@@ -755,9 +755,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
     ///
     /// This is equivalent to calling [`Self::write_batch_with_statistics`] with
     /// `def_levels` set to `num_levels` copies of `def_level` and no repetition
-    /// levels, but avoids allocating and scanning that buffer. This is useful
-    /// for writing long runs of nulls, or of non-null values, into sparse
-    /// columns.
+    /// levels, but avoids allocating and scanning that buffer.
     ///
     /// If `def_level` equals the column's max definition level, `values` must
     /// contain at least `num_levels` values. Otherwise every level is null and
@@ -6444,45 +6442,76 @@ mod tests {
         }
     }
 
-    /// Writes an `Int32` column with `max_def_level = 1` using `write`, then reads
-    /// it back and returns the values, the definition levels and the close result.
-    fn write_and_read_nullable_i32(
+    /// Values and definition levels read back from a column chunk, with the
+    /// result of closing its writer.
+    struct ReadBack {
+        values: Vec<i32>,
+        def_levels: Vec<i16>,
+        close: ColumnCloseResult,
+    }
+
+    /// Writes a non-repeated `Int32` column with the given max definition level
+    /// using `write`, then reads all of its rows back. Definition levels are only
+    /// read back for columns that store them.
+    fn write_and_read_i32(
+        max_def_level: i16,
         props: WriterProperties,
         write: impl FnOnce(&mut ColumnWriterImpl<'_, Int32Type>),
-    ) -> (Vec<i32>, Vec<i16>, ColumnCloseResult) {
+    ) -> ReadBack {
         let mut file = tempfile::tempfile().unwrap();
         let mut tracked = TrackedWrite::new(&mut file);
         let page_writer = Box::new(SerializedPageWriter::new(&mut tracked));
-        let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 0, Arc::new(props));
+        let mut writer =
+            get_test_column_writer::<Int32Type>(page_writer, max_def_level, 0, Arc::new(props));
         write(&mut writer);
-        let result = writer.close().unwrap();
+        let close = writer.close().unwrap();
         drop(tracked);
 
-        let num_rows = result.rows_written as usize;
+        let num_rows = close.rows_written as usize;
         let page_reader = Box::new(
-            SerializedPageReader::new(Arc::new(file), &result.metadata, num_rows, None).unwrap(),
+            SerializedPageReader::new(Arc::new(file), &close.metadata, num_rows, None).unwrap(),
         );
-        let mut reader = get_test_column_reader::<Int32Type>(page_reader, 1, 0);
-        let mut values = Vec::with_capacity(num_rows);
-        let mut def_levels = Vec::with_capacity(num_rows);
-        let (records, values_read, levels_read) = reader
-            .read_records(num_rows, Some(&mut def_levels), None, &mut values)
-            .unwrap();
-        assert_eq!(records, num_rows);
-        assert_eq!(levels_read, num_rows);
-        values.truncate(values_read);
-        def_levels.truncate(levels_read);
-        (values, def_levels, result)
+        let mut reader = get_test_column_reader::<Int32Type>(page_reader, max_def_level, 0);
+        let mut values = Vec::new();
+        let mut def_levels = (max_def_level > 0).then(Vec::new);
+        let mut rows_read = 0;
+        while rows_read < num_rows {
+            let (rows, _, _) = reader
+                .read_records(num_rows - rows_read, def_levels.as_mut(), None, &mut values)
+                .unwrap();
+            assert!(
+                rows > 0,
+                "no progress after reading {rows_read} of {num_rows} rows"
+            );
+            rows_read += rows;
+        }
+
+        ReadBack {
+            values,
+            def_levels: def_levels.unwrap_or_default(),
+            close,
+        }
     }
 
-    #[test]
-    fn test_write_batch_with_uniform_def_level_matches_slice_levels() {
-        // Runs of (def_level, count): long and short runs, split across pages
-        // when the page row count limit is small.
-        let runs: &[(i16, usize)] = &[(1, 300), (0, 5000), (1, 7), (0, 1), (1, 2000), (0, 9)];
-        let num_values: usize = runs.iter().filter(|(d, _)| *d == 1).map(|(_, c)| c).sum();
+    /// Writes `runs` of `(def_level, num_levels)` to a non-repeated `Int32` column
+    /// twice: with `write_batch_with_uniform_def_level`, and with
+    /// `write_batch_with_statistics` and materialized definition levels. Checks
+    /// both against the expected values and levels, and checks that they produce
+    /// the same statistics. Covers both writer versions, and pages small enough
+    /// to split runs.
+    fn check_uniform_def_level_runs(max_def_level: i16, runs: &[(i16, usize)]) {
+        let def_levels: Vec<i16> = runs
+            .iter()
+            .flat_map(|&(def_level, num_levels)| std::iter::repeat_n(def_level, num_levels))
+            .collect();
+        let num_values = def_levels.iter().filter(|&&d| d == max_def_level).count();
         let values: Vec<i32> = (0..num_values as i32).collect();
-        let (min, max) = (0, num_values as i32 - 1);
+        let (min, max) = (values.first(), values.last());
+        let expected_def_levels = if max_def_level > 0 {
+            def_levels.clone()
+        } else {
+            Vec::new()
+        };
 
         for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
             for row_count_limit in [100, 20_000] {
@@ -6493,22 +6522,17 @@ mod tests {
                         .build()
                 };
 
-                let uniform = write_and_read_nullable_i32(props(), |writer| {
+                let uniform = write_and_read_i32(max_def_level, props(), |writer| {
                     let mut offset = 0;
-                    for &(def_level, count) in runs {
-                        let run_values = if def_level == 1 {
-                            &values[offset..offset + count]
+                    for &(def_level, num_levels) in runs {
+                        let run_values = if def_level == max_def_level {
+                            &values[offset..offset + num_levels]
                         } else {
                             &[]
                         };
                         let written = writer
                             .write_batch_with_uniform_def_level(
-                                run_values,
-                                def_level,
-                                count,
-                                Some(&min),
-                                Some(&max),
-                                None,
+                                run_values, def_level, num_levels, min, max, None,
                             )
                             .unwrap();
                         assert_eq!(written, run_values.len());
@@ -6516,34 +6540,29 @@ mod tests {
                     }
                 });
 
-                let slices = write_and_read_nullable_i32(props(), |writer| {
-                    let def_levels: Vec<i16> = runs
-                        .iter()
-                        .flat_map(|&(def_level, count)| std::iter::repeat_n(def_level, count))
-                        .collect();
+                let materialized = write_and_read_i32(max_def_level, props(), |writer| {
                     writer
                         .write_batch_with_statistics(
                             &values,
-                            Some(&def_levels),
+                            (max_def_level > 0).then_some(&def_levels[..]),
                             None,
-                            Some(&min),
-                            Some(&max),
+                            min,
+                            max,
                             None,
                         )
                         .unwrap();
                 });
 
-                assert_eq!(uniform.0, values);
-                assert_eq!(uniform.0, slices.0);
-                assert_eq!(uniform.1, slices.1);
-                assert_eq!(uniform.2.rows_written, slices.2.rows_written);
+                for read in [&uniform, &materialized] {
+                    assert_eq!(read.values, values);
+                    assert_eq!(read.def_levels, expected_def_levels);
+                    assert_eq!(read.close.rows_written, def_levels.len() as u64);
+                }
+                let stats = uniform.close.metadata.statistics().unwrap();
+                assert_eq!(Some(stats), materialized.close.metadata.statistics());
                 assert_eq!(
-                    uniform.2.metadata.statistics(),
-                    slices.2.metadata.statistics()
-                );
-                assert_eq!(
-                    uniform.2.metadata.statistics().unwrap().null_count_opt(),
-                    Some(5010)
+                    stats.null_count_opt(),
+                    Some((def_levels.len() - num_values) as u64)
                 );
             }
         }
@@ -6551,13 +6570,39 @@ mod tests {
 
     #[test]
     fn test_write_batch_with_uniform_def_level_required_column() {
-        let page_writer = get_test_page_writer();
-        let mut writer = get_test_column_writer::<Int32Type>(page_writer, 0, 0, Default::default());
-        let written = writer
-            .write_batch_with_uniform_def_level(&[1, 2, 3], 0, 3, None, None, None)
-            .unwrap();
-        assert_eq!(written, 3);
-        assert_eq!(writer.close().unwrap().rows_written, 3);
+        check_uniform_def_level_runs(0, &[(0, 3000)]);
+    }
+
+    #[test]
+    fn test_write_batch_with_uniform_def_level_nullable_column() {
+        check_uniform_def_level_runs(1, &[(1, 300), (0, 5000), (1, 7), (0, 1), (1, 2000), (0, 9)]);
+    }
+
+    #[test]
+    fn test_write_batch_with_uniform_def_level_nested_max_def_level() {
+        check_uniform_def_level_runs(3, &[(3, 3000)]);
+    }
+
+    #[test]
+    fn test_write_batch_with_uniform_def_level_nested_intermediate_def_level() {
+        check_uniform_def_level_runs(4, &[(2, 3000)]);
+    }
+
+    #[test]
+    fn test_write_batch_with_uniform_def_level_nested_mixed_def_levels() {
+        check_uniform_def_level_runs(3, &[(3, 300), (0, 50), (2, 2000), (1, 7), (3, 1), (0, 9)]);
+    }
+
+    #[test]
+    fn test_write_batch_with_uniform_def_level_ignores_values_below_max_def_level() {
+        let read = write_and_read_i32(3, WriterProperties::default(), |writer| {
+            let written = writer
+                .write_batch_with_uniform_def_level(&[1, 2, 3], 2, 3, None, None, None)
+                .unwrap();
+            assert_eq!(written, 0);
+        });
+        assert!(read.values.is_empty());
+        assert_eq!(read.def_levels, [2, 2, 2]);
     }
 
     #[test]
@@ -6572,9 +6617,9 @@ mod tests {
     }
 
     #[test]
-    fn test_write_batch_with_uniform_def_level_errors() {
-        let mut writer =
-            get_test_column_writer::<Int32Type>(get_test_page_writer(), 1, 1, Default::default());
+    fn test_write_batch_with_uniform_def_level_repeated_column() {
+        let page_writer = get_test_page_writer();
+        let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 1, Default::default());
         let err = writer
             .write_batch_with_uniform_def_level(&[], 0, 10, None, None, None)
             .unwrap_err();
@@ -6582,21 +6627,38 @@ mod tests {
             err.to_string(),
             "Parquet error: Uniform definition levels are not supported for repeated columns"
         );
+    }
 
-        let mut writer =
-            get_test_column_writer::<Int32Type>(get_test_page_writer(), 1, 0, Default::default());
-        for def_level in [-1, 2] {
-            let err = writer
-                .write_batch_with_uniform_def_level(&[], def_level, 10, None, None, None)
-                .unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!(
-                    "Parquet error: Definition level {def_level} is out of range for column with max definition level 1"
-                )
-            );
-        }
+    #[test]
+    fn test_write_batch_with_uniform_def_level_negative_def_level() {
+        let page_writer = get_test_page_writer();
+        let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 0, Default::default());
+        let err = writer
+            .write_batch_with_uniform_def_level(&[], -1, 10, None, None, None)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Definition level -1 is out of range for column with max definition level 1"
+        );
+    }
 
+    #[test]
+    fn test_write_batch_with_uniform_def_level_def_level_above_max() {
+        let page_writer = get_test_page_writer();
+        let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 0, Default::default());
+        let err = writer
+            .write_batch_with_uniform_def_level(&[], 2, 10, None, None, None)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Definition level 2 is out of range for column with max definition level 1"
+        );
+    }
+
+    #[test]
+    fn test_write_batch_with_uniform_def_level_not_enough_values() {
+        let page_writer = get_test_page_writer();
+        let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 0, Default::default());
         let err = writer
             .write_batch_with_uniform_def_level(&[1, 2], 1, 4, None, None, None)
             .unwrap_err();
