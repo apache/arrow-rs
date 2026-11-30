@@ -576,12 +576,15 @@ impl BatchCoalescer {
             "push_batch_with_index requires caller-validated non-null, in-bounds indices",
         );
 
-        let mut max_gathered = usize::MAX;
-        let mut gather_failed = false;
+        if self.target_batch_bytes.is_some() {
+            return self.push_gathered_batches(&batch, indices);
+        }
+
         let mut offset = 0;
         while offset < indices.len() {
             let room = self.target_batch_size - self.buffered_rows;
-            let take_n = (indices.len() - offset).min(room).min(max_gathered);
+            self.start_batch(room);
+            let take_n = (indices.len() - offset).min(room);
             let sliced;
             let chunk: &UInt32Array = if offset == 0 && take_n == indices.len() {
                 indices
@@ -589,37 +592,6 @@ impl BatchCoalescer {
                 sliced = indices.slice(offset, take_n);
                 &sliced
             };
-            if self.target_batch_bytes.is_some() {
-                // The rows are measured once gathered, and no more of them are
-                // gathered at once than a batch has room for by its row limit.
-                // SAFETY: `chunk` is a slice of the indices that
-                // `push_batch_with_indices` validated against `batch.num_rows()`.
-                let taken = match unsafe { take_arrays_unchecked(columns, chunk) } {
-                    Ok(taken) => taken,
-                    // Rows that an array cannot hold together go to different batches,
-                    // and to none that already has rows
-                    Err(_) if take_n > 1 => {
-                        self.finish_buffered_batch()?;
-                        max_gathered = take_n / 2;
-                        gather_failed = true;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                // SAFETY: `take_arrays_unchecked` returns one array of `take_n` rows
-                // for every field in `batch.schema()`.
-                let taken = unsafe { RecordBatch::new_unchecked(batch.schema(), taken, take_n) };
-                self.push_batch(taken)?;
-                if gather_failed {
-                    self.finish_buffered_batch()?;
-                    gather_failed = false;
-                }
-                // The rows after them are tried in gathers of twice as many each time
-                max_gathered = max_gathered.saturating_mul(2);
-                offset += take_n;
-                continue;
-            }
-            self.start_batch(room);
             for (in_progress, column) in self.in_progress_arrays.iter_mut().zip(columns) {
                 // SAFETY: `push_batch_with_indices` validated every index against
                 // `batch.num_rows()`, which equals `column.len()`, and slicing the
@@ -631,6 +603,57 @@ impl BatchCoalescer {
             if self.buffered_rows >= self.target_batch_size {
                 self.finish_buffered_batch()?;
             }
+        }
+        Ok(())
+    }
+
+    /// Pushes the rows of `batch` at `indices` as batches gathered with `take`,
+    /// which a byte target measures as what they hold.
+    ///
+    /// No more rows are gathered at once than a batch has room for by its row
+    /// limit. If an array cannot hold the rows of a gather, each batch from there
+    /// on is made of the most rows, doubling from one, that an array can hold.
+    fn push_gathered_batches(
+        &mut self,
+        batch: &RecordBatch,
+        indices: &UInt32Array,
+    ) -> Result<(), ArrowError> {
+        let gather = |offset: usize, rows: usize| {
+            let chunk = indices.slice(offset, rows);
+            // SAFETY: `push_batch_with_indices` validated every index against
+            // `batch.num_rows()`, the length of every column.
+            let columns = unsafe { take_arrays_unchecked(batch.columns(), &chunk)? };
+            // SAFETY: `take_arrays_unchecked` returns one array of `rows` rows for
+            // every field in `batch.schema()`.
+            let gathered = unsafe { RecordBatch::new_unchecked(batch.schema(), columns, rows) };
+            Ok::<_, ArrowError>(gathered)
+        };
+        let mut gather_failed = false;
+        let mut offset = 0;
+        while offset < indices.len() {
+            let room = self.target_batch_size - self.buffered_rows;
+            let max_rows = (indices.len() - offset).min(room);
+            let gathered = gather(offset, if gather_failed { 1 } else { max_rows });
+            if gathered.is_err() && max_rows > 1 && !gather_failed {
+                // Nor could the batch being built hold these rows with its own
+                self.finish_buffered_batch()?;
+                gather_failed = true;
+                continue;
+            }
+            let mut gathered = gathered?;
+            while gather_failed && gathered.num_rows() < max_rows {
+                let Ok(more) = gather(offset, (gathered.num_rows() * 2).min(max_rows)) else {
+                    break;
+                };
+                gathered = more;
+            }
+            let rows = gathered.num_rows();
+            self.push_batch(gathered)?;
+            if rows < max_rows {
+                // Nor could a batch hold these rows with the ones after them
+                self.finish_buffered_batch()?;
+            }
+            offset += rows;
         }
         Ok(())
     }
@@ -3633,8 +3656,10 @@ mod tests {
             None,
         );
         let batch = RecordBatch::try_from_iter([("c0", Arc::new(lists) as ArrayRef)]).unwrap();
+        // the list twice, and once more after an empty one
         let mut indices = vec![1; 32];
         indices[..2].fill(0);
+        indices[3] = 0;
         let indices = UInt32Array::from(indices);
         let mut coalescer =
             BatchCoalescer::new(batch.schema(), 1024).with_target_batch_bytes(Some(65_536));
@@ -3643,10 +3668,14 @@ mod tests {
             .push_batch_with_indices(batch.clone(), &indices)
             .unwrap();
 
-        // the buffered list, the first of the two, then the second with all the rest
+        // no batch has two of the list: the buffered one, then gathers of 1, 2 and 29 rows
         let output = finish_and_drain(&mut coalescer);
-        let rest = take_record_batch(&batch, &indices.slice(1, 31)).unwrap();
-        assert_eq!(output, vec![batch.slice(0, 1), batch.slice(0, 1), rest]);
+        let gathered = |offset, rows| take_record_batch(&batch, &indices.slice(offset, rows));
+        assert_eq!(output.len(), 4);
+        assert_eq!(output[0], batch.slice(0, 1));
+        assert_eq!(output[1], gathered(0, 1).unwrap());
+        assert_eq!(output[2], gathered(1, 2).unwrap());
+        assert_eq!(output[3], gathered(3, 29).unwrap());
     }
 
     #[test]
