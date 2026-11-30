@@ -368,8 +368,8 @@ impl BatchCoalescer {
     /// A row counts as an equal share of the batch it is pushed in, measured with
     /// [`ArrayData::get_slice_memory_size`]. An output batch can therefore pass the
     /// target when the rows of a batch differ in size, or when it takes a part of
-    /// a run of a run-end encoded column, whose value it keeps whole. A row larger
-    /// than the target is a batch of its own.
+    /// a run of a run-end encoded column, whose value it keeps whole. A row that
+    /// counts as more than the target is a batch of its own.
     ///
     /// A view column is measured by what an output batch keeps of it: its data
     /// buffers if the batch fits whole and they are shared, and otherwise the
@@ -597,8 +597,10 @@ impl BatchCoalescer {
                 // `push_batch_with_indices` validated against `batch.num_rows()`.
                 let taken = match unsafe { take_arrays_unchecked(columns, chunk) } {
                     Ok(taken) => taken,
-                    // Rows that an array cannot hold together can go to different batches
+                    // Rows that an array cannot hold together go to different batches,
+                    // and to none that already has rows
                     Err(_) if take_n > 1 => {
+                        self.finish_buffered_batch()?;
                         max_gathered = take_n / 2;
                         continue;
                     }
@@ -609,8 +611,8 @@ impl BatchCoalescer {
                 let taken = unsafe { RecordBatch::new_unchecked(batch.schema(), taken, take_n) };
                 self.push_batch(taken)?;
                 if max_gathered < usize::MAX {
-                    // Nor can a batch hold together the rows that an array cannot
                     self.finish_buffered_batch()?;
+                    max_gathered = usize::MAX;
                 }
                 offset += take_n;
                 continue;
@@ -3617,25 +3619,31 @@ mod tests {
 
     #[test]
     fn test_target_batch_bytes_gathers_fewer_indices_if_an_array_cannot_hold_them() {
-        // a list of one run of 20,000 values, whose run ends cannot count two of them
+        // a list of one run of 20,000 values, whose run ends cannot count two of them,
+        // then empty lists
         let run_ends = Int16Array::from(vec![20_000]);
         let runs = RunArray::try_new(&run_ends, &Int32Array::from(vec![7])).unwrap();
         let lists = ListArray::new(
             Arc::new(Field::new_list_field(runs.data_type().clone(), false)),
-            OffsetBuffer::from_lengths([20_000, 0, 0, 0]),
+            OffsetBuffer::from_lengths(std::iter::once(20_000).chain(std::iter::repeat_n(0, 63))),
             Arc::new(runs),
             None,
         );
         let batch = RecordBatch::try_from_iter([("c0", Arc::new(lists) as ArrayRef)]).unwrap();
-        let indices = UInt32Array::from(vec![0, 0]);
+        let mut indices = vec![1; 32];
+        indices[..2].fill(0);
+        let indices = UInt32Array::from(indices);
         let mut coalescer =
-            BatchCoalescer::new(batch.schema(), 2).with_target_batch_bytes(Some(65_536));
+            BatchCoalescer::new(batch.schema(), 1024).with_target_batch_bytes(Some(65_536));
+        coalescer.push_batch(batch.slice(0, 1)).unwrap();
         coalescer
             .push_batch_with_indices(batch.clone(), &indices)
             .unwrap();
 
+        // the buffered list, the first of the two, then the second with all the rest
         let output = finish_and_drain(&mut coalescer);
-        assert_eq!(output, vec![batch.slice(0, 1); 2]);
+        let rest = take_record_batch(&batch, &indices.slice(1, 31)).unwrap();
+        assert_eq!(output, vec![batch.slice(0, 1), batch.slice(0, 1), rest]);
     }
 
     #[test]
