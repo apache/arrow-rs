@@ -485,7 +485,7 @@ impl<'m, 'v> VariantListView<'m, 'v> {
     /// Reads the header and the element count of the list at the start of `value`.
     #[inline]
     pub fn try_new(metadata: VariantMetadataView<'m>, value: &'v [u8]) -> Result<Self, ArrowError> {
-        let header = VariantListHeader::try_new(first_byte_from_slice(value)?)?;
+        let header = VariantListHeader::new(first_byte_from_slice(value)?);
         let num_elements = header.num_elements_size_bytes().unpack_u32_at_offset(
             value,
             NUM_HEADER_BYTES as _,
