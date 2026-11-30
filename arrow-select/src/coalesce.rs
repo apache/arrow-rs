@@ -211,7 +211,8 @@ fn should_use_byte_view_indexed_copy(input_rows: usize, selected_rows: usize) ->
 /// 1. Output rows are produced in the same order as the input rows
 ///
 /// 2. The output is a sequence of batches, with all but the last being at exactly
-///    `target_batch_size` rows.
+///    `target_batch_size` rows, unless a byte target completes them with fewer.
+///    See [`BatchCoalescer::with_target_batch_bytes`].
 #[derive(Debug)]
 pub struct BatchCoalescer {
     /// The input schema
@@ -708,7 +709,8 @@ impl BatchCoalescer {
     /// completed batches are generated eagerly and can be retrieved via
     /// [`Self::next_completed_batch()`].
     /// Output batches contain exactly `target_batch_size` rows, so the tail of
-    /// the input batch may remain buffered.
+    /// the input batch may remain buffered. With a byte target they can contain
+    /// fewer: see [`Self::with_target_batch_bytes`].
     /// Remaining partial data either waits for future input batches or can be
     /// materialized immediately by calling [`Self::finish_buffered_batch()`].
     ///
