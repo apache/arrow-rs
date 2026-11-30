@@ -406,7 +406,7 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
     }
 
     fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
-        let Variant::Object(ref obj) = value else {
+        let Variant::Object(ref object) = value else {
             // Not an object => fall back
             self.nulls.append_non_null();
             self.value_builder.append_value(value);
@@ -428,7 +428,7 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
             ..
         } = self;
         seen.fill(false);
-        let object = obj.view();
+        let object = object.view();
         let mut builder = value_builder.builder_ext(value.metadata());
         // Error on a repeated unshredded field instead of overwriting it
         let mut object_builder = builder.try_new_object()?.with_validate_unique_fields(true);
