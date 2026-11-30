@@ -5,7 +5,9 @@
 //! Interleave elements from multiple arrays
 
 use crate::concat::concat;
-use crate::dictionary::{merge_dictionary_values, should_merge_dictionary_values};
+use crate::dictionary::{
+    child_values_ptr_eq, merge_dictionary_values, should_merge_dictionary_values,
+};
 use arrow_array::ListLikeArray;
 use arrow_array::builder::{BooleanBufferBuilder, PrimitiveBuilder};
 use arrow_array::cast::AsArray;
@@ -262,29 +264,22 @@ fn interleave_dictionaries<K: ArrowDictionaryKeyType>(
     indices: &[(usize, usize)],
 ) -> Result<ArrayRef, ArrowError> {
     let dictionaries: Vec<_> = arrays.iter().map(|x| x.as_dictionary::<K>()).collect();
-    let (should_merge, has_overflow) =
+    let (should_merge, has_overflow, shared_values) =
         should_merge_dictionary_values::<K>(&dictionaries, indices.len());
-    let strategy = if should_merge {
+    let strategy = if shared_values {
+        DictionaryInterleaveStrategy::SharedDictionary
+    } else if should_merge {
         DictionaryInterleaveStrategy::MergeDictionaries
+    } else if has_overflow {
+        DictionaryInterleaveStrategy::Fallback
     } else {
-        let first_values = dictionaries[0].values();
-        if dictionaries
-            .iter()
-            .skip(1)
-            .all(|dictionary| Arc::ptr_eq(first_values, dictionary.values()))
-        {
-            DictionaryInterleaveStrategy::SharedDictionary
-        } else if has_overflow {
-            DictionaryInterleaveStrategy::Fallback
-        } else {
-            DictionaryInterleaveStrategy::FallbackDictionary
-        }
+        DictionaryInterleaveStrategy::FallbackDictionary
     };
 
     match strategy {
         DictionaryInterleaveStrategy::SharedDictionary => {
-            // SAFETY: the strategy is selected only after verifying that every dictionary's
-            // values array is pointer-equal to `dictionaries[0].values()`.
+            // SAFETY: `should_merge_dictionary_values` verified that every dictionary's values
+            // array has the same length and buffers as `dictionaries[0].values()`.
             unsafe {
                 interleave_shared_dictionary(&dictionaries, indices, dictionaries[0].values())
             }
@@ -359,18 +354,24 @@ fn interleave_merged_dictionaries<K: ArrowDictionaryKeyType>(
 ///
 /// # Safety
 ///
-/// Every dictionary's values array must be pointer-equal to `shared_values`.
+/// Every dictionary's values array must have the same length and buffers as `shared_values`.
 unsafe fn interleave_shared_dictionary<K: ArrowDictionaryKeyType>(
     dictionaries: &[&DictionaryArray<K>],
     indices: &[(usize, usize)],
     shared_values: &ArrayRef,
 ) -> Result<ArrayRef, ArrowError> {
+    debug_assert!(
+        dictionaries
+            .iter()
+            .all(|dictionary| child_values_ptr_eq(dictionary.values(), shared_values))
+    );
     let key_arrays: Vec<&dyn Array> = dictionaries
         .iter()
         .map(|dictionary| dictionary.keys() as &dyn Array)
         .collect();
     let keys = interleave_primitive::<K>(&key_arrays, indices, dictionaries[0].keys().data_type())?;
-    // SAFETY: every non-null key came from a dictionary backed by `shared_values`.
+    // SAFETY: every non-null key is in bounds for its own values array, which has the same length
+    // as `shared_values`.
     let array = unsafe {
         DictionaryArray::new_unchecked(keys.as_primitive::<K>().clone(), Arc::clone(shared_values))
     };
@@ -1286,6 +1287,66 @@ mod tests {
             result.keys(),
             &Int32Array::from(vec![Some(2), Some(1), None, Some(0), Some(0)])
         );
+    }
+
+    #[test]
+    fn test_interleave_dictionary_reuses_values_with_shared_buffers() {
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(["a", "b", "c"]));
+        let dictionary = DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), None, Some(2), Some(1)]),
+            values,
+        );
+        // An `ArrayData` round trip wraps the same values buffers in a new `Arc`.
+        let dict_a = make_array(dictionary.slice(0, 2).to_data());
+        let dict_b = make_array(dictionary.slice(2, 2).to_data());
+
+        let result = interleave(&[&dict_a, &dict_b], &[(0, 0), (1, 1), (0, 1), (1, 0)]).unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+
+        assert!(Arc::ptr_eq(
+            result.values(),
+            dict_a.as_dictionary::<Int32Type>().values()
+        ));
+        assert_eq!(
+            result.keys(),
+            &Int32Array::from(vec![Some(0), Some(1), None, Some(2)])
+        );
+    }
+
+    #[test]
+    fn test_interleave_dictionary_reuses_primitive_values_with_shared_buffers() {
+        let dictionary = DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![0, 2, 1]),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        );
+        let dict_a = make_array(dictionary.to_data());
+        let dict_b = make_array(dictionary.to_data());
+
+        let result = interleave(&[&dict_a, &dict_b], &[(1, 1), (0, 2)]).unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+
+        assert!(Arc::ptr_eq(
+            result.values(),
+            dict_a.as_dictionary::<Int32Type>().values()
+        ));
+        assert_eq!(result.keys(), &Int32Array::from(vec![2, 1]));
+    }
+
+    #[test]
+    fn test_interleave_dictionary_reuses_shared_view_values() {
+        let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(["a", "b", "c"]));
+        let dictionary =
+            DictionaryArray::<Int32Type>::new(Int32Array::from(vec![0, 2, 1]), Arc::clone(&values));
+
+        let result = interleave(
+            &[&dictionary.slice(0, 2), &dictionary.slice(1, 2)],
+            &[(1, 1), (0, 0)],
+        )
+        .unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+
+        assert!(Arc::ptr_eq(result.values(), &values));
+        assert_eq!(result.keys(), &Int32Array::from(vec![1, 0]));
     }
 
     #[test]
