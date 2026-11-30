@@ -14,8 +14,7 @@ use std::cmp::Ordering;
 /// assert_eq!(common_prefix_len(b"app", b"apple"), 3);
 /// assert_eq!(common_prefix_len(b"", b"apple"), 0);
 /// ```
-// Out of line so that callers don't inline the scan. It also has to stay a leaf: a stack frame
-// here measured slower on short values whose first 8 bytes are equal (apache/arrow-rs#12460).
+// Out of line so that callers don't inline the scan
 #[inline(never)]
 pub fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
@@ -77,18 +76,68 @@ pub fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 /// assert_eq!(cmp_bytes(b"ab\0", b"ab"), Ordering::Greater);
 /// assert_eq!(cmp_bytes(b"", b""), Ordering::Equal);
 /// ```
-// Most values that differ do so in their first 8 bytes, which one integer comparison orders, so
-// that comparison is inlined into the caller's loop. Everything else goes to `memcmp`, which
-// beats a hand-written scan on long shared prefixes (apache/arrow-rs#12460). `#[inline]` is not
-// enough: LLVM declines it in large callers such as `ByteArrayEncoder::write_gather`.
+// The structure follows apache/arrow-rs#12460. Most values that differ do so in their first 8
+// bytes, which one integer comparison orders inline in the caller's loop. Values with a common
+// length over 64 bytes go to `memcmp`, which is faster there. The rest go to an out-of-line leaf,
+// which measured slower with a stack frame. `#[inline]` is not enough: LLVM declines it in large
+// callers such as `ByteArrayEncoder::write_gather`.
 #[inline(always)]
 pub fn cmp_bytes(a: &[u8], b: &[u8]) -> Ordering {
-    if let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>())
-        && x != y
-    {
+    let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) else {
+        let n = a.len().min(b.len());
+        return (short_key(&a[..n]), a.len()).cmp(&(short_key(&b[..n]), b.len()));
+    };
+    if x != y {
         return u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y));
     }
-    a.cmp(b)
+    if a.len().min(b.len()) > 64 {
+        return a.cmp(b);
+    }
+    cmp_after_prefix(a, b)
+}
+
+/// [`cmp_bytes`] for values of at least 8 bytes whose first 8 bytes are equal and whose common
+/// length is at most 64 bytes
+#[inline(never)]
+fn cmp_after_prefix(a: &[u8], b: &[u8]) -> Ordering {
+    let lengths = a.len().cmp(&b.len());
+    let n = a.len().min(b.len());
+    // `n >= 8`, because both values have at least 8 bytes
+    let (a, b) = (
+        a.get(..n).unwrap_or_default(),
+        b.get(..n).unwrap_or_default(),
+    );
+    let (a_words, b_words) = (
+        a.get(8..).unwrap_or_default().as_chunks::<8>().0,
+        b.get(8..).unwrap_or_default().as_chunks::<8>().0,
+    );
+    for (x, y) in a_words.iter().zip(b_words) {
+        if x != y {
+            return u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y));
+        }
+    }
+    // The last word overlaps bytes already compared equal, so it decides the order of the bytes
+    // after the last full word
+    match (a.last_chunk::<8>(), b.last_chunk::<8>()) {
+        (Some(x), Some(y)) if x != y => u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y)),
+        _ => lengths,
+    }
+}
+
+/// Orders slices of the same length, from 0 to 7 bytes, as `u64`s
+///
+/// The two overlapping loads place a shared byte at two positions in the key, which preserves the
+/// order of slices of equal length.
+#[inline(always)]
+fn short_key(s: &[u8]) -> u64 {
+    let n = s.len();
+    match (s.first_chunk::<4>(), s.last_chunk::<4>()) {
+        (Some(hi), Some(lo)) => {
+            (u64::from(u32::from_be_bytes(*hi)) << 32) | u64::from(u32::from_be_bytes(*lo))
+        }
+        _ if n > 0 => (u64::from(s[0]) << 16) | (u64::from(s[n / 2]) << 8) | u64::from(s[n - 1]),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
