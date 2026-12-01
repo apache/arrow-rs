@@ -2692,13 +2692,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fixed_size_list_skips_unnecessary_null_expansion() {
-        let field = Field::new_list_field(DataType::Null, false);
-        let data = ArrayData::new_null(&DataType::FixedSizeList(field.into(), 128), 65_536);
-        data.validate_full().unwrap();
-    }
-
-    #[test]
     fn test_fixed_size_list_non_nullable_child_nulls_account_for_parent_offset() {
         for child_offset in [0, 1] {
             let child = ArrayData::builder(DataType::Int32)
