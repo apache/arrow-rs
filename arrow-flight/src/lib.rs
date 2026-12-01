@@ -28,9 +28,6 @@
 //!
 //! Enable the `reflection` feature to expose `FILE_DESCRIPTOR_SET` and enable the
 //! optional `tonic-reflection` dependency. This feature is disabled by default.
-//! To serve reflection requests, register the descriptor set with
-//! `arrow_flight::tonic_reflection::server::Builder` and add the resulting service to your
-//! `tonic::transport::Server` alongside the Flight service:
 //!
 //! ```no_run
 //! # #[cfg(feature = "reflection")]
@@ -46,7 +43,7 @@
 //! # fn main() {}
 //! ```
 //!
-//! Enabling the feature alone does not register a service.
+//! Enabling the `reflection` feature does not automatically register a reflection service.
 //!
 //! # Platform Support
 //!

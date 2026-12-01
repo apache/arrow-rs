@@ -49,10 +49,15 @@ Enable reflection by adding `features = ["reflection"]` to your `arrow-flight`
 dependency in `Cargo.toml`. The feature also re-exports `tonic-reflection` as
 `arrow_flight::tonic_reflection` for building the reflection service.
 
-Register `arrow_flight::FILE_DESCRIPTOR_SET` with
-`arrow_flight::tonic_reflection::server::Builder::register_encoded_file_descriptor_set`, call
-`build_v1()`, and add the resulting service to the same tonic server as your
-Flight service. Enabling the feature alone does not register a service. See the
+```rust
+let reflection = arrow_flight::tonic_reflection::server::Builder::configure()
+    .register_encoded_file_descriptor_set(arrow_flight::FILE_DESCRIPTOR_SET)
+    .build_v1()?;
+let server = tonic::transport::Server::builder().add_service(reflection);
+// Add your Flight service and call serve on the server.
+```
+
+See the
 [crate documentation](https://docs.rs/arrow-flight/latest/arrow_flight/#grpc-reflection)
 and [Flight SQL server example](examples/flight_sql_server.rs) for the registration code.
 
