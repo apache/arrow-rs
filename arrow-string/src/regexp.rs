@@ -18,6 +18,7 @@ use arrow_schema::{ArrowError, DataType, Field};
 use regex::Regex;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 /// Return BooleanArray indicating which strings in an array match an array of
@@ -71,58 +72,49 @@ where
 
     let nulls = NullBuffer::union(array.nulls(), regex_array.nulls());
 
-    let mut patterns: HashMap<String, Regex> = HashMap::new();
     let mut result = BooleanBufferBuilder::new(array.len());
 
-    let complete_pattern = match flags_array {
-        Some(flags) => Box::new(
-            regex_array
-                .iter()
-                .zip(flags.iter())
-                .map(|(pattern, flags)| {
-                    pattern.map(|pattern| match flags {
-                        Some(flag) => format!("(?{flag}){pattern}"),
-                        None => pattern.to_string(),
-                    })
-                }),
-        ) as Box<dyn Iterator<Item = Option<String>>>,
-        None => Box::new(
-            regex_array
-                .iter()
-                .map(|pattern| pattern.map(|pattern| pattern.to_string())),
-        ),
+    let compile = |pattern: &str| {
+        Regex::new(pattern).map_err(|e| {
+            ArrowError::ComputeError(format!("Regular expression did not compile: {e:?}"))
+        })
     };
 
-    array
-        .iter()
-        .zip(complete_pattern)
-        .map(|(value, pattern)| {
-            match (value, pattern) {
-                // Required for Postgres compatibility:
-                // SELECT 'foobarbequebaz' ~ ''); = true
-                (Some(_), Some(pattern)) if pattern == *"" => {
-                    result.append(true);
-                }
-                (Some(value), Some(pattern)) => {
-                    let existing_pattern = patterns.get(&pattern);
-                    let re = match existing_pattern {
-                        Some(re) => re,
-                        None => {
-                            let re = Regex::new(pattern.as_str()).map_err(|e| {
-                                ArrowError::ComputeError(format!(
-                                    "Regular expression did not compile: {e:?}"
-                                ))
-                            })?;
-                            patterns.entry(pattern).or_insert(re)
-                        }
+    if let Some(flags) = flags_array {
+        let mut patterns = HashMap::new();
+        for ((value, pattern), flag) in array.iter().zip(regex_array.iter()).zip(flags.iter()) {
+            result.append(match (value, pattern, flag) {
+                // Only an empty *complete* expression can skip compilation.
+                (Some(_), Some(""), None) => true,
+                (Some(value), Some(pattern), flag) => {
+                    let re = match patterns.entry((pattern, flag)) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(match flag {
+                            Some(flag) => compile(&format!("(?{flag}){pattern}"))?,
+                            None => compile(pattern)?,
+                        }),
                     };
-                    result.append(re.is_match(value));
+                    re.is_match(value)
                 }
-                _ => result.append(false),
-            }
-            Ok(())
-        })
-        .collect::<Result<Vec<()>, ArrowError>>()?;
+                _ => false,
+            });
+        }
+    } else {
+        let mut patterns = HashMap::new();
+        for (value, pattern) in array.iter().zip(regex_array.iter()) {
+            result.append(match (value, pattern) {
+                (Some(_), Some("")) => true,
+                (Some(value), Some(pattern)) => {
+                    let re = match patterns.entry(pattern) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(compile(pattern)?),
+                    };
+                    re.is_match(value)
+                }
+                _ => false,
+            });
+        }
+    }
 
     let data = unsafe {
         ArrayDataBuilder::new(DataType::Boolean)
@@ -513,6 +505,8 @@ pub fn regexp_match(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod repeated_patterns;
 
     #[test]
     fn match_scalar_pattern_capture_groups() {
