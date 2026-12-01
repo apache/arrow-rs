@@ -28,7 +28,7 @@ impl Variant<'_, '_> {
     ///   unsigned UTF-8 bytes, with the smallest offset width that fits.
     /// * Object fields are written in dictionary (key) order; list elements keep their order.
     /// * Each primitive uses the representative encoding of its equivalence class in the Variant
-    ///   spec, see [`Variant::canonical_primitive`]: the narrowest integer, decimals with trailing
+    ///   spec: the narrowest integer, decimals with trailing
     ///   zeros dropped (promoted to an integer when integral and within `i64`), `-0.0` as `0.0`
     ///   and one NaN pattern per float type, short strings when they fit, microsecond timestamps
     ///   unless sub-microsecond digits are present. Null, booleans, dates, times, binary and UUID
