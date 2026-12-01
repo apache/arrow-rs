@@ -255,6 +255,7 @@ pub struct BitChunks<'a> {
 
 impl<'a> BitChunks<'a> {
     /// Create a new [`BitChunks`] from a byte array, and an offset and length in bits
+    #[inline]
     pub fn new(buffer: &'a [u8], offset: usize, len: usize) -> Self {
         let end = offset.checked_add(len).expect("offset + len out of bounds");
         assert!(
