@@ -59,6 +59,8 @@ pub struct CachedArrayReader {
     shared_cache: Arc<RwLock<RowGroupCache>>,
     /// Column index for cache key generation
     column_idx: usize,
+    /// Number of rows in the row group
+    row_count: usize,
     /// Current logical position in the data stream for this reader (for cache key generation)
     outer_position: usize,
     /// Current position in `inner`
@@ -88,6 +90,7 @@ impl CachedArrayReader {
         inner: Box<dyn ArrayReader>,
         cache: Arc<RwLock<RowGroupCache>>,
         column_idx: usize,
+        row_count: usize,
         role: CacheRole,
         metrics: ArrowReaderMetrics,
     ) -> Self {
@@ -97,6 +100,7 @@ impl CachedArrayReader {
             inner,
             shared_cache: cache,
             column_idx,
+            row_count,
             outer_position: 0,
             inner_position: 0,
             batch_size,
@@ -245,6 +249,11 @@ impl ArrayReader for CachedArrayReader {
                     }
                 }
                 None => {
+                    // Past the last row there is no batch to fetch, and looking for one would
+                    // skip an inner reader that served nothing through the whole row group
+                    if self.outer_position >= self.row_count {
+                        break;
+                    }
                     let read_from_inner = self.fetch_batch(batch_id)?;
                     // Reached end-of-file, no more records to read
                     if read_from_inner == 0 {
@@ -443,6 +452,7 @@ mod tests {
             Box::new(mock_reader),
             cache,
             0,
+            5,
             CacheRole::Producer,
             metrics,
         );
@@ -471,6 +481,7 @@ mod tests {
             Box::new(mock_reader),
             cache,
             0,
+            10,
             CacheRole::Consumer,
             metrics,
         );
@@ -505,6 +516,7 @@ mod tests {
             Box::new(mock_reader),
             cache,
             0,
+            6,
             CacheRole::Consumer,
             metrics,
         );
@@ -532,6 +544,7 @@ mod tests {
             Box::new(mock_reader),
             cache,
             0,
+            3,
             CacheRole::Consumer,
             metrics,
         );
@@ -562,6 +575,7 @@ mod tests {
             Box::new(mock_reader1),
             cache.clone(),
             0,
+            5,
             CacheRole::Producer,
             metrics.clone(),
         );
@@ -576,6 +590,7 @@ mod tests {
             Box::new(mock_reader2),
             cache.clone(),
             1,
+            5,
             CacheRole::Consumer,
             metrics.clone(),
         );
@@ -598,6 +613,7 @@ mod tests {
             Box::new(mock_reader),
             cache.clone(),
             0,
+            10,
             CacheRole::Consumer,
             metrics,
         );
@@ -674,6 +690,7 @@ mod tests {
             Box::new(MockArrayReader::new(producer_values.clone())),
             cache.clone(),
             0,
+            12,
             CacheRole::Producer,
             metrics.clone(),
         );
@@ -696,6 +713,7 @@ mod tests {
             Box::new(MockArrayReader::new(producer_values)),
             cache.clone(),
             0,
+            12,
             CacheRole::Consumer,
             metrics,
         );
@@ -731,6 +749,7 @@ mod tests {
             Box::new(mock_reader),
             cache.clone(),
             0,
+            10,
             CacheRole::Producer,
             metrics,
         );
@@ -764,6 +783,7 @@ mod tests {
             Box::new(mock_reader),
             cache.clone(),
             0,
+            6,
             CacheRole::Consumer,
             metrics,
         );
@@ -801,6 +821,7 @@ mod tests {
             Box::new(mock_reader),
             cache.clone(),
             0,
+            4,
             CacheRole::Consumer,
             metrics,
         );
@@ -828,6 +849,7 @@ mod tests {
             Box::new(MockArrayReader::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9])),
             cache.clone(),
             0,
+            9,
             CacheRole::Producer,
             metrics.clone(),
         );
@@ -841,6 +863,7 @@ mod tests {
             Box::new(mock_reader),
             cache.clone(),
             0,
+            9,
             CacheRole::Consumer,
             metrics,
         );
@@ -870,6 +893,7 @@ mod tests {
             Box::new(mock_reader),
             cache,
             0,
+            6,
             CacheRole::Consumer,
             metrics.clone(),
         );
@@ -903,6 +927,7 @@ mod tests {
             Box::new(MockArrayReader::new(vec![1, 2, 3, 4, 5, 6])),
             cache.clone(),
             0,
+            6,
             CacheRole::Producer,
             producer_metrics.clone(),
         );
@@ -916,6 +941,7 @@ mod tests {
             Box::new(MockArrayReader::new(vec![1, 2, 3, 4, 5, 6])),
             cache,
             0,
+            6,
             CacheRole::Consumer,
             consumer_metrics.clone(),
         );
@@ -930,5 +956,37 @@ mod tests {
         assert_eq!(int32_array.values(), &[2, 3]);
         assert_eq!(consumer_metrics.records_read_from_cache(), Some(3));
         assert_eq!(consumer_metrics.records_read_from_inner(), Some(0));
+    }
+
+    /// A row count that is a multiple of the batch size leaves no short batch to mark the end
+    #[test]
+    fn test_consumer_does_not_fetch_past_the_last_row() {
+        let metrics = ArrowReaderMetrics::disabled();
+        let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
+
+        let mut producer = CachedArrayReader::new(
+            Box::new(MockArrayReader::new(vec![1, 2, 3, 4, 5, 6])),
+            cache.clone(),
+            0,
+            6,
+            CacheRole::Producer,
+            metrics.clone(),
+        );
+        assert_eq!(producer.read_records(6).unwrap(), 6);
+        producer.consume_batch().unwrap();
+
+        let mut consumer = CachedArrayReader::new(
+            Box::new(MockArrayReader::new(vec![1, 2, 3, 4, 5, 6])),
+            cache,
+            0,
+            6,
+            CacheRole::Consumer,
+            metrics,
+        );
+        assert_eq!(consumer.read_records(6).unwrap(), 6);
+        assert_eq!(consumer.consume_batch().unwrap().len(), 6);
+
+        assert_eq!(consumer.read_records(3).unwrap(), 0);
+        assert_eq!(consumer.inner_position, 0);
     }
 }
