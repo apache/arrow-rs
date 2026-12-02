@@ -24,6 +24,27 @@
 //!
 //! [Flight SQL]: https://arrow.apache.org/docs/format/FlightSql.html
 //!
+//! # gRPC Reflection
+//!
+//! Enable the `reflection` feature to expose `FILE_DESCRIPTOR_SET` and enable the
+//! optional `tonic-reflection` dependency. This feature is disabled by default.
+//!
+//! ```no_run
+//! # #[cfg(feature = "reflection")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let reflection = arrow_flight::tonic_reflection::server::Builder::configure()
+//!     .register_encoded_file_descriptor_set(arrow_flight::FILE_DESCRIPTOR_SET)
+//!     .build_v1()?;
+//! let server = tonic::transport::Server::builder().add_service(reflection);
+//! // Add your Flight service and call serve on the server.
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "reflection"))]
+//! # fn main() {}
+//! ```
+//!
+//! Enabling the `reflection` feature does not automatically register a reflection service.
+//!
 //! # Platform Support
 //!
 //! Only little-endian platforms are officially supported and tested in CI.
@@ -58,6 +79,16 @@ mod r#gen {
     #![allow(missing_docs)]
     include!("arrow.flight.protocol.rs");
 }
+
+/// Encoded protobuf file descriptor set for the Flight service.
+#[cfg(feature = "reflection")]
+#[cfg_attr(docsrs, doc(cfg(feature = "reflection")))]
+pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("flight_descriptor.bin");
+
+/// Re-export of tonic-reflection for building a gRPC reflection service.
+#[cfg(feature = "reflection")]
+#[cfg_attr(docsrs, doc(cfg(feature = "reflection")))]
+pub use tonic_reflection;
 
 /// Defines a `Flight` for generation or retrieval.
 pub mod flight_descriptor {
