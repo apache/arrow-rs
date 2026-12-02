@@ -271,6 +271,8 @@ dependencies = [
  "strum_macros",
  "tempfile",
  "tokio",
+ "tokio-stream",
+ "tokio-util",
  "uuid",
  "zstd",
 ]
