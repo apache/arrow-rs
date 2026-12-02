@@ -450,10 +450,14 @@ pub(crate) fn decode_page(
         None => (0, true),
     };
 
+    if offset > buffer.len() {
+        return Err(general_err!("Invalid page header"));
+    }
+
     let buffer = match decompressor {
         Some(decompressor) if can_decompress => {
             let uncompressed_page_size = usize::try_from(page_header.uncompressed_page_size)?;
-            if offset > buffer.len() || offset > uncompressed_page_size {
+            if offset > uncompressed_page_size {
                 return Err(general_err!("Invalid page header"));
             }
             let decompressed_size = uncompressed_page_size - offset;
@@ -1180,7 +1184,10 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                 next_page_header,
                 page_index,
                 require_dictionary,
-            } => {
+            } => loop {
+                if *remaining_bytes == 0 && next_page_header.is_none() {
+                    break None;
+                }
                 let mut deferred = None;
                 if let Some(buffered_header) = next_page_header.take() {
                     verify_page_size(
@@ -1214,8 +1221,8 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         *remaining_bytes - header_len as u64,
                     )?;
                     let data_page_size = header.compressed_page_size as u64;
-                    let is_dict = header.r#type == PageType::DICTIONARY_PAGE;
-                    if is_dict {
+                    let is_index = header.r#type == PageType::INDEX_PAGE;
+                    if header.r#type == PageType::DICTIONARY_PAGE {
                         deferred = Some(DeferredDictionaryPage::Header {
                             data_start: *offset + header_len as u64,
                             header: Box::new(header),
@@ -1223,14 +1230,17 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     }
                     *offset += header_len as u64 + data_page_size;
                     *remaining_bytes -= header_len as u64 + data_page_size;
+                    if is_index {
+                        continue;
+                    }
                 }
                 if deferred.is_some() {
                     *require_dictionary = false;
                 } else {
                     *page_index += 1;
                 }
-                deferred
-            }
+                break deferred;
+            },
             SerializedPageReaderState::Pages {
                 page_locations,
                 dictionary_page,
@@ -1329,14 +1339,18 @@ mod tests {
     use crate::file::properties::{EnabledStatistics, WriterProperties};
 
     use crate::basic::{self, BoundaryOrder, ColumnOrder, Compression, Encoding, SortOrder};
+    use crate::column::page::CompressedPage;
     use crate::column::reader::ColumnReader;
     use crate::data_type::private::ParquetValueType;
     use crate::data_type::{AsBytes, FixedLenByteArrayType, Int32Type};
-    use crate::file::metadata::thrift::DataPageHeaderV2;
+    use crate::file::metadata::thrift::{DataPageHeaderV2, IndexPageHeader};
     use crate::file::writer::SerializedFileWriter;
-    use crate::parquet_thrift::{ReadThrift, ThriftSliceInputProtocol};
+    use crate::parquet_thrift::{
+        ReadThrift, ThriftCompactOutputProtocol, ThriftSliceInputProtocol, WriteThrift,
+    };
     use crate::record::RowAccessor;
     use crate::schema::parser::parse_message_type;
+    use crate::schema::types::SchemaDescriptor;
     use crate::util::test_common::file_util::{get_test_file, get_test_path};
 
     use super::*;
@@ -1368,6 +1382,219 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("DataPage v2 header contains implausible values")
+        );
+    }
+
+    #[test]
+    fn test_decode_page_v2_level_prefix_must_fit_buffer() {
+        for (compression, is_compressed) in [
+            (Compression::UNCOMPRESSED, None),
+            (Compression::SNAPPY, Some(false)),
+            (Compression::SNAPPY, None),
+        ] {
+            let mut header = PageHeader {
+                r#type: PageType::DATA_PAGE_V2,
+                uncompressed_page_size: 100,
+                compressed_page_size: 10,
+                data_page_header: None,
+                index_page_header: None,
+                dictionary_page_header: None,
+                crc: None,
+                data_page_header_v2: Some(DataPageHeaderV2 {
+                    num_nulls: 1,
+                    num_rows: 1,
+                    num_values: 1,
+                    encoding: Encoding::PLAIN,
+                    definition_levels_byte_length: 25,
+                    repetition_levels_byte_length: 25,
+                    is_compressed,
+                    statistics: None,
+                }),
+            };
+            let mut codec = create_codec(
+                compression,
+                ReaderProperties::builder().build().codec_options(),
+            )
+            .unwrap();
+            let err = decode_page(
+                header.clone(),
+                Bytes::from_static(&[0; 10]),
+                Type::INT32,
+                codec.as_mut(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ParquetError::General(ref message) if message == "Invalid page header")
+            );
+
+            // One null definition level: the prefix occupies the entire body,
+            // so there is no values suffix to decompress, even with the default flag.
+            header.uncompressed_page_size = 2;
+            header.compressed_page_size = 2;
+            let v2 = header.data_page_header_v2.as_mut().unwrap();
+            v2.definition_levels_byte_length = 2;
+            v2.repetition_levels_byte_length = 0;
+            let buffer = Bytes::from_static(&[2, 0]);
+            let page = decode_page(header, buffer.clone(), Type::INT32, codec.as_mut()).unwrap();
+            assert_eq!(page.buffer(), &buffer);
+        }
+    }
+
+    fn append_page(bytes: &mut Vec<u8>, header: &PageHeader, body: &[u8]) {
+        header
+            .write_thrift(&mut ThriftCompactOutputProtocol::new(&mut *bytes))
+            .unwrap();
+        bytes.extend_from_slice(body);
+    }
+
+    fn index_page_header(body_len: i32) -> PageHeader {
+        PageHeader {
+            r#type: PageType::INDEX_PAGE,
+            uncompressed_page_size: body_len,
+            compressed_page_size: body_len,
+            data_page_header: None,
+            index_page_header: Some(IndexPageHeader {}),
+            dictionary_page_header: None,
+            crc: None,
+            data_page_header_v2: None,
+        }
+    }
+
+    fn append_int32_page(bytes: &mut Vec<u8>, value: i32) {
+        let page = Page::DataPage {
+            buf: Bytes::copy_from_slice(&value.to_le_bytes()),
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        let header = CompressedPage::new(page.clone(), 4)
+            .to_thrift_header()
+            .unwrap();
+        append_page(bytes, &header, page.buffer());
+    }
+
+    fn sequential_page_reader(
+        bytes: Vec<u8>,
+        compression: Compression,
+        total_rows: usize,
+        has_dictionary: bool,
+    ) -> SerializedPageReader<Bytes> {
+        let schema =
+            Arc::new(parse_message_type("message test { REQUIRED INT32 value; }").unwrap());
+        let descr = SchemaDescriptor::new(schema).column(0);
+        let metadata = ColumnChunkMetaData::builder(descr)
+            .set_compression(compression)
+            .set_data_page_offset(0)
+            .set_dictionary_page_offset(has_dictionary.then_some(0))
+            .set_num_values(total_rows as i64)
+            .set_total_compressed_size(bytes.len() as i64)
+            .set_total_uncompressed_size(bytes.len() as i64)
+            .build()
+            .unwrap();
+        SerializedPageReader::new(Arc::new(Bytes::from(bytes)), &metadata, total_rows, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_skip_next_page_bypasses_index_pages() {
+        // Two index records with opaque bodies precede the two logical pages.
+        let mut bytes = Vec::new();
+        for _ in 0..2 {
+            append_page(&mut bytes, &index_page_header(3), &[0xff; 3]);
+        }
+        append_int32_page(&mut bytes, 42);
+        append_int32_page(&mut bytes, 43);
+        for peek_first in [false, true] {
+            let mut pages =
+                sequential_page_reader(bytes.clone(), Compression::UNCOMPRESSED, 2, false);
+            if peek_first {
+                assert_eq!(pages.peek_next_page().unwrap().unwrap().num_levels, Some(1));
+            }
+            pages.skip_next_page().unwrap();
+            let SerializedPageReaderState::Values { page_index, .. } = &pages.state else {
+                unreachable!()
+            };
+            assert_eq!(
+                *page_index, 1,
+                "only the skipped data page advances the ordinal"
+            );
+            assert_eq!(
+                pages.get_next_page().unwrap().unwrap().buffer().as_ref(),
+                &43i32.to_le_bytes()
+            );
+            assert!(pages.get_next_page().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_skip_next_page_bypasses_index_before_dictionary() {
+        let dictionary = Page::DictionaryPage {
+            buf: Bytes::copy_from_slice(&42i32.to_le_bytes()),
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        };
+        let header = CompressedPage::new(dictionary.clone(), 4)
+            .to_thrift_header()
+            .unwrap();
+        let mut bytes = Vec::new();
+        append_page(&mut bytes, &index_page_header(3), &[0xff; 3]);
+        append_page(&mut bytes, &header, dictionary.buffer());
+        append_int32_page(&mut bytes, 43);
+        for peek_first in [false, true] {
+            let mut pages =
+                sequential_page_reader(bytes.clone(), Compression::UNCOMPRESSED, 1, true);
+            if peek_first {
+                assert!(pages.peek_next_page().unwrap().unwrap().is_dict);
+            }
+            pages.skip_next_page().unwrap();
+            let SerializedPageReaderState::Values {
+                page_index,
+                require_dictionary,
+                ..
+            } = &pages.state
+            else {
+                unreachable!()
+            };
+            assert_eq!(*page_index, 0);
+            assert!(!require_dictionary);
+            let deferred = pages.take_deferred_dictionary().unwrap().unwrap();
+            assert!(deferred.is_dictionary_page());
+            assert_eq!(deferred.buffer(), dictionary.buffer());
+            assert!(pages.take_deferred_dictionary().unwrap().is_none());
+            assert_eq!(
+                pages.get_next_page().unwrap().unwrap().buffer().as_ref(),
+                &43i32.to_le_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn test_skip_next_page_index_bounds_and_exhaustion() {
+        let mut bytes = Vec::new();
+        append_page(&mut bytes, &index_page_header(3), &[0xff; 3]);
+        let mut pages = sequential_page_reader(bytes.clone(), Compression::UNCOMPRESSED, 0, false);
+        pages.skip_next_page().unwrap();
+        pages.skip_next_page().unwrap();
+        assert!(pages.peek_next_page().unwrap().is_none());
+        let SerializedPageReaderState::Values {
+            page_index,
+            remaining_bytes,
+            ..
+        } = &pages.state
+        else {
+            unreachable!()
+        };
+        assert_eq!((*page_index, *remaining_bytes), (0, 0));
+
+        // The declared index body extends one byte past the column chunk.
+        bytes.clear();
+        append_page(&mut bytes, &index_page_header(4), &[0xff; 3]);
+        let mut pages = sequential_page_reader(bytes, Compression::UNCOMPRESSED, 0, false);
+        assert!(
+            matches!(pages.skip_next_page(), Err(ParquetError::EOF(message)) if message == "Invalid page header")
         );
     }
 
