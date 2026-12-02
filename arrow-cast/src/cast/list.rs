@@ -4,6 +4,7 @@
 
 use crate::cast::*;
 use arrow_buffer::ScalarBuffer;
+use arrow_select::filter::filter;
 
 /// Converts a non-list array to a list array where every element is a single element
 /// list. `NULL`s in the original array become `[NULL]` (i.e. output list array
@@ -55,17 +56,28 @@ pub(crate) fn cast_values_to_list_view<O: OffsetSizeTrait>(
     Ok(Arc::new(list))
 }
 
-/// Cast fixed size list array to inner values type, essentially flattening the
-/// lists.
-///
-/// For example: `FixedSizeList<Int32, 2>([[1, 2], [3, 4]]) -> Int32([1, 2, 3, 4])`
+/// Cast a size-one fixed-size list to its child type, preserving null rows.
 pub(crate) fn cast_single_element_fixed_size_list_to_values(
     array: &dyn Array,
     to: &DataType,
     cast_options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError> {
-    let values = array.as_fixed_size_list().values();
-    cast_with_options(values, to, cast_options)
+    let array = array.as_fixed_size_list();
+    let values = array.values();
+    let Some(nulls) = array.nulls().filter(|nulls| nulls.null_count() != 0) else {
+        return cast_with_options(values, to, cast_options);
+    };
+
+    // Skip masked child values so a strict cast cannot fail on a null row.
+    let valid = BooleanArray::new(nulls.inner().clone(), None);
+    let values = filter(values.as_ref(), &valid)?;
+    let values = cast_with_options(values.as_ref(), to, cast_options)?;
+    let mut valid_indices = 0_u64..;
+    let indices: UInt64Array = nulls
+        .iter()
+        .map(|valid| if valid { valid_indices.next() } else { None })
+        .collect();
+    take(values.as_ref(), &indices, None)
 }
 
 fn cast_fixed_size_list_to_list_inner<OffsetSize: OffsetSizeTrait, const IS_LIST_VIEW: bool>(

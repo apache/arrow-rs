@@ -1801,3 +1801,101 @@ fn test_first_last_none() {
     )) as ArrayRef;
     assert_eq!(*fixed_array, *r);
 }
+
+#[test]
+fn test_cast_single_element_fixed_size_list_preserves_nulls() {
+    let values = StringArray::from(vec![
+        Some("skip"),
+        Some("10"),
+        Some("99"),
+        Some("invalid"),
+        None,
+        Some("20"),
+    ]);
+    let array = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Utf8, true)),
+        1,
+        Arc::new(values),
+        Some(NullBuffer::from(vec![true, true, false, false, true, true])),
+    )
+    .slice(1, 5);
+
+    let expected = Int32Array::from(vec![Some(10), None, None, None, Some(20)]);
+    for safe in [true, false] {
+        let options = CastOptions {
+            safe,
+            ..Default::default()
+        };
+        let casted = cast_with_options(&array, &DataType::Int32, &options).unwrap();
+        assert_eq!(casted.as_primitive::<Int32Type>(), &expected);
+    }
+
+    // Same-type unwrap with masked non-null child values under null list rows.
+    let int_array = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Int32, false)),
+        1,
+        Arc::new(Int32Array::from(vec![1, 999, 3])),
+        Some(NullBuffer::from(vec![true, false, true])),
+    );
+    let unwrapped = cast(&int_array, &DataType::Int32).unwrap();
+    assert_eq!(
+        unwrapped.as_primitive::<Int32Type>(),
+        &Int32Array::from(vec![Some(1), None, Some(3)])
+    );
+
+    // All-null single-element fixed-size list.
+    let all_null = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Int32, false)),
+        1,
+        Arc::new(Int32Array::from(vec![7, 8])),
+        Some(NullBuffer::from(vec![false, false])),
+    );
+    let unwrapped_all_null = cast(&all_null, &DataType::Int32).unwrap();
+    assert_eq!(
+        unwrapped_all_null.as_primitive::<Int32Type>(),
+        &Int32Array::from(vec![None, None])
+    );
+
+    // Struct child with a non-nullable field under a null list row.
+    let struct_fields = arrow_schema::Fields::from(vec![Field::new("x", DataType::Int32, false)]);
+    let struct_values = arrow_array::StructArray::try_new(
+        struct_fields.clone(),
+        vec![Arc::new(Int32Array::from(vec![10, 999])) as ArrayRef],
+        None,
+    )
+    .unwrap();
+    let struct_list = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(
+            DataType::Struct(struct_fields.clone()),
+            true,
+        )),
+        1,
+        Arc::new(struct_values),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    let casted_struct = cast(&struct_list, &DataType::Struct(struct_fields)).unwrap();
+    assert!(casted_struct.is_valid(0));
+    assert!(casted_struct.is_null(1));
+    assert_eq!(
+        casted_struct
+            .as_struct()
+            .column(0)
+            .as_primitive::<Int32Type>()
+            .value(0),
+        10
+    );
+
+    // Casting through a dictionary target preserves parent nulls as well.
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32));
+    let casted_dict = cast_with_options(
+        &array,
+        &dict_type,
+        &CastOptions {
+            safe: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let roundtrip = cast(&casted_dict, &DataType::Int32).unwrap();
+    assert_eq!(roundtrip.as_primitive::<Int32Type>(), &expected);
+}
