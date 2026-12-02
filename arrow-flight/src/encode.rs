@@ -6,7 +6,11 @@ use std::{collections::VecDeque, fmt::Debug, pin::Pin, sync::Arc, task::Poll};
 
 use crate::{FlightData, FlightDescriptor, SchemaAsIpc, error::Result};
 
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UnionArray};
+use arrow_array::cast::AsArray;
+use arrow_array::types::ByteViewType;
+use arrow_array::{
+    Array, ArrayRef, GenericByteViewArray, RecordBatch, RecordBatchOptions, UnionArray,
+};
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields, Schema, SchemaRef, UnionMode};
@@ -134,7 +138,7 @@ use futures::{Stream, StreamExt, ready, stream::BoxStream};
 /// [`FlightError`]: crate::error::FlightError
 #[derive(Debug)]
 pub struct FlightDataEncoderBuilder {
-    /// The maximum approximate target message size in bytes
+    /// The maximum size of record batch messages in bytes
     /// (see details on [`Self::with_max_flight_data_size`]).
     max_flight_data_size: usize,
     /// Ipc writer options
@@ -152,8 +156,8 @@ pub struct FlightDataEncoderBuilder {
 
 /// Default target size for encoded [`FlightData`].
 ///
-/// Note this value would normally be 4MB, but the size calculation is
-/// somewhat inexact, so we set it to 2MB.
+/// Note this value would normally be 4MB, but some messages can be larger,
+/// see [`FlightDataEncoderBuilder::with_max_flight_data_size`], so we set it to 2MB.
 pub const GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES: usize = 2097152;
 
 impl Default for FlightDataEncoderBuilder {
@@ -175,7 +179,7 @@ impl FlightDataEncoderBuilder {
         Self::default()
     }
 
-    /// Set the (approximate) maximum size, in bytes, of the
+    /// Set the maximum size, in bytes, of the record batch messages in the
     /// [`FlightData`] produced by this encoder. Defaults to 2MB.
     ///
     /// Since there is often a maximum message size for gRPC messages
@@ -183,8 +187,20 @@ impl FlightDataEncoderBuilder {
     /// (preserving order) into multiple [`FlightData`] objects to
     /// limit the size individual messages sent via gRPC.
     ///
-    /// The size is approximate because of the additional encoding
-    /// overhead on top of the underlying data buffers themselves.
+    /// A message is larger than the limit only when
+    ///
+    /// - it holds a single row that is larger, or
+    /// - splitting it into `n` pieces would leave a piece over the limit, and the
+    ///   pieces together would be larger than the message by more than
+    ///   `(n - 1) * limit / 2`, that is, the overhead of each piece would be more
+    ///   than half of the limit. The overhead is the IPC header, and data that
+    ///   every slice keeps, such as the child of a list view array, the children
+    ///   of a dense union, the data buffers of view arrays inside other types or
+    ///   of views that share long values, and a run-end encoded value that
+    ///   several rows share.
+    ///
+    /// The limit does not apply to schema and dictionary messages, and does not
+    /// include protobuf and gRPC framing.
     pub fn with_max_flight_data_size(mut self, max_flight_data_size: usize) -> Self {
         self.max_flight_data_size = max_flight_data_size;
         self
@@ -380,43 +396,79 @@ impl FlightDataEncoder {
         };
 
         let batches = split_batch_for_grpc_response(batch, self.max_flight_data_size);
-        let last = batches.len().saturating_sub(1); // handle empty batches
+        let last = batches.len().saturating_sub(1); // handle empty batches  
         for (i, batch) in batches.into_iter().enumerate() {
-            self.encode_piece_adaptive(batch, i == last)?;
+            self.encoder
+                .ipc_write_context
+                .set_reserve_scratch(i != last);
+            let batch = compact_views(batch)?;
+            let message = self.encode_piece(&batch)?;
+            self.queue_or_split(batch, message)?;
         }
 
         Ok(())
     }
 
-    /// Encodes `batch` and queues the result. If the *actual* encoded size
-    /// still exceeds max_flight_data_size (the heuristic used to produce
-    /// `batch` can be wrong - it ignores IPC framing overhead and
-    /// already-sliced arrays, see <https://github.com/apache/arrow-rs/issues/3478>),
-    /// splits `batch` further using the real size ratio and recurses on the pieces.
-    fn encode_piece_adaptive(&mut self, batch: RecordBatch, is_last: bool) -> Result<()> {
-        self.encoder.ipc_write_context.set_reserve_scratch(!is_last);
-        let (flight_dictionaries, flight_batch) = self.encoder.encode_batch(&batch)?;
-
+    /// Encodes `batch`, queues its dictionary messages, and returns its record
+    /// batch message
+    fn encode_piece(&mut self, batch: &RecordBatch) -> Result<FlightData> {
+        let (flight_dictionaries, flight_batch) = self.encoder.encode_batch(batch)?;
         for dict in flight_dictionaries {
             self.queue_message(dict);
         }
+        Ok(flight_batch)
+    }
 
-        let actual_size = flight_batch.data_header.len() + flight_batch.data_body.len();
-        if actual_size <= self.max_flight_data_size || batch.num_rows() <= 1 {
-            self.queue_message(flight_batch);
+    /// Queues `message`, the encoding of `batch`, or, if it is over the limit,
+    /// the messages of smaller pieces of `batch`.
+    ///
+    /// The `overhead` of a piece is the number of bytes that every piece has
+    /// and `message` has only once, such as the IPC header, or the child of a
+    /// list view array that every slice keeps. So the `n` pieces add up to
+    /// `total = size + (n - 1) * overhead` bytes. A piece that fits has room
+    /// for `limit - overhead` bytes of rows, fewer than `overhead` when
+    /// `overhead > limit / 2`. Then `message` is queued as-is, unless all
+    /// pieces fit:
+    ///
+    /// ```text
+    ///     overhead           > limit / 2
+    /// <=> (n - 1) * overhead > (n - 1) * limit / 2
+    /// <=> total - size       > (n - 1) * limit / 2
+    /// <=> total              > size + (n - 1) * limit / 2 = max_total
+    /// ```
+    fn queue_or_split(&mut self, batch: RecordBatch, message: FlightData) -> Result<()> {
+        let size = message.data_header.len() + message.data_body.len();
+        if size <= self.max_flight_data_size || batch.num_rows() <= 1 {
+            self.queue_message(message);
             return Ok(());
         }
 
-        let n = actual_size.div_ceil(self.max_flight_data_size);
-        let num_rows = batch.num_rows();
-        let rows_per_piece = num_rows.div_ceil(n).max(1);
-
-        let mut offset = 0;
-        while offset < num_rows {
-            let length = rows_per_piece.min(num_rows - offset);
-            let piece_is_last = is_last && offset + length >= num_rows;
-            self.encode_piece_adaptive(batch.slice(offset, length), piece_is_last)?;
-            offset += length;
+        // Reserving would give every piece at least the capacity of `message`
+        self.encoder.ipc_write_context.set_reserve_scratch(false);
+        // Pieces with equal row counts; one still over the limit is split again
+        let pieces = split_batch(&batch, size.div_ceil(self.max_flight_data_size));
+        let max_total =
+            size.saturating_add((pieces.len() - 1).saturating_mul(self.max_flight_data_size) / 2);
+        let mut encoded = vec![];
+        let mut total = 0;
+        let mut all_fit = true;
+        for piece in pieces {
+            let piece = compact_views(piece)?;
+            let piece_message = self.encode_piece(&piece)?;
+            let piece_size = piece_message.data_header.len() + piece_message.data_body.len();
+            total += piece_size;
+            all_fit &= piece_size <= self.max_flight_data_size;
+            // Stop early: `total` only grows, and `all_fit` stays false
+            if !all_fit && total > max_total {
+                self.queue_message(message);
+                return Ok(());
+            }
+            encoded.push((piece, piece_message));
+        }
+        // The pieces own their data, so free the rest before the recursion
+        drop((batch, message));
+        for (piece, piece_message) in encoded {
+            self.queue_or_split(piece, piece_message)?;
         }
         Ok(())
     }
@@ -694,36 +746,107 @@ fn prepare_schema_for_flight(
     Schema::new(fields).with_metadata(schema.metadata().clone())
 }
 
-/// Split [`RecordBatch`] so it hopefully fits into a gRPC response.
+/// IPC header bytes of a record batch message without columns
+const IPC_MESSAGE_FRAMING: usize = 128;
+
+/// IPC header and padding bytes of a typical column in a record batch message
+const IPC_COLUMN_FRAMING: usize = 128;
+
+/// Split [`RecordBatch`] into pieces whose messages should fit into
+/// `max_flight_data_size` bytes, by the size of the data of its slices and
+/// of a typical IPC framing.
 ///
 /// Data is zero-copy sliced into batches.
-///
-/// Note: this method does not take into account already sliced
-/// arrays: <https://github.com/apache/arrow-rs/issues/3407>
 fn split_batch_for_grpc_response(
     batch: RecordBatch,
     max_flight_data_size: usize,
 ) -> Vec<RecordBatch> {
-    let size = batch
+    let framing = IPC_MESSAGE_FRAMING + IPC_COLUMN_FRAMING * batch.num_columns();
+    // Pieces with an overhead over half of the limit are not split to fit,
+    // see `FlightDataEncoder::queue_or_split`
+    let room = match 2 * framing <= max_flight_data_size {
+        true => max_flight_data_size - framing,
+        false => max_flight_data_size,
+    };
+    // Buffer memory is cheaper to compute, and at least the size of the slices
+    let memory = batch
         .columns()
         .iter()
         .map(|col| col.get_buffer_memory_size())
         .sum::<usize>();
+    let size = match memory <= room {
+        true => memory,
+        false => batch.columns().iter().map(slice_size).sum::<usize>(),
+    };
+    split_batch(&batch, size.div_ceil(room)).collect()
+}
 
-    let n_batches =
-        (size / max_flight_data_size + usize::from(size % max_flight_data_size != 0)).max(1);
+/// `batch` sliced into `pieces` batches of about the same number of rows
+fn split_batch(
+    batch: &RecordBatch,
+    pieces: usize,
+) -> impl ExactSizeIterator<Item = RecordBatch> + '_ {
     let num_rows = batch.num_rows();
-    let rows_per_batch = num_rows.div_ceil(n_batches).max(1);
-    let mut offset = 0;
-    let mut batches = Vec::with_capacity(n_batches);
+    let rows_per_batch = num_rows.div_ceil(pieces.max(1)).max(1);
+    (0..num_rows)
+        .step_by(rows_per_batch)
+        .map(move |offset| batch.slice(offset, rows_per_batch.min(num_rows - offset)))
+}
 
-    while offset < num_rows {
-        let length = rows_per_batch.min(num_rows - offset);
-        batches.push(batch.slice(offset, length));
-        offset += length;
+/// The bytes of the buffers of `column` that its slice uses
+fn slice_size(column: &ArrayRef) -> usize {
+    match column.data_type() {
+        DataType::Utf8View => view_size(column.as_string_view()),
+        DataType::BinaryView => view_size(column.as_binary_view()),
+        _ => column
+            .to_data()
+            .get_slice_memory_size()
+            .unwrap_or_else(|_| column.get_buffer_memory_size()),
     }
+}
 
-    batches
+/// The bytes of `array` after [`compact_views`]
+fn view_size<T: ByteViewType + ?Sized>(array: &GenericByteViewArray<T>) -> usize {
+    let buffers: usize = array.data_buffers().iter().map(|buffer| buffer.len()).sum();
+    let nulls = array.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
+    array.len() * size_of::<u128>() + nulls + buffers.min(array.total_buffer_bytes_used())
+}
+
+/// The IPC writer writes all data buffers of a view array, however it is
+/// sliced, so the top-level view columns of a piece get compact data
+/// buffers when that makes them smaller
+fn compact_views(batch: RecordBatch) -> Result<RecordBatch> {
+    let mut columns: Option<Vec<ArrayRef>> = None;
+    for (i, column) in batch.columns().iter().enumerate() {
+        let compacted = match column.data_type() {
+            DataType::Utf8View => gc_if_smaller(column.as_string_view()),
+            DataType::BinaryView => gc_if_smaller(column.as_binary_view()),
+            _ => None,
+        };
+        if let Some(compacted) = compacted {
+            columns.get_or_insert_with(|| batch.columns().to_vec())[i] = compacted;
+        }
+    }
+    let Some(columns) = columns else {
+        return Ok(batch);
+    };
+    // Nested field names can differ from the schema, see
+    // `RecordBatchOptions::with_match_field_names`
+    let options = RecordBatchOptions::new()
+        .with_row_count(Some(batch.num_rows()))
+        .with_match_field_names(false);
+    Ok(RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &options,
+    )?)
+}
+
+/// `array` with compact data buffers, if its views point to fewer bytes than
+/// its data buffers hold
+fn gc_if_smaller<T: ByteViewType + ?Sized>(array: &GenericByteViewArray<T>) -> Option<ArrayRef> {
+    let buffers: usize = array.data_buffers().iter().map(|buffer| buffer.len()).sum();
+    (array.total_buffer_bytes_used() < buffers).then(|| Arc::new(array.gc()) as ArrayRef)
 }
 
 /// The data needed to encode a stream of flight data, holding on to
@@ -826,8 +949,7 @@ mod tests {
     };
     use arrow_array::*;
     use arrow_array::{cast::downcast_array, types::*};
-    use arrow_buffer::ScalarBuffer;
-    use arrow_cast::cast::cast;
+    use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_cast::pretty::pretty_format_batches;
     use arrow_ipc::{CompressionType, MetadataVersion};
     use arrow_schema::{UnionFields, UnionMode};
@@ -2000,11 +2122,16 @@ mod tests {
 
     #[test]
     fn test_split_batch_for_grpc_response_sizes() {
-        // 2000 8 byte entries into 2k pieces: 8 chunks of 250 rows
-        verify_split(2000, 2 * 1024, vec![250, 250, 250, 250, 250, 250, 250, 250]);
+        // 2000 8 byte entries into 2k pieces, with room for the IPC framing:
+        // 9 chunks of about 223 rows
+        verify_split(
+            2000,
+            2 * 1024,
+            vec![223, 223, 223, 223, 223, 223, 223, 223, 216],
+        );
 
-        // 2000 8 byte entries into 4k pieces: 4 chunks of 500 rows
-        verify_split(2000, 4 * 1024, vec![500, 500, 500, 500]);
+        // 2000 8 byte entries into 4k pieces: 5 chunks of 400 rows
+        verify_split(2000, 4 * 1024, vec![400, 400, 400, 400, 400]);
 
         // 2023 8 byte entries into 3k pieces does not divide evenly
         verify_split(2023, 3 * 1024, vec![338, 338, 338, 338, 338, 333]);
@@ -2100,9 +2227,7 @@ mod tests {
         ])
         .unwrap();
 
-        // 5k over limit (which is 2x larger than limit of 5k)
-        // overage is much higher than ideal
-        // https://github.com/apache/arrow-rs/issues/3478
+        // only single rows that are larger than the limit exceed it
         verify_encoded_split(batch, 5784).await;
     }
 
@@ -2131,8 +2256,7 @@ mod tests {
 
         let batch = RecordBatch::try_from_iter(vec![("a1", Arc::new(array) as _)]).unwrap();
 
-        // overage improved by adaptively re-splitting on the actual encoded size
-        // https://github.com/apache/arrow-rs/issues/3478
+        // only single rows that are larger than the limit exceed it
         verify_encoded_split(batch, 1184).await;
     }
 
@@ -2145,8 +2269,7 @@ mod tests {
 
         let batch = RecordBatch::try_from_iter(vec![("a1", Arc::new(array) as _)]).unwrap();
 
-        // overage is much higher than ideal
-        // https://github.com/apache/arrow-rs/issues/3478
+        // only single rows that are larger than the limit exceed it
         verify_encoded_split(batch, 5280).await;
     }
 
@@ -2170,101 +2293,14 @@ mod tests {
         ])
         .unwrap();
 
-        // overage improved by adaptively re-splitting on the actual encoded size
-        // https://github.com/apache/arrow-rs/issues/3478
+        // only single rows that are larger than the limit exceed it
         verify_encoded_split(batch, 1504).await;
     }
 
     #[tokio::test]
-    async fn flight_data_size_resend_dictionary_adaptive_resplit() {
-        // Uses `DictionaryHandling::Resend` (rather than the default `Hydrate`)
-        // so the dictionary is still a `DictionaryArray` when it reaches `encode_piece_adaptive`.
-        let values: Vec<_> = (0..300).map(|i| "*".repeat(i)).collect();
-        let array: DictionaryArray<Int32Type> = values.iter().map(|s| Some(s.as_str())).collect();
-        let batch = RecordBatch::try_from_iter(vec![("a1", Arc::new(array) as ArrayRef)]).unwrap();
-
-        let max_flight_data_size = 1024;
-        let stream = FlightDataEncoderBuilder::new()
-            .with_max_flight_data_size(max_flight_data_size)
-            .with_dictionary_handling(DictionaryHandling::Resend)
-            .build(futures::stream::iter([Ok(batch)]));
-
-        let mut decoder = FlightDataDecoder::new(stream);
-        let mut actual = Vec::new();
-        let mut num_pieces = 0;
-        while let Some(decoded) = decoder.next().await {
-            let decoded = decoded.unwrap();
-            let DecodedPayload::RecordBatch(batch) = &decoded.payload else {
-                continue;
-            };
-            num_pieces += 1;
-
-            // every produced piece must actually respect the limit
-            let actual_size = flight_data_size(&decoded.inner);
-            assert!(
-                actual_size <= max_flight_data_size || batch.num_rows() <= 1,
-                "piece exceeded max_flight_data_size: {actual_size} > {max_flight_data_size}"
-            );
-
-            let col = cast(batch.column(0), &DataType::Utf8).unwrap();
-            let col = col.as_any().downcast_ref::<StringArray>().unwrap();
-            actual.extend(col.iter().map(|s| s.map(str::to_string)));
-        }
-
-        assert!(
-            num_pieces > 1,
-            "expected the batch to be split into multiple pieces"
-        );
-        let expected: Vec<_> = values.into_iter().map(Some).collect();
-        assert_eq!(actual, expected);
-    }
-
-    #[tokio::test]
-    async fn flight_data_size_repeated_adaptive_resplit() {
-        let values: Vec<_> = (0..2000).map(|i| "*".repeat(i)).collect();
-        let array: DictionaryArray<Int32Type> = values.iter().map(|s| Some(s.as_str())).collect();
-        let batch = RecordBatch::try_from_iter(vec![("a1", Arc::new(array) as ArrayRef)]).unwrap();
-
-        let max_flight_data_size = 256;
-        let stream = FlightDataEncoderBuilder::new()
-            .with_max_flight_data_size(max_flight_data_size)
-            .with_dictionary_handling(DictionaryHandling::Resend)
-            .build(futures::stream::iter([Ok(batch)]));
-
-        let mut decoder = FlightDataDecoder::new(stream);
-        let mut actual = Vec::new();
-        let mut num_pieces = 0;
-        while let Some(decoded) = decoder.next().await {
-            let decoded = decoded.unwrap();
-            let DecodedPayload::RecordBatch(batch) = &decoded.payload else {
-                continue;
-            };
-            num_pieces += 1;
-
-            // every produced piece must actually respect the limit
-            let actual_size = flight_data_size(&decoded.inner);
-            assert!(
-                actual_size <= max_flight_data_size || batch.num_rows() <= 1,
-                "piece exceeded max_flight_data_size: {actual_size} > {max_flight_data_size}"
-            );
-
-            let col = cast(batch.column(0), &DataType::Utf8).unwrap();
-            let col = col.as_any().downcast_ref::<StringArray>().unwrap();
-            actual.extend(col.iter().map(|s| s.map(str::to_string)));
-        }
-
-        assert_eq!(
-            num_pieces, 2000,
-            "expected repeated re-splitting to produce 2000 pieces, got {num_pieces}"
-        );
-        let expected: Vec<_> = values.into_iter().map(Some).collect();
-        assert_eq!(actual, expected);
-    }
-
-    #[tokio::test]
     async fn flight_data_size_hydrate_dictionary_adaptive_resplit() {
-        // Same undershoot scenario as `flight_data_size_resend_dictionary_adaptive_resplit`,
-        // but with the default `DictionaryHandling::Hydrate`.
+        // The hydrated strings grow, so the last pieces of the first split
+        // are over the limit and are split again
         let values: Vec<_> = (0..300).map(|i| "*".repeat(i)).collect();
         let array: DictionaryArray<Int32Type> = values.iter().map(|s| Some(s.as_str())).collect();
         let batch = RecordBatch::try_from_iter(vec![("a1", Arc::new(array) as ArrayRef)]).unwrap();
@@ -2333,6 +2369,504 @@ mod tests {
             num_pieces, 1,
             "the single oversized row cannot be split further"
         );
+    }
+
+    /// The arrays of a decoded batch are slices of one message body
+    /// <https://github.com/apache/arrow-rs/issues/9388>
+    #[tokio::test]
+    async fn flight_data_size_reencode_decoded_batches() {
+        let strings = StringArray::from_iter_values((0..2000).map(|i| format!("value {i}")));
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "i",
+                Arc::new(Int64Array::from_iter_values(0..2000)) as ArrayRef,
+            ),
+            ("s", Arc::new(strings) as ArrayRef),
+            (
+                "f",
+                Arc::new(Float64Array::from_iter((0..2000).map(|i| i as f64))),
+            ),
+        ])
+        .unwrap();
+        let max_flight_data_size = 8192;
+
+        let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+        let decoded = decode(&data).await;
+        assert!(decoded.len() > 1, "expected the batch to be split");
+
+        let redata = encode(limit(max_flight_data_size), decoded.clone()).await;
+        let redecoded = decode(&redata).await;
+        assert_eq!(redecoded.len(), decoded.len());
+        assert_round_trip(&batch, &redecoded);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_compacts_views() {
+        // Pieces compact their view columns, and the split counts only the
+        // bytes that the views use: the IPC writer writes all 256 KiB of data
+        // buffers of a view array for every slice
+        let values: Vec<_> = (0..256)
+            .map(|i| format!("{i:04}{}", "x".repeat(1020)))
+            .collect();
+        let max_flight_data_size = 64 * 1024;
+        for views in [
+            Arc::new(StringViewArray::from_iter_values(&values)) as ArrayRef,
+            Arc::new(BinaryViewArray::from_iter_values(&values)) as ArrayRef,
+        ] {
+            let batch = RecordBatch::try_from_iter(vec![
+                ("v", views),
+                (
+                    "i",
+                    Arc::new(Int64Array::from_iter_values(0..256)) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+
+            let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+            assert_within_limit(&data, max_flight_data_size);
+            let sent = sent_bytes(&data);
+            assert!(sent < 300 * 1024, "{sent} bytes for 256 KiB of views");
+            let decoded = decode(&data).await;
+            assert_round_trip(&batch, &decoded);
+
+            // The data buffers of decoded views are slices of one message body
+            let redata = encode(limit(max_flight_data_size), decoded.clone()).await;
+            assert_eq!(decode(&redata).await.len(), decoded.len());
+
+            // A slice keeps all data buffers, but is sized by the bytes that
+            // its views point to
+            let data = encode(limit(max_flight_data_size), vec![batch.slice(0, 32)]).await;
+            assert_eq!(record_batch_messages(&data).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_leaves_room_for_column_framing() {
+        // The first split leaves room for the IPC header and padding of each
+        // column. Without it, the 8 pieces of these 520 KB in 50 columns are
+        // each larger than the limit, and are split again into 16
+        let columns = (0..50).map(|i| {
+            let array = Int64Array::from_iter_values(0..1300);
+            (format!("c{i}"), Arc::new(array) as ArrayRef)
+        });
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let max_flight_data_size = 64 * 1024;
+
+        let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+        assert_within_limit(&data, max_flight_data_size);
+        let messages = record_batch_messages(&data).len();
+        assert!(messages <= 10, "{messages} messages");
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_compacts_views_with_other_field_names() {
+        // Pieces with compacted views keep nested field names that differ
+        // from the schema: the list column names its child "element" and the
+        // schema "item", which `with_match_field_names(false)` allows
+        let list = ListArray::new(
+            Arc::new(Field::new("element", DataType::Int32, true)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, 1000)),
+            Arc::new(Int32Array::from_iter_values(0..1000)),
+            None,
+        );
+        let strings = StringViewArray::from_iter_values((0..1000).map(|i| format!("{i:040}")));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l", DataType::new_list(DataType::Int32, true), true),
+            Field::new("v", DataType::Utf8View, true),
+        ]));
+        let batch = RecordBatch::try_new_with_options(
+            schema,
+            vec![Arc::new(list) as ArrayRef, Arc::new(strings) as ArrayRef],
+            &RecordBatchOptions::new().with_match_field_names(false),
+        )
+        .unwrap();
+
+        // `Resend` keeps the field names of the columns, `Hydrate` casts them
+        let builder = limit(16 * 1024).with_dictionary_handling(DictionaryHandling::Resend);
+        let decoded = decode(&encode(builder, vec![batch.clone()]).await).await;
+        assert!(decoded.len() > 1, "expected the batch to be split");
+        assert_eq!(
+            pretty_format_batches(&decoded).unwrap().to_string(),
+            pretty_format_batches(&[batch]).unwrap().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_sends_as_is_when_overhead_is_large() {
+        // A message is sent as-is when the overhead of its pieces is more than
+        // half of the limit: every slice of these 256 row columns keeps 64 KiB
+        // of child data or data buffers, more than the limit
+        let max_flight_data_size = 16 * 1024;
+        let values = Arc::new(Int32Array::from_iter_values(0..16384)) as ArrayRef;
+        let list_view = ListViewArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            ScalarBuffer::from_iter((0..256).map(|i| i * 64)),
+            ScalarBuffer::from(vec![64; 256]),
+            values.clone(),
+            None,
+        );
+        let union_fields = std::iter::once((0, Arc::new(Field::new("i", DataType::Int32, false))))
+            .collect::<UnionFields>();
+        let dense_union = UnionArray::try_new(
+            union_fields,
+            ScalarBuffer::from(vec![0; 256]),
+            Some(ScalarBuffer::from_iter(0..256)),
+            vec![values],
+        )
+        .unwrap();
+        let strings = StringViewArray::from_iter_values(
+            (0..256).map(|i| format!("{i:04}{}", "x".repeat(252))),
+        );
+        let nested_views = StructArray::from(vec![(
+            Arc::new(Field::new("v", DataType::Utf8View, false)),
+            Arc::new(strings) as ArrayRef,
+        )]);
+
+        for (name, array) in [
+            ("list_view", Arc::new(list_view) as ArrayRef),
+            ("dense_union", Arc::new(dense_union) as ArrayRef),
+            ("nested_views", Arc::new(nested_views) as ArrayRef),
+        ] {
+            let batch = RecordBatch::try_from_iter(vec![(name, array)]).unwrap();
+            let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+            let messages = record_batch_messages(&data).len();
+            assert!(messages < 16, "{name}: {messages} messages for 256 rows");
+            assert_round_trip(&batch, &decode(&data).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_sends_pieces_that_fit() {
+        // Pieces that all fit are sent, also when their padding makes them
+        // larger together than size + (n - 1) * limit / 2: the 20-row pieces
+        // have 32 bytes of padding each that the 40 rows do not have
+        let batch = RecordBatch::try_from_iter(vec![(
+            "i",
+            Arc::new(Int64Array::from_iter_values(0..40)) as ArrayRef,
+        )])
+        .unwrap();
+        let max_flight_data_size = 384;
+
+        let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+        assert_within_limit(&data, max_flight_data_size);
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_splits_when_overhead_is_small() {
+        // A small overhead does not stop the split: every piece keeps the
+        // 6400 byte child of the list views, and the pieces must still fit
+        let mut list_views = GenericListViewBuilder::<i32, _>::new(Int32Builder::new());
+        list_views.values().append_slice(&vec![7; 1600]);
+        for _ in 0..4096 {
+            list_views.append(true);
+        }
+        let batch = RecordBatch::try_from_iter(vec![
+            ("l", Arc::new(list_views.finish()) as ArrayRef),
+            (
+                "i",
+                Arc::new(Int64Array::from_iter_values(0..4096)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let max_flight_data_size = 16 * 1024;
+
+        let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+        assert_within_limit(&data, max_flight_data_size);
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_retained_child() {
+        // Every piece keeps the 60 KiB child of the list views, which leaves
+        // about 4 KiB of the limit for the 1 MiB of other data: pieces that
+        // fit would send the child about 270 times
+        let mut list_views = GenericListViewBuilder::<i32, _>::new(Int32Builder::new());
+        list_views.values().append_slice(&vec![7; 15360]);
+        for _ in 0..65536 {
+            list_views.append(true);
+        }
+        let batch = RecordBatch::try_from_iter(vec![
+            ("l", Arc::new(list_views.finish()) as ArrayRef),
+            (
+                "i",
+                Arc::new(Int64Array::from_iter_values(0..65536)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        let data = encode(limit(64 * 1024), vec![batch.clone()]).await;
+        let sent = sent_bytes(&data);
+        assert!(sent < 3 * 1024 * 1024, "{sent} bytes sent");
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_sends_as_is_in_any_piece_order() {
+        // A message is sent as-is when one of its pieces does not fit and the
+        // overhead is more than half of the limit, also when that piece comes
+        // first: every piece keeps the 40 KB child of the list views
+        let max_flight_data_size = 64 * 1024;
+        for large_rows_first in [true, false] {
+            let mut list_views = GenericListViewBuilder::<i32, _>::new(Int32Builder::new());
+            list_views.values().append_slice(&vec![7; 10_000]);
+            for _ in 0..400 {
+                list_views.append(true);
+            }
+            // The last 200 rows are split again: 40 KB in 100 rows, 5 KB in
+            // the other 100
+            let strings = (0..400).map(|i| match (i, large_rows_first) {
+                (200..300, true) | (300..400, false) => "L".repeat(400),
+                _ => "s".repeat(50),
+            });
+            let batch = RecordBatch::try_from_iter(vec![
+                ("l", Arc::new(list_views.finish()) as ArrayRef),
+                (
+                    "s",
+                    Arc::new(StringArray::from_iter_values(strings)) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+
+            let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+            let messages = record_batch_messages(&data).len();
+            assert_eq!(messages, 2, "large rows first: {large_rows_first}");
+            assert_round_trip(&batch, &decode(&data).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_wide_schema() {
+        // The IPC header of 200 columns is larger than the limit by itself,
+        // so the batch is split by the size of its data: 80 KB in 10 pieces.
+        // Smaller pieces are not smaller: each buffer is padded to 64 bytes
+        let columns = (0..200).map(|i| {
+            let array = Int32Array::from_iter_values(0..100);
+            (format!("c{i}"), Arc::new(array) as ArrayRef)
+        });
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+
+        let data = encode(limit(8 * 1024), vec![batch.clone()]).await;
+        assert_eq!(record_batch_messages(&data).len(), 10);
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_long_shared_run() {
+        // 10 rows share one run of a 50 KB value, larger than the limit:
+        // pieces of these rows send the value once each
+        let mut run_ends = vec![];
+        let mut values = vec![];
+        let mut row = 0;
+        while row < 400 {
+            if row == 100 {
+                values.push("x".repeat(50_000));
+                row += 10;
+            } else {
+                values.push(format!("{row:0200}"));
+                row += 1;
+            }
+            run_ends.push(row);
+        }
+        let runs =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(run_ends), &StringArray::from(values))
+                .unwrap();
+        let batch = RecordBatch::try_from_iter(vec![("r", Arc::new(runs) as ArrayRef)]).unwrap();
+
+        let data = encode(limit(16 * 1024), vec![batch.clone()]).await;
+        let sent = sent_bytes(&data);
+        assert!(sent < 3 * message_len(&batch) / 2, "{sent} bytes sent");
+        assert_eq!(
+            pretty_format_batches(&decode(&data).await)
+                .unwrap()
+                .to_string(),
+            pretty_format_batches(&[batch]).unwrap().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_views_share_value() {
+        // 50 views of one 50 KB string after 100 distinct strings: a slice
+        // with more than one of these views keeps all data buffers
+        let mut builder = builder::StringViewBuilder::new().with_deduplicate_strings();
+        for row in 0..150 {
+            match row {
+                0..100 => builder.append_value(format!("{row:0200}")),
+                _ => builder.append_value("x".repeat(50_000)),
+            }
+        }
+        let batch = RecordBatch::try_from_iter(vec![("v", Arc::new(builder.finish()) as ArrayRef)])
+            .unwrap();
+
+        let data = encode(limit(16 * 1024), vec![batch.clone()]).await;
+        let sent = sent_bytes(&data);
+        // About 2.2x: the 2 pieces with these views each send all data buffers
+        assert!(sent < 3 * message_len(&batch), "{sent} bytes sent");
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_large_rows_together() {
+        // The last 3 rows each take 60% of the limit: a piece with 2 of them
+        // must be split again, although it holds most of the bytes of the
+        // piece that it came from
+        let max_flight_data_size = 16 * 1024;
+        let values = (0..100).map(|i| match i {
+            0..97 => format!("{i:010}"),
+            _ => "*".repeat(max_flight_data_size * 6 / 10),
+        });
+        let array = StringArray::from_iter_values(values);
+        let batch = RecordBatch::try_from_iter(vec![("s", Arc::new(array) as ArrayRef)]).unwrap();
+
+        let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+        assert_within_limit(&data, max_flight_data_size);
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_compacts_views_of_split_pieces() {
+        // The pieces of a split message compact their view columns too.
+        // Without it, every piece of the last 50 rows sends the data buffers
+        // of the 3 large values
+        let max_flight_data_size = 16 * 1024;
+        let values = (0..100).map(|i| match i {
+            0..97 => format!("{i:010}"),
+            _ => "*".repeat(max_flight_data_size * 6 / 10),
+        });
+        let array = StringViewArray::from_iter_values(values);
+        let batch = RecordBatch::try_from_iter(vec![("s", Arc::new(array) as ArrayRef)]).unwrap();
+
+        let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+        assert_within_limit(&data, max_flight_data_size);
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_large_middle_row() {
+        // The two middle rows are larger than the limit, the others are
+        // small: only those rows may exceed the limit
+        let values = (0..1001).map(|i| match i {
+            499 | 500 => "*".repeat(50_000),
+            _ => format!("{i:010}"),
+        });
+        let array = StringArray::from_iter_values(values);
+        let batch = RecordBatch::try_from_iter(vec![("s", Arc::new(array) as ArrayRef)]).unwrap();
+        let max_flight_data_size = 16 * 1024;
+
+        let data = encode(limit(max_flight_data_size), vec![batch.clone()]).await;
+        assert_within_limit(&data, max_flight_data_size);
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    #[tokio::test]
+    async fn flight_data_size_resend_dictionary_once() {
+        // The strings grow, so the last pieces are split again: the
+        // dictionary that all pieces share is sent once
+        let keys = Int32Array::from_iter_values((0..1000).map(|i| i % 10));
+        let values = StringArray::from_iter_values((0..10).map(|i| format!("value {i}")));
+        let strings = StringArray::from_iter_values((0..1000).map(|i| "*".repeat(i * i / 50)));
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "d",
+                Arc::new(DictionaryArray::new(keys, Arc::new(values))) as ArrayRef,
+            ),
+            ("s", Arc::new(strings) as ArrayRef),
+        ])
+        .unwrap();
+        let max_flight_data_size = 64 * 1024;
+
+        let builder =
+            limit(max_flight_data_size).with_dictionary_handling(DictionaryHandling::Resend);
+        let data = encode(builder, vec![batch.clone()]).await;
+        let dictionaries = data
+            .iter()
+            .filter(|data| {
+                arrow_ipc::root_as_message(&data.data_header)
+                    .unwrap()
+                    .header_as_dictionary_batch()
+                    .is_some()
+            })
+            .count();
+        assert_eq!(dictionaries, 1);
+        assert_within_limit(&data, max_flight_data_size);
+        assert_round_trip(&batch, &decode(&data).await);
+    }
+
+    fn limit(max_flight_data_size: usize) -> FlightDataEncoderBuilder {
+        FlightDataEncoderBuilder::new().with_max_flight_data_size(max_flight_data_size)
+    }
+
+    /// The messages of encoding `batches` with `builder`
+    async fn encode(
+        builder: FlightDataEncoderBuilder,
+        batches: Vec<RecordBatch>,
+    ) -> Vec<FlightData> {
+        use futures::TryStreamExt;
+
+        builder
+            .build(futures::stream::iter(batches.into_iter().map(Ok)))
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
+    async fn decode(data: &[FlightData]) -> Vec<RecordBatch> {
+        use futures::TryStreamExt;
+
+        // The decoder needs a stream that owns its messages
+        let data: Vec<FlightData> = data.to_vec();
+        let data = futures::stream::iter(data.into_iter().map(Ok));
+        crate::decode::FlightRecordBatchStream::new_from_flight_data(data)
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
+    /// The record batch messages of `data`, with their number of rows
+    fn record_batch_messages(data: &[FlightData]) -> Vec<(&FlightData, i64)> {
+        data.iter()
+            .filter_map(|data| {
+                let message = arrow_ipc::root_as_message(&data.data_header).unwrap();
+                Some((data, message.header_as_record_batch()?.length()))
+            })
+            .collect()
+    }
+
+    /// Asserts that only record batch messages of one row are larger than
+    /// `max_flight_data_size`
+    fn assert_within_limit(data: &[FlightData], max_flight_data_size: usize) {
+        for (i, (data, rows)) in record_batch_messages(data).into_iter().enumerate() {
+            let size = data.data_header.len() + data.data_body.len();
+            assert!(
+                size <= max_flight_data_size || rows == 1,
+                "message {i}: {size} bytes > {max_flight_data_size} with {rows} rows"
+            );
+        }
+    }
+
+    /// The bytes of the record batch messages of `data`
+    fn sent_bytes(data: &[FlightData]) -> usize {
+        record_batch_messages(data)
+            .into_iter()
+            .map(|(data, _)| data.data_header.len() + data.data_body.len())
+            .sum()
+    }
+
+    /// The bytes of one message with all rows of `batch`
+    fn message_len(batch: &RecordBatch) -> usize {
+        let (_, data) = flight_data_from_arrow_batch(batch, &IpcWriteOptions::default());
+        data.data_header.len() + data.data_body.len()
+    }
+
+    /// Asserts that `decoded` holds the rows of `batch`, in order
+    fn assert_round_trip(batch: &RecordBatch, decoded: &[RecordBatch]) {
+        let mut offset = 0;
+        for piece in decoded {
+            assert_eq!(&batch.slice(offset, piece.num_rows()), piece);
+            offset += piece.num_rows();
+        }
+        assert_eq!(offset, batch.num_rows());
     }
 
     /// Return size, in memory of flight data
