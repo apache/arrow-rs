@@ -1494,14 +1494,20 @@ macro_rules! div_rem_unary {
 /// unless the array has more than `$max_nulls` nulls, as `divisor_op!` does.
 ///
 /// With `narrow`, a batch whose scaled values fit in `$narrow` divides in it with
-/// `$narrow_divisor`, which is faster. `$as_narrow` converts a value of `$t` that fits
+/// `$narrow_divisor`, which is faster, and switches to `try_unary` above `$narrow_max_nulls`
+/// nulls. `$as_narrow` converts a value of `$t` that fits
 macro_rules! impl_scalar_divisor {
     (
         $t:ty,
         $divisor:ident,
         |$len:ident| $max_nulls:expr,
         [$($variant:ident),+]
-        $(, narrow: $narrow_divisor:ident($narrow:ty), [$($narrow_variant:ident),+], $as_narrow:expr)?
+        $(,
+            narrow: $narrow_divisor:ident($narrow:ty),
+            |$narrow_len:ident| $narrow_max_nulls:expr,
+            [$($narrow_variant:ident),+],
+            $as_narrow:expr
+        )?
     ) => {
         impl ScalarDivisor for $t {
             fn div_rem_scaled<T: ArrowPrimitiveType<Native = Self>>(
@@ -1511,7 +1517,6 @@ macro_rules! impl_scalar_divisor {
                 divisor: Self,
             ) -> Option<PrimitiveArray<T>> {
                 let $len = l.len();
-                let max_nulls = $max_nulls;
                 // ORs `v ^ (v >> sign)` over every slot, null or not, because `unary` divides
                 // null slots as well. Every `v` is then between `-magnitude - 1` and `magnitude`,
                 // so `magnitude < bound` puts every `v` between `-bound` and `bound`, and
@@ -1533,10 +1538,11 @@ macro_rules! impl_scalar_divisor {
                     if fits(divisor) && fits(mul) && magnitude < bound {
                         // The checks above make `$as_narrow` exact
                         let m = $as_narrow(mul);
+                        let $narrow_len = l.len();
                         return div_rem_unary!(
                             op,
                             l,
-                            max_nulls,
+                            $narrow_max_nulls,
                             $narrow_divisor::new($as_narrow(divisor))?,
                             $narrow_divisor,
                             [$($narrow_variant),+],
@@ -1553,7 +1559,7 @@ macro_rules! impl_scalar_divisor {
                 div_rem_unary!(
                     op,
                     l,
-                    max_nulls,
+                    $max_nulls,
                     $divisor::new(divisor)?,
                     $divisor,
                     [$($variant),+],
@@ -1565,25 +1571,42 @@ macro_rules! impl_scalar_divisor {
     };
 }
 
-// On x86, `Decimal64`'s `unary` loop over every slot costs more than `try_unary` over the valid
-// values of a half null array, so it switches at a quarter null
-impl_scalar_divisor!(i32, DivisorI32, |len| len / 2, [PowerOfTwo, AddIndicator]);
+// `unary` over every slot of a half null array beats `try_unary` over its valid values only where
+// the divisor gains more than about 2x per value. The others switch at a quarter null: `i32` on
+// x86 without AVX2, which builds each high product from unsigned multiplies in 4 lanes instead of
+// `vpmuldq` in 8, `i64`, whose high products x86 computes one lane at a time, and the full-width
+// `i128` and `i256` divisors
+impl_scalar_divisor!(
+    i32,
+    DivisorI32,
+    |len| if cfg!(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(target_feature = "avx2")
+    )) {
+        len / 4
+    } else {
+        len / 2
+    },
+    [PowerOfTwo, AddIndicator]
+);
 impl_scalar_divisor!(i64, DivisorI64, |len| len / 4, [PowerOfTwo, AddIndicator]);
 impl_scalar_divisor!(
     i128,
     DivisorI128,
-    |len| len / 2,
+    |len| len / 4,
     [PowerOfTwo, AddIndicator],
     narrow: DivisorI64(i64),
+    |len| len / 2,
     [PowerOfTwo, AddIndicator],
     |v: i128| v as i64
 );
 impl_scalar_divisor!(
     i256,
     DivisorI256,
-    |len| len / 2,
+    |len| len / 4,
     [PowerOfTwo, AddIndicator],
     narrow: DivisorI128(i128),
+    |len| len / 2,
     [PowerOfTwo, AddIndicator],
     i256::as_i128
 );
@@ -3365,7 +3388,9 @@ mod tests {
         // the scaled value fits in the next narrower type. Each value follows 64 small ones, in
         // arrays that are null only at that value, half null, more than half null, and valid.
         // It is also alone with 0 and -1, which set no bits in the magnitude that `unary`
-        // checks against the bounds, so the check sees the value's own bits
+        // checks against the bounds, so the check sees the value's own bits. Each array is also
+        // sliced past its first slot, which keeps the value last, so that a magnitude computed
+        // from the wrong window of the buffer misses it
         fn check<T: DecimalType>(narrow: &[T::Native]) {
             let one = T::Native::ONE;
             let (max, min) = (T::Native::MAX_TOTAL_ORDER, T::Native::MIN_TOTAL_ORDER);
@@ -3418,9 +3443,12 @@ mod tests {
                         a,
                         alone,
                     ];
-                    for a in &arrays {
+                    for a in arrays
+                        .iter()
+                        .flat_map(|a| [a.clone(), a.slice(1, a.len() - 1)])
+                    {
                         for &divisor in &divisors {
-                            check_div_rem_by_scalar(a, divisor, s2);
+                            check_div_rem_by_scalar(&a, divisor, s2);
                         }
                     }
                 }
