@@ -54,6 +54,26 @@ fn do_bench(c: &mut Criterion, name: &str, uncompressed: &[u8]) {
                 out
             });
         });
+
+        let mut out = Vec::with_capacity(uncompressed.len());
+        codec
+            .decompress(&compressed, &mut out, Some(uncompressed.len()))
+            .unwrap();
+        assert_eq!(out, uncompressed);
+        c.bench_function(&format!("decompress reused {compression} - {name}"), |b| {
+            b.iter(|| {
+                out.clear();
+                let len = codec
+                    .decompress(
+                        hint::black_box(&compressed),
+                        &mut out,
+                        Some(uncompressed.len()),
+                    )
+                    .unwrap();
+                hint::black_box(out.as_slice());
+                len
+            });
+        });
     }
 }
 
