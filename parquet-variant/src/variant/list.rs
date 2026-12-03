@@ -13,25 +13,40 @@ use arrow_schema::ArrowError;
 const NUM_HEADER_BYTES: u32 = 1;
 
 /// A parsed version of the variant array value header byte.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct VariantListHeader {
-    num_elements_size: OffsetSizeBytes,
-    offset_size: OffsetSizeBytes,
+///
+/// Holds the `value_header` bits of the header byte, which are cheaper to copy than the decoded
+/// sizes.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct VariantListHeader(u8);
+
+impl std::fmt::Debug for VariantListHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VariantListHeader")
+            .field("num_elements_size", &self.num_elements_size_bytes())
+            .field("offset_size", &self.offset_size_bytes())
+            .finish()
+    }
 }
 
 impl VariantListHeader {
     // Hide the ugly casting
     pub(crate) const fn num_elements_size(&self) -> u32 {
-        self.num_elements_size as _
+        self.num_elements_size_bytes() as _
     }
     pub(crate) const fn offset_size(&self) -> u32 {
-        self.offset_size as _
+        self.offset_size_bytes() as _
     }
+    // The size of the num_elements entry is 4 bytes if is_large is set, otherwise 1 byte.
+    #[inline]
     pub(crate) const fn num_elements_size_bytes(&self) -> OffsetSizeBytes {
-        self.num_elements_size
+        match self.0 & 0x04 != 0 {
+            true => OffsetSizeBytes::Four,
+            false => OffsetSizeBytes::One,
+        }
     }
+    #[inline]
     pub(crate) const fn offset_size_bytes(&self) -> OffsetSizeBytes {
-        self.offset_size
+        OffsetSizeBytes::from_bits(self.0)
     }
 
     // Avoid materializing this offset, since it's cheaply and safely computable
@@ -39,26 +54,11 @@ impl VariantListHeader {
         NUM_HEADER_BYTES + self.num_elements_size()
     }
 
+    // The 6 first bits to the left are the value_header and the 2 bits
+    // to the right are the basic type, so we shift to get only the value_header
     #[inline]
-    pub(crate) fn try_new(header_byte: u8) -> Result<Self, ArrowError> {
-        // The 6 first bits to the left are the value_header and the 2 bits
-        // to the right are the basic type, so we shift to get only the value_header
-        let value_header = header_byte >> 2;
-        let is_large = (value_header & 0x04) != 0; // 3rd bit from the right
-        let field_offset_size_minus_one = value_header & 0x03; // Last two bits
-
-        // The size of the num_elements entry in the array value_data is 4 bytes if
-        // is_large is true, otherwise 1 byte.
-        let num_elements_size = match is_large {
-            true => OffsetSizeBytes::Four,
-            false => OffsetSizeBytes::One,
-        };
-        let offset_size = OffsetSizeBytes::try_new(field_offset_size_minus_one)?;
-
-        Ok(Self {
-            num_elements_size,
-            offset_size,
-        })
+    pub(crate) const fn new(header_byte: u8) -> Self {
+        Self(header_byte >> 2)
     }
 }
 
@@ -243,7 +243,8 @@ impl<'m, 'v> VariantList<'m, 'v> {
             //
             // Since we use offsets to slice into the value buffer, this also verifies all offsets are in-bounds
             // and monotonically increasing
-            let mut offset_iter = map_bytes_to_offsets(offset_buffer, self.header.offset_size);
+            let mut offset_iter =
+                map_bytes_to_offsets(offset_buffer, self.header.offset_size_bytes());
             let mut current_offset = offset_iter.next().unwrap_or(0);
 
             for next_offset in offset_iter {
@@ -672,10 +673,13 @@ mod tests {
         let variant_list = variant.as_list().unwrap();
 
         // verify that the head is expected
-        assert_eq!(expected_offset_size_bytes, variant_list.header.offset_size);
+        assert_eq!(
+            expected_offset_size_bytes,
+            variant_list.header.offset_size_bytes()
+        );
         assert_eq!(
             expected_num_element_size,
-            variant_list.header.num_elements_size
+            variant_list.header.num_elements_size_bytes()
         );
         assert_eq!(list_size, variant_list.num_elements as usize);
 
