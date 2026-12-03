@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::cast::*;
-use arrow_buffer::ScalarBuffer;
+use arrow_buffer::{NullBuffer, ScalarBuffer};
 use arrow_select::filter::filter;
 
 /// Converts a non-list array to a list array where every element is a single element
@@ -68,16 +68,41 @@ pub(crate) fn cast_single_element_fixed_size_list_to_values(
         return cast_with_options(values, to, cast_options);
     };
 
-    // Skip masked child values so a strict cast cannot fail on a null row.
-    let valid = BooleanArray::new(nulls.inner().clone(), None);
-    let values = filter(values.as_ref(), &valid)?;
-    let values = cast_with_options(values.as_ref(), to, cast_options)?;
-    let mut valid_indices = 0_u64..;
-    let indices: UInt64Array = nulls
-        .iter()
-        .map(|valid| if valid { valid_indices.next() } else { None })
-        .collect();
-    take(values.as_ref(), &indices, None)
+    if !cast_options.safe && values.data_type() != to {
+        // Skip masked child values so a strict cast cannot fail on a null row.
+        let valid = BooleanArray::new(nulls.inner().clone(), None);
+        let values = filter(values.as_ref(), &valid)?;
+        let values = cast_with_options(values.as_ref(), to, cast_options)?;
+        let mut valid_indices = 0_u64..;
+        let indices: UInt64Array = nulls
+            .iter()
+            .map(|valid| if valid { valid_indices.next() } else { None })
+            .collect();
+        return take(values.as_ref(), &indices, None);
+    }
+
+    let values = cast_with_options(values, to, cast_options)?;
+    apply_null_mask(values, nulls)
+}
+
+fn apply_null_mask(values: ArrayRef, nulls: &NullBuffer) -> Result<ArrayRef, ArrowError> {
+    match values.data_type() {
+        DataType::Null => Ok(values),
+        DataType::RunEndEncoded(_, _) | DataType::Union(_, _) => {
+            let indices: UInt64Array = nulls
+                .iter()
+                .enumerate()
+                .map(|(index, valid)| valid.then_some(index as u64))
+                .collect();
+            take(values.as_ref(), &indices, None)
+        }
+        _ => {
+            let merged = NullBuffer::union(Some(nulls), values.nulls());
+            let data = values.to_data().into_builder().nulls(merged);
+            // SAFETY: Only adding nulls to a data type whose layout supports a null buffer.
+            Ok(make_array(unsafe { data.build_unchecked() }))
+        }
+    }
 }
 
 fn cast_fixed_size_list_to_list_inner<OffsetSize: OffsetSizeTrait, const IS_LIST_VIEW: bool>(

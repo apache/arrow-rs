@@ -1830,18 +1830,25 @@ fn test_cast_single_element_fixed_size_list_preserves_nulls() {
         assert_eq!(casted.as_primitive::<Int32Type>(), &expected);
     }
 
-    // Same-type unwrap with masked non-null child values under null list rows.
+    // Same-type unwrap with masked non-null child values under null list rows (including sliced).
     let int_array = FixedSizeListArray::new(
         Arc::new(Field::new_list_field(DataType::Int32, false)),
         1,
-        Arc::new(Int32Array::from(vec![1, 999, 3])),
-        Some(NullBuffer::from(vec![true, false, true])),
-    );
-    let unwrapped = cast(&int_array, &DataType::Int32).unwrap();
-    assert_eq!(
-        unwrapped.as_primitive::<Int32Type>(),
-        &Int32Array::from(vec![Some(1), None, Some(3)])
-    );
+        Arc::new(Int32Array::from(vec![0, 1, 999, 3])),
+        Some(NullBuffer::from(vec![true, true, false, true])),
+    )
+    .slice(1, 3);
+    for safe in [true, false] {
+        let options = CastOptions {
+            safe,
+            ..Default::default()
+        };
+        let unwrapped = cast_with_options(&int_array, &DataType::Int32, &options).unwrap();
+        assert_eq!(
+            unwrapped.as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(1), None, Some(3)])
+        );
+    }
 
     // All-null single-element fixed-size list.
     let all_null = FixedSizeListArray::new(
@@ -1885,17 +1892,46 @@ fn test_cast_single_element_fixed_size_list_preserves_nulls() {
         10
     );
 
-    // Casting through a dictionary target preserves parent nulls as well.
+    // Casting through a dictionary target preserves parent nulls in both safe and strict modes.
     let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32));
-    let casted_dict = cast_with_options(
-        &array,
-        &dict_type,
-        &CastOptions {
-            safe: false,
+    for safe in [true, false] {
+        let options = CastOptions {
+            safe,
             ..Default::default()
-        },
-    )
-    .unwrap();
-    let roundtrip = cast(&casted_dict, &DataType::Int32).unwrap();
-    assert_eq!(roundtrip.as_primitive::<Int32Type>(), &expected);
+        };
+        let casted_dict = cast_with_options(&array, &dict_type, &options).unwrap();
+        let roundtrip = cast(&casted_dict, &DataType::Int32).unwrap();
+        assert_eq!(roundtrip.as_primitive::<Int32Type>(), &expected);
+    }
+
+    // Null child array unwraps cleanly without attaching a null buffer.
+    let null_list = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Null, true)),
+        1,
+        Arc::new(arrow_array::NullArray::new(2)),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    let unwrapped_null = cast(&null_list, &DataType::Null).unwrap();
+    assert_eq!(unwrapped_null.data_type(), &DataType::Null);
+    assert_eq!(unwrapped_null.len(), 2);
+    assert!(unwrapped_null.nulls().is_none());
+    assert_eq!(unwrapped_null.logical_null_count(), 2);
+
+    // Strict cast still fails when an invalid child value is in a valid row.
+    let bad_row = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Utf8, true)),
+        1,
+        Arc::new(StringArray::from(vec![Some("invalid"), Some("20")])),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    let strict = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    assert!(cast_with_options(&bad_row, &DataType::Int32, &strict).is_err());
+    let safe_invalid = cast(&bad_row, &DataType::Int32).unwrap();
+    assert_eq!(
+        safe_invalid.as_primitive::<Int32Type>(),
+        &Int32Array::from(vec![None, None])
+    );
 }
