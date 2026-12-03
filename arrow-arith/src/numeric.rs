@@ -1577,23 +1577,10 @@ macro_rules! impl_scalar_divisor {
 }
 
 // `unary` over every slot of a half null array beats `try_unary` over its valid values only where
-// the divisor gains more than about 2x per value. The others switch at a quarter null: `i32` on
-// x86 without AVX2, which builds each high product from unsigned multiplies in 4 lanes instead of
-// `vpmuldq` in 8, `i64`, whose high products x86 computes one lane at a time, and the full-width
-// `i128` and `i256` divisors
-impl_scalar_divisor!(
-    i32,
-    DivisorI32,
-    |len| if cfg!(all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        not(target_feature = "avx2")
-    )) {
-        len / 4
-    } else {
-        len / 2
-    },
-    [PowerOfTwo, AddIndicator]
-);
+// the divisor gains more than about 2x per value. The others switch at a quarter null: `i64`,
+// whose high products x86 computes one lane at a time, and the full-width `i128` and `i256`
+// divisors
+impl_scalar_divisor!(i32, DivisorI32, |len| len / 2, [PowerOfTwo, AddIndicator]);
 impl_scalar_divisor!(i64, DivisorI64, |len| len / 4, [PowerOfTwo, AddIndicator]);
 impl_scalar_divisor!(
     i128,
