@@ -930,6 +930,7 @@ impl MutableBuffer {
 
 #[repr(align(256))]
 struct ZeroSizeArea {
+    // One byte so that the static has storage of its own, see `ZERO_SIZE_AREA`
     _data: [u8; 1],
 }
 
