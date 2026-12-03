@@ -906,8 +906,9 @@ impl<'a> MutableArrayData<'a> {
     /// # Errors
     ///
     /// Returns an error if this [`MutableArrayData`] was not created with `use_nulls` and none
-    /// of the source arrays are nullable, or if the run-end counter overflows. `Null` arrays
-    /// are the exception because their slots are always null and need no validity bitmap.
+    /// of the source arrays are nullable, if the run-end counter overflows, or if growing the
+    /// validity bitmap fails to allocate. `Null` arrays are the exception because their slots
+    /// are always null and need no validity bitmap.
     pub fn try_extend_nulls(&mut self, len: usize) -> Result<(), ArrowError> {
         self.try_extend_nulls_inner(len, true)
     }
@@ -918,10 +919,16 @@ impl<'a> MutableArrayData<'a> {
     /// are covered by a parent null mask. They are kept valid so that no child
     /// validity bitmap is required.
     fn try_extend_nulls_inner(&mut self, len: usize, mark_null: bool) -> Result<(), ArrowError> {
+        let new_len = self
+            .data
+            .len
+            .checked_add(len)
+            .ok_or_else(|| ArrowError::MemoryError("array length overflow".into()))?;
+
         if self.data.data_type == DataType::Null {
             // Every slot of a `Null` array is already null and it never has a
             // validity bitmap.
-            self.data.len += len;
+            self.data.len = new_len;
             self.data.null_count += len;
             return Ok(());
         }
@@ -943,11 +950,17 @@ impl<'a> MutableArrayData<'a> {
         }
 
         let start = self.data.len;
+
+        // Grow the validity buffer first: if this allocation fails, the array
+        // has not been extended yet.
+        if let Some(nulls) = self.data.null_buffer.as_mut() {
+            utils::try_resize_for_bits(nulls, new_len)?;
+        }
+
         (self.extend_nulls)(&mut self.data, len)?;
-        self.data.len += len;
+        self.data.len = new_len;
 
         if let Some(nulls) = self.data.null_buffer.as_mut() {
-            utils::resize_for_bits(nulls, self.data.len);
             if mark_null {
                 // Newly appended bits are already zero-initialized.
                 self.data.null_count += len;
@@ -1142,6 +1155,36 @@ mod test {
         let mut mutable = MutableArrayData::new(vec![&array], true, 3);
         mutable.try_extend_nulls(1).unwrap();
         assert_eq!(mutable.len(), 1);
+    }
+
+    #[test]
+    fn test_try_extend_nulls_length_overflow() {
+        let array = int64_array_data(vec![1, 2, 3]);
+        let mut mutable = MutableArrayData::new(vec![&array], true, 3);
+        mutable.try_extend_nulls(1).unwrap();
+
+        let err = mutable.try_extend_nulls(usize::MAX).unwrap_err();
+        assert!(matches!(err, ArrowError::MemoryError(_)), "got {err:?}");
+
+        // A failed extension must leave the builder unchanged.
+        assert_eq!(mutable.len(), 1);
+        assert_eq!(mutable.null_count(), 1);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_try_extend_nulls_reports_allocation_failure() {
+        // `usize::MAX` slots need an enormous validity bitmap, which cannot be
+        // allocated. The fallible API must report this rather than panic.
+        let array = int64_array_data(vec![1, 2, 3]);
+        let mut mutable = MutableArrayData::new(vec![&array], true, 3);
+
+        let err = mutable.try_extend_nulls(usize::MAX).unwrap_err();
+        assert!(matches!(err, ArrowError::MemoryError(_)), "got {err:?}");
+
+        // A failed extension must leave the builder unchanged.
+        assert_eq!(mutable.len(), 0);
+        assert_eq!(mutable.null_count(), 0);
     }
 
     #[test]
