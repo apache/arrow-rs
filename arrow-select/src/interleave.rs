@@ -1314,6 +1314,28 @@ mod tests {
     }
 
     #[test]
+    fn test_interleave_dictionary_values_with_different_nulls_are_not_shared() {
+        let values = StringArray::from_iter_values(["a", "b", "c"]);
+        // Same offsets and data buffers as `values`, but "b" is null.
+        let values_with_null: ArrayRef = Arc::new(StringArray::new(
+            values.offsets().clone(),
+            values.values().clone(),
+            Some(NullBuffer::from(&[true, false, true])),
+        ));
+        let dict_a = DictionaryArray::<Int32Type>::new(Int32Array::from(vec![1]), values_with_null);
+        let dict_b = DictionaryArray::<Int32Type>::new(Int32Array::from(vec![1]), Arc::new(values));
+
+        let result = interleave(&[&dict_a, &dict_b], &[(0, 0), (1, 0)]).unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+        let strings: Vec<_> = result
+            .downcast_dict::<StringArray>()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(strings, vec![None, Some("b")]);
+    }
+
+    #[test]
     fn test_interleave_dictionary_reuses_primitive_values_with_shared_buffers() {
         let dictionary = DictionaryArray::<Int32Type>::new(
             Int32Array::from(vec![0, 2, 1]),
