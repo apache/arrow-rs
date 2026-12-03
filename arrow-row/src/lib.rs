@@ -4549,6 +4549,84 @@ mod tests {
     }
 
     #[test]
+    fn test_fixed_size_list_of_fixed_width_values() {
+        let values: Vec<ArrayRef> = vec![
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                None,
+                Some(false),
+                Some(true),
+                Some(false),
+                None,
+            ])),
+            Arc::new(Float32Array::from(vec![
+                Some(1.5),
+                None,
+                Some(-0.0),
+                Some(f32::NAN),
+                Some(3.0),
+                Some(-2.5),
+            ])),
+            Arc::new(
+                Decimal128Array::from(vec![
+                    Some(1),
+                    Some(-2),
+                    None,
+                    Some(i128::MAX),
+                    Some(0),
+                    None,
+                ])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+            ),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    [
+                        Some(b"abc"),
+                        None,
+                        Some(b"abd"),
+                        Some(b"zzz"),
+                        None,
+                        Some(b"\0\0\0"),
+                    ]
+                    .into_iter(),
+                    3,
+                )
+                .unwrap(),
+            ),
+            Arc::new(NullArray::new(6)),
+        ];
+
+        for values in values {
+            let field = Arc::new(Field::new_list_field(values.data_type().clone(), true));
+            let nulls = NullBuffer::from(vec![true, false, true]);
+            let list = Arc::new(FixedSizeListArray::new(field, 2, values, Some(nulls))) as ArrayRef;
+            // A second column checks that each row is advanced past the list
+            let other = Arc::new(Int32Array::from(vec![7, 8, 9])) as ArrayRef;
+
+            for options in [
+                SortOptions::default().asc().with_nulls_first(true),
+                SortOptions::default().asc().with_nulls_first(false),
+                SortOptions::default().desc().with_nulls_first(true),
+                SortOptions::default().desc().with_nulls_first(false),
+            ] {
+                let converter = RowConverter::new(vec![
+                    SortField::new_with_options(list.data_type().clone(), options),
+                    SortField::new_with_options(DataType::Int32, options),
+                ])
+                .unwrap();
+                let rows = converter
+                    .convert_columns(&[Arc::clone(&list), Arc::clone(&other)])
+                    .unwrap();
+                let back = converter.convert_rows(&rows).unwrap();
+                back[0].to_data().validate_full().unwrap();
+                assert_eq!(&back[0], &list);
+                assert_eq!(&back[1], &other);
+            }
+        }
+    }
+
+    #[test]
     fn test_two_fixed_size_lists() {
         let mut first = FixedSizeListBuilder::new(UInt8Builder::new(), 1);
         // 0: [100]
