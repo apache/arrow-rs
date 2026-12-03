@@ -4,7 +4,7 @@
 
 use crate::basic::PageType;
 use crate::column::page::CompressedPage;
-use crate::encryption::ciphers::BlockEncryptor;
+use crate::encryption::ciphers::{BlockEncryptor, CtrBlockEncryptor};
 use crate::encryption::encrypt::{FileEncryptor, encrypt_thrift_object};
 use crate::encryption::modules::{ModuleType, create_module_aad};
 use crate::errors::ParquetError;
@@ -19,6 +19,7 @@ use std::sync::Arc;
 pub(crate) struct PageEncryptor {
     file_encryptor: Arc<FileEncryptor>,
     block_encryptor: Box<dyn BlockEncryptor>,
+    ctr: Option<Box<CtrBlockEncryptor>>,
     row_group_index: usize,
     column_index: usize,
     page_index: usize,
@@ -38,6 +39,9 @@ impl PageEncryptor {
                 Ok(Some(Self {
                     file_encryptor: file_encryptor.clone(),
                     block_encryptor,
+                    ctr: file_encryptor
+                        .column_ctr_encryptor(column_path)?
+                        .map(Box::new),
                     row_group_index,
                     column_index,
                     page_index: 0,
@@ -53,6 +57,9 @@ impl PageEncryptor {
     }
 
     fn encrypt_page(&mut self, page: &CompressedPage) -> Result<Vec<u8>> {
+        if let Some(ctr) = &mut self.ctr {
+            return ctr.encrypt(page.data(), &[]);
+        }
         let module_type = if page.compressed_page().is_data_page() {
             ModuleType::DataPage
         } else {

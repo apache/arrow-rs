@@ -17,7 +17,7 @@ use crate::{
         modules::{ModuleType, create_footer_aad, create_module_aad},
     },
     file::column_crypto_metadata::ColumnCryptoMetaData,
-    file::metadata::thrift::encryption::{AesGcmV1, EncryptionAlgorithm, FileCryptoMetaData},
+    file::metadata::thrift::encryption::{AesParameters, EncryptionAlgorithm, FileCryptoMetaData},
 };
 use crate::{errors::Result, file::page_index::column_index::ColumnIndexMetaData};
 
@@ -700,11 +700,16 @@ impl MetadataObjectWriter {
         } else {
             None
         };
-        EncryptionAlgorithm::AES_GCM_V1(AesGcmV1 {
+        let parameters = AesParameters {
             aad_prefix: aad_prefix.cloned(),
             aad_file_unique: Some(file_encryptor.aad_file_unique().clone()),
             supply_aad_prefix,
-        })
+        };
+        if file_encryptor.uses_ctr() {
+            EncryptionAlgorithm::AES_GCM_CTR_V1(parameters)
+        } else {
+            EncryptionAlgorithm::AES_GCM_V1(parameters)
+        }
     }
 
     fn file_crypto_metadata(file_encryptor: &'_ FileEncryptor) -> Result<FileCryptoMetaData<'_>> {

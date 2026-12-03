@@ -356,18 +356,7 @@ fn test_aes_ctr_encryption() {
         }
         let decryption_properties = builder.build().unwrap();
 
-        let options =
-            ArrowReaderOptions::new().with_file_decryption_properties(decryption_properties);
-        let metadata = ArrowReaderMetadata::load(&file, options);
-
-        match metadata {
-            Err(ParquetError::NYI(s)) => {
-                assert!(s.contains("AES_GCM_CTR_V1"));
-            }
-            _ => {
-                panic!("Expected ParquetError::NYI");
-            }
-        }
+        verify_encryption_test_file_read(file, decryption_properties);
     }
 
     aes_ctr_encryption(AES_128_FOOTER_KEY, AES_128_COLUMN_NAME_KEYS);
@@ -659,6 +648,232 @@ fn test_uniform_encryption_roundtrip_with_page_index() {
 #[test]
 fn test_uniform_encryption_roundtrip_with_page_index_and_dictionary() {
     uniform_encryption_roundtrip(true, true).unwrap();
+}
+
+#[test]
+fn test_aes192_and_ctr_roundtrip() -> parquet::errors::Result<()> {
+    let values: Vec<i32> = (0..100).map(|i| i % 13).collect();
+    let batch =
+        RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(values)) as ArrayRef)])?;
+    for key_len in [16, 24, 32] {
+        for use_ctr in [false, true] {
+            for plaintext_footer in [false, true] {
+                for column_key in [false, true] {
+                    let footer_key = vec![1; key_len];
+                    let mut encryption = FileEncryptionProperties::builder(footer_key.clone())
+                        .with_plaintext_footer(plaintext_footer)
+                        .with_aad_prefix(b"file".to_vec());
+                    let mut decryption = FileDecryptionProperties::builder(footer_key)
+                        .with_aad_prefix(b"file".to_vec());
+                    if use_ctr {
+                        encryption = encryption.with_aes_gcm_ctr_v1();
+                    }
+                    if column_key {
+                        encryption = encryption.with_column_key("x", vec![2; key_len]);
+                        decryption = decryption.with_column_key("x", vec![2; key_len]);
+                    }
+                    let properties = WriterProperties::builder()
+                        .set_data_page_row_count_limit(20)
+                        .set_dictionary_enabled(true)
+                        .set_writer_version(if use_ctr && column_key {
+                            parquet::file::properties::WriterVersion::PARQUET_2_0
+                        } else {
+                            parquet::file::properties::WriterVersion::PARQUET_1_0
+                        })
+                        .with_file_encryption_properties(encryption.build()?)
+                        .build();
+                    let mut bytes = Vec::new();
+                    let mut writer =
+                        ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties))?;
+                    writer.write(&batch)?;
+                    writer.close()?;
+                    let options = ArrowReaderOptions::new()
+                        .with_file_decryption_properties(decryption.build()?)
+                        .with_page_index_policy(PageIndexPolicy::Required);
+                    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                        Bytes::from(bytes),
+                        options,
+                    )?
+                    .build()?;
+                    let batches = reader.collect::<ArrowResult<Vec<_>>>()?;
+                    assert_eq!(
+                        arrow::compute::concat_batches(&batch.schema(), &batches)?,
+                        batch
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_aes_gcm_ctr_v1_uses_ctr_for_pages_and_gcm_for_headers() -> parquet::errors::Result<()> {
+    let values: Vec<i32> = (0..32).map(|i| i * 10).collect();
+    let batch = RecordBatch::try_from_iter([(
+        "x",
+        Arc::new(Int32Array::from(values.clone())) as ArrayRef,
+    )])?;
+    let footer_key = vec![7u8; 24];
+
+    let write_file = |use_ctr: bool| -> parquet::errors::Result<Vec<u8>> {
+        let mut encryption = FileEncryptionProperties::builder(footer_key.clone())
+            .with_aad_prefix(b"ctr-verify".to_vec());
+        if use_ctr {
+            encryption = encryption.with_aes_gcm_ctr_v1();
+        }
+        let properties = WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .with_file_encryption_properties(encryption.build()?)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        Ok(bytes)
+    };
+
+    let gcm_bytes = write_file(false)?;
+    let ctr_bytes = write_file(true)?;
+
+    let decryption = FileDecryptionProperties::builder(footer_key.clone())
+        .with_aad_prefix(b"ctr-verify".to_vec())
+        .build()?;
+    let read_options =
+        || ArrowReaderOptions::new().with_file_decryption_properties(Arc::clone(&decryption));
+
+    // CTR omits the 16-byte GCM authentication tag on the data page body.
+    let gcm_builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(gcm_bytes.clone()),
+        read_options(),
+    )?;
+    let ctr_builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(ctr_bytes.clone()),
+        read_options(),
+    )?;
+    let gcm_col = gcm_builder.metadata().row_group(0).column(0);
+    let ctr_col = ctr_builder.metadata().row_group(0).column(0);
+    assert_eq!(
+        gcm_col.compressed_size() - ctr_col.compressed_size(),
+        16,
+        "AES_GCM_CTR_V1 data page should omit the 16-byte GCM tag"
+    );
+
+    let data_page_offset = ctr_col.data_page_offset() as usize;
+    let data_page_end = data_page_offset + ctr_col.compressed_size() as usize;
+
+    // Tampering with the encrypted page header must fail GCM authentication in AES_GCM_CTR_V1.
+    let mut tampered_header = ctr_bytes.clone();
+    tampered_header[data_page_offset + 16] ^= 0x01;
+    let tampered_header_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(tampered_header),
+        read_options(),
+    )?
+    .build()?;
+    assert!(
+        tampered_header_reader
+            .collect::<ArrowResult<Vec<_>>>()
+            .is_err()
+    );
+
+    // Tampering with the encrypted page body:
+    // - AES_GCM_V1 must reject it (GCM authentication failure).
+    // - AES_GCM_CTR_V1 has unauthenticated CTR page bodies, so flipping the last byte's LSB
+    //   flips the corresponding plaintext bit of the last i32 value (MSB byte in LE).
+    let mut tampered_gcm_body = gcm_bytes;
+    let gcm_end = gcm_col.data_page_offset() as usize + gcm_col.compressed_size() as usize;
+    tampered_gcm_body[gcm_end - 1] ^= 0x01;
+    let tampered_gcm_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(tampered_gcm_body),
+        read_options(),
+    )?
+    .build()?;
+    assert!(
+        tampered_gcm_reader
+            .collect::<ArrowResult<Vec<_>>>()
+            .is_err()
+    );
+
+    let mut tampered_ctr_body = ctr_bytes;
+    tampered_ctr_body[data_page_end - 1] ^= 0x01;
+    let tampered_ctr_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(tampered_ctr_body),
+        read_options(),
+    )?
+    .build()?;
+    let batches = tampered_ctr_reader.collect::<ArrowResult<Vec<_>>>()?;
+    let decoded = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let mut expected = values;
+    *expected.last_mut().unwrap() ^= 1 << 24;
+    assert_eq!(decoded.values(), expected.as_slice());
+
+    Ok(())
+}
+
+#[test]
+fn test_aes192_invalid_keys_and_signatures() -> parquet::errors::Result<()> {
+    let batch =
+        RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef)])?;
+    let footer_key = vec![1u8; 24];
+    let column_key = vec![2u8; 24];
+
+    let encryption = FileEncryptionProperties::builder(footer_key.clone())
+        .with_plaintext_footer(true)
+        .with_column_key("x", column_key.clone())
+        .with_aad_prefix(b"aes192".to_vec())
+        .build()?;
+    let properties = WriterProperties::builder()
+        .with_file_encryption_properties(encryption)
+        .build();
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties))?;
+    writer.write(&batch)?;
+    writer.close()?;
+
+    // Wrong AES-192 footer key fails plaintext footer signature verification
+    let wrong_footer = FileDecryptionProperties::builder(vec![9u8; 24])
+        .with_column_key("x", column_key.clone())
+        .with_aad_prefix(b"aes192".to_vec())
+        .build()?;
+    assert!(
+        ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(bytes.clone()),
+            ArrowReaderOptions::new().with_file_decryption_properties(wrong_footer),
+        )
+        .is_err()
+    );
+
+    // Wrong AAD prefix fails plaintext footer signature verification
+    let wrong_aad = FileDecryptionProperties::builder(footer_key.clone())
+        .with_column_key("x", column_key)
+        .with_aad_prefix(b"wrong".to_vec())
+        .build()?;
+    assert!(
+        ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(bytes.clone()),
+            ArrowReaderOptions::new().with_file_decryption_properties(wrong_aad),
+        )
+        .is_err()
+    );
+
+    // Wrong AES-192 column key fails column decryption
+    let wrong_col = FileDecryptionProperties::builder(footer_key)
+        .with_column_key("x", vec![9u8; 24])
+        .with_aad_prefix(b"aes192".to_vec())
+        .build()?;
+    let result = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(bytes),
+        ArrowReaderOptions::new().with_file_decryption_properties(wrong_col),
+    )
+    .and_then(|builder| builder.build());
+    assert!(result.is_err());
+
+    Ok(())
 }
 
 fn uniform_encryption_roundtrip(
