@@ -1329,10 +1329,12 @@ pub(crate) mod tests {
                     Err(ThriftProtocolError::IntegerOverflow)
                 ));
             }
+            // we only get here if we've properly skipped the preceding int64
             assert_eq!(slice.as_slice(), &[42]);
             assert_eq!(remaining, &[42]);
         }
 
+        // also test truncated VLQ int (all continuation bits set)
         let bytes = [0x80; 9];
         let mut slice = ThriftSliceInputProtocol::new(&bytes);
         assert!(matches!(slice.skip_vlq(), Err(ThriftProtocolError::Eof)));
@@ -1500,6 +1502,8 @@ pub(crate) mod tests {
         // 0x80 sets the continuation bit, requesting an invalid eleventh byte.
         for last in [0, 2, 0x80] {
             // Unknown I64 field 1, then known field 2 containing i32(42).
+            // The decoder will call skip_vlq for field 1, and then read field 2.
+            // A malformed field 1 should now error.
             let mut bytes = vec![0x16];
             bytes.extend_from_slice(&[0x80; 9]);
             bytes.extend_from_slice(&[last, 0x15, 84, 0]);
