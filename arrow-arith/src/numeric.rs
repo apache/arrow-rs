@@ -1522,12 +1522,17 @@ macro_rules! impl_scalar_divisor {
                 // so `magnitude < bound` puts every `v` between `-bound` and `bound`, and
                 // `bound * mul` doesn't overflow for `bound = MAX / mul`. An OR needs no
                 // comparison per value, but can exceed the largest value by up to 2x, so an
-                // array close to the bound takes the slower route
+                // array close to the bound takes the slower route. The pass runs only when a check
+                // reads it, so a multiplier of 1 without a narrower type skips it
                 let sign = (size_of::<$t>() * 8 - 1) as u8;
-                let magnitude = l
-                    .values()
-                    .iter()
-                    .fold(Self::ZERO, |acc, &v| acc | (v ^ (v >> sign)));
+                let mut cached = None;
+                let mut magnitude = || {
+                    *cached.get_or_insert_with(|| {
+                        l.values()
+                            .iter()
+                            .fold(Self::ZERO, |acc, &v| acc | (v ^ (v >> sign)))
+                    })
+                };
                 $(
                     // When `divisor`, `mul` and every scaled value fit in `$narrow`, so do the
                     // quotient and remainder. They are the same as in `$t`, because `divisor`
@@ -1535,7 +1540,7 @@ macro_rules! impl_scalar_divisor {
                     let (min, max) = (<$t>::from(<$narrow>::MIN), <$t>::from(<$narrow>::MAX));
                     let fits = |v: $t| min <= v && v <= max;
                     let bound = max.wrapping_div(mul);
-                    if fits(divisor) && fits(mul) && magnitude < bound {
+                    if fits(divisor) && fits(mul) && magnitude() < bound {
                         // The checks above make `$as_narrow` exact
                         let m = $as_narrow(mul);
                         let $narrow_len = l.len();
@@ -1553,7 +1558,7 @@ macro_rules! impl_scalar_divisor {
                 )?
                 // A multiplier of 1 can't overflow
                 let bound = <$t>::MAX.wrapping_div(mul);
-                if !mul.is_eq(Self::ONE) && magnitude >= bound {
+                if !mul.is_eq(Self::ONE) && magnitude() >= bound {
                     return None;
                 }
                 div_rem_unary!(
