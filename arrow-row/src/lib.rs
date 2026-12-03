@@ -4584,7 +4584,7 @@ mod tests {
                     [
                         Some(b"abc"),
                         None,
-                        Some(b"abd"),
+                        Some(b"abx"),
                         Some(b"zzz"),
                         None,
                         Some(b"\0\0\0"),
