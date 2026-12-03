@@ -365,6 +365,10 @@ where
                 physical_indices[ordered_indices[ordered_index]] = physical_index;
                 ordered_index += 1;
             }
+
+            if ordered_index == indices_len {
+                break;
+            }
         }
 
         // If there are input values >= run_ends.last_value then we'll not be able to convert
@@ -418,6 +422,34 @@ mod tests {
         let sliced = buffer.slice(4, 2);
         let sliced_values: Vec<i32> = sliced.sliced_values().collect();
         assert_eq!(sliced_values, &[2]);
+    }
+
+    #[test]
+    fn test_get_physical_indices_prefix() {
+        // A prefix of a large buffer only needs the first few runs. The
+        // remaining runs must not affect the result.
+        let run_count = 1_048_576_u32;
+        let run_ends = (1..=run_count).collect::<Vec<_>>();
+        let buffer = RunEndBuffer::new(run_ends.into(), 0, run_count as usize);
+
+        assert_eq!(buffer.get_physical_indices(&[0_u32, 2]).unwrap(), [0, 2]);
+        assert_eq!(
+            buffer.get_physical_indices(&[2_u32, 0, 2]).unwrap(),
+            [2, 0, 2]
+        );
+        assert_eq!(
+            buffer.get_physical_indices::<u32>(&[]).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert!(buffer.get_physical_indices(&[run_count]).is_err());
+
+        // The same must hold for a slice, whose logical offset must be added
+        // back to the physical indices.
+        let sliced = buffer.slice((run_count / 2) as usize, 3);
+        assert_eq!(
+            sliced.get_physical_indices(&[0_u32, 2]).unwrap(),
+            [(run_count / 2) as usize, (run_count / 2 + 2) as usize]
+        );
     }
 
     #[test]
