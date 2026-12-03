@@ -986,10 +986,12 @@ fn compact_nested_view_child(array: ArrayRef) -> ArrayRef {
 fn compact_view_array<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
 ) -> Option<GenericByteViewArray<T>> {
-    let used = array.total_buffer_bytes_used();
-    if used == 0 {
+    if array.data_buffers().is_empty() {
         return None;
     }
+    // No `used == 0` early return: an inline-only selection still owns its
+    // original buffers, and `gc` drops them without copying any payload.
+    let used = array.total_buffer_bytes_used();
     let capacity: usize = array.data_buffers().iter().map(|b| b.capacity()).sum();
     if capacity > used * 2 {
         Some(array.gc())
@@ -1838,6 +1840,32 @@ mod tests {
         assert_eq!(
             view_data_bytes(struct_array.as_struct().column(0).as_string_view()),
             10_000
+        );
+
+        // Inline-only sparse selection: the 100 selected rows are short, so
+        // the nested child uses zero buffer bytes but still owns the 90,000
+        // bytes of the 900 unselected 100-byte values.
+        let strings = StringViewArray::from_iter_values((0..1000).map(|i| {
+            if i % 10 == 0 {
+                format!("{i}")
+            } else {
+                format!("{i:0>100}")
+            }
+        }));
+        let top_level = coalesce_sparse_take(Arc::new(strings.clone()));
+        assert_eq!(view_data_bytes(top_level.as_string_view()), 0);
+
+        let field = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+        let list = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([1; 1000]),
+            Arc::new(strings),
+            None,
+        );
+        let list = coalesce_sparse_take(Arc::new(list));
+        assert_eq!(
+            view_data_bytes(list.as_list::<i32>().values().as_string_view()),
+            0
         );
     }
 
