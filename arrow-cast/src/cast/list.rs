@@ -69,20 +69,36 @@ pub(crate) fn cast_single_element_fixed_size_list_to_values(
     };
 
     if !cast_options.safe && values.data_type() != to {
-        // Skip masked child values so a strict cast cannot fail on a null row.
-        let valid = BooleanArray::new(nulls.inner().clone(), None);
-        let values = filter(values.as_ref(), &valid)?;
-        let values = cast_with_options(values.as_ref(), to, cast_options)?;
-        let mut valid_indices = 0_u64..;
-        let indices: UInt64Array = nulls
-            .iter()
-            .map(|valid| if valid { valid_indices.next() } else { None })
-            .collect();
-        return take(values.as_ref(), &indices, None);
+        return cast_valid_values_and_take(values.as_ref(), nulls, to, cast_options);
     }
 
-    let values = cast_with_options(values, to, cast_options)?;
-    apply_null_mask(values, nulls)
+    match cast_with_options(values, to, cast_options) {
+        Ok(values) => apply_null_mask(values, nulls),
+        Err(_) if values.data_type() != to => {
+            // Even in safe mode, casting a masked child row can fail (e.g. a non-nullable
+            // field inside a masked Struct). Fall back to filtering out null list rows first.
+            cast_valid_values_and_take(values.as_ref(), nulls, to, cast_options)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn cast_valid_values_and_take(
+    values: &dyn Array,
+    nulls: &NullBuffer,
+    to: &DataType,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef, ArrowError> {
+    // Skip masked child values so a cast cannot fail on a null list row.
+    let valid = BooleanArray::new(nulls.inner().clone(), None);
+    let values = filter(values, &valid)?;
+    let values = cast_with_options(values.as_ref(), to, cast_options)?;
+    let mut valid_indices = 0_u64..;
+    let indices: UInt64Array = nulls
+        .iter()
+        .map(|valid| if valid { valid_indices.next() } else { None })
+        .collect();
+    take(values.as_ref(), &indices, None)
 }
 
 fn apply_null_mask(values: ArrayRef, nulls: &NullBuffer) -> Result<ArrayRef, ArrowError> {

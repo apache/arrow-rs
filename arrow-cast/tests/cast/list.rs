@@ -1934,4 +1934,72 @@ fn test_cast_single_element_fixed_size_list_preserves_nulls() {
         safe_invalid.as_primitive::<Int32Type>(),
         &Int32Array::from(vec![None, None])
     );
+
+    // Safe and strict casts of a masked invalid non-nullable struct child succeed.
+    let src_fields = arrow_schema::Fields::from(vec![Field::new("number", DataType::Utf8, false)]);
+    let dst_fields = arrow_schema::Fields::from(vec![Field::new("number", DataType::Int32, false)]);
+    let src_type = DataType::Struct(src_fields.clone());
+    let dst_type = DataType::Struct(dst_fields);
+    let src_struct = arrow_array::StructArray::try_new(
+        src_fields.clone(),
+        vec![Arc::new(StringArray::from(vec!["2", "invalid"])) as ArrayRef],
+        None,
+    )
+    .unwrap();
+    let masked_struct_list = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(src_type.clone(), true)),
+        1,
+        Arc::new(src_struct),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    for safe in [true, false] {
+        let options = CastOptions {
+            safe,
+            ..Default::default()
+        };
+        let casted = cast_with_options(&masked_struct_list, &dst_type, &options).unwrap();
+        assert!(casted.is_valid(0));
+        assert!(casted.is_null(1));
+        assert_eq!(
+            casted
+                .as_struct()
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .value(0),
+            2
+        );
+    }
+
+    // All-null masked invalid non-nullable struct child also succeeds.
+    let all_null_src_struct = arrow_array::StructArray::try_new(
+        src_fields.clone(),
+        vec![Arc::new(StringArray::from(vec!["bad1", "bad2"])) as ArrayRef],
+        None,
+    )
+    .unwrap();
+    let all_null_struct_list = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(src_type.clone(), true)),
+        1,
+        Arc::new(all_null_src_struct),
+        Some(NullBuffer::from(vec![false, false])),
+    );
+    let casted_all_null = cast(&all_null_struct_list, &dst_type).unwrap();
+    assert_eq!(casted_all_null.len(), 2);
+    assert!(casted_all_null.is_null(0));
+    assert!(casted_all_null.is_null(1));
+
+    // An invalid non-nullable struct child in a valid row still fails in safe mode.
+    let invalid_valid_row_struct = arrow_array::StructArray::try_new(
+        src_fields,
+        vec![Arc::new(StringArray::from(vec!["invalid", "2"])) as ArrayRef],
+        None,
+    )
+    .unwrap();
+    let invalid_valid_row_list = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(src_type, true)),
+        1,
+        Arc::new(invalid_valid_row_struct),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    assert!(cast(&invalid_valid_row_list, &dst_type).is_err());
 }
