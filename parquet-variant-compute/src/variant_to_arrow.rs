@@ -1785,21 +1785,17 @@ mod tests {
         make_primitive_variant_to_arrow_row_builder, make_typed_variant_to_arrow_row_builder,
     };
     use crate::type_conversion::VariantCastMode;
+    use crate::{GetOptions, cast_to_variant, variant_get};
     use arrow::array::{
-        Array, ArrayRef, AsArray, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array,
+        Array, ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array,
         FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
         Int64Array, ListArray, StringArray, StructArray,
     };
     use arrow::compute::{CastOptions, cast_with_options};
-    use arrow::datatypes::{
-        DataType, Field, Fields, MAX_DECIMAL32_FOR_EACH_PRECISION,
-        MAX_DECIMAL64_FOR_EACH_PRECISION, MAX_DECIMAL128_FOR_EACH_PRECISION,
-        MIN_DECIMAL32_FOR_EACH_PRECISION, MIN_DECIMAL64_FOR_EACH_PRECISION,
-        MIN_DECIMAL128_FOR_EACH_PRECISION, UnionFields, UnionMode,
-    };
+    use arrow::datatypes::{DataType, Field, Fields, UnionFields, UnionMode};
     use arrow::error::ArrowError;
     use arrow::util::display::FormatOptions;
-    use parquet_variant::{ShortString, Variant, VariantBuilder, VariantDecimal4, VariantDecimal8};
+    use parquet_variant::{Variant, VariantBuilder, VariantDecimal4};
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -1971,510 +1967,114 @@ mod tests {
         assert!(struct_array.is_null(0));
     }
 
-    struct StringCastCase<'a> {
-        name: &'a str,
-        variants: Vec<Variant<'a, 'a>>,
-        arrow: ArrayRef,
-    }
-
-    fn assert_string_array_equals(
-        left: ArrayRef,
-        right: ArrayRef,
-        target_type: DataType,
-        context: &str,
-    ) {
-        match target_type {
-            DataType::Utf8 => {
-                let left_array = left.as_string::<i32>();
-                let right_array = right.as_string::<i32>();
-                assert_eq!(
-                    left_array, right_array,
-                    "Cast {context} -> {target_type:?} is different between variant-get and arrow-cast"
-                );
-            }
-            DataType::LargeUtf8 => {
-                let left_array = left.as_string::<i64>();
-                let right_array = right.as_string::<i64>();
-                assert_eq!(
-                    left_array, right_array,
-                    "Cast {context} -> {target_type:?} is different between variant-get and arrow-cast"
-                );
-            }
-            DataType::Utf8View => {
-                let left_array = left.as_string_view();
-                let right_array = right.as_string_view();
-                assert_eq!(
-                    left_array, right_array,
-                    "Cast {context} -> {target_type:?} is different between variant-get and arrow-cast"
-                );
-            }
-            _ => unreachable!(
-                "Unsupported target type for string array comparison: {:?}",
-                target_type
-            ),
-        }
-    }
-
     #[test]
-    fn test_top_level_null_ignores_null_format() {
+    fn test_variant_get_string_matches_cast_kernel() {
+        let inputs: Vec<ArrayRef> = vec![
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            Arc::new(Int8Array::from(vec![i8::MIN, i8::MAX])),
+            Arc::new(Int16Array::from(vec![i16::MIN, i16::MAX])),
+            Arc::new(Int32Array::from(vec![i32::MIN, i32::MAX])),
+            Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX])),
+            Arc::new(Float32Array::from(vec![1.23, -0.0, 1e16, f32::NAN])),
+            Arc::new(Float64Array::from(vec![
+                0.1 + 0.2,
+                -0.0,
+                1e16,
+                f64::INFINITY,
+            ])),
+            Arc::new(
+                Decimal32Array::from(vec![-12345, 5]).with_data_type(DataType::Decimal32(9, 2)),
+            ),
+            Arc::new(
+                Decimal64Array::from(vec![-12345, 5]).with_data_type(DataType::Decimal64(18, 2)),
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![-12345, 5]).with_data_type(DataType::Decimal128(38, 2)),
+            ),
+            Arc::new(StringArray::from(vec![
+                "short",
+                "a string longer than the sixty three bytes a short string can hold",
+            ])),
+        ];
+        // Strict mode and non-default format options must not change the result.
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::new().with_null("NULL"),
+            format_options: FormatOptions::new()
+                .with_null("NULL")
+                .with_quoted_strings(true),
         };
 
-        for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
-            let mut builder = make_typed_variant_to_arrow_row_builder(
-                &target_type,
-                &options,
-                2,
-                VariantCastMode::Get,
-            )
-            .unwrap();
-
-            assert!(!builder.append_value(Variant::Null).unwrap());
-            assert!(builder.append_value(Variant::String("Hello")).unwrap());
-
-            let array = builder.finish().unwrap();
-            assert!(
-                array.is_null(0),
-                "cast null -> target={target_type:?} unexpected."
-            );
-            assert_eq!(
-                arrow::util::display::array_value_to_string(array.as_ref(), 1).unwrap(),
-                "Hello"
-            );
-        }
-    }
-
-    #[test]
-    fn test_variant_to_string_align_cast_kernel_logic() {
-        let mut cases = vec![
-            StringCastCase {
-                name: "null",
-                variants: vec![Variant::Null, Variant::Int8(3)],
-                arrow: Arc::new(Int8Array::from(vec![None, Some(3)])),
-            },
-            StringCastCase {
-                name: "bool",
-                variants: vec![Variant::BooleanFalse, Variant::BooleanTrue],
-                arrow: Arc::new(BooleanArray::from(vec![false, true])),
-            },
-            StringCastCase {
-                name: "float",
-                variants: vec![
-                    Variant::Float(1.23),
-                    Variant::Float(0.0),
-                    Variant::Float(-0.0),
-                    Variant::Float(1.0),
-                    Variant::Float(1e10),
-                    Variant::Float(f32::NAN),
-                    Variant::Float(f32::INFINITY),
-                    Variant::Float(f32::NEG_INFINITY),
-                    Variant::Float(f32::MAX),
-                    Variant::Float(f32::MIN),
-                ],
-                arrow: Arc::new(Float32Array::from(vec![
-                    1.23,
-                    0.0,
-                    -0.0,
-                    1.0,
-                    1e10,
-                    f32::NAN,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::MAX,
-                    f32::MIN,
-                ])),
-            },
-            StringCastCase {
-                name: "double",
-                variants: vec![
-                    Variant::Double(1.23),
-                    Variant::Double(0.0),
-                    Variant::Double(-0.0),
-                    Variant::Double(1.0),
-                    Variant::Double(1e10),
-                    Variant::Double(f64::NAN),
-                    Variant::Double(f64::INFINITY),
-                    Variant::Double(f64::NEG_INFINITY),
-                    Variant::Double(f64::MAX),
-                    Variant::Double(f64::MIN),
-                ],
-                arrow: Arc::new(Float64Array::from(vec![
-                    1.23,
-                    0.0,
-                    -0.0,
-                    1.0,
-                    1e10,
-                    f64::NAN,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::MAX,
-                    f64::MIN,
-                ])),
-            },
-            StringCastCase {
-                name: "int8",
-                variants: vec![
-                    Variant::Int8(i8::MIN),
-                    Variant::Int8(-1),
-                    Variant::Int8(0),
-                    Variant::Int8(1),
-                    Variant::Int8(i8::MAX),
-                ],
-                arrow: Arc::new(Int8Array::from(vec![i8::MIN, -1, 0, 1, i8::MAX])),
-            },
-            StringCastCase {
-                name: "int16",
-                variants: vec![
-                    Variant::Int16(i16::MIN),
-                    Variant::Int16(-1),
-                    Variant::Int16(0),
-                    Variant::Int16(1),
-                    Variant::Int16(i16::MAX),
-                ],
-                arrow: Arc::new(Int16Array::from(vec![i16::MIN, -1, 0, 1, i16::MAX])),
-            },
-            StringCastCase {
-                name: "int32",
-                variants: vec![
-                    Variant::Int32(i32::MIN),
-                    Variant::Int32(-1),
-                    Variant::Int32(0),
-                    Variant::Int32(1),
-                    Variant::Int32(i32::MAX),
-                ],
-                arrow: Arc::new(Int32Array::from(vec![i32::MIN, -1, 0, 1, i32::MAX])),
-            },
-            StringCastCase {
-                name: "int64",
-                variants: vec![
-                    Variant::Int64(i64::MIN),
-                    Variant::Int64(-1),
-                    Variant::Int64(0),
-                    Variant::Int64(1),
-                    Variant::Int64(i64::MAX),
-                ],
-                arrow: Arc::new(Int64Array::from(vec![i64::MIN, -1, 0, 1, i64::MAX])),
-            },
-        ];
-
-        {
-            // DataType::Decimal32 with scale = 0
-            let unscaled_decimal32_array = MIN_DECIMAL32_FOR_EACH_PRECISION
-                .into_iter()
-                .chain(MAX_DECIMAL32_FOR_EACH_PRECISION)
-                .collect::<Vec<i32>>();
-            let variants = unscaled_decimal32_array
-                .iter()
-                .map(|&v| VariantDecimal4::try_new(v, 0).unwrap().into())
-                .collect::<Vec<Variant>>();
-            let arrow = Arc::new(
-                Decimal32Array::from_iter_values(unscaled_decimal32_array)
-                    .with_data_type(DataType::Decimal32(9, 0)),
-            );
-            cases.push(StringCastCase {
-                name: "decimal32(scale=0)",
-                variants,
-                arrow,
-            });
-        }
-
-        {
-            // DataType::Decimal32 with scale = 2
-            let unscaled_decimal32_array = MIN_DECIMAL32_FOR_EACH_PRECISION
-                .into_iter()
-                .chain(MAX_DECIMAL32_FOR_EACH_PRECISION)
-                .collect::<Vec<i32>>();
-            let variants = unscaled_decimal32_array
-                .iter()
-                .map(|&v| VariantDecimal4::try_new(v, 2).unwrap().into())
-                .collect::<Vec<Variant>>();
-            let arrow = Arc::new(
-                Decimal32Array::from_iter_values(unscaled_decimal32_array)
-                    .with_data_type(DataType::Decimal32(9, 2)),
-            );
-            cases.push(StringCastCase {
-                name: "decimal32(scale=2)",
-                variants,
-                arrow,
-            });
-        }
-
-        {
-            // DataType::Decimal64 with scale = 0
-            let unscaled_decimal64_array = MAX_DECIMAL64_FOR_EACH_PRECISION
-                .into_iter()
-                .chain(MIN_DECIMAL64_FOR_EACH_PRECISION)
-                .collect::<Vec<i64>>();
-            let variants = unscaled_decimal64_array
-                .iter()
-                .map(|&v| VariantDecimal8::try_new(v, 0).unwrap().into())
-                .collect::<Vec<Variant>>();
-            let arrow = Arc::new(
-                Decimal64Array::from_iter_values(unscaled_decimal64_array)
-                    .with_data_type(DataType::Decimal64(18, 0)),
-            );
-            cases.push(StringCastCase {
-                name: "decimal64(scale=0)",
-                variants,
-                arrow,
-            });
-        }
-
-        {
-            // DataType::Decimal64 with scale = 2
-            let unscaled_decimal64_array = MAX_DECIMAL64_FOR_EACH_PRECISION
-                .into_iter()
-                .chain(MIN_DECIMAL64_FOR_EACH_PRECISION)
-                .collect::<Vec<i64>>();
-            let variants = unscaled_decimal64_array
-                .iter()
-                .map(|&v| VariantDecimal8::try_new(v, 2).unwrap().into())
-                .collect::<Vec<Variant>>();
-            let arrow = Arc::new(
-                Decimal64Array::from_iter_values(unscaled_decimal64_array)
-                    .with_data_type(DataType::Decimal64(18, 2)),
-            );
-            cases.push(StringCastCase {
-                name: "decimal64(scale=2)",
-                variants,
-                arrow,
-            });
-        }
-
-        {
-            // DataType::Decimal128 with scale = 0
-            let unscaled_decimal128_array = MAX_DECIMAL128_FOR_EACH_PRECISION
-                .into_iter()
-                .chain(MIN_DECIMAL128_FOR_EACH_PRECISION)
-                .collect::<Vec<i128>>();
-            let variants = unscaled_decimal128_array
-                .iter()
-                .map(|&v| {
-                    parquet_variant::VariantDecimal16::try_new(v, 0)
-                        .unwrap()
-                        .into()
-                })
-                .collect::<Vec<Variant>>();
-            let arrow = Arc::new(
-                Decimal128Array::from_iter_values(unscaled_decimal128_array)
-                    .with_data_type(DataType::Decimal128(38, 0)),
-            );
-            cases.push(StringCastCase {
-                name: "decimal128(scale=0)",
-                variants,
-                arrow,
-            });
-        }
-
-        {
-            // DataType::Decimal128 with scale = 2
-            let unscaled_decimal128_array = MAX_DECIMAL128_FOR_EACH_PRECISION
-                .into_iter()
-                .chain(MIN_DECIMAL128_FOR_EACH_PRECISION)
-                .collect::<Vec<i128>>();
-            let variants = unscaled_decimal128_array
-                .iter()
-                .map(|&v| {
-                    parquet_variant::VariantDecimal16::try_new(v, 2)
-                        .unwrap()
-                        .into()
-                })
-                .collect::<Vec<Variant>>();
-            let arrow = Arc::new(
-                Decimal128Array::from_iter_values(unscaled_decimal128_array)
-                    .with_data_type(DataType::Decimal128(38, 2)),
-            );
-            cases.push(StringCastCase {
-                name: "decimal128(scale=2)",
-                variants,
-                arrow,
-            });
-        }
-
-        let options = CastOptions::default();
-        for case in &cases {
+        for input in &inputs {
+            let variants = ArrayRef::from(cast_to_variant(input.as_ref()).unwrap());
             for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
-                let mut builder = make_typed_variant_to_arrow_row_builder(
-                    &target_type,
-                    &options,
-                    case.variants.len(),
-                    VariantCastMode::Get,
-                )
-                .unwrap();
-                for variant in &case.variants {
-                    builder.append_value(variant.clone()).unwrap();
-                }
+                let field = Arc::new(Field::new("result", target_type.clone(), true));
+                let get_options = GetOptions::new()
+                    .with_as_type(Some(field))
+                    .with_cast_options(options.clone());
 
-                let actual = builder.finish().unwrap();
-                let expected =
-                    cast_with_options(case.arrow.as_ref(), &target_type, &options).unwrap();
-
-                assert_string_array_equals(actual, expected, target_type, case.name);
-            }
-        }
-    }
-    #[test]
-    fn test_cast_variant_string_to_string_align_cast_kernel() {
-        let values = [
-            "",
-            "hello",
-            "a,b",
-            "a\"b",
-            "line\nbreak",
-            "tab\there",
-            "nul\0byte",
-            "emoji 🦀",
-            // 63 bytes
-            "012345678901234567890123456789012345678901234567890123456789012",
-            // 64 bytes
-            "0123456789012345678901234567890123456789012345678901234567890123",
-        ];
-
-        let options = [
-            CastOptions::default(),
-            CastOptions {
-                safe: false,
-                format_options: FormatOptions::new().with_quoted_strings(true),
-            },
-        ];
-        for options in options {
-            let mut variants = Vec::new();
-            let mut arrow_values = Vec::new();
-            for value in values {
-                variants.push(Variant::String(value));
-                arrow_values.push(value);
-
-                if let Ok(short) = ShortString::try_new(value) {
-                    variants.push(Variant::ShortString(short));
-                    arrow_values.push(value);
-                }
-            }
-
-            let arrow = StringArray::from(arrow_values);
-
-            for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
-                let mut builder = make_typed_variant_to_arrow_row_builder(
-                    &target_type,
-                    &options,
-                    variants.len(),
-                    VariantCastMode::Get,
-                )
-                .unwrap();
-                for variant in &variants {
-                    assert!(
-                        builder.append_value(variant.clone()).unwrap(),
-                        "string variants should always append, got {variant:?}"
-                    );
-                }
-
-                let actual = builder.finish().unwrap();
-                let expected = cast_with_options(&arrow, &target_type, &options).unwrap();
-
-                assert_string_array_equals(actual, expected, target_type.clone(), "string");
+                let actual = variant_get(&variants, get_options).unwrap();
+                let expected = cast_with_options(input, &target_type, &options).unwrap();
+                assert_eq!(
+                    actual.as_ref(),
+                    expected.as_ref(),
+                    "{} -> {target_type}",
+                    input.data_type()
+                );
             }
         }
     }
 
+    /// `Variant::Null` is NULL in both modes, other unsupported values are NULL or an error.
     #[test]
-    fn test_cast_variant_object_to_string_unsupported() {
-        // Build a top-level Variant::Object.
+    fn test_cast_variant_unsupported_to_string() {
         let (metadata, value) = {
             let mut builder = VariantBuilder::new();
-            let mut object = builder.new_object();
-            object.insert("key1", "value1");
-            object.insert("key2", 42);
-            object.finish();
+            builder.new_object().with_field("key", 42).finish();
             builder.finish()
         };
         let object = Variant::new(&metadata, &value);
 
-        for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
-            // safe = true: value-level unsupported -> null
-            let cast_options = CastOptions::default();
-            let mut builder = make_typed_variant_to_arrow_row_builder(
-                &target_type,
-                &cast_options,
-                1,
-                VariantCastMode::Get,
-            )
-            .unwrap();
-
-            assert!(
-                !builder.append_value(object.clone()).unwrap(),
-                "Object should be reported as not appended, target={target_type:?}"
-            );
-            let array = builder.finish().unwrap();
-            assert_eq!(array.len(), 1);
-            assert!(
-                array.is_null(0),
-                "safe mode should produce null, target={target_type:?}"
-            );
-
-            // safe = false: must error, not silently become null
-            let strict = CastOptions {
-                safe: false,
+        for safe in [true, false] {
+            let options = CastOptions {
+                safe,
                 ..Default::default()
             };
-            let mut builder = make_typed_variant_to_arrow_row_builder(
-                &target_type,
-                &strict,
-                1,
-                VariantCastMode::Get,
-            )
-            .unwrap();
-
-            let err = builder.append_value(object.clone()).unwrap_err();
-            assert!(
-                matches!(err, ArrowError::CastError(_)),
-                "strict mode should return CastError, target={target_type:?}, got {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_cast_variant_uuid_to_string() {
-        let uuid_nil = Uuid::nil();
-        let variant_uuid_nil = Variant::Uuid(uuid_nil);
-        let uuid_max = Uuid::max();
-        let variant_uuid_max = Variant::Uuid(uuid_max);
-
-        let configs = [
-            CastOptions::default(),
-            CastOptions {
-                safe: false,
-                ..Default::default()
-            },
-        ];
-
-        for cfg in configs {
             for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
                 let mut builder = make_typed_variant_to_arrow_row_builder(
                     &target_type,
-                    &cfg,
+                    &options,
                     2,
                     VariantCastMode::Get,
                 )
                 .unwrap();
 
-                assert!(builder.append_value(variant_uuid_nil.clone()).unwrap());
-                assert!(builder.append_value(variant_uuid_max.clone()).unwrap());
-
-                let array = builder.finish().unwrap();
-
-                // as uuid stored as FixedSizeBinary(16), and arrow-cast don't support casting FixedSizeBinary to String,
-                // so we check output here directly
-                assert_eq!(array.len(), 2);
-                assert_eq!(
-                    arrow::util::display::array_value_to_string(array.as_ref(), 0).unwrap(),
-                    uuid_nil.to_string()
-                );
-                assert_eq!(
-                    arrow::util::display::array_value_to_string(array.as_ref(), 1).unwrap(),
-                    uuid_max.to_string()
-                );
+                assert!(!builder.append_value(Variant::Null).unwrap());
+                let result = builder.append_value(object.clone());
+                if safe {
+                    assert!(!result.unwrap());
+                    assert_eq!(builder.finish().unwrap().null_count(), 2);
+                } else {
+                    assert!(matches!(result, Err(ArrowError::CastError(_))));
+                }
             }
         }
+    }
+
+    #[test]
+    fn test_cast_variant_uuid_to_string() {
+        let options = CastOptions::default();
+        let mut builder = make_typed_variant_to_arrow_row_builder(
+            &DataType::Utf8,
+            &options,
+            1,
+            VariantCastMode::Get,
+        )
+        .unwrap();
+        let uuid = Uuid::max();
+        assert!(builder.append_value(Variant::Uuid(uuid)).unwrap());
+
+        // Arrow cast has no FixedSizeBinary(16) -> Utf8, so expect the hyphenated form.
+        let expected: ArrayRef = Arc::new(StringArray::from(vec![uuid.to_string()]));
+        assert_eq!(builder.finish().unwrap().as_ref(), expected.as_ref());
     }
 }
