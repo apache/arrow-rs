@@ -798,7 +798,7 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
                 field.metadata().contains_key("adjusted_to_utc"),
                 match unit {
                     TimeUnit::Millisecond => ParquetTimeUnit::MILLIS,
-                    u => unreachable!("Invalid unit for Time32: {:?}", u),
+                    u => return Err(arrow_err!("Invalid unit for Time32: {u:?}")),
                 },
             )))
             .with_repetition(repetition)
@@ -810,7 +810,7 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
                 match unit {
                     TimeUnit::Microsecond => ParquetTimeUnit::MICROS,
                     TimeUnit::Nanosecond => ParquetTimeUnit::NANOS,
-                    u => unreachable!("Invalid unit for Time64: {:?}", u),
+                    u => return Err(arrow_err!("Invalid unit for Time64: {u:?}")),
                 },
             )))
             .with_repetition(repetition)
@@ -964,7 +964,10 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
                 ))
             }
         }
-        DataType::Union(_, _) => unimplemented!("See ARROW-8817."),
+        DataType::Union(_, _) => Err(nyi_err!(
+            "Datatype {} is not yet supported",
+            field.data_type()
+        )),
         DataType::Dictionary(_, value) => {
             // Dictionary encoding not handled at the schema level
             let dict_field = field.clone().with_data_type(value.as_ref().clone());
@@ -1002,7 +1005,7 @@ mod tests {
         arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
         schema::{parser::parse_message_type, types::SchemaDescriptor},
     };
-    use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
+    use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, UnionFields, UnionMode};
 
     #[test]
     fn test_flat_primitives() {
@@ -2138,6 +2141,43 @@ mod tests {
             .convert(&arrow_schema);
 
         converted_arrow_schema.unwrap();
+    }
+
+    #[test]
+    fn test_union_field_returns_error() {
+        let fields = UnionFields::try_new(vec![0], vec![Field::new("a", DataType::Int32, true)]);
+        let union = DataType::Union(fields.unwrap(), UnionMode::Sparse);
+        for data_type in [
+            union.clone(),
+            DataType::Struct(vec![Field::new("nested", union.clone(), true)].into()),
+            DataType::List(Arc::new(Field::new("item", union.clone(), true))),
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(union)),
+        ] {
+            let schema = Arc::new(Schema::new(vec![Field::new("c", data_type, true)]));
+            let err = ArrowSchemaConverter::new().convert(&schema).unwrap_err();
+            assert!(matches!(err, ParquetError::NYI(_)), "{err}");
+            let err = ArrowWriter::try_new(Vec::new(), schema, None)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(matches!(err, ParquetError::NYI(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_invalid_time_unit_returns_error() {
+        for data_type in [
+            DataType::Time32(TimeUnit::Microsecond),
+            DataType::Time32(TimeUnit::Nanosecond),
+            DataType::Time64(TimeUnit::Second),
+            DataType::Time64(TimeUnit::Millisecond),
+        ] {
+            let schema = Schema::new(vec![Field::new("t", data_type.clone(), true)]);
+            let err = ArrowSchemaConverter::new().convert(&schema).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid unit"),
+                "{data_type}: {err}"
+            );
+        }
     }
 
     #[test]
