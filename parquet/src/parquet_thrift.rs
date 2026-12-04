@@ -458,7 +458,6 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
     fn read_double(&mut self) -> ThriftProtocolResult<f64>;
 
     /// Skip a ULEB128 encoded varint.
-    #[inline(always)]
     fn skip_vlq(&mut self) -> ThriftProtocolResult<()> {
         for index in 0..10 {
             let byte = self.read_byte()?;
