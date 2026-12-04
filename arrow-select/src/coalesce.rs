@@ -419,6 +419,19 @@ impl BatchCoalescer {
         batch: RecordBatch,
         indices: &dyn Array,
     ) -> Result<(), ArrowError> {
+        self.push_batch_with_indices_ref(&batch, indices)
+    }
+
+    /// Push a borrowed batch into the Coalescer after applying a set of indices.
+    ///
+    /// This is equivalent to [`Self::push_batch_with_indices`], but does not
+    /// require ownership of `batch`. This avoids cloning a batch when the same
+    /// input is selected into multiple coalescers.
+    pub fn push_batch_with_indices_ref(
+        &mut self,
+        batch: &RecordBatch,
+        indices: &dyn Array,
+    ) -> Result<(), ArrowError> {
         let u32_indices = indices
             .as_any()
             .downcast_ref::<UInt32Array>()
@@ -454,14 +467,14 @@ impl BatchCoalescer {
             // for every field in `batch.schema()`.
             unsafe { RecordBatch::new_unchecked(batch.schema(), columns, u32_arr.len()) }
         } else {
-            take_record_batch(&batch, indices)?
+            take_record_batch(batch, indices)?
         };
         self.push_batch(taken_batch)
     }
 
     fn push_batch_with_index(
         &mut self,
-        batch: RecordBatch,
+        batch: &RecordBatch,
         indices: &UInt32Array,
     ) -> Result<(), ArrowError> {
         if indices.is_empty() {
@@ -3137,6 +3150,22 @@ mod tests {
         let expected = uint32_batch_non_null(0..TOTAL_ROWS);
 
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn test_coalesce_push_borrowed_batch_with_indices() {
+        let batch = uint32_batch_non_null(0..10);
+        let indices = UInt32Array::from(vec![8, 3, 5]);
+        let mut coalescer = BatchCoalescer::new(batch.schema(), 10);
+
+        coalescer
+            .push_batch_with_indices_ref(&batch, &indices)
+            .unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+
+        let expected = uint32_batch_non_null([8, 3, 5].into_iter());
+        assert_eq!(coalescer.next_completed_batch().unwrap(), expected);
+        assert_eq!(batch.num_rows(), 10);
     }
 
     #[test]
