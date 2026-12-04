@@ -1279,10 +1279,26 @@ impl ArrayLevels {
         // When nni is empty (all-null chunk), start=0, end=0 → zero-length
         // array slice; write_batch_internal will process only the def/rep
         // levels and write no values.
-        // Indices are in level order, not sorted: list views can list leaf
-        // slots backwards or repeat them, so span the full range.
-        let start = nni.iter().min().copied().unwrap_or(0);
-        let end = nni.iter().max().map_or(0, |&i| i + 1);
+        // Non-nested indices are strictly increasing, so first/last give
+        // min/max in O(1). Nested indices are in level order, not sorted: list
+        // views can list leaf slots backwards or repeat them, so span the full
+        // min..=max range.
+        let (start, end) = if self.max_rep_level == 0 {
+            debug_assert!(nni.windows(2).all(|w| w[0] < w[1]));
+            (
+                nni.first().copied().unwrap_or(0),
+                nni.last().map_or(0, |&i| i + 1),
+            )
+        } else if let Some((&first, rest)) = nni.split_first() {
+            let (mut min, mut max) = (first, first);
+            for &idx in rest {
+                min = min.min(idx);
+                max = max.max(idx);
+            }
+            (min, max + 1)
+        } else {
+            (0, 0)
+        };
         // Shift indices to be relative to the sliced array.
         let non_null_indices = nni.iter().map(|&idx| idx - start).collect();
         // Slice the array to the computed range.
@@ -2812,6 +2828,49 @@ mod tests {
         assert_eq!(sliced.def_levels, LevelData::Materialized(vec![0, 0]));
         assert_eq!(sliced.non_null_indices, Vec::<usize>::new());
         assert_eq!(sliced.array.len(), 0);
+    }
+
+    #[test]
+    fn test_slice_for_chunk_unsorted_and_duplicate_indices() {
+        // Reversed and overlapping indices as produced by ListViewArray.
+        let array: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60]));
+        let logical_nulls = array.logical_nulls();
+        let levels = ArrayLevels {
+            def_levels: LevelData::Materialized(vec![2, 2, 2, 2, 2]),
+            rep_levels: LevelData::Materialized(vec![0, 1, 0, 1, 0]),
+            non_null_indices: vec![4, 2, 5, 2, 4],
+            max_def_level: 2,
+            max_rep_level: 1,
+            array,
+            logical_nulls,
+            validation_error: None,
+        };
+
+        // Chunk 0: indices [4, 2] -> min=2, max=4 -> array slice [2..5] = [30, 40, 50]
+        let chunk0 = levels.slice_for_chunk(&CdcChunk {
+            level_offset: 0,
+            num_levels: 2,
+            value_offset: 0,
+            num_values: 2,
+        });
+        assert_eq!(chunk0.non_null_indices, vec![2, 0]);
+        assert_eq!(
+            chunk0.array.as_primitive::<Int32Type>().values(),
+            &[30, 40, 50]
+        );
+
+        // Chunk 1: indices [5, 2, 4] -> min=2, max=5 -> array slice [2..6] = [30, 40, 50, 60]
+        let chunk1 = levels.slice_for_chunk(&CdcChunk {
+            level_offset: 2,
+            num_levels: 3,
+            value_offset: 2,
+            num_values: 3,
+        });
+        assert_eq!(chunk1.non_null_indices, vec![3, 0, 2]);
+        assert_eq!(
+            chunk1.array.as_primitive::<Int32Type>().values(),
+            &[30, 40, 50, 60]
+        );
     }
 
     #[test]
