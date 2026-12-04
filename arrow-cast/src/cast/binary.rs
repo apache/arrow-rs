@@ -174,6 +174,14 @@ where
         .iter()
         .map(|v| ByteView::from(*v).length as usize)
         .sum::<usize>();
+    if bytes > TO::Offset::MAX_OFFSET {
+        return Err(ArrowError::ComputeError(format!(
+            "Offset overflow when casting from {} to {}: {bytes} value bytes exceed the maximum offset {}",
+            array.data_type(),
+            TO::DATA_TYPE,
+            TO::Offset::MAX_OFFSET
+        )));
+    }
 
     let mut byte_array_builder = GenericByteBuilder::<TO>::with_capacity(len, bytes);
 
@@ -182,4 +190,45 @@ where
     }
 
     Ok(Arc::new(byte_array_builder.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_buffer::ScalarBuffer;
+
+    /// Builds a view array whose views all point at one shared 1 MiB buffer, so the
+    /// logical byte length passes `i32::MAX` without allocating 2 GiB.
+    fn oversized_view_array<T: ByteViewType>() -> GenericByteViewArray<T> {
+        const VALUE_LEN: u32 = 1 << 20;
+        let buffer = Buffer::from_vec(vec![b'a'; VALUE_LEN as usize]);
+        let view = ByteView::new(VALUE_LEN, b"aaaa")
+            .with_buffer_index(0)
+            .with_offset(0);
+        let count = (i32::MAX as usize / VALUE_LEN as usize) + 1;
+        let views = ScalarBuffer::from(vec![view.as_u128(); count]);
+        GenericByteViewArray::<T>::try_new(views, vec![buffer], None).unwrap()
+    }
+
+    #[test]
+    fn test_cast_view_to_byte_offset_overflow_errors() {
+        let strings = oversized_view_array::<StringViewType>();
+        let err =
+            cast_view_to_byte::<StringViewType, GenericStringType<i32>>(&strings).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Compute error: Offset overflow when casting from Utf8View to Utf8"),
+            "{err}"
+        );
+
+        let binaries = oversized_view_array::<BinaryViewType>();
+        let err =
+            cast_view_to_byte::<BinaryViewType, GenericBinaryType<i32>>(&binaries).unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "Compute error: Offset overflow when casting from BinaryView to Binary"
+            ),
+            "{err}"
+        );
+    }
 }
