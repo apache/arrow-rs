@@ -84,7 +84,7 @@ fn resize_output(output: &mut Vec<u8>, len: usize) -> Result<()> {
 }
 
 #[cfg(any(feature = "flate2", feature = "brotli", feature = "lz4", test))]
-fn append_decoded(
+fn append_decoded<const READ_SIZE: usize>(
     mut decoder: impl std::io::Read,
     output: &mut Vec<u8>,
     limit: Option<usize>,
@@ -112,7 +112,7 @@ fn append_decoded(
             // Bound initialization even when a decoder returns short reads into
             // a large reused destination.
             let read_len = if spare == 0 { 8192 } else { spare }
-                .min(32768)
+                .min(READ_SIZE)
                 .min(remaining);
             let end = start
                 .checked_add(read_len)
@@ -379,7 +379,7 @@ mod gzip_codec {
 
     use std::io::Write;
 
-    use flate2::{Compression, read, write};
+    use flate2::{Compression, bufread, write};
 
     use crate::compression::{Codec, append_decoded};
     use crate::errors::Result;
@@ -405,8 +405,9 @@ mod gzip_codec {
             output_buf: &mut Vec<u8>,
             uncompress_size: Option<usize>,
         ) -> Result<usize> {
-            append_decoded(
-                read::MultiGzDecoder::new(input_buf),
+            // Larger output chunks amortize DEFLATE's 32 KiB history-window work.
+            append_decoded::<{ 128 * 1024 }>(
+                bufread::MultiGzDecoder::new(input_buf),
                 output_buf,
                 uncompress_size,
             )
@@ -516,7 +517,7 @@ mod brotli_codec {
         ) -> Result<usize> {
             // This is compressed input buffering, not an output-size hint.
             let buffer_size = input_buf.len().max(1);
-            append_decoded(
+            append_decoded::<32768>(
                 brotli::Decompressor::new(input_buf, buffer_size),
                 output_buf,
                 uncompress_size,
@@ -593,7 +594,7 @@ mod lz4_codec {
             output_buf: &mut Vec<u8>,
             uncompress_size: Option<usize>,
         ) -> Result<usize> {
-            append_decoded(
+            append_decoded::<32768>(
                 lz4_flex::frame::FrameDecoder::new(input_buf),
                 output_buf,
                 uncompress_size,
@@ -1167,7 +1168,7 @@ mod tests {
         }
         let mut output = b"prefix".to_vec();
         assert_eq!(
-            append_decoded(InterruptedReader(0), &mut output, Some(5)).unwrap(),
+            append_decoded::<32768>(InterruptedReader(0), &mut output, Some(5)).unwrap(),
             5
         );
         assert_eq!(output, b"prefixvalue");
@@ -1255,6 +1256,76 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("corrupt"), "{error}");
         assert_eq!(output, b"prefix");
+    }
+
+    #[test]
+    fn test_gzip_output_chunk_boundary_and_limits() {
+        let mut codec = GZipCodec::new(GzipLevel::default());
+        let payload: Vec<_> = b"page values"
+            .iter()
+            .copied()
+            .cycle()
+            .take(128 * 1024 + 1)
+            .collect();
+        let mut compressed = Vec::new();
+        codec.compress(&payload, &mut compressed).unwrap();
+        for capacity in [0, payload.len() * 2] {
+            for limit in [None, Some(payload.len()), Some(usize::MAX)] {
+                let mut output = Vec::with_capacity(capacity);
+                output.extend_from_slice(b"prefix");
+                assert_eq!(
+                    codec.decompress(&compressed, &mut output, limit).unwrap(),
+                    payload.len()
+                );
+                assert_eq!(&output[..6], b"prefix");
+                assert_eq!(&output[6..], payload);
+            }
+            let mut output = Vec::with_capacity(capacity);
+            output.extend_from_slice(b"prefix");
+            let error = codec
+                .decompress(&compressed, &mut output, Some(payload.len() - 1))
+                .unwrap_err();
+            assert!(error.to_string().contains("exceeds uncompress_size"));
+            assert_eq!(output, b"prefix");
+        }
+    }
+
+    #[test]
+    fn test_gzip_trailer_errors_restore_output() {
+        use std::io::{Error, ErrorKind};
+
+        let mut codec = GZipCodec::new(GzipLevel::default());
+        let payload = b"page values";
+        let mut compressed = Vec::new();
+        codec.compress(payload, &mut compressed).unwrap();
+        let mut bad_crc = compressed.clone();
+        bad_crc[compressed.len() - 8] ^= 1;
+        let mut bad_size = compressed.clone();
+        bad_size[compressed.len() - 4] ^= 1;
+        let truncated = compressed[..compressed.len() - 1].to_vec();
+        let mut bad_next_header = compressed.clone();
+        bad_next_header.extend_from_slice(&[0; 10]);
+        for (input, kind) in [
+            (bad_crc, ErrorKind::InvalidInput),
+            (bad_size, ErrorKind::InvalidInput),
+            (truncated, ErrorKind::UnexpectedEof),
+            (bad_next_header, ErrorKind::InvalidInput),
+        ] {
+            for limit in [None, Some(payload.len())] {
+                let mut output = b"prefix".to_vec();
+                let error = codec.decompress(&input, &mut output, limit).unwrap_err();
+                let ParquetError::External(error) = error else {
+                    panic!("expected gzip decoder error, got {error}");
+                };
+                assert_eq!(error.downcast_ref::<Error>().unwrap().kind(), kind);
+                assert_eq!(output, b"prefix");
+                assert_eq!(
+                    codec.decompress(&compressed, &mut output, limit).unwrap(),
+                    payload.len()
+                );
+                assert_eq!(output, b"prefixpage values");
+            }
+        }
     }
 
     #[test]
