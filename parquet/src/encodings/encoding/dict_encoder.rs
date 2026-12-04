@@ -85,6 +85,7 @@ pub struct DictEncoder<T: DataType> {
     /// does not allocate the dedup table.
     interner: Option<Interner<KeyStorage<T>>>,
 
+    /// Type length of the column, kept to create `interner` on the first value.
     type_length: usize,
 
     /// The buffered indices
