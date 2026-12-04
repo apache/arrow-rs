@@ -293,7 +293,6 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
     }
 
     /// Read a ULEB128 encoded unsigned varint from the input.
-    #[inline(always)]
     fn read_vlq(&mut self) -> ThriftProtocolResult<u64> {
         // try the happy path first
         let byte = self.read_byte()?;
