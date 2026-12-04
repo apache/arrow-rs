@@ -77,8 +77,6 @@ pub(crate) struct ContentDefinedChunker {
     max_def_level: i16,
     /// Maximum repetition level for this column.
     max_rep_level: i16,
-    /// Definition level at the nearest REPEATED ancestor.
-    repeated_ancestor_def_level: i16,
 
     /// Minimum chunk size in bytes.
     /// The rolling hash will not be updated until this size is reached for each chunk.
@@ -116,7 +114,6 @@ impl ContentDefinedChunker {
         Ok(Self {
             max_def_level: desc.max_def_level(),
             max_rep_level: desc.max_rep_level(),
-            repeated_ancestor_def_level: desc.repeated_ancestor_def_level(),
             min_chunk_size: options.min_chunk_size as i64,
             max_chunk_size: options.max_chunk_size as i64,
             rolling_hash_mask,
@@ -262,6 +259,10 @@ impl ContentDefinedChunker {
     ///
     /// After each triplet [`need_new_chunk`](Self::need_new_chunk) is called to
     /// evaluate if we need to create a new chunk.
+    ///
+    /// `roll_value` receives the leaf array index of each non-null written
+    /// value. For nested columns (`max_rep_level > 0`), `non_null_indices` must
+    /// be provided and maps each written value to its leaf array position.
     fn calculate<F>(
         &mut self,
         def_levels: LevelDataRef<'_>,
@@ -289,6 +290,12 @@ impl ContentDefinedChunker {
             // Example: required Int32, array = [10, 20, 30]
             //   level:         0   1   2
             //   value_offset:  0   1   2
+            debug_assert!(
+                non_null_indices.is_none_or(|nni| {
+                    nni.len() == num_levels && nni.iter().enumerate().all(|(i, &idx)| i == idx)
+                }),
+                "flat non-null column expects identity non_null_indices"
+            );
             for offset in 0..num_levels {
                 roll_value(self, offset);
                 if self.need_new_chunk() {
@@ -321,6 +328,10 @@ impl ContentDefinedChunker {
                     // For non-nested data, the leaf array has one slot per
                     // level (nulls are array elements), so `offset` (the
                     // level index) is the correct array index for hashing.
+                    debug_assert!(
+                        non_null_indices.is_none_or(|nni| nni[value_offset] == offset),
+                        "flat nullable column expects non_null_indices[value_offset] == offset"
+                    );
                     roll_value(self, offset);
                 }
                 // Check boundary before incrementing value_offset so that
@@ -340,38 +351,13 @@ impl ContentDefinedChunker {
                 }
             }
         } else {
-            // Nested data with nulls. Two counters are needed:
-            //
-            //   leaf_offset: index into the leaf values array for hashing,
-            //     incremented for all leaf slots (def >= repeated_ancestor_def_level),
-            //     including null elements.
-            //
-            //   value_offset: index into non_null_indices for chunk boundaries,
-            //     incremented only for non-null leaf values (def == max_def_level).
-            //
-            // These diverge when nullable elements exist inside lists.
-            //
-            // Example: List<Int32?> with repeated_ancestor_def_level=2, max_def=3
-            //   row 0: [1, null, 2]   (3 leaf slots, 2 non-null)
-            //   row 1: [3]            (1 leaf slot, 1 non-null)
-            //
-            //   leaf array:    [1, null, 2, 3]
-            //   def_levels:    [3,  2,   3, 3]
-            //   rep_levels:    [0,  1,   1, 0]
-            //
-            //   level  def  leaf_offset  value_offset  action
-            //   ─────  ───  ───────────  ────────────  ──────────────────────────
-            //     0     3       0             0        roll_value(0), value++, leaf++
-            //     1     2       1             1        leaf++ only (null element)
-            //     2     3       2             1        roll_value(2), value++, leaf++
-            //     3     3       3             2        roll_value(3), value++, leaf++
-            //
-            // roll_value(2) correctly indexes leaf array position 2 (value "2").
-            // Using value_offset=1 would index position 1 (the null slot).
-            //
-            // Using value_offset for roll_value would hash the wrong array slot.
-            let mut leaf_offset: usize = 0;
-
+            // Nested data with repetition levels. `value_offset` counts only
+            // non-null leaf values (def == max_def_level) in written order, and
+            // `non_null_indices[value_offset]` gives each written value's leaf
+            // array position — even for sliced lists/maps, null-row child
+            // slots, and list views.
+            let non_null_indices =
+                non_null_indices.expect("non_null_indices required for nested data");
             for offset in 0..num_levels {
                 let def_level = def_levels
                     .value_at(offset)
@@ -383,15 +369,7 @@ impl ContentDefinedChunker {
                 self.roll_level(def_level);
                 self.roll_level(rep_level);
                 if def_level == self.max_def_level {
-                    // Hash the value actually written. `leaf_offset` counts
-                    // leaf slots in level order, which does not match the leaf
-                    // array for sliced lists, null-row child slots, or list
-                    // views; `non_null_indices` gives the leaf position of
-                    // each written value.
-                    let index = non_null_indices
-                        .map(|indices| indices[value_offset])
-                        .unwrap_or(leaf_offset);
-                    roll_value(self, index);
+                    roll_value(self, non_null_indices[value_offset]);
                 }
 
                 // Check boundary before incrementing value_offset so that
@@ -411,9 +389,6 @@ impl ContentDefinedChunker {
                 }
                 if def_level == self.max_def_level {
                     value_offset += 1;
-                }
-                if def_level >= self.repeated_ancestor_def_level {
-                    leaf_offset += 1;
                 }
             }
         }
@@ -436,13 +411,16 @@ impl ContentDefinedChunker {
 
     /// Compute CDC chunk boundaries by dispatching on the Arrow array's data type
     /// to feed value bytes into the rolling hash.
+    ///
+    /// `non_null_indices` gives the leaf array position of each non-null value
+    /// written for this column, in level order.
     #[cfg(feature = "arrow")]
     pub(crate) fn get_arrow_chunks(
         &mut self,
         def_levels: LevelDataRef<'_>,
         rep_levels: LevelDataRef<'_>,
         array: &dyn arrow_array::Array,
-        non_null_indices: Option<&[usize]>,
+        non_null_indices: &[usize],
     ) -> Result<Vec<CdcChunk>> {
         use arrow_array::cast::AsArray;
         use arrow_schema::DataType;
@@ -465,7 +443,7 @@ impl ContentDefinedChunker {
                     def_levels,
                     rep_levels,
                     num_levels,
-                    non_null_indices,
+                    Some(non_null_indices),
                     |c, i| {
                         let offset = i * $N;
                         let slice = &values[offset..offset + $N];
@@ -482,7 +460,7 @@ impl ContentDefinedChunker {
                     def_levels,
                     rep_levels,
                     num_levels,
-                    non_null_indices,
+                    Some(non_null_indices),
                     |c, i| {
                         c.roll(a.value(i).as_ref());
                     },
@@ -496,7 +474,7 @@ impl ContentDefinedChunker {
                 def_levels,
                 rep_levels,
                 num_levels,
-                non_null_indices,
+                Some(non_null_indices),
                 |_, _| {},
             ),
             DataType::Boolean => {
@@ -505,7 +483,7 @@ impl ContentDefinedChunker {
                     def_levels,
                     rep_levels,
                     num_levels,
-                    non_null_indices,
+                    Some(non_null_indices),
                     |c, i| {
                         c.roll_fixed(&[a.value(i) as u8]);
                     },
@@ -549,6 +527,11 @@ impl ContentDefinedChunker {
                 )));
             }
         };
+        debug_assert_eq!(
+            chunks.iter().map(|c| c.num_values).sum::<usize>(),
+            non_null_indices.len(),
+            "chunks must match non_null_indices length"
+        );
         Ok(chunks)
     }
 
@@ -741,24 +724,61 @@ mod tests {
         // Pattern: null at indices 0, 3, 6, 9, 12, 15, 18 → 7 nulls, 13 non-null
         let def_levels: Vec<i16> = (0..num_levels).map(|i| i16::from(i % 3 != 0)).collect();
         let expected_non_null: usize = def_levels.iter().filter(|&&d| d == 1).count();
+        let non_null_indices: Vec<usize> = (0..num_levels).filter(|&i| i % 3 != 0).collect();
 
+        let mut seen_indices = Vec::new();
         let chunks = chunker.calculate(
             LevelDataRef::Materialized(&def_levels),
             LevelDataRef::Absent,
             num_levels,
-            None,
+            Some(&non_null_indices),
             |c, i| {
+                seen_indices.push(i);
                 c.roll_fixed::<4>(&(i as i32).to_le_bytes());
             },
         );
 
         assert!(!chunks.is_empty());
+        assert_eq!(seen_indices, non_null_indices);
         let total_levels: usize = chunks.iter().map(|c| c.num_levels).sum();
         let total_values: usize = chunks.iter().map(|c| c.num_values).sum();
         assert_eq!(total_levels, num_levels);
         assert_eq!(total_values, expected_non_null);
         // With nulls present, total_values < total_levels
         assert!(total_values < total_levels);
+    }
+
+    #[test]
+    fn test_nested_uses_non_null_indices() {
+        let options = CdcOptions {
+            min_chunk_size: 4,
+            max_chunk_size: 64,
+            norm_level: 0,
+        };
+        let mut chunker = ContentDefinedChunker::new(&make_desc(3, 1), &options).unwrap();
+
+        // Row 0: [v0, null, v1]  -> def=[3, 2, 3], rep=[0, 1, 1]
+        // Row 1: null list       -> def=[0],       rep=[0]
+        // Row 2: []              -> def=[1],       rep=[0]
+        // Row 3: [v2]            -> def=[3],       rep=[0]
+        let def_levels = vec![3, 2, 3, 0, 1, 3];
+        let rep_levels = vec![0, 1, 1, 0, 0, 0];
+        let non_null_indices = vec![10, 4, 10];
+        let mut seen_indices = Vec::new();
+        let chunks = chunker.calculate(
+            LevelDataRef::Materialized(&def_levels),
+            LevelDataRef::Materialized(&rep_levels),
+            def_levels.len(),
+            Some(&non_null_indices),
+            |c, i| {
+                seen_indices.push(i);
+                c.roll_fixed::<4>(&(i as i32).to_le_bytes());
+            },
+        );
+
+        assert_eq!(seen_indices, non_null_indices);
+        assert_eq!(chunks.iter().map(|c| c.num_levels).sum::<usize>(), 6);
+        assert_eq!(chunks.iter().map(|c| c.num_values).sum::<usize>(), 3);
     }
 }
 
@@ -2344,15 +2364,22 @@ mod arrow_tests {
         let offset = 10usize;
 
         let array: Int32Array = (0..n).map(|i| test_hash(0, i as u64) as i32).collect();
+        let indices: Vec<usize> = (0..array.len()).collect();
         let mut chunker = super::ContentDefinedChunker::new(&desc, &options).unwrap();
         let chunks = chunker
-            .get_arrow_chunks(LevelDataRef::Absent, LevelDataRef::Absent, &array, None)
+            .get_arrow_chunks(LevelDataRef::Absent, LevelDataRef::Absent, &array, &indices)
             .unwrap();
 
         let sliced = array.slice(offset, n - offset);
+        let sliced_indices: Vec<usize> = (0..sliced.len()).collect();
         let mut chunker2 = super::ContentDefinedChunker::new(&desc, &options).unwrap();
         let chunks2 = chunker2
-            .get_arrow_chunks(LevelDataRef::Absent, LevelDataRef::Absent, &sliced, None)
+            .get_arrow_chunks(
+                LevelDataRef::Absent,
+                LevelDataRef::Absent,
+                &sliced,
+                &sliced_indices,
+            )
             .unwrap();
 
         let values: Vec<usize> = chunks.iter().map(|c| c.num_values).collect();
