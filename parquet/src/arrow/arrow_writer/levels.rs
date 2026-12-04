@@ -370,15 +370,26 @@ impl LevelInfoBuilder {
     /// Finish this [`LevelInfoBuilder`] returning the [`ArrayLevels`] for the leaf columns
     /// as enumerated by a depth-first search
     fn finish(self) -> Vec<ArrayLevels> {
+        let mut leaves = Vec::with_capacity(1);
+        self.finish_into(&mut leaves);
+        leaves
+    }
+
+    /// Push the [`ArrayLevels`] of the leaf columns into `leaves` in depth-first order.
+    fn finish_into(self, leaves: &mut Vec<ArrayLevels>) {
         match self {
-            LevelInfoBuilder::Required(v, _, _) => v.finish(),
-            LevelInfoBuilder::Primitive(v) => vec![v],
+            LevelInfoBuilder::Required(v, _, _) => v.finish_into(leaves),
+            LevelInfoBuilder::Primitive(v) => leaves.push(v),
             LevelInfoBuilder::List(v, _, _, _, _)
             | LevelInfoBuilder::LargeList(v, _, _, _, _)
             | LevelInfoBuilder::FixedSizeList(v, _, _, _)
             | LevelInfoBuilder::ListView(v, _, _, _, _)
-            | LevelInfoBuilder::LargeListView(v, _, _, _, _) => v.finish(),
-            LevelInfoBuilder::Struct(v, _, _) => v.into_iter().flat_map(|l| l.finish()).collect(),
+            | LevelInfoBuilder::LargeListView(v, _, _, _, _) => v.finish_into(leaves),
+            LevelInfoBuilder::Struct(children, _, _) => {
+                for c in children {
+                    c.finish_into(leaves)
+                }
+            }
         }
     }
 
