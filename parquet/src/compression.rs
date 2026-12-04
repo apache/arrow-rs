@@ -65,7 +65,14 @@ pub trait Codec: Send {
     ) -> Result<usize>;
 }
 
-#[cfg(any(feature = "snap", feature = "lz4", feature = "zstd", test))]
+#[cfg(any(
+    feature = "snap",
+    feature = "flate2",
+    feature = "brotli",
+    feature = "lz4",
+    feature = "zstd",
+    test
+))]
 fn resize_output(output: &mut Vec<u8>, len: usize) -> Result<()> {
     if len > output.len() {
         output
@@ -84,27 +91,44 @@ fn append_decoded(
 ) -> Result<usize> {
     let offset = output.len();
     let result = (|| {
-        let mut scratch = [0; 8192];
         loop {
-            let appended = output.len() - offset;
-            // Probe EOF at the exact limit without appending a byte or adding one
-            // to a potentially maximum-sized limit.
-            let remaining = limit.map_or(scratch.len(), |max| max - appended);
-            let read_len = remaining.min(scratch.len()).max(1);
-            let n = match decoder.read(&mut scratch[..read_len]) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            let start = output.len();
+            let appended = start - offset;
+            let remaining = limit.map_or(usize::MAX - start, |max| max - appended);
+            if remaining == 0 {
+                // Reading past the exact limit validates trailers without
+                // appending a byte or overflowing a maximum-sized limit.
+                let mut probe = [0];
+                match decoder.read(&mut probe) {
+                    Ok(0) => return Ok(appended),
+                    Ok(_) => {
+                        return Err(general_err!("Decompressed data exceeds uncompress_size"));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let spare = output.capacity() - start;
+            // Bound initialization even when a decoder returns short reads into
+            // a large reused destination.
+            let read_len = if spare == 0 { 8192 } else { spare }
+                .min(32768)
+                .min(remaining);
+            let end = start
+                .checked_add(read_len)
+                .ok_or_else(|| general_err!("Decompressed output size overflow"))?;
+            resize_output(output, end)?;
+            let n = match decoder.read(&mut output[start..end]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    output.truncate(start);
+                    continue;
+                }
                 result => result?,
             };
+            output.truncate(start + n);
             if n == 0 {
                 return Ok(appended);
             }
-            if n > remaining {
-                return Err(general_err!("Decompressed data exceeds uncompress_size"));
-            }
-            output
-                .try_reserve(n)
-                .map_err(|e| ParquetError::External(Box::new(e)))?;
-            output.extend_from_slice(&scratch[..n]);
         }
     })();
     if result.is_err() {
@@ -490,9 +514,8 @@ mod brotli_codec {
             output_buf: &mut Vec<u8>,
             uncompress_size: Option<usize>,
         ) -> Result<usize> {
-            let buffer_size = uncompress_size
-                .unwrap_or(BROTLI_DEFAULT_BUFFER_SIZE)
-                .clamp(1, BROTLI_DEFAULT_BUFFER_SIZE);
+            // This is compressed input buffering, not an output-size hint.
+            let buffer_size = input_buf.len().max(1);
             append_decoded(
                 brotli::Decompressor::new(input_buf, buffer_size),
                 output_buf,
@@ -640,6 +663,9 @@ mod zstd_codec {
                 let mut len = output_buf
                     .capacity()
                     .saturating_sub(offset)
+                    // Bound speculation by supplied bytes, not frame declarations.
+                    // Higher expansion ratios still use bounded bulk retries.
+                    .max(input_buf.len().saturating_mul(4))
                     .max(8192)
                     .min(limit);
                 loop {
@@ -735,6 +761,7 @@ mod lz4_raw_codec {
     use crate::compression::{Codec, resize_output};
     use crate::errors::ParquetError;
     use crate::errors::Result;
+    use lz4_flex::block::DecompressError;
 
     /// Codec for LZ4 Raw compression algorithm.
     pub struct LZ4RawCodec {}
@@ -763,6 +790,7 @@ mod lz4_raw_codec {
                 let mut len = output_buf
                     .capacity()
                     .saturating_sub(offset)
+                    .max(input_buf.len().saturating_mul(4))
                     .max(8192)
                     .min(required_len);
                 loop {
@@ -778,9 +806,7 @@ mod lz4_raw_codec {
                                 "LZ4RawCodec uncompress_size is not the expected one"
                             ));
                         }
-                        Err(lz4_flex::block::DecompressError::OutputTooSmall { .. })
-                            if len < required_len =>
-                        {
+                        Err(DecompressError::OutputTooSmall { .. }) if len < required_len => {
                             // The reported required size is not validated output.
                             // Grow incrementally instead of allocating a forged declaration.
                             len = len.saturating_mul(2).min(required_len);
@@ -1120,6 +1146,34 @@ mod tests {
     }
 
     #[test]
+    fn test_append_decoded_retries_interrupted_reads_and_eof_probe() {
+        use std::io::{Error, ErrorKind, Read};
+
+        struct InterruptedReader(usize);
+        impl Read for InterruptedReader {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                let step = self.0;
+                self.0 += 1;
+                match step {
+                    0 | 2 => Err(Error::from(ErrorKind::Interrupted)),
+                    1 => {
+                        output[..5].copy_from_slice(b"value");
+                        Ok(5)
+                    }
+                    3 => Ok(0),
+                    _ => panic!("unexpected read"),
+                }
+            }
+        }
+        let mut output = b"prefix".to_vec();
+        assert_eq!(
+            append_decoded(InterruptedReader(0), &mut output, Some(5)).unwrap(),
+            5
+        );
+        assert_eq!(output, b"prefixvalue");
+    }
+
+    #[test]
     fn test_snappy_corruption_rollback_and_recovery() {
         let mut codec = SnappyCodec::new();
         let mut output = b"prefix".to_vec();
@@ -1201,6 +1255,64 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("corrupt"), "{error}");
         assert_eq!(output, b"prefix");
+    }
+
+    #[test]
+    fn test_lz4_raw_high_expansion_and_extended_lengths() {
+        let mut codec = LZ4RawCodec::new();
+        // One literal seeds an offset-one match, then five final literals:
+        // | literal | match (4 + 15 + 32*255 + 8) | final literals |
+        // | a       | 8187 copies of a             | tails          |
+        let mut compressed = vec![0x1f, b'a', 1, 0];
+        compressed.extend_from_slice(&[255; 32]);
+        compressed.extend_from_slice(&[8, 0x50, b't', b'a', b'i', b'l', b's']);
+        let mut expected = vec![b'a'; 8188];
+        expected.extend_from_slice(b"tails");
+        for capacity in [0, 32768] {
+            let mut output = Vec::with_capacity(capacity);
+            output.extend_from_slice(b"prefix");
+            assert_eq!(
+                codec
+                    .decompress(&compressed, &mut output, Some(8193))
+                    .unwrap(),
+                8193
+            );
+            assert_eq!(output, [b"prefix".as_slice(), &expected].concat());
+        }
+
+        let literals: Vec<_> = (0..=255).collect();
+        let mut compressed = vec![0xf0, 241]; // 15 + 241 final literals.
+        compressed.extend_from_slice(&literals);
+        let mut output = b"prefix".to_vec();
+        assert_eq!(
+            codec
+                .decompress(&compressed, &mut output, Some(256))
+                .unwrap(),
+            256
+        );
+        assert_eq!(output, [b"prefix".as_slice(), &literals].concat());
+    }
+
+    #[test]
+    fn test_lz4_raw_malformed_sequences_restore_output() {
+        let mut codec = LZ4RawCodec::new();
+        let cases: &[(&[u8], &str)] = &[
+            (&[0xf0, 255], "expected another byte"), // Truncated literal length.
+            (&[0x20, b'a'], "literal is out of bounds"),
+            (&[0x10, b'a', 1], "expected another byte"), // Truncated offset.
+            (&[0x10, b'a', 0, 0, 0], "not a valid match offset"),
+            (&[0x10, b'a', 2, 0, 0], "offset to copy"),
+            (&[0x1f, b'a', 1, 0, 255], "expected another byte"), // Match length.
+        ];
+        for &(compressed, message) in cases {
+            let mut output = b"prefix".to_vec();
+            let error = codec
+                .decompress(compressed, &mut output, Some(usize::MAX))
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(output, b"prefix");
+            assert!(output.capacity() <= 16384);
+        }
     }
 
     #[test]
@@ -1297,6 +1409,51 @@ mod tests {
             1
         );
         assert_eq!(output, b"a");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Zstd calls native C functions unsupported by Miri
+    fn test_zstd_high_expansion_still_grows_bounded_output() {
+        let mut codec = ZSTDCodec::new(ZstdLevel::default());
+        let expected = vec![b'a'; 65536];
+        let mut compressed = Vec::new();
+        codec.compress(&expected, &mut compressed).unwrap();
+        assert!(compressed.len() * 4 < 8192);
+        let mut output = b"prefix".to_vec();
+        let error = codec
+            .decompress(&compressed, &mut output, Some(expected.len() - 1))
+            .unwrap_err();
+        assert!(error.to_string().contains("too small"), "{error}");
+        assert_eq!(output, b"prefix");
+        output.shrink_to_fit();
+        assert_eq!(
+            codec
+                .decompress(&compressed, &mut output, Some(expected.len()))
+                .unwrap(),
+            expected.len()
+        );
+        assert_eq!(output, [b"prefix".as_slice(), &expected].concat());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Zstd calls native C functions unsupported by Miri
+    fn test_zstd_skippable_input_allocation_is_input_proportional() {
+        let mut codec = ZSTDCodec::new(ZstdLevel::default());
+        let mut compressed = vec![0x50, 0x2a, 0x4d, 0x18];
+        compressed.extend_from_slice(&65536u32.to_le_bytes());
+        compressed.resize(65536 + 8, b'x');
+        codec.compress(b"value", &mut compressed).unwrap();
+        for limit in [None, Some(usize::MAX)] {
+            let mut output = b"prefix".to_vec();
+            assert_eq!(
+                codec.decompress(&compressed, &mut output, limit).unwrap(),
+                5
+            );
+            assert_eq!(output, b"prefixvalue");
+            // Speculative allocation follows supplied input, not the output
+            // declaration; skippable bytes need not produce any output.
+            assert!(output.capacity() <= 2 * (6 + compressed.len() * 4));
+        }
     }
 
     #[test]
