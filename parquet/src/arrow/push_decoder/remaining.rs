@@ -110,7 +110,10 @@ impl RemainingRowGroups {
     pub(super) fn scan_plan(&self) -> ScanPlan {
         self.row_group_reader_builder
             .scan_plan_builder(self.frontier.clone())
-            .with_active_row_group(self.active_row_group.clone())
+            .with_active_row_group(
+                self.active_row_group.clone(),
+                self.row_group_reader_builder.is_incremental(),
+            )
             .build()
     }
 
