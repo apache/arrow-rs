@@ -1,33 +1,34 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Generates the Rust bindings for the Arrow Flight protobuf definitions.
 
 use std::{fs::OpenOptions, io::Write, path::Path};
 
+use prost::Message;
+use tonic_prost_build::FileDescriptorSet;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proto_dir = Path::new("../format");
     let proto_path = Path::new("../format/Flight.proto");
+    let descriptor_path = Path::new("src/flight_descriptor.bin");
 
     tonic_prost_build::configure()
         // protoc in Ubuntu builder needs this option
         .protoc_arg("--experimental_allow_proto3_optional")
         .out_dir("src")
+        .file_descriptor_set_path(descriptor_path)
         .compile_with_config(prost_config(), &[proto_path], &[proto_dir])?;
+
+    let mut descriptors = FileDescriptorSet::decode(std::fs::read(descriptor_path)?.as_slice())?;
+    // Comments and source locations can differ between protobuf installations,
+    // causing the vendored-code CI check to fail. Strip them after code generation
+    // to preserve the generated Rust documentation.
+    for file in &mut descriptors.file {
+        file.source_code_info = None;
+    }
+    std::fs::write(descriptor_path, descriptors.encode_to_vec())?;
 
     let buffer = std::fs::read_to_string("src/arrow.flight.protocol.rs")?;
     // append warning that file was auto-generated

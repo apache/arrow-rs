@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Defines take kernel for [Array]
 
@@ -191,7 +178,7 @@ pub unsafe fn take_arrays_unchecked(
 }
 
 /// Verifies that the non-null values of `indices` are all `< len`
-fn check_bounds<T: ArrowPrimitiveType>(
+pub(crate) fn check_bounds<T: ArrowPrimitiveType>(
     len: usize,
     indices: &PrimitiveArray<T>,
 ) -> Result<(), ArrowError>
@@ -207,7 +194,14 @@ where
         };
     };
 
-    if indices.null_count() > 0 {
+    // Null slots usually hold in-bounds values, so first check every value with a loop that
+    // vectorizes, and look at validity only if that finds one out of bounds
+    let in_bounds = indices.values().iter().fold(true, |in_bounds, &i| {
+        in_bounds & (i >= T::Native::ZERO) & (i < len)
+    });
+    if in_bounds {
+        Ok(())
+    } else if indices.null_count() > 0 {
         indices.iter().flatten().try_for_each(|index| {
             if index >= len {
                 return Err(ArrowError::ComputeError(format!(
@@ -217,20 +211,13 @@ where
             Ok(())
         })
     } else {
-        let in_bounds = indices.values().iter().fold(true, |in_bounds, &i| {
-            in_bounds & (i >= T::Native::ZERO) & (i < len)
-        });
-
-        if !in_bounds {
-            for &index in indices.values() {
-                if index < T::Native::ZERO || index >= len {
-                    return Err(ArrowError::ComputeError(format!(
-                        "Array index out of bounds, cannot get item at index {index} from {len} entries"
-                    )));
-                }
+        for &index in indices.values() {
+            if index < T::Native::ZERO || index >= len {
+                return Err(ArrowError::ComputeError(format!(
+                    "Array index out of bounds, cannot get item at index {index} from {len} entries"
+                )));
             }
         }
-
         Ok(())
     }
 }
@@ -306,7 +293,7 @@ fn take_impl<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
             let arrays  = array
                 .columns()
                 .iter()
-                .map(|a| take_impl::<_, VALIDATE_INDICES>(a.as_ref(), indices))
+                .map(|a| take_masked_child::<_, VALIDATE_INDICES>(a.as_ref(), indices))
                 .collect::<Result<Vec<ArrayRef>, _>>()?;
             let fields: Vec<(FieldRef, ArrayRef)> =
                 fields.iter().cloned().zip(arrays).collect();
@@ -483,10 +470,13 @@ fn union_null_type_id(fields: &UnionFields) -> Result<i8, ArrowError> {
 /// be represented by a descendant that is marked nullable. A field marked
 /// nullable is not sufficient if its nested type cannot store a null.
 fn field_can_represent_take_null(field: &FieldRef) -> bool {
-    if !field.is_nullable() {
-        return false;
-    }
-    match field.data_type() {
+    field.is_nullable() && data_type_can_represent_take_null(field.data_type())
+}
+
+/// Whether an array of `data_type` can physically store a newly introduced
+/// null, whatever the nullability of the field that holds it.
+fn data_type_can_represent_take_null(data_type: &DataType) -> bool {
+    match data_type {
         DataType::RunEndEncoded(_, values) => field_can_represent_take_null(values),
         DataType::Union(fields, _) => fields
             .iter()
@@ -521,6 +511,26 @@ fn take_sparse_union_child<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES
                 .nulls(None)
                 .build()?,
         ));
+    }
+
+    take_impl::<_, VALIDATE_INDICES>(values, &indices_without_nulls(indices))
+}
+
+/// Takes a child of a struct or fixed-size list for `indices`.
+///
+/// The parent marks the rows of null take indices null in its own validity, so
+/// the child's values at those rows are unspecified. A child that cannot store
+/// a null is taken with dummy indices there instead, unless it is empty and
+/// has no value to use as a dummy.
+fn take_masked_child<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
+    values: &dyn Array,
+    indices: &PrimitiveArray<IndexType>,
+) -> Result<ArrayRef, ArrowError> {
+    if indices.null_count() == 0
+        || data_type_can_represent_take_null(values.data_type())
+        || values.is_empty()
+    {
+        return take_impl::<_, VALIDATE_INDICES>(values, indices);
     }
 
     take_impl::<_, VALIDATE_INDICES>(values, &indices_without_nulls(indices))
@@ -657,7 +667,7 @@ unsafe fn pack_bit(src: *const u8, bit_idx: usize, out_pos: usize) -> u8 {
 }
 
 #[inline(never)]
-fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
+pub(crate) fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     values: &BooleanBuffer,
     indices: &PrimitiveArray<I>,
 ) -> BooleanBuffer {
@@ -1027,6 +1037,12 @@ where
 {
     let src_offsets = values.value_offsets();
     let child_data = values.values().to_data();
+    // The number of child values that the rows use, excluding values outside a slice
+    let visible_child_len = (values.offsets().last() - values.offsets().first()).as_usize();
+    // An estimate of the output's child length, from the average length of the rows
+    let estimated_child_len = visible_child_len
+        .checked_div(values.len())
+        .map_or(0, |avg| avg.saturating_mul(indices.len()));
     let nulls = take_nulls::<_, VALIDATE_INDICES>(values.nulls(), indices);
 
     let mut dst_offsets = Vec::with_capacity(indices.len() + 1);
@@ -1040,15 +1056,9 @@ where
         let values_buf = &child_data.buffers()[0];
         let child_buf_offset = child_data.offset() * bytes_per_value;
 
-        let avg_row_len = child_data
-            .len()
-            .checked_div(values.len().max(1))
-            .unwrap_or(0);
-        let mut dst_buf = MutableBuffer::new(
-            avg_row_len
-                .saturating_mul(indices.len())
-                .saturating_mul(bytes_per_value),
-        );
+        let capacity = estimated_child_len.saturating_mul(bytes_per_value);
+        let mut dst_buf = MutableBuffer::try_with_capacity(capacity)
+            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
 
         let mut child_len = OffsetType::Native::zero();
 
@@ -1058,7 +1068,9 @@ where
                     let row = idx.as_usize();
                     let start = child_buf_offset + src_offsets[row].as_usize() * bytes_per_value;
                     let end = child_buf_offset + src_offsets[row + 1].as_usize() * bytes_per_value;
-                    dst_buf.extend_from_slice(&values_buf[start..end]);
+                    dst_buf
+                        .try_extend_from_slice(&values_buf[start..end])
+                        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
                     child_len = child_len
                         .checked_add(&(src_offsets[row + 1] - src_offsets[row]))
                         .ok_or_else(|| ArrowError::OffsetOverflowError(child_len.as_usize()))?;
@@ -1091,7 +1103,9 @@ where
                             )
                         }
                     };
-                    dst_buf.extend_from_slice(&values_buf[start..end]);
+                    dst_buf
+                        .try_extend_from_slice(&values_buf[start..end])
+                        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
                     child_len = child_len
                         .checked_add(&(src_offsets[row + 1] - src_offsets[row]))
                         .ok_or_else(|| ArrowError::OffsetOverflowError(child_len.as_usize()))?;
@@ -1121,13 +1135,11 @@ where
         return GenericListArray::<OffsetType::Native>::try_new(field, offsets, child, nulls);
     }
 
-    let capacity = child_data
-        .len()
-        .checked_div(values.len())
-        .map(|avg| avg * indices.len())
-        .unwrap_or_default();
-    let mut mutable =
-        MutableArrayData::new(vec![&child_data], child_data.null_count() > 0, capacity);
+    let mut mutable = MutableArrayData::try_new(
+        vec![&child_data],
+        child_data.null_count() > 0,
+        estimated_child_len,
+    )?;
 
     match nulls.as_ref().filter(|n| n.null_count() > 0) {
         None => {
@@ -1242,10 +1254,10 @@ fn take_fixed_size_list<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: b
             length as usize,
             element_size,
             nulls.as_ref(),
-        )
+        )?
     } else {
         let list_indices = take_value_indices_from_fixed_size_list(values, indices, length)?;
-        take_impl::<UInt32Type, VALIDATE_INDICES>(child.as_ref(), &list_indices)?
+        take_masked_child::<UInt32Type, VALIDATE_INDICES>(child.as_ref(), &list_indices)?
     };
 
     FixedSizeListArray::try_new_with_length(
@@ -1264,19 +1276,25 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
     list_size: usize,
     element_size: usize,
     taken_row_nulls: Option<&NullBuffer>,
-) -> ArrayRef {
-    let row_bytes = list_size * element_size;
+) -> Result<ArrayRef, ArrowError> {
+    let row_bytes = list_size
+        .checked_mul(element_size)
+        .ok_or_else(|| ArrowError::MemoryError("take output size overflow".into()))?;
     let child_data = child.to_data();
     let src = child_data.buffers()[0].as_slice();
     let child_byte_offset = child_data.offset() * element_size;
 
-    debug_assert!(
-        indices.len().checked_mul(row_bytes).is_some(),
-        "take_fixed_size_list_primitive: output buffer size overflows usize"
-    );
-    let out_len = indices.len() * list_size;
+    let out_len = indices
+        .len()
+        .checked_mul(list_size)
+        .ok_or_else(|| ArrowError::MemoryError("take output size overflow".into()))?;
+    let out_byte_len = indices
+        .len()
+        .checked_mul(row_bytes)
+        .ok_or_else(|| ArrowError::MemoryError("take output size overflow".into()))?;
 
-    let mut out = MutableBuffer::from_len_zeroed(indices.len() * row_bytes);
+    let mut out = MutableBuffer::try_from_len_zeroed(out_byte_len)
+        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     let out_slice = out.as_slice_mut();
 
     if indices.null_count() == 0 {
@@ -1295,12 +1313,19 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
         }
     }
     // Expand the per-row null bitmap to per-element: each null row produces `list_size` null elements.
-    let child_null_buf = taken_row_nulls.map(|n| n.expand(list_size).buffer().clone());
+    let child_null_buf = taken_row_nulls
+        .map(|n| {
+            n.try_expand(list_size)
+                .map(|n| n.buffer().clone())
+                .map_err(|e| ArrowError::MemoryError(e.to_string()))
+        })
+        .transpose()?;
 
     // SAFETY:
     // - The data buffer has `indices.len() * row_bytes` bytes = `out_len` elements of a
     //   primitive type, matching `.len(out_len)`.
-    // - The null buffer (when present) is `ceil(out_len, 8)` bytes via `expand(list_size).buffer()`.
+    // - The null buffer (when present) is `ceil(out_len, 8)` bytes via
+    //   `try_expand(list_size).buffer()`.
     // - Primitive types have exactly one value buffer.
     let array_data = unsafe {
         ArrayData::builder(child.data_type().clone())
@@ -1309,7 +1334,7 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
             .null_bit_buffer(child_null_buf)
             .build_unchecked()
     };
-    make_array(array_data)
+    Ok(make_array(array_data))
 }
 
 /// The take kernel implementation for `FixedSizeBinaryArray`.
@@ -1338,7 +1363,7 @@ fn take_fixed_size_binary<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES:
     let value_nulls = take_nulls::<_, VALIDATE_INDICES>(values.nulls(), indices);
     let final_nulls = NullBuffer::union(value_nulls.as_ref(), indices.nulls());
 
-    return FixedSizeBinaryArray::try_new(size, result_buffer, final_nulls);
+    return FixedSizeBinaryArray::try_new_with_len(size, result_buffer, final_nulls, indices.len());
 
     /// Implementation of the take kernel for fixed size binary arrays.
     #[inline(never)]
@@ -1675,6 +1700,12 @@ to_indices_reinterpret!(Int64Type, UInt64Type);
 ///
 /// This function will call [`take`] on each array of the [`RecordBatch`] and assemble a new [`RecordBatch`].
 ///
+/// # Errors
+/// This function errors whenever:
+/// * `indices` is not an integer array
+/// * A non-null index is not less than the number of rows
+/// * A taken column's offsets overflow, e.g. more than `i32::MAX` bytes of `Utf8` data
+///
 /// # Example
 /// ```
 /// # use std::sync::Arc;
@@ -1716,16 +1747,18 @@ pub fn take_record_batch(
     downcast_integer_array!(
         indices => {
             let indices = indices.to_indices();
-            let cols = record_batch.columns();
-            let mut columns = Vec::with_capacity(cols.len());
-            if let Some(first) = cols.first() {
-                columns.push(take_impl::<_, true>(first.as_ref(), &indices)?);
-                for col in &cols[1..] {
-                    columns.push(take_impl::<_, false>(col.as_ref(), &indices)?);
-                }
-            }
-            // Safety: indices were validated by the first take_impl call
-            Ok(unsafe { RecordBatch::new_unchecked(record_batch.schema(), columns, indices.len()) })
+            // Check once against the row count, which every column shares. A checked take of
+            // one column would not do: some types (e.g. `Null`) read no index.
+            check_bounds(record_batch.num_rows(), &indices)?;
+            let columns = record_batch
+                .columns()
+                .iter()
+                .map(|c| take_impl::<_, false>(c.as_ref(), &indices))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Null indices can put nulls in non-nullable columns, which this rejects. The
+            // row count is needed for a batch with no columns.
+            let options = RecordBatchOptions::new().with_row_count(Some(indices.len()));
+            RecordBatch::try_new_with_options(record_batch.schema(), columns, &options)
         },
         d => Err(ArrowError::InvalidArgumentError(format!("Take only supported for integers, got {d:?}")))
     )
@@ -1736,7 +1769,7 @@ mod tests {
     use super::*;
     use arrow_array::builder::*;
     use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
-    use arrow_schema::{Field, Fields, TimeUnit, UnionFields};
+    use arrow_schema::{Field, Fields, Schema, TimeUnit, UnionFields};
     use num_traits::ToPrimitive;
 
     fn test_take_decimal_arrays(
@@ -3259,6 +3292,38 @@ mod tests {
     }
 
     #[test]
+    fn test_take_sliced_list_memory_size() {
+        // Takes the same rows from a two-row slice of a large array and from an unsliced
+        // copy of those two rows. The results should be equal and use the same memory.
+        fn check(parent: ArrayRef, unsliced: ArrayRef) {
+            let sliced = parent.slice(500, 2);
+            let indices = UInt32Array::from_iter_values((0..100).map(|i| i % 2));
+            let actual = take(&sliced, &indices, None).unwrap();
+            let expected = take(&unsliced, &indices, None).unwrap();
+            assert_eq!(&actual, &expected);
+            assert_eq!(
+                actual.get_array_memory_size(),
+                expected.get_array_memory_size()
+            );
+        }
+
+        // Lists of 10 values per row
+        let list = |rows: usize, values: ArrayRef| -> ArrayRef {
+            let field = Arc::new(Field::new_list_field(values.data_type().clone(), false));
+            let offsets = OffsetBuffer::from_repeated_length(10, rows);
+            Arc::new(ListArray::new(field, offsets, values, None))
+        };
+        check(
+            list(1000, Arc::new(Int64Array::from(vec![1; 10_000]))),
+            list(2, Arc::new(Int64Array::from(vec![1; 20]))),
+        );
+        check(
+            list(1000, Arc::new(StringArray::from(vec!["a"; 10_000]))),
+            list(2, Arc::new(StringArray::from(vec!["a"; 20]))),
+        );
+    }
+
+    #[test]
     fn test_take_runs() {
         let logical_array: Vec<i32> = vec![1_i32, 1, 2, 2, 1, 1, 1, 2, 2, 1, 1, 2, 2];
 
@@ -3319,6 +3384,72 @@ mod tests {
             error.to_string(),
             "Compute error: Cannot take null indices from a RunEndEncoded array with a non-nullable values field"
         );
+    }
+
+    #[test]
+    fn test_take_null_indices_masked_by_parent() {
+        // Neither child can store a null, but a struct or fixed-size list masks
+        // the rows of null indices with its own validity.
+        let ree: ArrayRef = Arc::new(unsafe {
+            RunArray::<Int32Type>::new_unchecked(
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                    Arc::new(Field::new("values", DataType::Int32, false)),
+                ),
+                RunEndBuffer::new(vec![1_i32, 2].into(), 0, 2),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            )
+        });
+        let union_fields =
+            UnionFields::try_new(vec![0], vec![Field::new("a", DataType::Int32, false)]).unwrap();
+        let union: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                union_fields,
+                ScalarBuffer::from(vec![0_i8, 0]),
+                None,
+                vec![Arc::new(Int32Array::from(vec![30, 40]))],
+            )
+            .unwrap(),
+        );
+        let parents = |child: &ArrayRef| -> [ArrayRef; 2] {
+            let field = Arc::new(Field::new("c", child.data_type().clone(), false));
+            [
+                Arc::new(StructArray::new(
+                    Fields::from(vec![field.clone()]),
+                    vec![child.clone()],
+                    None,
+                )),
+                Arc::new(FixedSizeListArray::new(field, 1, child.clone(), None)),
+            ]
+        };
+
+        let indices = Int32Array::from(vec![Some(1), None]);
+        for child in [&ree, &union] {
+            for parent in parents(child) {
+                let taken = take(&parent, &indices, None).unwrap();
+                taken.to_data().validate_full().unwrap();
+                assert_eq!(taken.nulls(), Some(&NullBuffer::from(vec![true, false])));
+                assert_eq!(&taken.slice(0, 1), &parent.slice(1, 1));
+            }
+        }
+
+        // An empty child has no value to take for the masked rows
+        let no_fields = UnionFields::try_new(vec![], Vec::<Field>::new()).unwrap();
+        let no_field_union: ArrayRef = Arc::new(
+            UnionArray::try_new(no_fields, ScalarBuffer::<i8>::from(vec![]), None, vec![]).unwrap(),
+        );
+        let ree_error = "Compute error: Cannot take null indices from a RunEndEncoded array with a non-nullable values field";
+        let union_error = "Compute error: Cannot take null indices from a union with no field that can represent nulls";
+        for (child, expected) in [
+            (ree.slice(0, 0), ree_error),
+            (union.slice(0, 0), union_error),
+            (no_field_union, union_error),
+        ] {
+            for parent in parents(&child) {
+                let error = take(&parent, &Int32Array::from(vec![None]), None).unwrap_err();
+                assert_eq!(error.to_string(), expected);
+            }
+        }
     }
 
     #[test]
@@ -4159,5 +4290,242 @@ mod tests {
         let result = take(&input, &indices, None).unwrap();
 
         assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn test_take_zero_sized_fixed_size_binary() {
+        let input =
+            FixedSizeBinaryArray::try_new_with_len(0, Buffer::from(Vec::<u8>::new()), None, 3)
+                .unwrap();
+
+        let indices = UInt32Array::from(vec![2, 0]);
+        let result = take(&input, &indices, None).unwrap();
+
+        assert_eq!(result.len(), 2);
+    }
+
+    /// Non-nullable columns of 3 rows, one per layout that represents a null differently
+    fn non_nullable_columns() -> Vec<ArrayRef> {
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec!["a", "bb", "ccc"])),
+            Arc::new(DictionaryArray::<Int8Type>::from_iter(["x", "y", "x"])),
+            Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new("c", DataType::Int32, false)),
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            )])),
+            Arc::new(FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+                vec![
+                    Some(vec![Some(1)]),
+                    Some(vec![Some(2)]),
+                    Some(vec![Some(3)]),
+                ],
+                1,
+            )),
+        ]
+    }
+
+    /// A batch with a nullable column followed by `column` in the non-nullable field "a"
+    fn batch_with_non_nullable(column: ArrayRef) -> RecordBatch {
+        let schema = Schema::new(vec![
+            Field::new("n", DataType::Int32, true),
+            Field::new("a", column.data_type().clone(), false),
+        ]);
+        let n = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
+        RecordBatch::try_new(Arc::new(schema), vec![n, column]).unwrap()
+    }
+
+    #[test]
+    fn test_take_record_batch_null_index_non_nullable_column() {
+        let indices = UInt32Array::from(vec![Some(2), None]);
+        for column in non_nullable_columns() {
+            let batch = batch_with_non_nullable(column);
+            let err = take_record_batch(&batch, &indices).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Invalid argument error: Column 'a' is declared as non-nullable but contains null values",
+                "{}",
+                batch.column(1).data_type()
+            );
+        }
+    }
+
+    #[test]
+    fn test_take_record_batch_non_nullable_column() {
+        let indices = [
+            UInt32Array::from(vec![2, 0, 2]),
+            // A validity buffer with no nulls
+            UInt32Array::new(vec![2, 0].into(), Some(NullBuffer::new_valid(2))),
+        ];
+        for column in non_nullable_columns() {
+            let batch = batch_with_non_nullable(column);
+            for indices in &indices {
+                let taken = take_record_batch(&batch, indices).unwrap();
+
+                assert_eq!(taken.schema(), batch.schema());
+                for (taken, column) in taken.columns().iter().zip(batch.columns()) {
+                    assert_eq!(taken, &take(column, indices, None).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_take_record_batch_no_columns_row_count() {
+        let options = RecordBatchOptions::new().with_row_count(Some(3));
+        let batch =
+            RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options).unwrap();
+
+        let indices = UInt32Array::from(vec![Some(2), None, Some(0), Some(2)]);
+        let taken = take_record_batch(&batch, &indices).unwrap();
+        assert_eq!(taken.num_rows(), 4);
+    }
+
+    /// Columns whose `take` reads no index, so taking them alone does not check bounds
+    fn zero_width_columns(len: usize) -> Vec<ArrayRef> {
+        vec![
+            Arc::new(NullArray::new(len)),
+            Arc::new(StructArray::new_empty_fields(len, None)),
+            Arc::new(
+                FixedSizeListArray::try_new_with_length(
+                    Field::new_list_field(DataType::Int32, true).into(),
+                    0,
+                    Arc::new(Int32Array::new_null(0)),
+                    None,
+                    len,
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                FixedSizeBinaryArray::try_new_with_len(
+                    0,
+                    Buffer::from(Vec::<u8>::new()),
+                    None,
+                    len,
+                )
+                .unwrap(),
+            ),
+        ]
+    }
+
+    /// A batch of 3 rows with `first` followed by columns whose `take` reads every index
+    fn batch_with_first_column(first: ArrayRef) -> RecordBatch {
+        RecordBatch::try_from_iter_with_nullable([
+            ("first", first, true),
+            (
+                "i",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+                true,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec!["a", "bb", "ccc"])),
+                true,
+            ),
+            (
+                "l",
+                Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+                    Some(vec![Some(1)]),
+                    None,
+                    Some(vec![Some(3), None]),
+                ])),
+                true,
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_take_record_batch() {
+        let first: ArrayRef = Arc::new(BooleanArray::from(vec![true, false, true]));
+        let mut columns = vec![first];
+        columns.extend(zero_width_columns(3));
+        for first in columns {
+            let batch = batch_with_first_column(first);
+            let indices = UInt32Array::from(vec![Some(2), None, Some(0), Some(2)]);
+            let taken = take_record_batch(&batch, &indices).unwrap();
+
+            assert_eq!(taken.schema(), batch.schema());
+            assert_eq!(taken.num_rows(), 4);
+            for (taken, column) in taken.columns().iter().zip(batch.columns()) {
+                assert_eq!(taken, &take(column, &indices, None).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn test_take_record_batch_out_of_bounds() {
+        let indices: [ArrayRef; 5] = [
+            // One past the end
+            Arc::new(UInt32Array::from(vec![0, 3])),
+            Arc::new(UInt32Array::from(vec![None, Some(3)])),
+            Arc::new(Int32Array::from(vec![-1])),
+            Arc::new(Int8Array::from(vec![i8::MAX])),
+            Arc::new(UInt64Array::from(vec![u64::MAX])),
+        ];
+        let first: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let mut columns = vec![first];
+        columns.extend(zero_width_columns(3));
+        for first in columns {
+            let batch = batch_with_first_column(first);
+            for indices in &indices {
+                let err = take_record_batch(&batch, indices).unwrap_err();
+                assert!(
+                    err.to_string().contains("Array index out of bounds"),
+                    "{}: {err}",
+                    batch.column(0).data_type()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_take_record_batch_null_index_out_of_bounds_value() {
+        // The value in a null index slot is never read, so it need not be in bounds
+        let indices = UInt32Array::new(
+            vec![2, u32::MAX, 0].into(),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        for first in zero_width_columns(3) {
+            let batch = batch_with_first_column(first);
+            let taken = take_record_batch(&batch, &indices).unwrap();
+
+            assert_eq!(taken.num_rows(), 3);
+            assert_eq!(
+                taken.column(1).as_primitive::<Int32Type>(),
+                &Int32Array::from(vec![Some(3), None, Some(1)])
+            );
+            assert_eq!(
+                taken.column(2).as_string::<i32>(),
+                &StringArray::from(vec![Some("ccc"), None, Some("a")])
+            );
+        }
+    }
+
+    #[test]
+    fn test_take_record_batch_empty() {
+        let batch = batch_with_first_column(Arc::new(NullArray::new(3))).slice(0, 0);
+
+        let taken = take_record_batch(&batch, &UInt32Array::from(Vec::<u32>::new())).unwrap();
+        assert_eq!(taken.num_rows(), 0);
+        assert_eq!(taken.schema(), batch.schema());
+
+        let taken = take_record_batch(&batch, &UInt32Array::from(vec![None, None])).unwrap();
+        assert_eq!(taken.num_rows(), 2);
+        assert_eq!(taken.column(1).null_count(), 2);
+
+        assert!(take_record_batch(&batch, &UInt32Array::from(vec![0])).is_err());
+    }
+
+    #[test]
+    fn test_take_record_batch_no_columns() {
+        let options = RecordBatchOptions::new().with_row_count(Some(3));
+        let batch =
+            RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options).unwrap();
+
+        let taken = take_record_batch(&batch, &UInt32Array::from(vec![2, 0, 2, 1])).unwrap();
+        assert_eq!(taken.num_rows(), 4);
+
+        assert!(take_record_batch(&batch, &UInt32Array::from(vec![3])).is_err());
     }
 }

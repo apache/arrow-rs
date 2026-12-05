@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::{cmp, mem::size_of};
 
@@ -806,6 +793,34 @@ impl BitWriter {
 /// MAX_VLQ_BYTE_LEN = 5 for i32, and MAX_VLQ_BYTE_LEN = 10 for i64
 pub const MAX_VLQ_BYTE_LEN: usize = 10;
 
+/// Counts set bits directly over byte slices, including unaligned endpoints.
+fn count_set_bits(bytes: &[u8], range: std::ops::Range<usize>) -> usize {
+    assert!(range.start <= range.end);
+    if range.start == range.end {
+        return 0;
+    }
+    let data = &bytes[range.start / 8..range.end.div_ceil(8)];
+    let (words, tail) = data.as_chunks::<8>();
+    let mut count = words
+        .iter()
+        .map(|word| u64::from_le_bytes(*word).count_ones() as usize)
+        .sum::<usize>();
+    if !tail.is_empty() {
+        let word = match data.last_chunk::<8>() {
+            Some(word) => u64::from_le_bytes(*word) >> ((8 - tail.len()) * 8),
+            None => read_num_bytes::<u64>(tail.len(), tail),
+        };
+        count += word.count_ones() as usize;
+    }
+    if !range.start.is_multiple_of(8) {
+        count -= (data[0] & ((1 << (range.start % 8)) - 1)).count_ones() as usize;
+    }
+    if !range.end.is_multiple_of(8) {
+        count -= (data[data.len() - 1] >> (range.end % 8)).count_ones() as usize;
+    }
+    count
+}
+
 /// Reads bit packed values from an in-memory buffer.
 ///
 /// `BitReader` is the dual of [`BitWriter`] and reads values that are either
@@ -1037,6 +1052,60 @@ impl BitReader {
         values_to_read
     }
 
+    /// Skips packed values, returning the number equal to `value` and the number
+    /// skipped. As with `get_batch`, `num_bits` must fit in `T`.
+    pub(crate) fn skip_and_count<T: BitPacking + Copy + PartialEq>(
+        &mut self,
+        num_values: usize,
+        num_bits: usize,
+        value: T,
+    ) -> (usize, usize) {
+        assert!(num_bits <= T::BIT_CAPACITY);
+        let zero = T::from_u64(0);
+        if num_bits == 0 {
+            return (if value == zero { num_values } else { 0 }, num_values);
+        }
+        if num_bits == 1 {
+            let (ones, skipped) = self.skip_and_count_ones(num_values);
+            let matching = if value == T::from_u64(1) {
+                ones
+            } else if value == zero {
+                skipped - ones
+            } else {
+                0
+            };
+            return (matching, skipped);
+        }
+        // Reuse the existing unpacker for wider fields instead of maintaining
+        // a separate packed-field equality algorithm.
+        let mut buffer = [zero; 128];
+        let mut skipped = 0;
+        let mut matching = 0;
+        while skipped < num_values {
+            let to_read = (num_values - skipped).min(buffer.len());
+            let read = self.get_batch(&mut buffer[..to_read], num_bits);
+            if read == 0 {
+                break;
+            }
+            matching += buffer[..read].iter().filter(|&&v| v == value).count();
+            skipped += read;
+        }
+        // Keep subsequent batch reads byte-aligned whenever possible.
+        self.skip(0, 1);
+        (matching, skipped)
+    }
+
+    /// Skips up to `num_bits` bits, returning the number of set bits and bits skipped.
+    /// Counts packed bits directly without expanding them into individual values.
+    pub(crate) fn skip_and_count_ones(&mut self, num_bits: usize) -> (usize, usize) {
+        let start = self.byte_offset * 8 + self.bit_offset;
+        let skipped = self.skip(num_bits, 1);
+        (
+            count_set_bits(&self.buffer, start..start + skipped),
+            skipped,
+        )
+    }
+
     /// Reads up to `num_bytes` bytes from the stream, appending them to `buf`,
     /// and returns the number of bytes actually appended.
     ///
@@ -1085,35 +1154,54 @@ impl BitReader {
     /// The encoded integer must start at the beginning of a byte; the reader
     /// is first advanced to the next byte boundary before decoding.
     ///
-    /// Returns `Some(value)` on success, or `None` if the buffer is exhausted
-    /// before a complete VLQ value is read.
+    /// Returns `Ok(Some(value))` on success, or `Ok(None)` if the buffer is
+    /// exhausted before a complete VLQ value is read.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the encoded integer is longer than [`MAX_VLQ_BYTE_LEN`]
-    /// bytes (bad input).
-    pub fn get_vlq_int(&mut self) -> Option<i64> {
+    /// Returns an error if the encoded integer is longer than
+    /// [`MAX_VLQ_BYTE_LEN`] bytes or does not fit in 64 bits (corrupt input).
+    /// On error the reader is left at the start of the encoded integer.
+    #[inline]
+    pub fn get_vlq_int(&mut self) -> Result<Option<i64>> {
         // Align to byte boundary once, then read bytes directly
         self.byte_offset = self.get_byte_offset();
         self.bit_offset = 0;
 
         let buf = &self.buffer[self.byte_offset..];
-        let mut shift = 0;
-        let mut v: i64 = 0;
 
-        for (i, &byte) in buf.iter().enumerate() {
-            v |= ((byte & 0x7F) as i64) << shift;
-            shift += 7;
-            assert!(
-                shift <= MAX_VLQ_BYTE_LEN * 7,
-                "Num of bytes exceed MAX_VLQ_BYTE_LEN ({MAX_VLQ_BYTE_LEN})"
-            );
+        // Fast path: single byte value (e.g. most RLE run headers)
+        match buf.first() {
+            None => return Ok(None),
+            Some(&byte) if byte & 0x80 == 0 => {
+                self.byte_offset += 1;
+                return Ok(Some(byte as i64));
+            }
+            Some(_) => {}
+        }
+
+        let mut v: u64 = 0;
+        for (i, &byte) in buf.iter().take(MAX_VLQ_BYTE_LEN).enumerate() {
+            v |= ((byte & 0x7F) as u64) << (i * 7);
             if byte & 0x80 == 0 {
+                // The last byte may only contribute the single remaining bit (bit 63)
+                if i == MAX_VLQ_BYTE_LEN - 1 && byte > 1 {
+                    return Err(general_err!(
+                        "Invalid or corrupted VLQ integer: value overflows 64 bits"
+                    ));
+                }
                 self.byte_offset += i + 1;
-                return Some(v);
+                return Ok(Some(v as i64));
             }
         }
-        None
+
+        if buf.len() >= MAX_VLQ_BYTE_LEN {
+            Err(general_err!(
+                "Invalid or corrupted VLQ integer: exceeds {MAX_VLQ_BYTE_LEN} bytes"
+            ))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Reads a zigzag-VLQ-encoded little-endian integer from the
@@ -1129,14 +1217,18 @@ impl BitReader {
     /// the beginning of a byte; the reader is first advanced to the next
     /// byte boundary before decoding.
     ///
-    /// Returns `Some(value)` on success, or `None` if the buffer is exhausted
-    /// before a complete value is read.
+    /// Returns `Ok(Some(value))` on success, or `Ok(None)` if the buffer is
+    /// exhausted before a complete value is read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`BitReader::get_vlq_int`].
     #[inline]
-    pub fn get_zigzag_vlq_int(&mut self) -> Option<i64> {
-        self.get_vlq_int().map(|v| {
+    pub fn get_zigzag_vlq_int(&mut self) -> Result<Option<i64>> {
+        Ok(self.get_vlq_int()?.map(|v| {
             let u = v as u64;
             (u >> 1) as i64 ^ -((u & 1) as i64)
-        })
+        }))
     }
 
     /// Loads up to the next 8 bytes from `self.buffer` at `self.byte_offset`
@@ -1224,6 +1316,114 @@ mod tests {
     }
 
     #[test]
+    fn test_bit_reader_skip_and_count() {
+        for width in 1..=64 {
+            let max = trailing_bits(u64::MAX, width);
+            let values: Vec<u64> = (0..128)
+                .map(|i| match i % 3 {
+                    0 => 0,
+                    1 => max,
+                    _ => i & max,
+                })
+                .collect();
+            let mut writer = BitWriter::new(1024);
+            for &value in &values {
+                writer.put_value(value, width);
+            }
+            let data = Bytes::from(writer.consume());
+            for value in [0, max, max / 2] {
+                for prefix in [0, 1, 7, 31, 63, 64, 65, 127, 128] {
+                    for requested in [0, 1, 7, 32, 63, 64, 65, usize::MAX] {
+                        let mut reader = BitReader::new(data.clone());
+                        let mut before = vec![0_u64; prefix];
+                        assert_eq!(reader.get_batch(&mut before, width), prefix);
+                        let skipped = requested.min(values.len() - prefix);
+                        let count = values[prefix..prefix + skipped]
+                            .iter()
+                            .filter(|&&v| v == value)
+                            .count();
+                        assert_eq!(
+                            reader.skip_and_count(requested, width, value),
+                            (count, skipped)
+                        );
+                        let mut rest = vec![0_u64; values.len() - prefix - skipped];
+                        assert_eq!(reader.get_batch(&mut rest, width), rest.len());
+                        assert_eq!(rest, values[prefix + skipped..]);
+                    }
+                }
+            }
+        }
+        let mut reader = BitReader::new(Bytes::new());
+        assert_eq!(
+            reader.skip_and_count(usize::MAX, 0, 0),
+            (usize::MAX, usize::MAX)
+        );
+        assert_eq!(reader.skip_and_count(123, 0, 1), (0, 123));
+    }
+
+    #[test]
+    fn test_bit_reader_count_unaligned() {
+        let data = Bytes::from((0..19).map(|i| (i * 73 + 19) as u8).collect::<Vec<_>>());
+        for width in [1, 2, 3, 4, 5, 8, 16, 32, 64] {
+            for prefix in 0..=data.len() * 8 {
+                let mut reference = BitReader::new(data.clone());
+                reference.skip(prefix, 1);
+                let mut values = vec![0_u64; (data.len() * 8 - prefix) / width];
+                assert_eq!(reference.get_batch(&mut values, width), values.len());
+                for value in [0, values.first().copied().unwrap_or(0)] {
+                    for requested in [0, 1, 7, usize::MAX] {
+                        let mut reader = BitReader::new(data.clone());
+                        reader.skip(prefix, 1);
+                        let skipped = requested.min(values.len());
+                        let matching = values[..skipped].iter().filter(|&&v| v == value).count();
+                        assert_eq!(
+                            reader.skip_and_count(requested, width, value),
+                            (matching, skipped)
+                        );
+                        let mut rest = vec![0_u64; values.len() - skipped];
+                        assert_eq!(reader.get_batch(&mut rest, width), rest.len());
+                        assert_eq!(rest, values[skipped..]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_bit_reader_skip_and_count_ones() {
+        let bits: Vec<u8> = (0..152).map(|i| u8::from(i % 3 == 1)).collect();
+        let mut writer = BitWriter::new(19);
+        for &bit in &bits {
+            writer.put_value(bit as u64, 1);
+        }
+        let data = Bytes::from(writer.consume());
+        for prefix in [0, 1, 7, 8, 31, 63, 64, 65, 151, 152] {
+            for requested in [0, 1, 7, 63, 64, 65, 130, usize::MAX] {
+                let mut reader = BitReader::new(data.clone());
+                let first = prefix.min(64);
+                reader.get_value::<u64>(first).unwrap();
+                if prefix > first {
+                    assert_eq!(reader.skip(prefix - first, 1), prefix - first);
+                }
+                let skipped = requested.min(bits.len() - prefix);
+                let count = bits[prefix..prefix + skipped]
+                    .iter()
+                    .map(|&b| b as usize)
+                    .sum();
+                assert_eq!(reader.skip_and_count_ones(requested), (count, skipped));
+                let mut remaining = vec![0; bits.len() - prefix - skipped];
+                assert_eq!(reader.get_batch(&mut remaining, 1), remaining.len());
+                assert_eq!(remaining, bits[prefix + skipped..]);
+                assert_eq!(reader.skip_and_count_ones(1), (0, 0));
+            }
+        }
+        assert_eq!(
+            BitReader::new(Bytes::new()).skip_and_count_ones(usize::MAX),
+            (0, 0)
+        );
+    }
+
+    #[test]
     fn test_bit_reader_get_value_boundary() {
         let buffer = vec![10, 0, 0, 0, 20, 0, 30, 0, 0, 0, 40, 0];
         let mut bit_reader = BitReader::from(buffer);
@@ -1260,18 +1460,75 @@ mod tests {
         // 10001001 00000001 11110010 10110101 00000110
         let buffer: Vec<u8> = vec![0x89, 0x01, 0xF2, 0xB5, 0x06];
         let mut bit_reader = BitReader::from(buffer);
-        assert_eq!(bit_reader.get_vlq_int(), Some(137));
-        assert_eq!(bit_reader.get_vlq_int(), Some(105202));
+        assert_eq!(bit_reader.get_vlq_int().unwrap(), Some(137));
+        assert_eq!(bit_reader.get_vlq_int().unwrap(), Some(105202));
+    }
+
+    #[test]
+    fn test_bit_reader_get_vlq_int_max_u64() {
+        // u64::MAX: 9 bytes of 0xFF followed by a final byte of 0x01
+        let mut buffer = vec![0xFF; 9];
+        buffer.push(0x01);
+        buffer.push(0x05);
+        let mut bit_reader = BitReader::from(buffer);
+        assert_eq!(bit_reader.get_vlq_int().unwrap(), Some(u64::MAX as i64));
+        assert_eq!(bit_reader.get_vlq_int().unwrap(), Some(5));
+        assert_eq!(bit_reader.get_vlq_int().unwrap(), None);
+    }
+
+    #[test]
+    fn test_bit_reader_get_vlq_int_overlong() {
+        // 11 continuation bytes, with a terminator after: more than MAX_VLQ_BYTE_LEN
+        let mut buffer = vec![0x80; 11];
+        buffer.push(0x00);
+        let mut bit_reader = BitReader::from(buffer);
+        let err = bit_reader.get_vlq_int().unwrap_err();
+        assert!(err.to_string().contains("exceeds 10 bytes"), "{err}");
+        // Reader does not advance on error
+        assert_eq!(bit_reader.get_byte_offset(), 0);
+
+        // Exactly MAX_VLQ_BYTE_LEN continuation bytes
+        let mut bit_reader = BitReader::from(vec![0x80; MAX_VLQ_BYTE_LEN]);
+        assert!(bit_reader.get_vlq_int().is_err());
+
+        let mut bit_reader = BitReader::from(vec![0xFF; 64]);
+        assert!(bit_reader.get_zigzag_vlq_int().is_err());
+    }
+
+    #[test]
+    fn test_bit_reader_get_vlq_int_overflow() {
+        // 10th byte contributes more than the single remaining bit
+        for last in [0x02, 0x7F] {
+            let mut buffer = vec![0xFF; 9];
+            buffer.push(last);
+            let mut bit_reader = BitReader::from(buffer);
+            let err = bit_reader.get_vlq_int().unwrap_err();
+            assert!(err.to_string().contains("overflows 64 bits"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_bit_reader_get_vlq_int_truncated() {
+        let mut bit_reader = BitReader::from(vec![]);
+        assert_eq!(bit_reader.get_vlq_int().unwrap(), None);
+
+        // Continuation bit set on the final byte of the buffer
+        let mut bit_reader = BitReader::from(vec![0x81]);
+        assert_eq!(bit_reader.get_vlq_int().unwrap(), None);
+
+        let mut bit_reader = BitReader::from(vec![0xFF; MAX_VLQ_BYTE_LEN - 1]);
+        assert_eq!(bit_reader.get_vlq_int().unwrap(), None);
+        assert_eq!(bit_reader.get_zigzag_vlq_int().unwrap(), None);
     }
 
     #[test]
     fn test_bit_reader_get_zigzag_vlq_int() {
         let buffer: Vec<u8> = vec![0, 1, 2, 3];
         let mut bit_reader = BitReader::from(buffer);
-        assert_eq!(bit_reader.get_zigzag_vlq_int(), Some(0));
-        assert_eq!(bit_reader.get_zigzag_vlq_int(), Some(-1));
-        assert_eq!(bit_reader.get_zigzag_vlq_int(), Some(1));
-        assert_eq!(bit_reader.get_zigzag_vlq_int(), Some(-2));
+        assert_eq!(bit_reader.get_zigzag_vlq_int().unwrap(), Some(0));
+        assert_eq!(bit_reader.get_zigzag_vlq_int().unwrap(), Some(-1));
+        assert_eq!(bit_reader.get_zigzag_vlq_int().unwrap(), Some(1));
+        assert_eq!(bit_reader.get_zigzag_vlq_int().unwrap(), Some(-2));
     }
 
     #[test]
@@ -1664,6 +1921,7 @@ mod tests {
         (0..total).for_each(|i| {
             let v = reader
                 .get_vlq_int()
+                .unwrap()
                 .expect("get_vlq_int() should return OK");
             assert_eq!(
                 v as u32, values[i],
@@ -1684,6 +1942,7 @@ mod tests {
         (0..total).for_each(|i| {
             let v = reader
                 .get_zigzag_vlq_int()
+                .unwrap()
                 .expect("get_zigzag_vlq_int() should return OK");
             assert_eq!(
                 v as i32, values[i],

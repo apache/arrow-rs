@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::builder::ArrayBuilder;
 use crate::builder::buffer_builder::{Int8BufferBuilder, Int32BufferBuilder};
@@ -369,8 +356,11 @@ impl ArrayBuilder for UnionBuilder {
 
     /// Builds the array
     fn finish(&mut self) -> ArrayRef {
-        // Even simpler - just move the builder using mem::take and replace with default
-        let builder = std::mem::take(self);
+        let empty = match self.value_offset_builder {
+            Some(_) => Self::with_capacity_dense(self.initial_capacity),
+            None => Self::with_capacity_sparse(self.initial_capacity),
+        };
+        let builder = std::mem::replace(self, empty);
 
         // Since UnionBuilder controls all invariants, this should never fail
         Arc::new(builder.build().unwrap())
@@ -454,6 +444,17 @@ mod tests {
         assert_eq!(int_array2.value(1), 4);
         assert_eq!(float_array2.value(0), 3.0);
         assert_eq!(float_array2.value(1), 5.0);
+    }
+
+    #[test]
+    fn test_union_builder_finish_preserves_mode() {
+        for mut builder in [UnionBuilder::new_dense(), UnionBuilder::new_sparse()] {
+            builder.append::<Int32Type>("a", 1).unwrap();
+            let first = builder.finish();
+            builder.append::<Int32Type>("a", 2).unwrap();
+            let second = builder.finish();
+            assert_eq!(first.data_type(), second.data_type());
+        }
     }
 
     #[test]
