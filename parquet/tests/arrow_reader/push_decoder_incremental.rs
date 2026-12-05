@@ -673,3 +673,32 @@ fn test_batch_size_zero_without_rows() {
     let (batches, _) = drive_file(decoder, &file);
     assert!(batches.is_empty());
 }
+
+/// `clear_all_ranges` in a row group also drops the pages that later windows
+/// read. The decoder requests them again and returns the same rows.
+#[test]
+#[cfg_attr(miri, ignore)] // Takes too long
+fn test_clear_all_ranges_in_a_row_group() {
+    let scan = Scan {
+        batch_size: Some(100),
+        ..Default::default()
+    };
+    let (expected, _) = drive_file(scan.batch_decoder(), scan.data());
+
+    let mut decoder = scan.batch_decoder();
+    let mut batches = vec![];
+    let mut cleared_in_a_row_group = 0;
+    drive_with(&mut decoder, scan.data(), |decoder, event| {
+        if let Event::Batch(batch) = event {
+            batches.push(batch);
+            if !decoder.is_at_row_group_boundary() {
+                cleared_in_a_row_group += 1;
+            }
+            decoder.clear_all_ranges();
+            assert_eq!(decoder.buffered_bytes(), 0);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assert!(cleared_in_a_row_group > 0);
+    assert_eq!(batches, expected);
+}
