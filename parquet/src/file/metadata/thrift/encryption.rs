@@ -27,7 +27,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 thrift_struct!(
-pub(crate) struct AesGcmV1 {
+pub(crate) struct AesParameters {
   /// AAD prefix
   1: optional binary aad_prefix
 
@@ -40,29 +40,7 @@ pub(crate) struct AesGcmV1 {
 }
 );
 
-impl HeapSize for AesGcmV1 {
-    fn heap_size(&self) -> usize {
-        self.aad_prefix.heap_size()
-            + self.aad_file_unique.heap_size()
-            + self.supply_aad_prefix.heap_size()
-    }
-}
-
-thrift_struct!(
-pub(crate) struct AesGcmCtrV1 {
-  /// AAD prefix
-  1: optional binary aad_prefix
-
-  /// Unique file identifier part of AAD suffix
-  2: optional binary aad_file_unique
-
-  /// In files encrypted with AAD prefix without storing it,
-  /// readers must supply the prefix
-  3: optional bool supply_aad_prefix
-}
-);
-
-impl HeapSize for AesGcmCtrV1 {
+impl HeapSize for AesParameters {
     fn heap_size(&self) -> usize {
         self.aad_prefix.heap_size()
             + self.aad_file_unique.heap_size()
@@ -72,16 +50,15 @@ impl HeapSize for AesGcmCtrV1 {
 
 thrift_union!(
 union EncryptionAlgorithm {
-  1: (AesGcmV1) AES_GCM_V1
-  2: (AesGcmCtrV1) AES_GCM_CTR_V1
+  1: (AesParameters) AES_GCM_V1
+  2: (AesParameters) AES_GCM_CTR_V1
 }
 );
 
 impl HeapSize for EncryptionAlgorithm {
     fn heap_size(&self) -> usize {
         match self {
-            Self::AES_GCM_V1(gcm) => gcm.heap_size(),
-            Self::AES_GCM_CTR_V1(gcm_ctr) => gcm_ctr.heap_size(),
+            Self::AES_GCM_V1(params) | Self::AES_GCM_CTR_V1(params) => params.heap_size(),
         }
     }
 }
@@ -247,8 +224,8 @@ pub(crate) fn parquet_metadata_with_encryption(
                 FileCryptoMetaData::read_thrift(&mut prot)
                     .map_err(|e| general_err!("Could not parse crypto metadata: {}", e))?;
             let supply_aad_prefix = match &t_file_crypto_metadata.encryption_algorithm {
-                EncryptionAlgorithm::AES_GCM_V1(algo) => algo.supply_aad_prefix,
-                EncryptionAlgorithm::AES_GCM_CTR_V1(_) => Some(false),
+                EncryptionAlgorithm::AES_GCM_V1(algo)
+                | EncryptionAlgorithm::AES_GCM_CTR_V1(algo) => algo.supply_aad_prefix,
             }
             .unwrap_or(false);
             if supply_aad_prefix && file_decryption_properties.aad_prefix().is_none() {
@@ -324,26 +301,24 @@ fn get_file_decryptor(
     footer_key_metadata: Option<&[u8]>,
     file_decryption_properties: &Arc<FileDecryptionProperties>,
 ) -> Result<FileDecryptor> {
-    match encryption_algorithm {
-        EncryptionAlgorithm::AES_GCM_V1(algo) => {
-            let aad_file_unique = algo
-                .aad_file_unique
-                .ok_or_else(|| general_err!("AAD unique file identifier is not set"))?;
-            let aad_prefix = if let Some(aad_prefix) = file_decryption_properties.aad_prefix() {
-                aad_prefix.clone()
-            } else {
-                algo.aad_prefix.unwrap_or_default()
-            };
+    let (algo, use_ctr) = match encryption_algorithm {
+        EncryptionAlgorithm::AES_GCM_V1(algo) => (algo, false),
+        EncryptionAlgorithm::AES_GCM_CTR_V1(algo) => (algo, true),
+    };
+    let aad_file_unique = algo
+        .aad_file_unique
+        .ok_or_else(|| general_err!("AAD unique file identifier is not set"))?;
+    let aad_prefix = if let Some(aad_prefix) = file_decryption_properties.aad_prefix() {
+        aad_prefix.clone()
+    } else {
+        algo.aad_prefix.unwrap_or_default()
+    };
 
-            FileDecryptor::new(
-                file_decryption_properties,
-                footer_key_metadata,
-                aad_file_unique,
-                aad_prefix,
-            )
-        }
-        EncryptionAlgorithm::AES_GCM_CTR_V1(_) => Err(nyi_err!(
-            "The AES_GCM_CTR_V1 encryption algorithm is not yet supported"
-        )),
-    }
+    FileDecryptor::new(
+        file_decryption_properties,
+        footer_key_metadata,
+        aad_file_unique,
+        aad_prefix,
+        use_ctr,
+    )
 }
