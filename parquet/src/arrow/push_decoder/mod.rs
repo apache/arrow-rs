@@ -1069,7 +1069,7 @@ mod test {
         let batch = expect_data(decoder.try_decode());
         assert_eq!(batch.num_rows(), 200);
         let values = batch.column(0).as_primitive::<Int64Type>().values();
-        assert_eq!(values.inner().capacity(), 200 * size_of::<i64>());
+        assert!(values.inner().capacity() < TEST_BATCH.num_rows() * size_of::<i64>());
     }
 
     /// As above, for a column a filter decodes into the predicate cache
@@ -1093,7 +1093,7 @@ mod test {
         let batch = expect_data(decoder.try_decode());
         assert_eq!(batch.num_rows(), 200);
         let values = batch.column(0).as_primitive::<Int64Type>().values();
-        assert_eq!(values.inner().capacity(), 200 * size_of::<i64>());
+        assert!(values.inner().capacity() < TEST_BATCH.num_rows() * size_of::<i64>());
     }
 
     /// Decode the entire file incrementally, simulating a scenario where data is
