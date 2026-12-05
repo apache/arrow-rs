@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::reader::check_capacity;
 use crate::reader::serializer::TapeSerializer;
 use arrow_schema::ArrowError;
 use memchr::memchr2;
@@ -361,7 +362,7 @@ pub struct TapeDecoderOptions {
 
 impl TapeDecoder {
     /// Create a new [`TapeDecoder`] with the provided options
-    pub fn new(options: TapeDecoderOptions) -> Self {
+    pub fn new(options: TapeDecoderOptions) -> Result<Self, ArrowError> {
         let TapeDecoderOptions {
             batch_size,
             num_fields,
@@ -369,23 +370,37 @@ impl TapeDecoder {
             allow_non_finite_floats,
         } = options;
 
-        let tokens_per_row = 2 + num_fields * 2;
-        let mut offsets = Vec::with_capacity(batch_size * (num_fields * 2) + 1);
+        let overflow = || ArrowError::JsonError("JSON tape capacity overflow".to_string());
+        let fields_per_row = num_fields.checked_mul(2).ok_or_else(overflow)?;
+        let tokens_per_row = fields_per_row.checked_add(2).ok_or_else(overflow)?;
+        let offsets_capacity = batch_size
+            .checked_mul(fields_per_row)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(overflow)?;
+        let elements_capacity = batch_size
+            .checked_mul(tokens_per_row)
+            .ok_or_else(overflow)?;
+        let bytes_capacity = fields_per_row.checked_mul(8).ok_or_else(overflow)?;
+        check_capacity::<usize>(offsets_capacity)?;
+        check_capacity::<TapeElement>(elements_capacity)?;
+        check_capacity::<u8>(bytes_capacity)?;
+
+        let mut offsets = Vec::with_capacity(offsets_capacity);
         offsets.push(0);
 
-        let mut elements = Vec::with_capacity(batch_size * tokens_per_row);
+        let mut elements = Vec::with_capacity(elements_capacity);
         elements.push(TapeElement::Null);
 
-        Self {
+        Ok(Self {
             offsets,
             elements,
             batch_size,
             flatten_top_level_arrays,
             allow_non_finite_floats,
             cur_row: 0,
-            bytes: Vec::with_capacity(num_fields * 2 * 8),
+            bytes: Vec::with_capacity(bytes_capacity),
             stack: Vec::with_capacity(10),
-        }
+        })
     }
 
     pub fn decode(&mut self, buf: &[u8]) -> Result<usize, ArrowError> {
@@ -855,6 +870,7 @@ mod tests {
             flatten_top_level_arrays: false,
             allow_non_finite_floats: false,
         })
+        .unwrap()
     }
 
     #[test]
@@ -1193,7 +1209,8 @@ mod tests {
                 num_fields: 2,
                 flatten_top_level_arrays: true,
                 allow_non_finite_floats: false,
-            });
+            })
+            .unwrap();
             decoder.decode(input.as_bytes()).unwrap();
             assert!(!decoder.has_partial_row());
             assert_eq!(decoder.num_buffered_rows(), batch_size.min(TOTAL_ROWS));
