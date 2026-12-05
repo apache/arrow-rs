@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::coalesce::{InProgressArray, append_gathered_nulls, check_filter_len};
+use crate::coalesce::{InProgressArray, RowBytes, append_gathered_nulls, check_filter_len};
 use crate::filter::{FilterPredicate, FilterSelection};
 use arrow_array::cast::AsArray;
 use arrow_array::types::ByteViewType;
@@ -51,6 +51,8 @@ pub(crate) struct InProgressByteViewArray<B: ByteViewType> {
     last_indexed_source: Option<Weak<dyn Array>>,
     /// Position in `completed` where `last_indexed_source`'s buffers begin.
     last_indexed_starting_buffer: u32,
+    /// Should the array own its buffers. See [`InProgressArray::start_array`]
+    compact: bool,
 }
 
 struct Source {
@@ -90,6 +92,7 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
             size_of_completed_buffers_from_current_source: 0,
             last_indexed_source: None,
             last_indexed_starting_buffer: 0,
+            compact: false,
             buffer_source,
             _phantom: PhantomData,
         }
@@ -255,6 +258,37 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         view_buffer_size: usize,
         buffers: &[Buffer],
     ) {
+        // SAFETY: the caller guarantees the views and buffers are valid.
+        unsafe {
+            self.append_views_and_copy_strings_with_max_buffer_size(
+                views,
+                view_buffer_size,
+                buffers,
+                i32::MAX as usize,
+            )
+        }
+    }
+
+    /// As [`Self::append_views_and_copy_strings`], filling no buffer past
+    /// `max_buffer_size`, so that the offset of every string fits in its view.
+    ///
+    /// # Safety
+    ///
+    /// [`B::validate`](ByteViewType::validate) must succeed for `views` and
+    /// `buffers`.
+    unsafe fn append_views_and_copy_strings_with_max_buffer_size(
+        &mut self,
+        views: &[u128],
+        view_buffer_size: usize,
+        buffers: &[Buffer],
+        max_buffer_size: usize,
+    ) {
+        if view_buffer_size > max_buffer_size {
+            // SAFETY: the caller guarantees the views and buffers are valid.
+            unsafe { self.append_views_and_copy_strings_split(views, buffers, max_buffer_size) };
+            return;
+        }
+
         // Note: the calculations below are designed to avoid any reallocations
         // of the current buffer, and to only allocate new buffers when
         // necessary, which is critical for performance.
@@ -269,7 +303,11 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
 
         // If there is a current buffer with enough space, append the views and
         // copy the strings into the existing buffer.
-        let mut remaining_capacity = current.capacity() - current.len();
+        let room = current
+            .capacity()
+            .min(max_buffer_size)
+            .saturating_sub(current.len());
+        let mut remaining_capacity = room;
         if view_buffer_size <= remaining_capacity {
             // SAFETY: the caller guarantees the views and buffers are valid.
             unsafe { self.append_views_and_copy_strings_inner(views, current, buffers) };
@@ -295,7 +333,7 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         }
 
         let first_views = &views[0..num_view_to_current];
-        let string_bytes_to_copy = current.capacity() - current.len() - remaining_capacity;
+        let string_bytes_to_copy = room - remaining_capacity;
         let remaining_view_buffer_size = view_buffer_size - string_bytes_to_copy;
 
         // SAFETY: `first_views` is a subset of the caller-validated views.
@@ -309,6 +347,49 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         let new_buffer = self.buffer_source.next_buffer(remaining_view_buffer_size);
         // SAFETY: `remaining_views` is a subset of the caller-validated views.
         unsafe { self.append_views_and_copy_strings_inner(remaining_views, new_buffer, buffers) };
+    }
+
+    /// Appends `views` in runs whose strings fit in `max_buffer_size`, each
+    /// run in a buffer of its own. A string longer than that is a run by itself.
+    ///
+    /// # Safety
+    ///
+    /// [`B::validate`](ByteViewType::validate) must succeed for `views` and
+    /// `buffers`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn append_views_and_copy_strings_split(
+        &mut self,
+        views: &[u128],
+        buffers: &[Buffer],
+        max_buffer_size: usize,
+    ) {
+        let mut run_start = 0;
+        let mut run_bytes = 0;
+        for (index, view) in views.iter().enumerate() {
+            let value_bytes = buffer_bytes(view);
+            if run_bytes > 0 && run_bytes + value_bytes > max_buffer_size {
+                self.finish_current();
+                let run_buffer = self.buffer_source.next_buffer(run_bytes);
+                // SAFETY: the run is a subset of the caller-validated views.
+                unsafe {
+                    self.append_views_and_copy_strings_inner(
+                        &views[run_start..index],
+                        run_buffer,
+                        buffers,
+                    )
+                };
+                run_start = index;
+                run_bytes = 0;
+            }
+            run_bytes += value_bytes;
+        }
+        self.finish_current();
+        let run_buffer = self.buffer_source.next_buffer(run_bytes);
+        // SAFETY: the run is a subset of the caller-validated views.
+        unsafe {
+            self.append_views_and_copy_strings_inner(&views[run_start..], run_buffer, buffers)
+        };
     }
 
     /// Append views to self.views, copying data from the buffers into
@@ -598,6 +679,14 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
     }
 }
 
+/// Bytes that the value of `view` takes in a data buffer: none if it is inline
+fn buffer_bytes(view: &u128) -> usize {
+    match *view as u32 {
+        len if len > MAX_INLINE_VIEW_LEN => len as usize,
+        _ => 0,
+    }
+}
+
 /// Returns the total size of the selected non-inline values, or `None` if a
 /// value exceeds `max_buffer_size` or the total overflows `usize`.
 ///
@@ -700,6 +789,15 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         // views/nulls and done
         if source.ideal_buffer_size == 0 {
             self.views.extend_from_slice(views);
+            self.source = Some(source);
+            return Ok(());
+        }
+
+        // A compact array shares the buffers of a source only if it takes all its rows
+        if self.compact && len < s.len() {
+            let used_bytes = views.iter().map(buffer_bytes).sum();
+            // SAFETY: `views` and `buffers` come from the same valid byte-view array.
+            unsafe { self.append_views_and_copy_strings(views, used_bytes, buffers) };
             self.source = Some(source);
             return Ok(());
         }
@@ -927,6 +1025,38 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         Ok(())
     }
 
+    fn source_bytes(&self, source: &dyn Array) -> RowBytes {
+        let s = source.as_byte_view::<B>();
+        let views = size_of_val(s.views().as_ref());
+        let validity = s.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
+        let buffers = s.data_buffers().iter().map(|buffer| buffer.capacity());
+        let buffers = buffers.sum::<usize>();
+        let values = match buffers {
+            0 => 0,
+            _ => s.total_buffer_bytes_used(),
+        };
+        // Taken whole, a sparse source is copied and a dense one shares its buffers.
+        // A part of either is copied, with a value for each view of it
+        let whole_values = if buffers > values.saturating_mul(2) {
+            values
+        } else {
+            buffers
+        };
+        RowBytes {
+            whole_bytes: views + validity + whole_values,
+            split_bytes: views + validity + whole_values.max(values),
+            batch_rows: s.len(),
+            ..Default::default()
+        }
+    }
+
+    fn start_array(&mut self, rows: usize, compact: bool) {
+        self.batch_size = rows;
+        self.nulls = NullBufferBuilder::new(rows);
+        self.compact = compact;
+        self.buffer_source.exact = compact;
+    }
+
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
         self.finish_current();
         assert!(self.current.is_none());
@@ -968,17 +1098,23 @@ const MAX_BLOCK_SIZE: usize = 1024 * 1024; // 1MiB
 #[derive(Debug)]
 struct BufferSource {
     current_size: usize,
+    /// Allocate `min_size` and no more, for an array cut by a byte target
+    exact: bool,
 }
 
 impl BufferSource {
     fn new() -> Self {
         Self {
             current_size: STARTING_BLOCK_SIZE,
+            exact: false,
         }
     }
 
     /// Return a new buffer, with a capacity of at least `min_size`
     fn next_buffer(&mut self, min_size: usize) -> Vec<u8> {
+        if self.exact {
+            return Vec::with_capacity(min_size);
+        }
         let size = self.next_size(min_size);
         Vec::with_capacity(size)
     }
@@ -1275,6 +1411,62 @@ mod tests {
         for raw in &actual.views()[indices_a.len()..] {
             assert_eq!(ByteView::from(*raw).buffer_index, 1);
         }
+    }
+
+    #[test]
+    fn test_compact_copy_rows_copies_a_part_of_a_source_to_a_buffer_of_its_size() {
+        let (array, _) = non_inline_array(8);
+        let source: ArrayRef = Arc::new(array);
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(16);
+        in_progress.start_array(4, true);
+        in_progress.set_source(Some(Arc::clone(&source)));
+        in_progress.copy_rows(2, 3).unwrap();
+
+        let copied_views = &source.as_binary_view().views()[2..5];
+        let copied_bytes = copied_views.iter().map(buffer_bytes).sum::<usize>();
+        assert_eq!(
+            in_progress.current.as_ref().unwrap().capacity(),
+            copied_bytes
+        );
+        assert!(in_progress.completed.is_empty());
+        let actual = in_progress.finish().unwrap();
+        assert_eq!(actual.as_ref(), source.slice(2, 3).as_ref());
+    }
+
+    #[test]
+    fn test_copy_strings_splits_buffers_at_max_buffer_size() {
+        let (array, _) = non_inline_array(8);
+        let source: ArrayRef = Arc::new(array);
+        let typed = source.as_binary_view();
+        let views = typed.views();
+        let max_buffer_size = 80;
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(16);
+        in_progress.nulls.append_n_non_nulls(views.len() + 2);
+        // SAFETY: the views and buffers come from the same valid byte-view array.
+        unsafe {
+            in_progress.append_views_and_copy_strings_with_max_buffer_size(
+                views,
+                typed.total_buffer_bytes_used(),
+                typed.data_buffers(),
+                max_buffer_size,
+            );
+            // two more values, which do not fit after the last ones
+            in_progress.append_views_and_copy_strings_with_max_buffer_size(
+                &views[..2],
+                views[..2].iter().map(buffer_bytes).sum(),
+                typed.data_buffers(),
+                max_buffer_size,
+            );
+        }
+        let actual = in_progress.finish().unwrap();
+
+        let expected = concat(&[source.as_ref(), source.slice(0, 2).as_ref()]).unwrap();
+        assert_eq!(actual.as_ref(), expected.as_ref());
+        let buffers = actual.as_binary_view().data_buffers();
+        assert_eq!(buffers.len(), 5);
+        assert!(buffers.iter().all(|buffer| buffer.len() <= max_buffer_size));
+        actual.to_data().validate_full().unwrap();
     }
 
     #[test]

@@ -65,6 +65,10 @@ impl InProgressArray for InProgressFixedSizeBinaryArray {
         Ok(())
     }
 
+    fn start_array(&mut self, rows: usize, _compact: bool) {
+        self.batch_size = rows;
+    }
+
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
         let mut b = self
             .builder
