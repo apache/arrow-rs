@@ -803,8 +803,7 @@ impl FoldedValues {
     }
 
     fn estimated_memory_size(&self) -> usize {
-        self.folded_values.folded.capacity() / 8
-            + self.folded_values.newly_folded.capacity() * std::mem::size_of::<usize>()
+        self.folded.capacity() / 8 + self.newly_folded.capacity() * std::mem::size_of::<usize>()
     }
 }
 
