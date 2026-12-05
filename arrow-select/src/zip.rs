@@ -906,11 +906,39 @@ fn maybe_prep_null_mask_filter(predicate: &BooleanArray) -> BooleanBuffer {
     }
 }
 
+struct ByteViewScalar {
+    /// The scalar view. When out-of-line (`length > MAX_INLINE_VIEW_LEN`),
+    /// `buffer_index` is normalized to `0` and `buffer` is `Some(...)`.
+    view: u128,
+    buffer: Option<Buffer>,
+}
+
+impl ByteViewScalar {
+    fn from_array<T: ByteViewType>(scalar: &dyn Array) -> Option<Self> {
+        if scalar.is_null(0) {
+            return None;
+        }
+        let byte_view_array = scalar.as_byte_view::<T>();
+        let raw_view = byte_view_array.views()[0];
+        if (raw_view as u32) <= MAX_INLINE_VIEW_LEN {
+            Some(Self {
+                view: raw_view,
+                buffer: None,
+            })
+        } else {
+            let byte_view = ByteView::from(raw_view);
+            let buffer = byte_view_array.data_buffers()[byte_view.buffer_index as usize].clone();
+            Some(Self {
+                view: byte_view.with_buffer_index(0).as_u128(),
+                buffer: Some(buffer),
+            })
+        }
+    }
+}
+
 struct ByteViewScalarImpl<T: ByteViewType> {
-    truthy_view: Option<u128>,
-    truthy_buffers: Arc<[Buffer]>,
-    falsy_view: Option<u128>,
-    falsy_buffers: Arc<[Buffer]>,
+    truthy: Option<ByteViewScalar>,
+    falsy: Option<ByteViewScalar>,
     phantom: PhantomData<T>,
 }
 
@@ -919,32 +947,25 @@ fn empty_arc_buffers() -> Arc<[Buffer]> {
     Arc::clone(EMPTY_ARC.get_or_init(|| Arc::new([])))
 }
 
+fn buffer_to_arc_buffers(buffer: Option<&Buffer>) -> Arc<[Buffer]> {
+    match buffer {
+        Some(buf) => Arc::new([buf.clone()]),
+        None => empty_arc_buffers(),
+    }
+}
+
 impl<T: ByteViewType> ByteViewScalarImpl<T> {
     fn new(truthy: &dyn Array, falsy: &dyn Array) -> Self {
-        let (truthy_view, truthy_buffers) = Self::get_value_from_scalar(truthy);
-        let (falsy_view, falsy_buffers) = Self::get_value_from_scalar(falsy);
         Self {
-            truthy_view,
-            truthy_buffers,
-            falsy_view,
-            falsy_buffers,
+            truthy: ByteViewScalar::from_array::<T>(truthy),
+            falsy: ByteViewScalar::from_array::<T>(falsy),
             phantom: PhantomData,
-        }
-    }
-
-    fn get_value_from_scalar(scalar: &dyn Array) -> (Option<u128>, Arc<[Buffer]>) {
-        if scalar.is_null(0) {
-            (None, empty_arc_buffers())
-        } else {
-            let (views, buffers, _) = scalar.as_byte_view::<T>().clone().into_parts();
-            (views.first().copied(), buffers)
         }
     }
 
     fn get_views_for_single_non_nullable(
         predicate: BooleanBuffer,
-        value: u128,
-        buffers: Arc<[Buffer]>,
+        scalar: &ByteViewScalar,
     ) -> (ScalarBuffer<u128>, Arc<[Buffer]>, Option<NullBuffer>) {
         let number_of_true = predicate.count_set_bits();
         let number_of_values = predicate.len();
@@ -958,48 +979,62 @@ impl<T: ByteViewType> ByteViewScalarImpl<T> {
                 Some(NullBuffer::new_null(number_of_values)),
             );
         }
-        let bytes = vec![value; number_of_values];
+        let bytes = vec![scalar.view; number_of_values];
 
         // If value is true and we want to handle the TRUTHY case, the null buffer will have 1 (meaning not null)
         // If value is false and we want to handle the FALSY case, the null buffer will have 0 (meaning null)
         let nulls = NullBuffer::new(predicate);
-        (bytes.into(), buffers, Some(nulls))
+        (
+            bytes.into(),
+            buffer_to_arc_buffers(scalar.buffer.as_ref()),
+            Some(nulls),
+        )
     }
 
     #[expect(clippy::type_complexity)]
     fn get_views_for_non_nullable(
         predicate: BooleanBuffer,
         result_len: usize,
-        truthy_view: u128,
-        truthy_buffers: Arc<[Buffer]>,
-        falsy_view: u128,
-        falsy_buffers: Arc<[Buffer]>,
+        truthy: &ByteViewScalar,
+        falsy: &ByteViewScalar,
     ) -> Result<(ScalarBuffer<u128>, Arc<[Buffer]>, Option<NullBuffer>), ArrowError> {
+        if result_len == 0 {
+            return Ok((Vec::new().into(), empty_arc_buffers(), None));
+        }
+
         let true_count = predicate.count_set_bits();
         match true_count {
             0 => {
                 // all values are falsy
-                Ok((vec![falsy_view; result_len].into(), falsy_buffers, None))
+                Ok((
+                    vec![falsy.view; result_len].into(),
+                    buffer_to_arc_buffers(falsy.buffer.as_ref()),
+                    None,
+                ))
             }
             n if n == predicate.len() => {
                 // all values are truthy
-                Ok((vec![truthy_view; result_len].into(), truthy_buffers, None))
+                Ok((
+                    vec![truthy.view; result_len].into(),
+                    buffer_to_arc_buffers(truthy.buffer.as_ref()),
+                    None,
+                ))
             }
             _ => {
-                let mut buffers: Vec<Buffer> = truthy_buffers.to_vec();
-
-                // Check if we need to keep falsy buffer in case view isn't inline
-                let view_falsy = if (falsy_view as u32) <= MAX_INLINE_VIEW_LEN {
-                    falsy_view
-                } else {
-                    let byte_view_falsy = ByteView::from(falsy_view);
-                    let new_index_falsy_buffers =
-                        buffers.len() as u32 + byte_view_falsy.buffer_index;
-                    buffers.extend(falsy_buffers.iter().cloned());
-                    let byte_view_falsy =
-                        byte_view_falsy.with_buffer_index(new_index_falsy_buffers);
-                    byte_view_falsy.as_u128()
-                };
+                let (buffers, view_falsy): (Arc<[Buffer]>, u128) =
+                    match (&truthy.buffer, &falsy.buffer) {
+                        (None, None) => (empty_arc_buffers(), falsy.view),
+                        (Some(tb), None) => (Arc::new([tb.clone()]), falsy.view),
+                        (None, Some(fb)) => (Arc::new([fb.clone()]), falsy.view),
+                        (Some(tb), Some(fb)) if tb.ptr_eq(fb) => {
+                            (Arc::new([tb.clone()]), falsy.view)
+                        }
+                        (Some(tb), Some(fb)) => {
+                            let remapped =
+                                ByteView::from(falsy.view).with_buffer_index(1).as_u128();
+                            (Arc::new([tb.clone(), fb.clone()]), remapped)
+                        }
+                    };
 
                 let total_number_of_bytes = predicate
                     .len()
@@ -1023,7 +1058,7 @@ impl<T: ByteViewType> ByteViewScalarImpl<T> {
                         let true_repeat_count = end - start;
                         mutable
                             .try_repeat_slice_n_times(
-                                truthy_view.to_byte_slice(),
+                                truthy.view.to_byte_slice(),
                                 true_repeat_count,
                             )
                             .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
@@ -1040,7 +1075,7 @@ impl<T: ByteViewType> ByteViewScalarImpl<T> {
                 }
 
                 let bytes = Buffer::from(mutable);
-                Ok((bytes.into(), buffers.into(), None))
+                Ok((bytes.into(), buffers, None))
             }
         }
     }
@@ -1049,8 +1084,8 @@ impl<T: ByteViewType> ByteViewScalarImpl<T> {
 impl<T: ByteViewType> Debug for ByteViewScalarImpl<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ByteViewScalarImpl")
-            .field("truthy", &self.truthy_view)
-            .field("falsy", &self.falsy_view)
+            .field("truthy", &self.truthy.as_ref().map(|s| s.view))
+            .field("falsy", &self.falsy.as_ref().map(|s| s.view))
             .finish()
     }
 }
@@ -1061,27 +1096,14 @@ impl<T: ByteViewType> ZipImpl for ByteViewScalarImpl<T> {
         // Nulls are treated as false
         let predicate = maybe_prep_null_mask_filter(predicate);
 
-        let (views, buffers, nulls) = match (self.truthy_view, self.falsy_view) {
-            (Some(truthy), Some(falsy)) => Self::get_views_for_non_nullable(
-                predicate,
-                result_len,
-                truthy,
-                Arc::clone(&self.truthy_buffers),
-                falsy,
-                Arc::clone(&self.falsy_buffers),
-            )?,
-            (Some(truthy), None) => Self::get_views_for_single_non_nullable(
-                predicate,
-                truthy,
-                Arc::clone(&self.truthy_buffers),
-            ),
+        let (views, buffers, nulls) = match (&self.truthy, &self.falsy) {
+            (Some(truthy), Some(falsy)) => {
+                Self::get_views_for_non_nullable(predicate, result_len, truthy, falsy)?
+            }
+            (Some(truthy), None) => Self::get_views_for_single_non_nullable(predicate, truthy),
             (None, Some(falsy)) => {
                 let predicate = predicate.not();
-                Self::get_views_for_single_non_nullable(
-                    predicate,
-                    falsy,
-                    Arc::clone(&self.falsy_buffers),
-                )
+                Self::get_views_for_single_non_nullable(predicate, falsy)
             }
             (None, None) => {
                 // All values are null
@@ -1979,6 +2001,7 @@ mod test {
         let out = zip(&mask, &Scalar::new(&truthy), &Scalar::new(&falsy)).unwrap();
         out.to_data().validate_full().unwrap();
         let actual = out.as_string_view();
+        assert!(actual.data_buffers().is_empty());
         let expected = StringViewArray::from(vec!["x", "hello", "x", "hello"]);
         assert_eq!(actual, &expected);
     }
@@ -2017,8 +2040,358 @@ mod test {
         let out = zip(&mask, &Scalar::new(&truthy), &Scalar::new(&falsy)).unwrap();
         out.to_data().validate_full().unwrap();
         let actual = out.as_binary_view();
+        assert!(actual.data_buffers().is_empty());
         let expected = BinaryViewArray::from_iter_values([b"x".as_slice(), &[0xFFu8; 12]]);
         assert_eq!(actual, &expected);
+    }
+
+    fn make_long_view(buffer_index: u32, offset: usize, bytes: &[u8]) -> u128 {
+        ByteView::new(bytes.len() as u32, &bytes[..4])
+            .with_buffer_index(buffer_index)
+            .with_offset(offset as u32)
+            .as_u128()
+    }
+
+    fn make_inline_view(bytes: &[u8]) -> u128 {
+        assert!(bytes.len() <= MAX_INLINE_VIEW_LEN as usize);
+        let mut raw = [0u8; 16];
+        raw[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        raw[4..4 + bytes.len()].copy_from_slice(bytes);
+        u128::from_le_bytes(raw)
+    }
+
+    #[test]
+    fn test_zip_scalar_byte_view_only_retains_referenced_buffers() {
+        let padding = b"padding_";
+        let truthy_str = "truthy_long_string_value";
+        let falsy_str = "falsy_long_string_value";
+        let inline_truthy = "tiny";
+        let inline_falsy = "small_12byte";
+
+        let truthy_buf = Buffer::from([padding.as_slice(), truthy_str.as_bytes()].concat());
+        let falsy_buf = Buffer::from([padding.as_slice(), falsy_str.as_bytes()].concat());
+        let unused_buf_0 = Buffer::from_slice_ref(b"unused_buffer_0_data_longer_than_12");
+        let unused_buf_1 = Buffer::from_slice_ref(b"unused_buffer_1_data_longer_than_12");
+
+        // Truthy source has 3 buffers; row 0 is inline and row 1 references buffer index 1 at a non-zero offset.
+        let truthy_source = StringViewArray::try_new(
+            vec![
+                make_inline_view(inline_truthy.as_bytes()),
+                make_long_view(1, padding.len(), truthy_str.as_bytes()),
+            ]
+            .into(),
+            vec![
+                unused_buf_0.clone(),
+                truthy_buf.clone(),
+                unused_buf_1.clone(),
+            ],
+            None,
+        )
+        .unwrap();
+        let long_truthy = Scalar::new(truthy_source.slice(1, 1));
+        let short_truthy = Scalar::new(truthy_source.slice(0, 1));
+
+        // Falsy source has 3 buffers; row 0 is inline and row 1 references buffer index 2 at a non-zero offset.
+        let falsy_source = StringViewArray::try_new(
+            vec![
+                make_inline_view(inline_falsy.as_bytes()),
+                make_long_view(2, padding.len(), falsy_str.as_bytes()),
+            ]
+            .into(),
+            vec![unused_buf_0.clone(), unused_buf_1, falsy_buf.clone()],
+            None,
+        )
+        .unwrap();
+        let long_falsy = Scalar::new(falsy_source.slice(1, 1));
+        let short_falsy = Scalar::new(falsy_source.slice(0, 1));
+
+        let mixed_mask = BooleanArray::from(vec![Some(true), None, Some(false), Some(true)]);
+        let all_true_mask = BooleanArray::from(vec![true, true]);
+        let all_false_mask = BooleanArray::from(vec![Some(false), None]);
+        let empty_mask = BooleanArray::from(Vec::<bool>::new());
+
+        // Both long scalars from distinct multi-buffer sources: retain 2, 1, 1, 0 buffers.
+        let out = zip(&mixed_mask, &long_truthy, &long_falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert_eq!(actual.data_buffers().len(), 2);
+        assert!(actual.data_buffers()[0].ptr_eq(&truthy_buf));
+        assert!(actual.data_buffers()[1].ptr_eq(&falsy_buf));
+        assert_eq!(
+            actual,
+            &StringViewArray::from(vec![truthy_str, falsy_str, falsy_str, truthy_str])
+        );
+
+        let out = zip(&all_true_mask, &long_truthy, &long_falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert_eq!(actual.data_buffers().len(), 1);
+        assert!(actual.data_buffers()[0].ptr_eq(&truthy_buf));
+        assert_eq!(actual, &StringViewArray::from(vec![truthy_str, truthy_str]));
+
+        let out = zip(&all_false_mask, &long_truthy, &long_falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert_eq!(actual.data_buffers().len(), 1);
+        assert!(actual.data_buffers()[0].ptr_eq(&falsy_buf));
+        assert_eq!(actual, &StringViewArray::from(vec![falsy_str, falsy_str]));
+
+        let out = zip(&empty_mask, &long_truthy, &long_falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert!(actual.is_empty());
+        assert!(actual.data_buffers().is_empty());
+
+        // Both inline scalars sliced from multi-buffer sources: always retain 0 buffers.
+        for mask in [&mixed_mask, &all_true_mask, &all_false_mask, &empty_mask] {
+            let out = zip(mask, &short_truthy, &short_falsy).unwrap();
+            out.to_data().validate_full().unwrap();
+            assert!(out.as_string_view().data_buffers().is_empty());
+        }
+
+        // Mixed long truthy + inline falsy: retain 1 buffer on mixed/all-true, 0 on all-false.
+        let out = zip(&mixed_mask, &long_truthy, &short_falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert_eq!(actual.data_buffers().len(), 1);
+        assert!(actual.data_buffers()[0].ptr_eq(&truthy_buf));
+        assert_eq!(
+            actual,
+            &StringViewArray::from(vec![truthy_str, inline_falsy, inline_falsy, truthy_str])
+        );
+
+        let out = zip(&all_false_mask, &long_truthy, &short_falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert!(actual.data_buffers().is_empty());
+        assert_eq!(
+            actual,
+            &StringViewArray::from(vec![inline_falsy, inline_falsy])
+        );
+
+        // Mixed inline truthy + long falsy: retain 1 buffer on mixed/all-false, 0 on all-true.
+        let out = zip(&mixed_mask, &short_truthy, &long_falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert_eq!(actual.data_buffers().len(), 1);
+        assert!(actual.data_buffers()[0].ptr_eq(&falsy_buf));
+        assert_eq!(
+            actual,
+            &StringViewArray::from(vec![inline_truthy, falsy_str, falsy_str, inline_truthy])
+        );
+
+        let out = zip(&all_true_mask, &short_truthy, &long_falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert!(actual.data_buffers().is_empty());
+        assert_eq!(
+            actual,
+            &StringViewArray::from(vec![inline_truthy, inline_truthy])
+        );
+
+        // Both long scalars referencing the same buffer: deduplicate to 1 buffer.
+        let first = "first_shared_buffer_value";
+        let second = "second_shared_buffer_value";
+        let shared_buf = Buffer::from([first.as_bytes(), second.as_bytes()].concat());
+        let shared_source = StringViewArray::try_new(
+            vec![
+                make_long_view(1, 0, first.as_bytes()),
+                make_long_view(1, first.len(), second.as_bytes()),
+            ]
+            .into(),
+            vec![unused_buf_0, shared_buf.clone()],
+            None,
+        )
+        .unwrap();
+        let out = zip(
+            &mixed_mask,
+            &Scalar::new(shared_source.slice(0, 1)),
+            &Scalar::new(shared_source.slice(1, 1)),
+        )
+        .unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert_eq!(actual.data_buffers().len(), 1);
+        assert!(actual.data_buffers()[0].ptr_eq(&shared_buf));
+        assert_eq!(
+            actual,
+            &StringViewArray::from(vec![first, second, second, first])
+        );
+
+        // BinaryViewArray multi-buffer scalars also retain only referenced buffers.
+        let bin_truthy_bytes = b"\x00\xFF_binary_truthy_long_value";
+        let bin_falsy_bytes = b"\xFE\x01_binary_falsy_long_value";
+        let bin_truthy_buf = Buffer::from([padding.as_slice(), bin_truthy_bytes].concat());
+        let bin_falsy_buf = Buffer::from([padding.as_slice(), bin_falsy_bytes].concat());
+        let bin_unused = Buffer::from_slice_ref(b"unused_binary_buffer");
+        let bin_truthy = BinaryViewArray::try_new(
+            vec![make_long_view(1, padding.len(), bin_truthy_bytes)].into(),
+            vec![bin_unused.clone(), bin_truthy_buf.clone()],
+            None,
+        )
+        .unwrap();
+        let bin_falsy = BinaryViewArray::try_new(
+            vec![make_long_view(1, padding.len(), bin_falsy_bytes)].into(),
+            vec![bin_unused, bin_falsy_buf.clone()],
+            None,
+        )
+        .unwrap();
+
+        let out = zip(
+            &mixed_mask,
+            &Scalar::new(&bin_truthy),
+            &Scalar::new(&bin_falsy),
+        )
+        .unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_binary_view();
+        assert_eq!(actual.data_buffers().len(), 2);
+        assert!(actual.data_buffers()[0].ptr_eq(&bin_truthy_buf));
+        assert!(actual.data_buffers()[1].ptr_eq(&bin_falsy_buf));
+        assert_eq!(
+            actual,
+            &BinaryViewArray::from_iter_values([
+                bin_truthy_bytes.as_slice(),
+                bin_falsy_bytes.as_slice(),
+                bin_falsy_bytes.as_slice(),
+                bin_truthy_bytes.as_slice(),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_zip_scalar_byte_view_single_non_null_buffer_retention() {
+        let padding = b"padding_";
+        let long_str = "single_non_null_long_string";
+        let inline_str = "inline_val";
+
+        let long_buf = Buffer::from([padding.as_slice(), long_str.as_bytes()].concat());
+        let unused_buf = Buffer::from_slice_ref(b"unused_extra_buffer_data");
+        let source = StringViewArray::try_new(
+            vec![
+                make_inline_view(inline_str.as_bytes()),
+                make_long_view(1, padding.len(), long_str.as_bytes()),
+            ]
+            .into(),
+            vec![unused_buf, long_buf.clone()],
+            None,
+        )
+        .unwrap();
+
+        let long_scalar = Scalar::new(source.slice(1, 1));
+        let inline_scalar = Scalar::new(source.slice(0, 1));
+        let null_scalar = Scalar::new(StringViewArray::new_null(1));
+
+        let mixed_mask = BooleanArray::from(vec![Some(true), None, Some(false), Some(true)]);
+        let all_true_mask = BooleanArray::from(vec![true, true]);
+        let all_false_mask = BooleanArray::from(vec![Some(false), None]);
+        let empty_mask = BooleanArray::from(Vec::<bool>::new());
+
+        // (Some(long), None): 1 buffer when at least one row is true, 0 when all output values are null.
+        let out = zip(&mixed_mask, &long_scalar, &null_scalar).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert_eq!(actual.data_buffers().len(), 1);
+        assert!(actual.data_buffers()[0].ptr_eq(&long_buf));
+        assert_eq!(
+            actual,
+            &StringViewArray::from(vec![Some(long_str), None, None, Some(long_str)])
+        );
+
+        for mask in [&all_false_mask, &empty_mask] {
+            let out = zip(mask, &long_scalar, &null_scalar).unwrap();
+            out.to_data().validate_full().unwrap();
+            assert!(out.as_string_view().data_buffers().is_empty());
+        }
+
+        // (None, Some(long)): 1 buffer when at least one row is false/null, 0 when all rows are true/empty.
+        let out = zip(&mixed_mask, &null_scalar, &long_scalar).unwrap();
+        out.to_data().validate_full().unwrap();
+        let actual = out.as_string_view();
+        assert_eq!(actual.data_buffers().len(), 1);
+        assert!(actual.data_buffers()[0].ptr_eq(&long_buf));
+        assert_eq!(
+            actual,
+            &StringViewArray::from(vec![None, Some(long_str), Some(long_str), None])
+        );
+
+        for mask in [&all_true_mask, &empty_mask] {
+            let out = zip(mask, &null_scalar, &long_scalar).unwrap();
+            out.to_data().validate_full().unwrap();
+            assert!(out.as_string_view().data_buffers().is_empty());
+        }
+
+        // Inline scalar paired with null scalar: always 0 buffers.
+        for (truthy, falsy) in [
+            (&inline_scalar, &null_scalar),
+            (&null_scalar, &inline_scalar),
+        ] {
+            for mask in [&mixed_mask, &all_true_mask, &all_false_mask, &empty_mask] {
+                let out = zip(mask, truthy, falsy).unwrap();
+                out.to_data().validate_full().unwrap();
+                assert!(out.as_string_view().data_buffers().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_scalar_zipper_byte_view_reuse_minimal_buffers() {
+        let padding = b"pad_";
+        let truthy_str = "scalar_zipper_truthy_long_str";
+        let falsy_str = "scalar_zipper_falsy_long_str";
+        let truthy_buf = Buffer::from([padding.as_slice(), truthy_str.as_bytes()].concat());
+        let falsy_buf = Buffer::from([padding.as_slice(), falsy_str.as_bytes()].concat());
+        let unused_buf = Buffer::from_slice_ref(b"unused_zipper_buffer");
+
+        let truthy = StringViewArray::try_new(
+            vec![make_long_view(1, padding.len(), truthy_str.as_bytes())].into(),
+            vec![unused_buf.clone(), truthy_buf.clone()],
+            None,
+        )
+        .unwrap();
+        let falsy = StringViewArray::try_new(
+            vec![make_long_view(1, padding.len(), falsy_str.as_bytes())].into(),
+            vec![unused_buf, falsy_buf.clone()],
+            None,
+        )
+        .unwrap();
+
+        let zipper = ScalarZipper::try_new(&Scalar::new(&truthy), &Scalar::new(&falsy)).unwrap();
+
+        let out_true = zipper.zip(&BooleanArray::from(vec![true, true])).unwrap();
+        out_true.to_data().validate_full().unwrap();
+        let view_true = out_true.as_string_view();
+        assert_eq!(view_true.data_buffers().len(), 1);
+        assert!(view_true.data_buffers()[0].ptr_eq(&truthy_buf));
+        assert_eq!(
+            view_true,
+            &StringViewArray::from(vec![truthy_str, truthy_str])
+        );
+
+        let out_false = zipper.zip(&BooleanArray::from(vec![false, false])).unwrap();
+        out_false.to_data().validate_full().unwrap();
+        let view_false = out_false.as_string_view();
+        assert_eq!(view_false.data_buffers().len(), 1);
+        assert!(view_false.data_buffers()[0].ptr_eq(&falsy_buf));
+        assert_eq!(
+            view_false,
+            &StringViewArray::from(vec![falsy_str, falsy_str])
+        );
+
+        let out_mixed = zipper.zip(&BooleanArray::from(vec![false, true])).unwrap();
+        out_mixed.to_data().validate_full().unwrap();
+        let view_mixed = out_mixed.as_string_view();
+        assert_eq!(view_mixed.data_buffers().len(), 2);
+        assert!(view_mixed.data_buffers()[0].ptr_eq(&truthy_buf));
+        assert!(view_mixed.data_buffers()[1].ptr_eq(&falsy_buf));
+        assert_eq!(
+            view_mixed,
+            &StringViewArray::from(vec![falsy_str, truthy_str])
+        );
+
+        let out_empty = zipper.zip(&BooleanArray::from(Vec::<bool>::new())).unwrap();
+        out_empty.to_data().validate_full().unwrap();
+        assert!(out_empty.as_string_view().data_buffers().is_empty());
     }
 
     /// Primitive data of `data_type` with random bytes and nulls, sliced at `offset`.
