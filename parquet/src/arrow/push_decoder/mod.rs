@@ -645,19 +645,8 @@ impl ParquetPushDecoder {
     /// Push data into the decoder for processing
     ///
     /// This is a convenience wrapper around [`Self::push_ranges`] for pushing a
-    /// single range of data.
-    ///
-    /// Note this can be the entire file or just a part of it. If it is part of the file,
-    /// the ranges should correspond to the data ranges requested by the decoder.
-    ///
-    /// # Memory Usage
-    ///
-    /// The decoder releases the pushed bytes that it will not read again (for
-    /// example, the bytes of a row group when it is done with that row group).
-    /// However, it does not release *all* pushed bytes: it keeps the bytes of
-    /// row groups that it does not read (for example, row groups without
-    /// selected rows, or after the limit). Call [`Self::clear_all_ranges`] to
-    /// release them.
+    /// single range of data. The range can be the entire file or a part of
+    /// it. See [`Self::push_ranges`] for the rules.
     ///
     /// See example in [`ParquetPushDecoderBuilder`]
     pub fn push_range(&mut self, range: Range<u64>, data: Bytes) -> Result<(), ParquetError> {
@@ -666,16 +655,25 @@ impl ParquetPushDecoder {
 
     /// Push data into the decoder for processing
     ///
-    /// This should correspond to the data ranges requested by the decoder.
+    /// `data[i]` holds the bytes of `ranges[i]`.
     ///
-    /// If you fetch data before the decoder requests it, for example with
-    /// [`Self::scan_plan`], keep it in your own cache and push exactly the
-    /// ranges in each [`DecodeResult::NeedsData`]:
+    /// | Rule | Detail |
+    /// |---|---|
+    /// | Early pushes | You can push ranges before the decoder requests them, for example from [`Self::scan_plan`]. A pushed buffer can be larger than a request, for example a whole column chunk or the whole file. |
+    /// | One buffer per request | Each range of a [`DecodeResult::NeedsData`] must lie inside one pushed buffer. The decoder does not join adjacent buffers. If the bytes of a request are split over two buffers, the decoder requests the range again. |
+    /// | Release | The decoder releases bytes by range, not by buffer. It trims or splits a pushed buffer and keeps the parts that it can still read. See below. |
     ///
-    /// * The decoder does not use a requested range that is split over two
-    ///   pushed buffers.
-    /// * The decoder releases a pushed buffer only if its range is equal to a
-    ///   requested range. Other pushed data stays buffered.
+    /// The decoder releases these bytes:
+    ///
+    /// * The bytes of the column chunks of a row group when the row group is
+    ///   done, also the bytes that the decoder did not request. A row group
+    ///   that the queue reads again keeps its bytes.
+    /// * With [`RequestGranularity::Batch`], the pages that the decoded
+    ///   windows of the active row group passed. See [`Self::buffered_bytes`].
+    ///
+    /// Other bytes stay buffered, for example the bytes of row groups that
+    /// the decoder does not read (row groups without selected rows, or after
+    /// the limit). Call [`Self::clear_all_ranges`] to release them.
     pub fn push_ranges(
         &mut self,
         ranges: Vec<Range<u64>>,
@@ -686,18 +684,25 @@ impl ParquetPushDecoder {
         Ok(())
     }
 
-    /// Returns the total number of buffered bytes in the decoder
+    /// Returns the number of pushed bytes that the decoder still holds.
     ///
-    /// This is the sum of the size of all [`Bytes`] that has been pushed to the
-    /// decoder but not yet consumed.
+    /// This counts logical bytes, not allocated memory. When the decoder
+    /// releases a part of a pushed [`Bytes`], it keeps the other parts as
+    /// slices of the same allocation. The allocation is freed only after
+    /// all of its parts are released. A caller that pushes large buffers can
+    /// thus keep more memory alive than this method reports. The count also
+    /// does not include the overhead of the internal data structures.
     ///
-    /// Note that this does not include any overhead of the internal data
-    /// structures and that since [`Bytes`] are ref counted memory, this may not
-    /// reflect additional memory usage.
+    /// With [`RequestGranularity::Batch`], the count includes the pages that
+    /// later windows of the active row group read. The decoder releases the
+    /// pages that the decoded windows passed, except:
     ///
-    /// This can be used to monitor memory usage of the decoder. With
-    /// [`RequestGranularity::Batch`], this includes the pages that the decoder
-    /// holds for the current row group.
+    /// * the pages from the last multiple of `batch_size` rows before the
+    ///   next window on. A later window or a predicate cache miss reads them,
+    /// * dictionary pages,
+    /// * column chunks without an offset index, which stay until the row
+    ///   group is done,
+    /// * the pages of a row group that the queue reads again.
     pub fn buffered_bytes(&self) -> u64 {
         self.state.buffered_bytes()
     }
