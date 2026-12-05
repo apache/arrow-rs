@@ -250,7 +250,8 @@ impl<'m, 'v> VariantView<'m, 'v> {
 
     /// Follows `path` from this value, or returns `None` if a step does not exist.
     ///
-    /// A [`VariantPathElement::ListElement`] step does not exist, as in [`Variant::get_path`].
+    /// Index steps such as `[0]` select a list element. A `[*]` wildcard
+    /// ([`VariantPathElement::ListElement`]) returns `None`, as in [`Variant::get_path`].
     ///
     /// # Example
     ///
