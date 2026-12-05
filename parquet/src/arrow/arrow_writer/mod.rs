@@ -2817,9 +2817,12 @@ mod tests {
         ));
         let plain = cast(&array, &DataType::Utf8).unwrap();
         // Eight rows justify a four-slot cache, even with only two rows per mini-batch.
+        let cache_size = 4 * std::mem::size_of::<u64>();
+        // The statistics bitmap is one 64-byte buffer, plus the four keys it last folded
+        let folded_values_size = 64 + 4 * std::mem::size_of::<usize>();
         assert_eq!(
             dictionary_writer_memory_size(array, 2),
-            dictionary_writer_memory_size(plain, 2) + 4 * std::mem::size_of::<u64>()
+            dictionary_writer_memory_size(plain, 2) + cache_size + folded_values_size
         );
     }
 

@@ -801,6 +801,11 @@ impl FoldedValues {
         self.unfolded -= self.newly_folded.len();
         &self.newly_folded
     }
+
+    fn estimated_memory_size(&self) -> usize {
+        self.folded_values.folded.capacity() / 8
+            + self.folded_values.newly_folded.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 impl ColumnValueEncoder for ByteArrayEncoder {
@@ -990,7 +995,13 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         let stats_size = self.min_value.as_ref().map(|v| v.len()).unwrap_or_default()
             + self.max_value.as_ref().map(|v| v.len()).unwrap_or_default();
 
-        encoder_size + bloom_filter_size + stats_size
+        let folded_values_size = self
+            .folded_values
+            .as_ref()
+            .map(|folded_values| folded_values.estimated_memory_size())
+            .unwrap_or_default();
+
+        encoder_size + bloom_filter_size + stats_size + folded_values_size
     }
 
     fn estimated_dict_page_size(&self) -> Option<usize> {
