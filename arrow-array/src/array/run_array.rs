@@ -174,7 +174,7 @@ impl<R: RunEndIndexType> RunArray<R> {
         }
 
         // 2. run_ends must not contain null values.
-        if run_ends.nulls().is_some() {
+        if run_ends.null_count() != 0 {
             return Err(ArrowError::InvalidArgumentError(
                 "Found null values in run_ends array. The run_ends array should not have null values."
                     .to_string(),
@@ -222,7 +222,7 @@ impl<R: RunEndIndexType> RunArray<R> {
         Ok(Self {
             data_type,
             run_ends: run_ends_buffer,
-            values: values.slice(0, values.len()),
+            values: values.to_arc(),
         })
     }
 
@@ -542,6 +542,10 @@ unsafe impl<T: RunEndIndexType> Array for RunArray<T> {
         self
     }
 
+    fn to_arc(&self) -> ArrayRef {
+        Arc::new(self.clone())
+    }
+
     fn to_data(&self) -> ArrayData {
         self.clone().into()
     }
@@ -806,6 +810,10 @@ impl<'a, R: RunEndIndexType, V> TypedRunArray<'a, R, V> {
 unsafe impl<R: RunEndIndexType, V: Sync> Array for TypedRunArray<'_, R, V> {
     fn as_any(&self) -> &dyn Any {
         self.run_array
+    }
+
+    fn to_arc(&self) -> ArrayRef {
+        Arc::new(self.run_array.clone())
     }
 
     fn to_data(&self) -> ArrayData {
@@ -1238,6 +1246,18 @@ mod tests {
                 .to_string(),
         );
         assert_eq!(expected.to_string(), actual.err().unwrap().to_string());
+    }
+
+    #[test]
+    fn test_run_array_run_ends_with_empty_null_buffer() {
+        let values = Int32Array::from(vec![7, 8]);
+        let run_ends = Int32Array::new(vec![2, 3].into(), Some(NullBuffer::new_valid(2)));
+
+        assert_eq!(run_ends.null_count(), 0);
+        assert!(run_ends.nulls().is_some());
+
+        let array = RunArray::<Int32Type>::try_new(&run_ends, &values).unwrap();
+        assert_eq!(array.len(), 3);
     }
 
     #[test]
