@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["NUM_HEADER_BYTES"],"fn":["checked","index_error"],"struct":["VariantListView","VariantMetadataView","VariantObjectView","VariantView"]};
