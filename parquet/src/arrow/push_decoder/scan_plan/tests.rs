@@ -10,7 +10,7 @@ use crate::arrow::arrow_reader::{
     ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions, RowFilter, RowSelector,
 };
 use crate::arrow::push_decoder::{
-    ParquetPushDecoder, ParquetPushDecoderBuilder, RowGroupSelection,
+    ParquetPushDecoder, ParquetPushDecoderBuilder, RequestGranularity, RowGroupSelection,
 };
 use crate::arrow::{ArrowWriter, ProjectionMask};
 use crate::column::writer::ColumnCloseResult;
@@ -139,23 +139,12 @@ fn decode_with(
 }
 
 /// Collect `plan`, and the decoding stage that reads each of its ranges.
-///
-/// A [`PlannedRange`] does not give its stage, so this reads the stage from
-/// the state of the planner.
-fn collect_with_stages(mut plan: ScanPlan) -> (Vec<PlannedRange>, Vec<ScanStage>) {
-    let mut ranges = vec![];
-    let mut stages = vec![];
-    while let Some(range) = plan.next() {
-        let planner = plan.planner.as_ref().unwrap();
-        let all_stages: Vec<_> = planner.columns.stages.stages().map(|(s, _)| s).collect();
-        // The planner starts the next stage only when it is asked for a range
-        // of it. Thus the stages that it has not started are the stages after
-        // the stage of `range`.
-        let later_stages = planner.current.as_ref().unwrap().stages.len();
-        ranges.push(range);
-        stages.push(all_stages[all_stages.len() - 1 - later_stages]);
-    }
-    (ranges, stages)
+fn collect_with_stages(plan: ScanPlan) -> (Vec<PlannedRange>, Vec<ScanStage>) {
+    plan.map(|range| {
+        let stage = range.stage;
+        (range, stage)
+    })
+    .unzip()
 }
 
 /// Check the documented order of `plan`, whose ranges are read by `stages`:
@@ -882,14 +871,68 @@ fn plan_is_lazy() {
     let mut plan = decoder.scan_plan();
     let first = plan.next().unwrap();
     assert_eq!(first.row_group, 0);
-    // Only the first row group has been started, and only the first
-    // stage of it.
+    // Only the first row group has been started.
     let planner = plan.planner.as_ref().unwrap();
     let current = planner.current.as_ref().unwrap();
     assert_eq!(current.row_group.row_group_idx, 0);
     assert_eq!(planner.next_row, 200);
     // One cursor per projected column, not one entry per page.
-    assert_eq!(current.stage.as_ref().unwrap().heap.len(), 3);
+    assert_eq!(current.heap.len(), 3);
+}
+
+/// With [`RequestGranularity::Batch`], `try_decode` evaluates the row
+/// filter and decodes the output one window of `batch_size` rows at a time.
+/// The plan lists the ranges in the order of the requests.
+///
+/// The predicates keep rows in each window. If they removed all rows of a
+/// window, the decoder would request the later stages of that window in a
+/// later window.
+#[test]
+fn plan_order_matches_batch_requests_with_row_filter() {
+    let filter = || {
+        RowFilter::new(vec![
+            Box::new(ArrowPredicateFn::new(mask([0]), |batch| {
+                gt(batch.column(0), &Int64Array::new_scalar(-1))
+            })),
+            Box::new(ArrowPredicateFn::new(mask([1]), |batch| {
+                lt(batch.column(0), &Int64Array::new_scalar(3))
+            })),
+        ])
+    };
+    // `a` is a predicate column. With `a` in the output, the predicate
+    // cache holds it.
+    for (name, projection) in [("output c", [2].as_slice()), ("output a, c", &[0, 2])] {
+        let builder = || {
+            builder()
+                .with_request_granularity(RequestGranularity::Batch)
+                .with_projection(mask(projection.iter().copied()))
+                .with_row_filter(filter())
+        };
+        let plan: Vec<_> = builder().build().unwrap().scan_plan().collect();
+        let (requested, _) = demand(builder());
+
+        // The position in the plan of each requested range.
+        let positions: Vec<usize> = requested
+            .iter()
+            .map(|r| {
+                plan.iter()
+                    .position(|p| r.start <= p.range.start && p.range.end <= r.end)
+                    .unwrap_or_else(|| panic!("{name}: {r:?} is not planned"))
+            })
+            .collect();
+        assert!(positions.is_sorted(), "{name}: {positions:?}");
+
+        // The decoder reads the predicate pages of later windows after the
+        // output pages of earlier windows.
+        let stages: Vec<_> = positions.iter().map(|&idx| plan[idx].stage).collect();
+        assert!(
+            stages
+                .windows(2)
+                .any(|s| s[0] == ScanStage::Projection && s[1] == ScanStage::Predicate(0)),
+            "{name}: {stages:?}"
+        );
+        decode_from_plan(name, builder);
+    }
 }
 
 #[test]

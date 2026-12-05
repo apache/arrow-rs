@@ -1579,9 +1579,15 @@ impl RowGroupReaderBuilder {
     }
 
     /// A [`ScanPlanBuilder`] that plans the same ranges as this builder, for
-    /// the row groups in `frontier`.
+    /// the row groups in `frontier`. It plans the row groups that the
+    /// decoder has not started in the order of `try_decode`.
     pub(crate) fn scan_plan_builder(&self, frontier: RowGroupFrontier) -> ScanPlanBuilder {
-        ScanPlanBuilder::new(frontier, self.batch_size, Arc::clone(&self.stages))
+        ScanPlanBuilder::new(
+            frontier,
+            self.batch_size,
+            Arc::clone(&self.stages),
+            self.request_granularity == RequestGranularity::Batch,
+        )
     }
 
     /// Which columns should be cached?
