@@ -25,7 +25,7 @@ use arrow::compute::{CastOptions, DecimalCast, cast_with_options};
 use arrow::datatypes::{self, DataType, DecimalType};
 use arrow::error::{ArrowError, Result};
 use arrow_schema::{FieldRef, Fields, TimeUnit, UnionFields, UnionMode};
-use parquet_variant::{Variant, VariantPath};
+use parquet_variant::Variant;
 use std::sync::Arc;
 
 /// Builder for converting variant values into strongly typed Arrow arrays.
@@ -40,9 +40,6 @@ pub(crate) enum VariantToArrowRowBuilder<'a> {
     Map(MapVariantToArrowRowBuilder<'a>),
     Encoded(EncodedVariantToArrowRowBuilder<'a>),
     BinaryVariant(VariantToBinaryVariantArrowRowBuilder),
-
-    // Path extraction wrapper - contains a boxed enum for any of the above
-    WithPath(VariantPathRowBuilder<'a>),
 }
 
 impl VariantToArrowRowBuilder<'_> {
@@ -56,7 +53,6 @@ impl VariantToArrowRowBuilder<'_> {
             Map(b) => b.append_null(),
             Encoded(b) => b.append_null(),
             BinaryVariant(b) => b.append_null(),
-            WithPath(path_builder) => path_builder.append_null(),
         }
     }
 
@@ -70,7 +66,6 @@ impl VariantToArrowRowBuilder<'_> {
             Map(b) => b.append_value(&value),
             Encoded(b) => b.append_value(value),
             BinaryVariant(b) => b.append_value(value),
-            WithPath(path_builder) => path_builder.append_value(value),
         }
     }
 
@@ -84,7 +79,6 @@ impl VariantToArrowRowBuilder<'_> {
             Map(b) => b.finish(),
             Encoded(b) => b.finish(),
             BinaryVariant(b) => b.finish(),
-            WithPath(path_builder) => path_builder.finish(),
         }
     }
 }
@@ -162,14 +156,13 @@ fn make_typed_variant_to_arrow_row_builder<'a>(
 
 pub(crate) fn make_variant_to_arrow_row_builder<'a>(
     metadata: &ArrayRef,
-    path: VariantPath<'a>,
     data_type: Option<&'a DataType>,
     cast_options: &'a CastOptions,
     capacity: usize,
 ) -> Result<VariantToArrowRowBuilder<'a>> {
     use VariantToArrowRowBuilder::*;
 
-    let mut builder = match data_type {
+    Ok(match data_type {
         // If no data type was requested, build an unshredded VariantArray.
         None => BinaryVariant(VariantToBinaryVariantArrowRowBuilder::new(
             metadata.clone(),
@@ -181,17 +174,7 @@ pub(crate) fn make_variant_to_arrow_row_builder<'a>(
             capacity,
             VariantCastMode::Get,
         )?,
-    };
-
-    // Wrap with path extraction if needed
-    if !path.is_empty() {
-        builder = WithPath(VariantPathRowBuilder {
-            builder: Box::new(builder),
-            path,
-        })
-    }
-
-    Ok(builder)
+    })
 }
 
 /// Builder for converting primitive variant values to Arrow arrays. It is used by both
@@ -1165,32 +1148,6 @@ impl<'a> ArrayVariantToArrowRowBuilder<'a> {
             Self::LargeListView(builder) => builder.finish(),
             Self::FixedSizeList(builder) => builder.finish(),
         }
-    }
-}
-
-/// A thin wrapper whose only job is to extract a specific path from a variant value and pass the
-/// result to a nested builder.
-pub(crate) struct VariantPathRowBuilder<'a> {
-    builder: Box<VariantToArrowRowBuilder<'a>>,
-    path: VariantPath<'a>,
-}
-
-impl VariantPathRowBuilder<'_> {
-    fn append_null(&mut self) -> Result<()> {
-        self.builder.append_null()
-    }
-
-    fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
-        if let Some(v) = value.get_path(&self.path) {
-            self.builder.append_value(v)
-        } else {
-            self.builder.append_null()?;
-            Ok(false)
-        }
-    }
-
-    fn finish(self) -> Result<ArrayRef> {
-        self.builder.finish()
     }
 }
 
