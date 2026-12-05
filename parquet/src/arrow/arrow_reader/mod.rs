@@ -309,7 +309,7 @@ impl<T> ArrowReaderBuilder<T> {
     /// If `batch_size` is more than the file row count, use the file row count.
     pub fn with_batch_size(self, batch_size: usize) -> Self {
         // Try to avoid allocate large buffer
-        let batch_size = batch_size.min(self.metadata.file_metadata().num_rows() as usize);
+        let batch_size = batch_size.min(row_group_rows(&self.metadata));
         Self { batch_size, ..self }
     }
 
@@ -1368,7 +1368,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
         } = self;
 
         // Try to avoid allocate large buffer
-        let batch_size = batch_size.min(metadata.file_metadata().num_rows() as usize);
+        let batch_size = batch_size.min(row_group_rows(&metadata));
 
         let (row_groups, selection) = row_group_plan.into_global()?;
 
@@ -1418,6 +1418,17 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
 
         Ok(ParquetRecordBatchReader::new(array_reader, read_plan))
     }
+}
+
+/// Returns the number of rows the row groups declare.
+///
+/// The file-level row count is not used: some writers leave it at zero, and the
+/// row groups are what gets decoded.
+fn row_group_rows(metadata: &ParquetMetaData) -> usize {
+    metadata
+        .row_groups()
+        .iter()
+        .fold(0, |rows, rg| rows.saturating_add(rg.num_rows() as usize))
 }
 
 struct ReaderRowGroups<T: ChunkReader> {
