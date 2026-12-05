@@ -760,13 +760,20 @@ pub struct ByteArrayEncoder {
     folded_values: Option<FoldedValues>,
 }
 
-/// The values of an arrow dictionary already folded into the page's statistics, so later
-/// batches with the same dictionary fold only the values they reference for the first time
+/// The values of a dictionary already folded (included) in the page's
+/// statistics.
+///
+/// This structure is an optimization so later batches with the same dictionary
+/// can avoid comparing string values that have already been included in the
+/// statistics.
 #[derive(Debug)]
 struct FoldedValues {
     /// The dictionary's values, identified as in [`DictionaryCache`]
     values: Weak<dyn Array>,
+    /// True for values that has folded into the page's statistics,
+    /// false for those that have not
     folded: BooleanBufferBuilder,
+    /// Number of values in `values` that have not yet been included in the statistics.
     unfolded: usize,
     /// The keys the last call to [`Self::fold`] folded, kept to reuse its allocation
     newly_folded: Vec<usize>,
@@ -780,7 +787,9 @@ impl FoldedValues {
         self.unfolded = dictionary.len();
     }
 
-    /// Marks `keys` folded, returning those that were not already in the order they first appear
+    /// Mark `keys` folded (included in the statistics).
+    ///
+    /// Returns all keys that are not already folded, in original order.
     fn fold(&mut self, keys: impl Iterator<Item = usize>) -> &[usize] {
         self.newly_folded.clear();
         for key in keys {
