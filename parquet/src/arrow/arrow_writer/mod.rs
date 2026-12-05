@@ -2817,9 +2817,12 @@ mod tests {
         ));
         let plain = cast(&array, &DataType::Utf8).unwrap();
         // Eight rows justify a four-slot cache, even with only two rows per mini-batch.
+        let cache_size = 4 * std::mem::size_of::<u64>();
+        // The statistics bitmap is one 64-byte buffer, plus the four keys it last folded
+        let folded_values_size = 64 + 4 * std::mem::size_of::<usize>();
         assert_eq!(
             dictionary_writer_memory_size(array, 2),
-            dictionary_writer_memory_size(plain, 2) + 4 * std::mem::size_of::<u64>()
+            dictionary_writer_memory_size(plain, 2) + cache_size + folded_values_size
         );
     }
 
@@ -5039,6 +5042,59 @@ mod tests {
 
         assert_eq!(index.num_data_pages(0, 0), Some(1)); // 1 page
         assert_eq!(index.num_data_pages(0, 1), Some(1)); // 1 page
+    }
+
+    #[test]
+    fn test_dictionary_array_writes_same_file_as_its_values() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let write = |arrays: &[ArrayRef]| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "c",
+                arrays[0].data_type().clone(),
+                true,
+            )]));
+            let props = WriterProperties::builder()
+                .set_write_batch_size(64)
+                .set_data_page_size_limit(1024)
+                .build();
+            let options = ArrowWriterOptions::new()
+                .with_properties(props)
+                .with_skip_arrow_metadata(true);
+            let mut buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new_with_options(&mut buf, schema.clone(), options).unwrap();
+            for array in arrays {
+                let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()]).unwrap();
+                writer.write(&batch).unwrap();
+            }
+            writer.close().unwrap();
+            buf
+        };
+        for dict_len in [1, 3, 50, 2000] {
+            let mut dictionary = || -> ArrayRef {
+                let values: StringArray = (0..dict_len)
+                    .map(|i| (i % 11 != 3).then(|| format!("{:03x}", rng.random_range(0..4096))))
+                    .collect();
+                let keys: Int32Array = (0..5000)
+                    .map(|_| rng.random_bool(0.9).then(|| rng.random_range(0..dict_len)))
+                    .collect();
+                Arc::new(DictionaryArray::new(keys, Arc::new(values)))
+            };
+            // The same dictionary twice, then another one with different values for its keys
+            let first = dictionary();
+            let dictionaries = [first.clone(), first, dictionary()];
+            let plain = dictionaries
+                .iter()
+                .map(|dictionary| cast(dictionary, &DataType::Utf8).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                write(&dictionaries),
+                write(&plain),
+                "dictionary of {dict_len} values"
+            );
+        }
     }
 
     #[test]
