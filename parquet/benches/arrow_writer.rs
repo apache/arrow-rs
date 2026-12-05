@@ -2070,11 +2070,50 @@ fn bench_ndv(c: &mut Criterion) {
     }
 }
 
+/// Writes many batches whose string dictionary column shares one dictionary with more values
+/// than any one batch has rows, as a reader that keeps one dictionary across batches yields.
+fn bench_shared_dictionary_writer(c: &mut Criterion) {
+    // A dictionary page under the default 1 MiB limit, so the column stays dictionary encoded.
+    const DICTIONARY_VALUES: usize = 32_768;
+    const BATCH_ROWS: usize = 4_096;
+    const BATCHES: usize = 256;
+
+    let rows = BATCH_ROWS * BATCHES;
+    let keys =
+        Int32Array::from_iter_values((0..rows).map(|i| ((i * 7_919) % DICTIONARY_VALUES) as i32));
+    let values =
+        StringArray::from_iter_values((0..DICTIONARY_VALUES).map(|i| format!("value_{i:08}")));
+    let column = DictionaryArray::<Int32Type>::new(keys, Arc::new(values));
+    let batch = RecordBatch::try_new(
+        dictionary_schema(DataType::Utf8),
+        vec![Arc::new(column) as ArrayRef],
+    )
+    .unwrap();
+    let batches: Vec<RecordBatch> = (0..BATCHES)
+        .map(|i| batch.slice(i * BATCH_ROWS, BATCH_ROWS))
+        .collect();
+
+    let mut group = c.benchmark_group("string_dictionary_shared_by_batches");
+    group.throughput(Throughput::Elements(rows as u64));
+    group.bench_function("default", |b| {
+        b.iter(|| {
+            let mut file = Empty::default();
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+            for batch in &batches {
+                writer.write(black_box(batch)).unwrap();
+            }
+            black_box(writer.close()).unwrap();
+        })
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_all_writers,
     bench_small_delta_byte_array_writers,
     bench_delta_byte_array_writers,
     bench_ndv,
+    bench_shared_dictionary_writer,
 );
 criterion_main!(benches);
