@@ -537,6 +537,12 @@ impl ParquetPushDecoder {
     ///
     /// The the decoder communicates the next state with a [`DecodeResult`]
     ///
+    /// You can use this method and [`Self::try_next_reader`] on one decoder.
+    /// With [`RequestGranularity::Batch`], switch only at a row-group
+    /// boundary (see [`Self::is_at_row_group_boundary`]): this method returns
+    /// an error while [`Self::try_next_reader`] fetches a row group. The
+    /// error does not change the decoder.
+    ///
     /// See full example in [`ParquetPushDecoderBuilder`]
     ///
     /// ```no_run
@@ -589,6 +595,13 @@ impl ParquetPushDecoder {
     /// This API can be used to get a reader for decoding the next set of
     /// RecordBatches while proceeding to begin fetching data for the set (e.g
     /// row group)
+    ///
+    /// A reader always holds a full row group, also with
+    /// [`RequestGranularity::Batch`]. That option changes only
+    /// [`Self::try_decode`]. With it, this method returns an error while
+    /// [`Self::try_decode`] decodes a row group. The error does not change
+    /// the decoder. Switch between the two methods only at a row-group
+    /// boundary (see [`Self::is_at_row_group_boundary`]).
     ///
     /// Example
     /// ```no_run
@@ -712,6 +725,13 @@ impl ParquetPushDecoder {
     /// This clears byte ranges still owned by the decoder's internal
     /// `PushBuffers`. It does not affect any data that has already been handed
     /// off to an active [`ParquetRecordBatchReader`].
+    ///
+    /// The decoder releases most bytes by itself (see [`Self::push_ranges`]).
+    /// Use this method for the bytes that it keeps, for example the bytes of
+    /// row groups that it does not read. If the decoder still reads a cleared
+    /// range, it requests the range again with [`DecodeResult::NeedsData`].
+    /// With [`RequestGranularity::Batch`], this includes the pages of the
+    /// active row group that later windows read.
     pub fn clear_all_ranges(&mut self) {
         self.state.clear_all_ranges();
     }
@@ -725,8 +745,12 @@ impl ParquetPushDecoder {
     /// and the next row group has not yet been planned. While
     /// [`Self::try_decode`] is iterating an active row group's reader this
     /// returns `false`; with [`Self::try_next_reader`] there is a clean
-    /// window between two consecutive returns where this is `true`. See also
-    /// [`RequestGranularity::Batch`].
+    /// window between two consecutive returns where this is `true`.
+    ///
+    /// With [`RequestGranularity::Batch`], [`Self::try_decode`] holds no
+    /// reader. This method then returns `true` after the last batch of a row
+    /// group, until the next [`Self::try_decode`] call starts the next row
+    /// group.
     pub fn is_at_row_group_boundary(&self) -> bool {
         self.state.is_at_row_group_boundary()
     }
@@ -823,7 +847,7 @@ impl ParquetPushDecoder {
     /// already fetched for row groups the new configuration still reads are
     /// not re-requested. [`build`](ParquetPushDecoderBuilder::build) releases
     /// the bytes that the new configuration does not read. See
-    /// [`push_range`](Self::push_range) for more details.
+    /// [`push_ranges`](Self::push_ranges) for more details.
     pub fn into_builder(self) -> Result<ParquetPushDecoderBuilder, ParquetError> {
         self.state.into_builder()
     }
