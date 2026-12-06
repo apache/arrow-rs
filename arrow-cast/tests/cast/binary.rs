@@ -12,7 +12,6 @@ use arrow_array::{
     GenericBinaryArray, GenericStringArray, Int8Array, Int16Array, Int32Array, Int64Array,
     LargeBinaryArray, LargeStringArray, OffsetSizeTrait, StringArray, StringViewArray,
 };
-use arrow_cast::display::FormatOptions;
 use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
 use arrow_schema::DataType;
 
@@ -56,7 +55,7 @@ fn test_cast_binary_to_fixed_size_binary() {
         &DataType::FixedSizeBinary(5),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(array_ref.is_err());
@@ -66,7 +65,7 @@ fn test_cast_binary_to_fixed_size_binary() {
         &DataType::FixedSizeBinary(5),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(array_ref.is_err());
@@ -449,7 +448,7 @@ fn test_cast_invalid_utf8() {
     let s = BinaryArray::from(vec![v1, v2]);
     let options = CastOptions {
         safe: true,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let array = cast_with_options(&s, &DataType::Utf8, &options).unwrap();
     let a = array.as_string::<i32>();
@@ -472,7 +471,7 @@ fn test_cast_sliced_binary_with_hidden_invalid_utf8() {
     ];
     let options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let expected = StringArray::from(vec!["a", "b", "c", "d", "e", "f"]);
     for array in &arrays {

@@ -10,7 +10,6 @@ use arrow_array::{
     Array, ArrayRef, DictionaryArray, Int16Array, Int32Array, Int64Array, RunArray, StringArray,
     UInt64Array,
 };
-use arrow_cast::display::FormatOptions;
 use arrow_cast::{CastOptions, cast, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Field};
 
@@ -374,7 +373,7 @@ fn test_cast_run_end_encoded_int64_to_int16_should_fail() {
     );
     let cast_options = CastOptions {
         safe: false, // This should make it fail instead of returning nulls
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     // This should fail due to run-end overflow
@@ -412,7 +411,7 @@ fn test_cast_run_end_encoded_int64_to_int16_with_safe_should_fail_with_null_inva
     );
     let cast_options = CastOptions {
         safe: true,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     // This fails even though safe is true because the run_ends array has null values
@@ -450,7 +449,7 @@ fn test_cast_run_end_encoded_int16_to_int64_should_succeed() {
     );
     let cast_options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     // This should succeed due to valid upcast
@@ -494,7 +493,7 @@ fn test_cast_run_end_encoded_dictionary_to_run_end_encoded() {
     );
     let cast_options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     // This should succeed
@@ -538,7 +537,7 @@ fn test_cast_between_sliced_run_end_encoded() {
     );
     let cast_options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     let result = cast_with_options(&array_ref, &target_type, &cast_options).unwrap();

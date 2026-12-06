@@ -15,7 +15,6 @@ use arrow_array::{
     UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use arrow_cast::display::FormatOptions;
 use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
 use arrow_schema::DataType;
 use arrow_schema::DataType::{
@@ -56,7 +55,7 @@ fn test_cast_int32_to_u8_with_error() {
     // overflow with the error
     let cast_option = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let result = cast_with_options(&array, &DataType::UInt8, &cast_option);
     assert!(result.is_err());
@@ -198,7 +197,7 @@ fn test_cast_with_options_utf8_to_i32() {
         &DataType::Int32,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     match result {
@@ -237,7 +236,7 @@ fn test_cast_with_options_utf8_to_bool() {
         &DataType::Boolean,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     match casted {
@@ -365,7 +364,7 @@ fn test_cast_string_to_integral_overflow() {
 
     let options = CastOptions {
         safe: true,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let res = cast_with_options(&str, &DataType::Int16, &options).expect("should cast to i16");
     let expected = Arc::new(Int16Array::from(vec![

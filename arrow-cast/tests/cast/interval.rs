@@ -8,7 +8,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
-use arrow_cast::display::FormatOptions;
 use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
 use arrow_schema::{ArrowError, DataType, IntervalUnit, TimeUnit};
 
@@ -28,7 +27,7 @@ macro_rules! test_safe_string_to_interval {
 
         let options = CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
 
         let target_interval_array = cast_with_options(
@@ -155,7 +154,7 @@ macro_rules! test_unsafe_string_to_interval_err {
         let string_array = Arc::new(StringArray::from($data_vec.clone())) as ArrayRef;
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let arrow_err = cast_with_options(
             &string_array.clone(),
@@ -388,7 +387,7 @@ fn test_cast_from_duration_to_interval() {
         array,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_err());
@@ -419,7 +418,7 @@ fn test_cast_from_duration_to_interval() {
         array,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_err());
@@ -450,7 +449,7 @@ fn test_cast_from_duration_to_interval() {
         array,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_err());
@@ -474,7 +473,7 @@ fn test_cast_from_duration_to_interval() {
         array,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -502,7 +501,7 @@ fn test_cast_from_interval_to_duration() {
     let nullable = CastOptions::default();
     let fallible = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let v = IntervalMonthDayNano::new(0, 0, 1234567);
 

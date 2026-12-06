@@ -17,7 +17,7 @@ use arrow_array::{
 };
 use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
 use arrow_cast::display::FormatOptions;
-use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
+use arrow_cast::{CastOptions, DecimalRoundingMode, can_cast_types, cast, cast_with_options};
 use arrow_schema::DataType::{Date32, Int32};
 use arrow_schema::{ArrowError, DataType, Field, IntervalUnit, UnionFields, UnionMode};
 
@@ -238,6 +238,7 @@ fn test_cast_union_to_int64_skips_uncastable_interval_child() {
 const CAST_OPTIONS: CastOptions<'static> = CastOptions {
     safe: true,
     format_options: FormatOptions::new(),
+    decimal_rounding: DecimalRoundingMode::HalfAwayFromZero,
 };
 
 #[test]
