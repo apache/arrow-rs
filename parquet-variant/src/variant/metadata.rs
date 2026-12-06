@@ -11,12 +11,19 @@ use crate::variant::view::VariantMetadataView;
 use arrow_schema::ArrowError;
 
 /// Header structure for [`VariantMetadata`]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct VariantMetadataHeader {
-    version: u8,
-    is_sorted: bool,
-    /// Note: This is `offset_size_minus_one` + 1
-    offset_size: OffsetSizeBytes,
+///
+/// Holds the header byte, which is cheaper to copy than the decoded fields.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct VariantMetadataHeader(u8);
+
+impl std::fmt::Debug for VariantMetadataHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VariantMetadataHeader")
+            .field("version", &self.version())
+            .field("is_sorted", &self.is_sorted())
+            .field("offset_size", &self.offset_size_bytes())
+            .finish()
+    }
 }
 
 /// The version of the Variant specification implemented by this crate.
@@ -33,13 +40,19 @@ const NUM_HEADER_BYTES: u32 = 1;
 impl VariantMetadataHeader {
     // Hide the cast
     pub(crate) const fn offset_size(&self) -> u32 {
-        self.offset_size as u32
+        self.offset_size_bytes() as u32
     }
+    #[inline]
     pub(crate) const fn offset_size_bytes(&self) -> OffsetSizeBytes {
-        self.offset_size
+        OffsetSizeBytes::from_bits(self.0 >> 6)
     }
+    #[inline]
     pub(crate) const fn is_sorted(&self) -> bool {
-        self.is_sorted
+        self.0 & 0x10 != 0
+    }
+    #[inline]
+    pub(crate) const fn version(&self) -> u8 {
+        self.0 & 0x0F
     }
 
     // Avoid materializing this offset, since it's cheaply and safely computable
@@ -72,13 +85,7 @@ impl VariantMetadataHeader {
             );
             return Err(ArrowError::InvalidArgumentError(err_msg));
         }
-        let is_sorted = (header_byte & 0x10) != 0; // Fifth bit
-        let offset_size_minus_one = header_byte >> 6; // Last two bits
-        Ok(Self {
-            version,
-            is_sorted,
-            offset_size: OffsetSizeBytes::try_new(offset_size_minus_one)?,
-        })
+        Ok(Self(header_byte))
     }
 }
 
@@ -167,11 +174,7 @@ pub const EMPTY_VARIANT_METADATA_BYTES: &[u8] = &[VARIANT_SPEC_VERSION, 0, 0];
 /// ```
 pub const EMPTY_VARIANT_METADATA: VariantMetadata = VariantMetadata {
     bytes: EMPTY_VARIANT_METADATA_BYTES,
-    header: VariantMetadataHeader {
-        version: VARIANT_SPEC_VERSION,
-        is_sorted: false,
-        offset_size: OffsetSizeBytes::One,
-    },
+    header: VariantMetadataHeader(VARIANT_SPEC_VERSION),
     dictionary_size: 0,
     first_value_byte: 3,
     validated: true,
@@ -276,10 +279,10 @@ impl<'m> VariantMetadata<'m> {
             let value_buffer =
                 string_from_slice(self.bytes, 0, self.first_value_byte as _..self.bytes.len())?;
 
-            let mut offsets = map_bytes_to_offsets(offset_bytes, self.header.offset_size);
+            let mut offsets = map_bytes_to_offsets(offset_bytes, self.header.offset_size_bytes());
             let mut current_offset = offsets.next().unwrap_or(0);
 
-            if self.header.is_sorted {
+            if self.header.is_sorted() {
                 // Validate the dictionary values are unique and lexicographically sorted
                 //
                 // Since we use the offsets to access dictionary values, this also validates
@@ -328,12 +331,12 @@ impl<'m> VariantMetadata<'m> {
 
     /// Whether the dictionary keys are sorted and unique
     pub fn is_sorted(&self) -> bool {
-        self.header.is_sorted
+        self.header.is_sorted()
     }
 
     /// The variant protocol version
     pub const fn version(&self) -> u8 {
-        self.header.version
+        self.header.version()
     }
 
     /// Returns the total size, in bytes, of the metadata.
@@ -426,7 +429,7 @@ impl<'m> VariantMetadata<'m> {
         // Hoist the offset array out of the search, so each step is just an unaligned load.
         let offset_byte_range = self.header.first_offset_byte() as _..self.first_value_byte as _;
         let offsets = slice_from_slice(self.bytes, offset_byte_range).ok()?;
-        let offset_size = self.header.offset_size;
+        let offset_size = self.header.offset_size_bytes();
         let cmp = |i| {
             Ok(offset_size
                 .unpack_u32_at_offset(offsets, 0, i)?
