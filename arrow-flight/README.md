@@ -31,6 +31,8 @@ that demonstrate how to build a Flight server implemented with [tonic](https://d
 ## Feature Flags
 
 - `flight-sql`: Support for [Apache Arrow FlightSQL], a protocol for interacting with SQL databases.
+- `reflection`: Exposes `FILE_DESCRIPTOR_SET` and enables the optional `tonic-reflection`
+  dependency for gRPC reflection. Disabled by default.
 
 You can enable TLS using the following features (not enabled by default)
 
@@ -40,6 +42,32 @@ You can enable TLS using the following features (not enabled by default)
 - `tls-webpki`: enables [tonic feature] `tls-webpki-roots`
 
 [tonic feature]: https://docs.rs/tonic/latest/tonic/#feature-flags
+
+## gRPC Reflection
+
+Enable reflection by adding `features = ["reflection"]` to your `arrow-flight`
+dependency in `Cargo.toml`. The feature also re-exports `tonic-reflection` as
+`arrow_flight::tonic_reflection` for building the reflection service.
+
+```rust
+let reflection = arrow_flight::tonic_reflection::server::Builder::configure()
+    .register_encoded_file_descriptor_set(arrow_flight::FILE_DESCRIPTOR_SET)
+    .build_v1()?;
+let server = tonic::transport::Server::builder().add_service(reflection);
+// Add your Flight service and call serve on the server.
+```
+
+See the
+[crate documentation](https://docs.rs/arrow-flight/latest/arrow_flight/#grpc-reflection)
+and [Flight SQL server example](examples/flight_sql_server.rs) for the registration code.
+
+With the example running, you can query the service without a local proto file:
+
+```console
+$ grpcurl -plaintext localhost:50051 list
+$ grpcurl -plaintext localhost:50051 describe arrow.flight.protocol.ActionType
+$ grpcurl -plaintext -d '{}' localhost:50051 arrow.flight.protocol.FlightService/ListActions
+```
 
 ## CLI
 
@@ -75,7 +103,7 @@ The [Flight SQL server example](examples/flight_sql_server.rs) implements the
 repository root, start the server with:
 
 ```console
-$ cargo run -p arrow-flight --example flight_sql_server --features flight-sql,tls-ring
+$ cargo run -p arrow-flight --example flight_sql_server --features flight-sql,tls-ring,reflection
 Listening on 0.0.0.0:50051
 ```
 

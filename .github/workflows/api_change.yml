@@ -28,7 +28,7 @@ jobs:
     name: Detect API changes
     runs-on: ubuntu-latest
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:5b5938cbb2951fc2869eaf891a6616f722ef5bf28c90dc6a074c35c141e31537 # v1.99.1
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -36,9 +36,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Setup Rust toolchain
-        uses: ./.github/actions/setup-builder
+        uses: $/.github/actions/setup-builder
       - name: Install cargo-semver-checks
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177  # v2.87.30
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: cargo-semver-checks
       - name: Compare public APIs with the target commit
@@ -49,6 +49,12 @@ jobs:
         # Force detection even if the PR bumps Cargo versions.
         run: |
           base_sha=$(git rev-parse HEAD^1)
+          # cargo-semver-checks errors on a package the baseline doesn't have, so skip crates this PR adds.
+          # Drop this once it skips them itself: https://github.com/obi1kenobi/cargo-semver-checks/issues/146
+          new_crates=()
+          while IFS= read -r manifest; do
+            new_crates+=(--exclude "$(awk '/^\[/ { p = ($0 == "[package]") } p && /^name *=/ { gsub(/^name *= *"|".*$/, ""); print; exit }' "$manifest")")
+          done < <(git diff --name-only --diff-filter=A "$base_sha" HEAD -- '*/Cargo.toml')
           check_api() {
             local status=0
             cargo semver-checks check-release --baseline-rev "$base_sha" \
@@ -59,7 +65,7 @@ jobs:
               *) return "$status" ;;
             esac
           }
-          check_api --workspace --exclude parquet --all-features
+          check_api --workspace --exclude parquet "${new_crates[@]}" --all-features
           # With async enabled, cargo-semver-checks confuses the sync (&self) and async
           # (&mut self) get_row_group_column_bloom_filter methods on identical source.
           # Scan parquet with the rest of the workspace once this is fixed:
