@@ -169,12 +169,16 @@ where
     let view_array = GenericByteViewArray::<FROM>::from(data);
 
     let len = view_array.len();
+    // Null slots may hold views with a non-zero length, so they must not count.
+    // The sum uses `u64` so that it cannot wrap on 32-bit targets.
     let bytes = view_array
         .views()
         .iter()
-        .map(|v| ByteView::from(*v).length as usize)
-        .sum::<usize>();
-    if bytes > TO::Offset::MAX_OFFSET {
+        .enumerate()
+        .filter(|(i, _)| view_array.is_valid(*i))
+        .map(|(_, v)| ByteView::from(*v).length as u64)
+        .sum::<u64>();
+    if bytes > TO::Offset::MAX_OFFSET as u64 {
         return Err(ArrowError::ComputeError(format!(
             "Offset overflow when casting from {} to {}: {bytes} value bytes exceed the maximum offset {}",
             array.data_type(),
@@ -183,7 +187,8 @@ where
         )));
     }
 
-    let mut byte_array_builder = GenericByteBuilder::<TO>::with_capacity(len, bytes);
+    // `bytes` fits in `usize` because it is at most `MAX_OFFSET`.
+    let mut byte_array_builder = GenericByteBuilder::<TO>::with_capacity(len, bytes as usize);
 
     for val in &view_array {
         byte_array_builder.append_option(val);
@@ -195,11 +200,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_buffer::ScalarBuffer;
+    use arrow_buffer::{NullBuffer, ScalarBuffer};
 
     /// Builds a view array whose views all point at one shared 1 MiB buffer, so the
     /// logical byte length passes `i32::MAX` without allocating 2 GiB.
-    fn oversized_view_array<T: ByteViewType>() -> GenericByteViewArray<T> {
+    fn oversized_view_array<T: ByteViewType>(nulls: Option<NullBuffer>) -> GenericByteViewArray<T> {
         const VALUE_LEN: u32 = 1 << 20;
         let buffer = Buffer::from_vec(vec![b'a'; VALUE_LEN as usize]);
         let view = ByteView::new(VALUE_LEN, b"aaaa")
@@ -207,12 +212,13 @@ mod tests {
             .with_offset(0);
         let count = (i32::MAX as usize / VALUE_LEN as usize) + 1;
         let views = ScalarBuffer::from(vec![view.as_u128(); count]);
-        GenericByteViewArray::<T>::try_new(views, vec![buffer], None).unwrap()
+        GenericByteViewArray::<T>::try_new(views, vec![buffer], nulls).unwrap()
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Validating 2 GiB of UTF-8 is too slow under Miri.
     fn test_cast_view_to_byte_offset_overflow_errors() {
-        let strings = oversized_view_array::<StringViewType>();
+        let strings = oversized_view_array::<StringViewType>(None);
         let err =
             cast_view_to_byte::<StringViewType, GenericStringType<i32>>(&strings).unwrap_err();
         assert!(
@@ -221,7 +227,7 @@ mod tests {
             "{err}"
         );
 
-        let binaries = oversized_view_array::<BinaryViewType>();
+        let binaries = oversized_view_array::<BinaryViewType>(None);
         let err =
             cast_view_to_byte::<BinaryViewType, GenericBinaryType<i32>>(&binaries).unwrap_err();
         assert!(
@@ -230,5 +236,20 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// Null slots keep their oversized views, but only the one valid value counts
+    /// toward the offset limit.
+    #[test]
+    #[cfg_attr(miri, ignore)] // Validating 2 GiB of UTF-8 is too slow under Miri.
+    fn test_cast_view_to_byte_ignores_null_lengths() {
+        let count = (i32::MAX as usize >> 20) + 1;
+        let nulls = NullBuffer::from_iter((0..count).map(|i| i == 0));
+        let strings = oversized_view_array::<StringViewType>(Some(nulls));
+        let out = cast_view_to_byte::<StringViewType, GenericStringType<i32>>(&strings).unwrap();
+        let out = out.as_string::<i32>();
+        assert_eq!(out.len(), count);
+        assert_eq!(out.null_count(), count - 1);
+        assert_eq!(out.value(0).len(), 1 << 20);
     }
 }
