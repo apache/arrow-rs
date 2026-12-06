@@ -137,19 +137,29 @@ impl<'a, T: Array + 'static> Interleave<'a, T> {
             })
             .collect();
 
-        let nulls = match has_nulls {
-            true => {
-                let nulls = BooleanBuffer::collect_bool(indices.len(), |i| {
-                    let (a, b) = indices[i];
-                    arrays[a].is_valid(b)
-                });
-                Some(nulls.into())
-            }
-            false => None,
-        };
+        let nulls = has_nulls.then(|| interleave_nulls(values, indices));
 
         Self { arrays, nulls }
     }
+}
+
+/// The validity of the rows at `indices` of `values`, at least one of which has nulls.
+///
+/// Each array's validity bytes and bit offset are looked up once, so a row costs one bit
+/// read rather than a walk from the array to its null buffer.
+fn interleave_nulls(values: &[&dyn Array], indices: &[(usize, usize)]) -> NullBuffer {
+    let validity: Vec<Option<(&[u8], usize)>> = values
+        .iter()
+        .map(|a| a.nulls().map(|n| (n.validity(), n.offset())))
+        .collect();
+    let nulls = BooleanBuffer::collect_bool(indices.len(), |i| {
+        let (a, b) = indices[i];
+        match validity[a] {
+            Some((bytes, offset)) => bit_util::get_bit(bytes, offset + b),
+            None => true,
+        }
+    });
+    nulls.into()
 }
 
 fn interleave_primitive<T: ArrowPrimitiveType>(
@@ -1020,6 +1030,58 @@ mod tests {
         let values = interleave(&[&a, &b], &[(0, 1), (1, 2), (1, 2), (0, 3), (0, 2)]).unwrap();
         let v: Vec<_> = values.as_primitive::<Int32Type>().into_iter().collect();
         assert_eq!(&v, &[Some(2), None, None, Some(4), Some(3)])
+    }
+
+    #[test]
+    fn test_nulls_of_sliced_sources() {
+        let nullable = |n: i32| (0..n).map(|i| (![1, 2, 6, 11, 13, 16].contains(&i)).then_some(i));
+        let ints = Int32Array::from_iter(nullable(20));
+        let strings = StringArray::from_iter(nullable(20).map(|v| v.map(|i| i.to_string())));
+        let indices = [
+            (0, 0),
+            (1, 4),
+            (2, 1),
+            (0, 5),
+            (1, 0),
+            (2, 2),
+            (0, 2),
+            (1, 7),
+        ];
+        let sources: [(usize, usize); 3] = [(3, 9), (9, 8), (0, 4)];
+
+        let ints: Vec<ArrayRef> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, &(offset, len))| match i {
+                2 => Arc::new(Int32Array::from_iter_values(0..len as i32)) as ArrayRef,
+                _ => Arc::new(ints.slice(offset, len)) as ArrayRef,
+            })
+            .collect();
+        let strings: Vec<ArrayRef> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, &(offset, len))| match i {
+                2 => Arc::new(StringArray::from_iter_values(
+                    (0..len).map(|i| i.to_string()),
+                )) as ArrayRef,
+                _ => Arc::new(strings.slice(offset, len)) as ArrayRef,
+            })
+            .collect();
+
+        for sources in [ints, strings] {
+            let refs: Vec<&dyn Array> = sources.iter().map(|a| a.as_ref()).collect();
+            let values = interleave(&refs, &indices).unwrap();
+            let expected: Vec<bool> = indices
+                .iter()
+                .map(|&(a, b)| sources[a].is_valid(b))
+                .collect();
+            let actual: Vec<bool> = (0..values.len()).map(|i| values.is_valid(i)).collect();
+            assert_eq!(actual, expected, "{}", values.data_type());
+            assert!(
+                expected.contains(&false),
+                "the sources hold nulls at the indices"
+            );
+        }
     }
 
     #[test]
