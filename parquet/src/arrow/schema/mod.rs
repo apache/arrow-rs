@@ -964,6 +964,7 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
                 ))
             }
         }
+        // Writing unions is not supported yet: https://github.com/apache/arrow-rs/issues/73
         DataType::Union(_, _) => Err(nyi_err!(
             "Datatype {} is not yet supported",
             field.data_type()
