@@ -137,19 +137,29 @@ impl<'a, T: Array + 'static> Interleave<'a, T> {
             })
             .collect();
 
-        let nulls = match has_nulls {
-            true => {
-                let nulls = BooleanBuffer::collect_bool(indices.len(), |i| {
-                    let (a, b) = indices[i];
-                    arrays[a].is_valid(b)
-                });
-                Some(nulls.into())
-            }
-            false => None,
-        };
+        let nulls = has_nulls.then(|| interleave_nulls(values, indices));
 
         Self { arrays, nulls }
     }
+}
+
+/// The validity of the rows at `indices` of `values`, at least one of which has nulls.
+///
+/// Each array's validity bytes and bit offset are looked up once, so a row costs one bit
+/// read rather than a walk from the array to its null buffer.
+fn interleave_nulls(values: &[&dyn Array], indices: &[(usize, usize)]) -> NullBuffer {
+    let validity: Vec<Option<(&[u8], usize)>> = values
+        .iter()
+        .map(|a| a.nulls().map(|n| (n.validity(), n.offset())))
+        .collect();
+    let nulls = BooleanBuffer::collect_bool(indices.len(), |i| {
+        let (a, b) = indices[i];
+        match validity[a] {
+            Some((bytes, offset)) => bit_util::get_bit(bytes, offset + b),
+            None => true,
+        }
+    });
+    nulls.into()
 }
 
 fn interleave_primitive<T: ArrowPrimitiveType>(
