@@ -9,7 +9,7 @@ use arrow_array::builder::GenericByteBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::ByteArrayType;
 use arrow_array::{Array, ArrayRef, GenericByteArray, OffsetSizeTrait, UInt32Array};
-use arrow_buffer::{ArrowNativeType, Buffer, NullBuffer, OffsetBuffer};
+use arrow_buffer::ArrowNativeType;
 use arrow_schema::ArrowError;
 use std::sync::Arc;
 
@@ -67,54 +67,6 @@ where
             let capacity = estimated.saturating_add(estimated / 8);
             self.direct = GenericByteBuilder::with_capacity(rows, capacity);
         }
-    }
-
-    /// Reuses a byte array as a builder with bounded capacity.
-    #[inline(never)]
-    fn into_builder_with_capacity(
-        array: GenericByteArray<T>,
-        batch_size: usize,
-    ) -> Result<GenericByteBuilder<T>, GenericByteArray<T>> {
-        let selected_rows = array.len();
-        if selected_rows == 0 || selected_rows >= batch_size {
-            return array.into_builder();
-        }
-        let (offsets, values, nulls) = array.into_parts();
-        let rebuild = |offsets: Buffer, values: Buffer, nulls: Option<NullBuffer>| {
-            // SAFETY: the parts come unchanged from `array`.
-            unsafe {
-                GenericByteArray::new_unchecked(
-                    OffsetBuffer::new_unchecked(offsets.into()),
-                    values,
-                    nulls,
-                )
-            }
-        };
-        let mut offsets = match offsets.into_inner().into_inner().into_mutable() {
-            Ok(offsets) => offsets,
-            Err(offsets) => return Err(rebuild(offsets, values, nulls)),
-        };
-        let mut values = match values.into_mutable() {
-            Ok(values) => values,
-            Err(values) => return Err(rebuild(offsets.into(), values, nulls)),
-        };
-
-        let row_capacity = batch_size.min(selected_rows.saturating_add(1 << 16));
-        let additional_rows = row_capacity.saturating_sub(selected_rows);
-        offsets.reserve(additional_rows.saturating_mul(size_of::<T::Offset>()));
-
-        let selected_bytes = values.len();
-        let estimated = selected_bytes.saturating_mul(row_capacity) / selected_rows;
-        let value_capacity = estimated
-            .saturating_add(estimated / 8)
-            .min(selected_bytes.saturating_add(1 << 20));
-        values.reserve(value_capacity.saturating_sub(selected_bytes));
-
-        // SAFETY: these came from a valid OffsetBuffer; reserve leaves every offset unchanged.
-        let offsets = unsafe { OffsetBuffer::new_unchecked(offsets.into()) };
-        // SAFETY: offsets, values, and nulls retain the source array's lengths and contents.
-        let array = unsafe { GenericByteArray::new_unchecked(offsets, values.into(), nulls) };
-        array.into_builder()
     }
 
     fn append_filter_indices(
@@ -198,26 +150,43 @@ where
 
         let byte_source = source.as_bytes::<T>();
         if should_use_byte_array_direct_copy(byte_source.len(), indices.len()) {
-            let added = indices.values().iter().try_fold(0usize, |len, &idx| {
-                let idx = idx as usize;
-                let value_len = if byte_source.is_valid(idx) {
-                    byte_source.value_length(idx).as_usize()
-                } else {
-                    0
-                };
-                len.checked_add(value_len)
-                    .ok_or(ArrowError::OffsetOverflowError(usize::MAX))
-            })?;
-            Self::checked_values_len(self.direct.values_slice().len(), added)?;
-            self.ensure_capacity(byte_source, indices.len());
-            for &idx in indices.values() {
-                let idx = idx as usize;
-                if byte_source.is_null(idx) {
-                    self.direct.append_null();
-                } else {
-                    // SAFETY: `idx` is in bounds by contract, and the row was checked non-null.
+            if byte_source.null_count() == 0 {
+                let added = indices.values().iter().try_fold(0usize, |len, &idx| {
+                    len.checked_add(byte_source.value_length(idx as usize).as_usize())
+                        .ok_or(ArrowError::OffsetOverflowError(usize::MAX))
+                })?;
+                Self::checked_values_len(self.direct.values_slice().len(), added)?;
+                self.ensure_capacity(byte_source, indices.len());
+                for &idx in indices.values() {
+                    // SAFETY: `idx` is in bounds by contract, and the source has no nulls.
                     self.direct
-                        .append_value(unsafe { byte_source.value_unchecked(idx) });
+                        .append_value(unsafe { byte_source.value_unchecked(idx as usize) });
+                }
+            } else {
+                let nulls = byte_source
+                    .nulls()
+                    .ok_or_else(|| internal_error("non-zero null count without a null buffer"))?;
+                let added = indices.values().iter().try_fold(0usize, |len, &idx| {
+                    let idx = idx as usize;
+                    let value_len = if nulls.is_valid(idx) {
+                        byte_source.value_length(idx).as_usize()
+                    } else {
+                        0
+                    };
+                    len.checked_add(value_len)
+                        .ok_or(ArrowError::OffsetOverflowError(usize::MAX))
+                })?;
+                Self::checked_values_len(self.direct.values_slice().len(), added)?;
+                self.ensure_capacity(byte_source, indices.len());
+                for &idx in indices.values() {
+                    let idx = idx as usize;
+                    if nulls.is_null(idx) {
+                        self.direct.append_null();
+                    } else {
+                        // SAFETY: `idx` is in bounds by contract, and this row is non-null.
+                        self.direct
+                            .append_value(unsafe { byte_source.value_unchecked(idx) });
+                    }
                 }
             }
             return Ok(());
@@ -232,7 +201,7 @@ where
         let array = taken.as_bytes::<T>().clone();
         drop(taken);
         if is_empty {
-            match Self::into_builder_with_capacity(array, self.batch_size) {
+            match array.into_builder() {
                 Ok(builder) => self.direct = builder,
                 Err(array) => self.direct.append_array(&array)?,
             }
@@ -300,13 +269,5 @@ mod tests {
         assert_eq!(Bytes::checked_values_len(max - 1, 1).unwrap(), max);
         assert!(Bytes::checked_values_len(max, 1).is_err());
         assert!(Bytes::checked_values_len(usize::MAX, 1).is_err());
-    }
-
-    #[test]
-    fn into_builder_with_capacity_returns_array_for_shared_buffers() {
-        let array = StringArray::from(vec!["x"]);
-        let returned = InProgressByteArray::into_builder_with_capacity(array.clone(), 2)
-            .expect_err("shared buffers cannot be reused");
-        assert_eq!(returned, array);
     }
 }

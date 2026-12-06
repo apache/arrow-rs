@@ -3492,6 +3492,18 @@ mod tests {
     }
 
     #[test]
+    fn test_push_batch_with_indices_sparse_nullable_byte_schema_matches_take() {
+        let strings = StringArray::from_iter((0..2048).map(|v| (v != 0).then(|| v.to_string())));
+        let batch = RecordBatch::try_from_iter([("s", Arc::new(strings) as ArrayRef)]).unwrap();
+        let indices = UInt32Array::from(vec![2047, 0]);
+        let expected = take_record_batch(&batch, &indices).unwrap();
+        let mut coalescer = BatchCoalescer::new(batch.schema(), 257);
+        coalescer.push_batch_with_indices(batch, &indices).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+        assert_eq!(expected, coalescer.next_completed_batch().unwrap());
+    }
+
+    #[test]
     fn test_push_batch_with_indices_rejects_schema_mismatch() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("c0", DataType::Int32, false),
