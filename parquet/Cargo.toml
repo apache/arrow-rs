@@ -102,7 +102,9 @@ json = ["serde_json", "base64"]
 # Enable internal testing APIs
 test_common = ["arrow/test_utils"]
 # Experimental, unstable functionality primarily used for testing
-experimental = ["variant_experimental", "file_experimental"]
+experimental = ["variant_experimental", "file_experimental", "encodings_experimental"]
+# Expose the experimental low-level encoding and decoding APIs
+encodings_experimental = []
 # Enable async APIs
 async = ["futures", "tokio"]
 # Enable object_store integration
