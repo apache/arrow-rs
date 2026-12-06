@@ -8,16 +8,9 @@ version = { workspace = true }
 description = "Array abstractions for Apache Arrow"
 repository = { workspace = true }
 authors = { workspace = true }
-license = "Apache-2.0 AND MIT"
+license = { workspace = true }
 keywords = { workspace = true }
-include = [
-    "benches/*.rs",
-    "src/**/*.rs",
-    "Cargo.toml",
-    "LICENSE.txt",
-    "LICENSE-MIT",
-    "NOTICE.txt",
-]
+include = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 
