@@ -1033,6 +1033,58 @@ mod tests {
     }
 
     #[test]
+    fn test_nulls_of_sliced_sources() {
+        let nullable = |n: i32| (0..n).map(|i| (![1, 2, 6, 11, 13, 16].contains(&i)).then_some(i));
+        let ints = Int32Array::from_iter(nullable(20));
+        let strings = StringArray::from_iter(nullable(20).map(|v| v.map(|i| i.to_string())));
+        let indices = [
+            (0, 0),
+            (1, 4),
+            (2, 1),
+            (0, 5),
+            (1, 0),
+            (2, 2),
+            (0, 2),
+            (1, 7),
+        ];
+        let sources: [(usize, usize); 3] = [(3, 9), (9, 8), (0, 4)];
+
+        let ints: Vec<ArrayRef> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, &(offset, len))| match i {
+                2 => Arc::new(Int32Array::from_iter_values(0..len as i32)) as ArrayRef,
+                _ => Arc::new(ints.slice(offset, len)) as ArrayRef,
+            })
+            .collect();
+        let strings: Vec<ArrayRef> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, &(offset, len))| match i {
+                2 => Arc::new(StringArray::from_iter_values(
+                    (0..len).map(|i| i.to_string()),
+                )) as ArrayRef,
+                _ => Arc::new(strings.slice(offset, len)) as ArrayRef,
+            })
+            .collect();
+
+        for sources in [ints, strings] {
+            let refs: Vec<&dyn Array> = sources.iter().map(|a| a.as_ref()).collect();
+            let values = interleave(&refs, &indices).unwrap();
+            let expected: Vec<bool> = indices
+                .iter()
+                .map(|&(a, b)| sources[a].is_valid(b))
+                .collect();
+            let actual: Vec<bool> = (0..values.len()).map(|i| values.is_valid(i)).collect();
+            assert_eq!(actual, expected, "{}", values.data_type());
+            assert!(
+                expected.contains(&false),
+                "the sources hold nulls at the indices"
+            );
+        }
+    }
+
+    #[test]
     fn test_interleave_boolean() {
         let a = BooleanArray::from(vec![Some(true), Some(false), None, Some(true)]);
         let b = BooleanArray::from(vec![Some(false), Some(true), Some(true), None]);
