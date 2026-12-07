@@ -10,11 +10,10 @@
 use crate::filter::{FilterBuilder, FilterPredicate, FilterSelection};
 use crate::interleave::interleave_record_batch;
 use crate::take::{
-    TakeOptions, check_bounds, take, take_arrays_unchecked, take_bits, take_record_batch,
+    TakeOptions, append_taken_bits_to_nulls, check_bounds, take, take_arrays_unchecked,
+    take_record_batch,
 };
-use arrow_array::types::{
-    BinaryViewType, GenericBinaryType, GenericStringType, StringViewType, UInt32Type,
-};
+use arrow_array::types::{BinaryViewType, GenericBinaryType, GenericStringType, StringViewType};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, downcast_primitive};
 use arrow_buffer::{NullBuffer, NullBufferBuilder};
 use arrow_schema::{ArrowError, DataType, SchemaRef};
@@ -63,8 +62,8 @@ pub(crate) unsafe fn append_gathered_nulls(
         nulls.append_n_non_nulls(indices.len());
         return;
     }
-    let gathered = take_bits::<UInt32Type, false>(source_nulls.inner(), indices);
-    nulls.append_buffer(&NullBuffer::new(gathered));
+    // SAFETY: Caller guarantees `indices` has no nulls and all indices are `< source_nulls.len()`.
+    unsafe { append_taken_bits_to_nulls(nulls, source_nulls.inner(), indices) };
 }
 
 fn has_sparse_filter_copy(data_type: &DataType) -> bool {
