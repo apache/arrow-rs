@@ -67,12 +67,12 @@ use crate::iterator::ArrayIter;
 
 /// An array in the [Arrow Columnar Format](https://arrow.apache.org/docs/format/Columnar.html)
 ///
-/// Conceptually, an array is a concrete arrow-rs type that maps one-to-one to a [`DataType`], such
-/// as [`Int32Array`] for [`DataType::Int32`]. For convenience, other types also implement this
-/// trait, such as [`ArrayRef`], `&T`, and the typed views. They are not concrete arrays:
-/// they hold or borrow one, and forward methods such as [`Array::data_type`] to it. Downcasting
-/// methods such as [`Array::as_any`] and [`downcast_arc`](crate::cast::downcast_arc) refer to the
-/// concrete array itself.
+/// Conceptually, an array is a concrete arrow-rs type that a [`DataType`] maps to, such as
+/// [`Int32Array`] for [`DataType::Int32`]. For convenience, other types also implement this trait,
+/// such as [`ArrayRef`], `&T`, and the typed views. Those are not concrete arrays: they hold or
+/// borrow one, and forward methods such as [`Array::data_type`] to it. Downcasting methods such as
+/// [`Array::as_any`] and [`downcast_arc`](crate::cast::downcast_arc) refer to the concrete array
+/// itself.
 ///
 /// # Safety
 ///

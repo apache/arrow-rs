@@ -873,6 +873,11 @@ where
 /// assert!(downcast_arc::<StringArray>(&array).is_none());
 /// ```
 pub fn downcast_arc<T: Array + 'static>(array: &dyn Array) -> Option<Arc<T>> {
+    // Do a trial cast before committing to a possible shallow clone of the array
+    if !array.as_any().is::<T>() {
+        return None;
+    }
+
     array.to_arc().into_any_arc().downcast::<T>().ok()
 }
 
@@ -1373,6 +1378,11 @@ mod tests {
         let array: ArrayRef = Arc::new(StringViewArray::from(vec!["a", "b"]));
         let shared: ArrayRef = downcast_arc::<StringViewArray>(&&array).unwrap();
         assert!(Arc::ptr_eq(&shared, &array));
+
+        // An `ArrayRef` that wraps an `ArrayRef` shares the inner `Arc`
+        let nested: ArrayRef = Arc::new(Arc::clone(&array));
+        let shared: ArrayRef = downcast_arc::<StringViewArray>(&nested).unwrap();
+        assert!(Arc::ptr_eq(&shared, &array));
     }
 
     #[test]
@@ -1417,7 +1427,14 @@ mod tests {
             DataType::List(field(DataType::Int32)),
             DataType::ListView(field(DataType::Int32)),
             DataType::FixedSizeList(field(DataType::Int32), 2),
-            DataType::Map(field(DataType::Struct(entries.clone())), false),
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(entries.clone()),
+                    false,
+                )),
+                false,
+            ),
             DataType::Struct(entries),
             DataType::Union(
                 UnionFields::from_fields(vec![Field::new("a", DataType::Int32, true)]),
