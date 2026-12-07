@@ -497,7 +497,10 @@ fn cast_reinterpret_arrays<I: ArrowPrimitiveType, O: ArrowPrimitiveType<Native =
 /// * Primitive to `List`: a list array with 1 value per slot is created
 /// * `Date32` and `Date64`: precision lost when going to higher interval
 /// * `Time32` and `Time64`: precision lost when going to higher interval
-/// * `Timestamp` and `Date{32|64}`: precision lost when going to higher interval
+/// * `Timestamp` and `Date{32|64}`: precision lost when going to higher interval.
+///   Casting a `Timestamp` to a coarser unit floors, so an instant before the Unix
+///   epoch stays in the coarser interval that contains it, as casting a `Timestamp`
+///   to `Date32` already does
 /// * `Timestamp` to `Date32`, `Time32`, or `Time64`: timestamps without a timezone
 ///   support the full `i64` range; timestamps with a timezone must lie within Chrono's
 ///   date range. If safe is true, a timestamp outside that range or a `Date32` day
@@ -1766,12 +1769,17 @@ pub fn cast_with_options(
             let converted = match from_size.cmp(&to_size) {
                 Ordering::Greater => {
                     // A constant divisor lets the compiler replace each division with a multiply
-                    // and shifts. The ratio of two time units is always one of these three
+                    // and shifts. The ratio of two time units is always one of these three.
+                    //
+                    // `div_euclid` floors rather than truncating toward zero, so an instant
+                    // before the epoch stays in the coarser interval that contains it.
                     match from_size / to_size {
-                        1_000 => time_array.unary::<_, Int64Type>(|o| o / 1_000),
-                        1_000_000 => time_array.unary::<_, Int64Type>(|o| o / 1_000_000),
-                        1_000_000_000 => time_array.unary::<_, Int64Type>(|o| o / 1_000_000_000),
-                        divisor => time_array.unary::<_, Int64Type>(|o| o / divisor),
+                        1_000 => time_array.unary::<_, Int64Type>(|o| o.div_euclid(1_000)),
+                        1_000_000 => time_array.unary::<_, Int64Type>(|o| o.div_euclid(1_000_000)),
+                        1_000_000_000 => {
+                            time_array.unary::<_, Int64Type>(|o| o.div_euclid(1_000_000_000))
+                        }
+                        divisor => time_array.unary::<_, Int64Type>(|o| o.div_euclid(divisor)),
                     }
                 }
                 Ordering::Equal => time_array.clone(),
@@ -1868,9 +1876,11 @@ pub fn cast_with_options(
             cast_timestamp_to_time::<TimestampNanosecondType>(array, to_type, cast_options)
         }
         (Date64, Timestamp(TimeUnit::Second, _)) => {
+            // Floor rather than truncate toward zero so a value before the epoch
+            // does not round up to the epoch, matching the `Date64` to `Date32` cast.
             let array = array
                 .as_primitive::<Date64Type>()
-                .unary::<_, TimestampSecondType>(|x| x / MILLISECONDS);
+                .unary::<_, TimestampSecondType>(|x| x.div_euclid(MILLISECONDS));
 
             cast_with_options(&array, to_type, cast_options)
         }
