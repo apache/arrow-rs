@@ -447,7 +447,6 @@ impl RowGroupReaderBuilder {
                 let cache_info = CacheInfo::new(
                     cache_projection,
                     Arc::new(RwLock::new(RowGroupCache::new(
-                        self.batch_size,
                         self.max_predicate_cache_size,
                     ))),
                 );
