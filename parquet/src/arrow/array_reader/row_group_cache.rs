@@ -21,6 +21,27 @@ fn get_array_memory_size_for_cache(array: &ArrayRef) -> usize {
     }
 }
 
+/// Index of the shortest value of `array`, if its values are offset-based
+///
+/// A `take` copies an offset-based value once per index, so filler rows that
+/// repeat a large value can use a lot of memory or overflow the offsets.
+/// Other types copy a fixed number of bytes per index, so index 0 is fine.
+fn shortest_value_index(array: &ArrayRef) -> usize {
+    use arrow_array::cast::AsArray;
+    fn shortest<O: arrow_array::OffsetSizeTrait>(offsets: &[O]) -> usize {
+        (0..offsets.len() - 1)
+            .min_by_key(|&i| offsets[i + 1] - offsets[i])
+            .unwrap_or(0)
+    }
+    match array.data_type() {
+        DataType::Utf8 => shortest(array.as_string::<i32>().value_offsets()),
+        DataType::LargeUtf8 => shortest(array.as_string::<i64>().value_offsets()),
+        DataType::Binary => shortest(array.as_binary::<i32>().value_offsets()),
+        DataType::LargeBinary => shortest(array.as_binary::<i64>().value_offsets()),
+        _ => 0,
+    }
+}
+
 /// Rows that one producer batch decoded, as one array
 ///
 /// `runs` are the sorted, disjoint row ranges that the array holds, in row
@@ -58,7 +79,7 @@ impl CacheEntry {
         let size = get_array_memory_size_for_cache(&array)
             + runs.capacity() * size_of::<Range<usize>>()
             + offsets.capacity() * size_of::<usize>();
-        let fill_index = 0;
+        let fill_index = shortest_value_index(&array);
         Self {
             array,
             span_start,

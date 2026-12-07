@@ -1041,4 +1041,44 @@ mod tests {
         assert_eq!(metrics.records_read_from_inner(), Some(0));
         assert!(entries(&cache).is_empty());
     }
+
+    /// Filler rows repeat the shortest value of the entry, not a large one.
+    #[test]
+    fn test_fill_uses_shortest_value() {
+        use arrow_array::StringArray;
+        use arrow_array::cast::AsArray;
+        let cache = Arc::new(RwLock::new(RowGroupCache::new(usize::MAX)));
+        let big = "x".repeat(64 * 1024);
+        let values = StringArray::from(vec![big.as_str(), "a", "bc"]);
+        // The entry holds rows 0, 5000 and 9999 of the span 0..10000
+        let runs = vec![0..1, 5000..5001, 9999..10000];
+        let entry = CacheEntry::new(Arc::new(values), 0, runs);
+        assert_eq!(entry.fill_index(), 1);
+        assert!(cache.write().unwrap().insert(0, entry));
+
+        let metrics = ArrowReaderMetrics::enabled();
+        let mut consumer = CachedArrayReader::new(
+            Box::new(MockArrayReader::new(vec![])),
+            Arc::clone(&cache),
+            0,
+            CacheRole::Consumer,
+            metrics.clone(),
+        );
+        assert_eq!(consumer.read_records(10000).unwrap(), 10000);
+        let array = consumer.consume_batch().unwrap();
+        assert_eq!(array.len(), 10000);
+        let held_bytes = big.len() + 3;
+        assert!(array.as_string::<i32>().values().len() < 2 * held_bytes);
+
+        let mask = BooleanArray::from(
+            (0..10000)
+                .map(|row| matches!(row, 0 | 5000 | 9999))
+                .collect::<Vec<_>>(),
+        );
+        let filtered = arrow_select::filter::filter(&array, &mask).unwrap();
+        let filtered: Vec<_> = filtered.as_string::<i32>().iter().flatten().collect();
+        assert_eq!(filtered, vec![big.as_str(), "a", "bc"]);
+        assert_eq!(metrics.records_read_from_cache(), Some(3));
+        assert_eq!(metrics.records_read_from_inner(), Some(0));
+    }
 }
