@@ -136,9 +136,9 @@ async fn test_async_cache_with_sparse_selection_matches_uncached() {
         .filter(|b| b % 2 == 1)
         .collect();
     assert_eq!(b.values().to_vec(), expected);
-    // The cache decodes whole `batch_size` buckets, so the inner reader
-    // decodes 13 rows that the selection skips.
-    assert_eq!(metrics.records_read_from_inner(), Some(53));
+    // The predicate decodes the 40 selected rows of `b` once. The output
+    // reads the 20 rows that pass the filter from the cache.
+    assert_eq!(metrics.records_read_from_inner(), Some(40));
     assert_eq!(metrics.records_read_from_cache(), Some(20));
 }
 
