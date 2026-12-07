@@ -120,23 +120,6 @@ pub(crate) enum OffsetSizeBytes {
 }
 
 impl OffsetSizeBytes {
-    /// Build from the `offset_size_minus_one` bits (see spec).
-    pub(crate) fn try_new(offset_size_minus_one: u8) -> Result<Self, ArrowError> {
-        use OffsetSizeBytes::*;
-        let result = match offset_size_minus_one {
-            0 => One,
-            1 => Two,
-            2 => Three,
-            3 => Four,
-            _ => {
-                return Err(ArrowError::InvalidArgumentError(
-                    "offset_size_minus_one must be 0–3".to_string(),
-                ));
-            }
-        };
-        Ok(result)
-    }
-
     /// Build from two `offset_size_minus_one` bits, ignoring the higher bits.
     #[inline]
     pub(crate) const fn from_bits(offset_size_minus_one: u8) -> Self {
@@ -625,14 +608,14 @@ mod tests {
 
     #[test]
     fn test_offset() {
-        assert_eq!(OffsetSizeBytes::try_new(0).unwrap(), OffsetSizeBytes::One);
-        assert_eq!(OffsetSizeBytes::try_new(1).unwrap(), OffsetSizeBytes::Two);
-        assert_eq!(OffsetSizeBytes::try_new(2).unwrap(), OffsetSizeBytes::Three);
-        assert_eq!(OffsetSizeBytes::try_new(3).unwrap(), OffsetSizeBytes::Four);
+        assert_eq!(OffsetSizeBytes::from_bits(0), OffsetSizeBytes::One);
+        assert_eq!(OffsetSizeBytes::from_bits(1), OffsetSizeBytes::Two);
+        assert_eq!(OffsetSizeBytes::from_bits(2), OffsetSizeBytes::Three);
+        assert_eq!(OffsetSizeBytes::from_bits(3), OffsetSizeBytes::Four);
 
-        // everything outside 0-3 must error
-        assert!(OffsetSizeBytes::try_new(4).is_err());
-        assert!(OffsetSizeBytes::try_new(255).is_err());
+        // Only the low two bits count
+        assert_eq!(OffsetSizeBytes::from_bits(4), OffsetSizeBytes::One);
+        assert_eq!(OffsetSizeBytes::from_bits(255), OffsetSizeBytes::Four);
     }
 
     #[test]
