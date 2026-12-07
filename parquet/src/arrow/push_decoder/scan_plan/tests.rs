@@ -430,9 +430,8 @@ fn plan_tags_row_filter_stages() {
     };
     for limit in [None, Some(10)] {
         let builder = || {
-            // The selection keeps a few rows of scattered pages, so the
-            // cached predicate column `a` is fetched with its selection
-            // expanded to batch boundaries.
+            // The selection keeps a few rows of scattered pages of the
+            // cached predicate column `a`.
             let builder = builder()
                 .with_projection(mask([0, 2]))
                 .with_row_selection(RowSelection::from(vec![
@@ -479,11 +478,10 @@ fn plan_tags_row_filter_stages() {
 }
 
 #[test]
-fn plan_keeps_file_order_for_zero_row_pages() {
+fn plan_fetches_only_selected_pages_of_cached_columns() {
     // One predicate reads `a` and `b`, which are also in the output, so
-    // the decoder caches them and fetches them with the selection
-    // expanded to batch boundaries (64 rows). Rows 64..100 are in the
-    // page of rows 50..100, which has no selected rows.
+    // the decoder caches them. The cache does not widen the fetch: the page
+    // of rows 50..100 has no selected rows, so no stage fetches it.
     let builder = || {
         builder()
             .with_projection(mask([0, 1]))
@@ -501,19 +499,15 @@ fn plan_keeps_file_order_for_zero_row_pages() {
         .iter()
         .map(|p| (p.column, p.kind, p.first_row..p.last_row))
         .collect();
-    // In each column chunk, the page with no planned rows comes before
-    // the next page, in file order, as the decoder reads them.
     assert_eq!(
         summary,
         vec![
-            (1, PageKind::Dictionary, 0..10),
-            (0, PageKind::Data, 0..0),
             (0, PageKind::Data, 0..10),
-            (1, PageKind::Data, 0..0),
+            (1, PageKind::Dictionary, 0..10),
             (1, PageKind::Data, 0..10),
         ]
     );
-    decode_from_plan("zero row pages", builder);
+    decode_from_plan("cached columns", builder);
 }
 
 /// [`FILE`] without the offset index of the column chunks for which
