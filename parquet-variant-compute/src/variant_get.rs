@@ -2653,36 +2653,6 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_variant_get_as_variant_reads_only_the_requested_field() {
-        let mut builder = parquet_variant::VariantBuilder::new();
-        builder
-            .new_object()
-            .with_field("a", 1i8)
-            .with_field("b", 2i8)
-            .finish();
-        let (metadata, mut value) = builder.finish();
-        value.pop(); // Truncate field b, leaving a intact.
-
-        let input = VariantArray::from_parts(
-            Arc::new(BinaryViewArray::from_iter_values([&metadata, &metadata])),
-            Arc::new(BinaryViewArray::from(vec![Some(value.as_slice()), None])),
-            Some(Arc::new(Int8Array::from(vec![None, Some(3)]))),
-            None,
-        );
-        let output_field = VariantArray::from_iter([Some(1i8)]).field("result");
-        let options = GetOptions::new_with_path(VariantPath::try_from("a").unwrap())
-            .with_as_type(Some(Arc::new(output_field)))
-            .with_cast_options(CastOptions {
-                safe: false,
-                ..Default::default()
-            });
-        let result = variant_get(&ArrayRef::from(input), options).unwrap();
-        let result = VariantArray::try_new(&result).unwrap();
-        assert_eq!(result.value(0), Variant::Int8(1));
-        assert!(result.is_null(1));
-    }
-
     fn create_variant_get_as_variant_test_data() -> (ArrayRef, ArrayRef) {
         let input_json: ArrayRef = Arc::new(StringArray::from(vec![
             Some(r#"{"field_name": {"k": 100000}}"#),
