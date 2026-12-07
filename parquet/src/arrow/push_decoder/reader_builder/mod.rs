@@ -355,7 +355,8 @@ impl RowGroupReaderBuilder {
             )));
         }
         // Readers reserve buffers for a whole batch, and a batch holds no more rows than its row
-        // group. An empty row group keeps a batch size of one, since the cache divides by it.
+        // group. An empty row group keeps a batch size of one, since a mask chunk needs a nonzero
+        // batch size.
         let plan_builder = ReadPlanBuilder::new(self.batch_size.min(row_count.max(1)))
             .with_selection(selection)
             .with_row_selection_policy(self.row_selection_policy);
@@ -449,7 +450,6 @@ impl RowGroupReaderBuilder {
                 let cache_info = CacheInfo::new(
                     cache_projection,
                     Arc::new(RwLock::new(RowGroupCache::new(
-                        row_group_info.plan_builder.batch_size(),
                         self.max_predicate_cache_size,
                     ))),
                 );
