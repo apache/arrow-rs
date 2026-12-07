@@ -42,7 +42,9 @@ The `parquet` crate provides the following features which may be enabled in your
 - `async` - support `async` APIs for reading Parquet
 - `json` - support for reading / writing `json` data to / from Parquet
 - `brotli` (default) - support for Parquet using `brotli` compression
-- `flate2` (default) - support for Parquet using `gzip` compression
+- `flate2` (default) - support for Parquet using `gzip` compression; requires one of the two backend features below
+- `flate2-zlib-rs` (default) - use the `zlib-rs` backend of [`flate2`] for `gzip`
+- `flate2-rust_backend` - use the default Rust backend of [`flate2`] for `gzip`
 - `lz4` (default) - support for Parquet using `lz4` compression
 - `zstd` (default) - support for Parquet using `zstd` compression
 - `snap` (default) - support for Parquet using `snappy` compression
@@ -57,6 +59,7 @@ The `parquet` crate provides the following features which may be enabled in your
 
 [`arrow`]: https://crates.io/crates/arrow
 [`simdutf8`]: https://crates.io/crates/simdutf8
+[`flate2`]: https://crates.io/crates/flate2
 [parquet variant]: https://github.com/apache/parquet-format/blob/master/VariantEncoding.md
 [parquet file]: https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#file
 
