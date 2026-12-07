@@ -147,7 +147,7 @@ fn collect_with_stages(mut plan: ScanPlan) -> (Vec<PlannedRange>, Vec<ScanStage>
     let mut stages = vec![];
     while let Some(range) = plan.next() {
         let planner = plan.planner.as_ref().unwrap();
-        let all_stages: Vec<_> = planner.columns.stages.stages().map(|(s, _)| s).collect();
+        let all_stages: Vec<_> = planner.columns.stages.stages().collect();
         // The planner starts the next stage only when it is asked for a range
         // of it. Thus the stages that it has not started are the stages after
         // the stage of `range`.

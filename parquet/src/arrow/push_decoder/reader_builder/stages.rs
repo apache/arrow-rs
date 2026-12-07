@@ -32,60 +32,31 @@ pub(crate) struct StageSchedule {
     projection: ProjectionMask,
     /// Columns each predicate reads, in evaluation order.
     predicate_projections: Vec<ProjectionMask>,
-    /// Predicate columns whose decoded values are cached for the output, if
-    /// any.
-    cache_projection: Option<ProjectionMask>,
-}
-
-/// What one decoding stage fetches.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StageFetch<'a> {
-    /// Columns the stage decodes.
-    pub(crate) projection: &'a ProjectionMask,
-    /// Columns fetched with the selection expanded to batch boundaries, so
-    /// that the predicate cache can serve complete batches. Only predicate
-    /// stages have one.
-    pub(crate) cache_projection: Option<&'a ProjectionMask>,
 }
 
 impl StageSchedule {
     pub(crate) fn new(
         projection: ProjectionMask,
         predicate_projections: Vec<ProjectionMask>,
-        cache_projection: Option<ProjectionMask>,
     ) -> Self {
         Self {
             projection,
             predicate_projections,
-            cache_projection,
         }
     }
 
-    /// Predicate columns whose decoded values are cached for the output.
-    pub(crate) fn cache_projection(&self) -> Option<&ProjectionMask> {
-        self.cache_projection.as_ref()
-    }
-
-    /// Every stage, in decoding order, with what it fetches.
-    pub(crate) fn stages(&self) -> impl Iterator<Item = (Stage, StageFetch<'_>)> + '_ {
+    /// Every stage, in decoding order.
+    pub(crate) fn stages(&self) -> impl Iterator<Item = Stage> + '_ {
         (0..self.predicate_projections.len())
             .map(Stage::Predicate)
             .chain(std::iter::once(Stage::Projection))
-            .map(|stage| (stage, self.fetch(stage)))
     }
 
-    /// What `stage` fetches.
-    pub(crate) fn fetch(&self, stage: Stage) -> StageFetch<'_> {
+    /// The columns that `stage` decodes.
+    pub(crate) fn projection(&self, stage: Stage) -> &ProjectionMask {
         match stage {
-            Stage::Predicate(idx) => StageFetch {
-                projection: &self.predicate_projections[idx],
-                cache_projection: self.cache_projection.as_ref(),
-            },
-            // The final projection fetch does not expand the selection.
-            Stage::Projection => StageFetch {
-                projection: &self.projection,
-                cache_projection: None,
-            },
+            Stage::Predicate(idx) => &self.predicate_projections[idx],
+            Stage::Projection => &self.projection,
         }
     }
 }
