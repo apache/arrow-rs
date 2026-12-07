@@ -303,7 +303,12 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
         let mut shift = 7;
         loop {
             let byte = self.read_byte()?;
-            in_progress |= ((byte & 0x7F) as u64).wrapping_shl(shift);
+            // A u64 needs at most 10 bytes, and the 10th byte (shift == 63) may
+            // only contribute a single bit. Anything more is corrupt input.
+            if shift == 63 && byte > 1 {
+                return Err(ThriftProtocolError::IntegerOverflow);
+            }
+            in_progress |= ((byte & 0x7F) as u64) << shift;
             if byte & 0x80 == 0 {
                 return Ok(in_progress);
             }
@@ -436,12 +441,12 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
 
     /// Read an `i16`.
     fn read_i16(&mut self) -> ThriftProtocolResult<i16> {
-        Ok(self.read_zig_zag()? as _)
+        Ok(i16::try_from(self.read_zig_zag()?)?)
     }
 
     /// Read an `i32`.
     fn read_i32(&mut self) -> ThriftProtocolResult<i32> {
-        Ok(self.read_zig_zag()? as _)
+        Ok(i32::try_from(self.read_zig_zag()?)?)
     }
 
     /// Read an `i64`.
@@ -453,13 +458,18 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
     fn read_double(&mut self) -> ThriftProtocolResult<f64>;
 
     /// Skip a ULEB128 encoded varint.
+    #[inline(always)]
     fn skip_vlq(&mut self) -> ThriftProtocolResult<()> {
-        loop {
+        for index in 0..10 {
             let byte = self.read_byte()?;
+            if index == 9 && byte > 1 {
+                return Err(ThriftProtocolError::IntegerOverflow);
+            }
             if byte & 0x80 == 0 {
                 return Ok(());
             }
         }
+        unreachable!()
     }
 
     /// Skip a thrift [binary].
@@ -900,11 +910,12 @@ impl<W: Write> ThriftCompactOutputProtocol<W> {
 
     /// Used to indicate the start of a list of `element_type` elements.
     pub(crate) fn write_list_begin(&mut self, element_type: ElementType, len: usize) -> Result<()> {
+        let len = i32::try_from(len)?;
         if len < 15 {
             self.write_byte(((len as u8) << 4) | element_type as u8)
         } else {
             self.write_byte(0xf0u8 | element_type as u8)?;
-            self.write_vlq(len as _)
+            self.write_vlq(len as u64)
         }
     }
 
@@ -917,7 +928,7 @@ impl<W: Write> ThriftCompactOutputProtocol<W> {
     /// Serialize a slice of `u8`s. This will encode a length, and then write the bytes without
     /// further encoding.
     pub(crate) fn write_bytes(&mut self, val: &[u8]) -> Result<()> {
-        self.write_vlq(val.len() as u64)?;
+        self.write_vlq(i32::try_from(val.len())? as u64)?;
         self.writer.write_all(val)?;
         Ok(())
     }
@@ -1222,6 +1233,119 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_read_vlq() {
+        fn vlq(prefix: &[u8], last: &[u8]) -> Vec<u8> {
+            let mut v = prefix.to_vec();
+            v.extend_from_slice(last);
+            v
+        }
+        let ff9 = [0xFF; 9];
+        let c9 = [0x80; 9];
+
+        // Valid values, including the largest u64 (9 x 0xFF + 0x01)
+        for (bytes, expected) in [
+            (vec![0x00], 0),
+            (vec![0x7F], 127),
+            (vec![0x80, 0x01], 128),
+            (vlq(&ff9, &[0x01]), u64::MAX),
+            (vlq(&c9, &[0x01]), 1 << 63),
+        ] {
+            let mut prot = ThriftSliceInputProtocol::new(&bytes);
+            assert_eq!(prot.read_vlq().unwrap(), expected, "{bytes:?}");
+            assert!(prot.as_slice().is_empty());
+
+            let mut prot = ThriftReadInputProtocol::new(bytes.as_slice());
+            assert_eq!(prot.read_vlq().unwrap(), expected, "{bytes:?}");
+        }
+
+        // u64::MAX zigzag-decodes to i64::MIN
+        let bytes = vlq(&ff9, &[0x01]);
+        let mut prot = ThriftSliceInputProtocol::new(&bytes);
+        assert_eq!(i64::read_thrift(&mut prot).unwrap(), i64::MIN);
+
+        // 10th byte contributes more than the single remaining bit, or has the
+        // continuation bit set (overlong encoding): must error, not wrap
+        for bytes in [
+            vlq(&ff9, &[0x02]),
+            vlq(&ff9, &[0x7F]),
+            vlq(&c9, &[0x81, 0x00]),
+            vlq(&c9, &[0x80, 0x80, 0x00]),
+            vec![0xFF; 32],
+        ] {
+            let mut prot = ThriftSliceInputProtocol::new(&bytes);
+            assert!(
+                matches!(prot.read_vlq(), Err(ThriftProtocolError::IntegerOverflow)),
+                "{bytes:?}"
+            );
+
+            let mut prot = ThriftReadInputProtocol::new(bytes.as_slice());
+            assert!(
+                matches!(prot.read_vlq(), Err(ThriftProtocolError::IntegerOverflow)),
+                "{bytes:?}"
+            );
+        }
+
+        // Truncated input
+        for bytes in [vec![], vec![0x80], ff9.to_vec()] {
+            let mut prot = ThriftSliceInputProtocol::new(&bytes);
+            assert!(
+                matches!(prot.read_vlq(), Err(ThriftProtocolError::Eof)),
+                "{bytes:?}"
+            );
+
+            let mut prot = ThriftReadInputProtocol::new(bytes.as_slice());
+            assert!(
+                matches!(
+                    prot.read_vlq(),
+                    Err(ThriftProtocolError::IO(e)) if e.kind() == ErrorKind::UnexpectedEof
+                ),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_skip_vlq_stops_at_tenth_byte() {
+        // `last` is the tenth varint byte, after nine continuation bytes.
+        // 0 and 1 terminate valid values; 2 exceeds the single remaining bit in u64;
+        // 0x80 requests an invalid eleventh byte. The following 42 must remain unread.
+        for last in [0, 1, 2, 0x80] {
+            let mut bytes = vec![0x80; 9];
+            bytes.extend_from_slice(&[last, 42]);
+            let mut slice = ThriftSliceInputProtocol::new(&bytes);
+            let mut remaining = bytes.as_slice();
+            let stream_result = ThriftReadInputProtocol::new(&mut remaining).skip_vlq();
+            let slice_result = slice.skip_vlq();
+            if last <= 1 {
+                slice_result.unwrap();
+                stream_result.unwrap();
+            } else {
+                assert!(matches!(
+                    slice_result,
+                    Err(ThriftProtocolError::IntegerOverflow)
+                ));
+                assert!(matches!(
+                    stream_result,
+                    Err(ThriftProtocolError::IntegerOverflow)
+                ));
+            }
+            // we only get here if we've properly skipped the preceding int64
+            assert_eq!(slice.as_slice(), &[42]);
+            assert_eq!(remaining, &[42]);
+        }
+
+        // also test truncated VLQ int (all continuation bits set)
+        let bytes = [0x80; 9];
+        let mut slice = ThriftSliceInputProtocol::new(&bytes);
+        assert!(matches!(slice.skip_vlq(), Err(ThriftProtocolError::Eof)));
+        let mut stream = ThriftReadInputProtocol::new(bytes.as_slice());
+        assert!(matches!(
+            stream.skip_vlq(),
+            Err(ThriftProtocolError::IO(e)) if e.kind() == ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
     fn test_binary_length_bound() {
         let oversized = [0x80, 0x80, 0x80, 0x80, 8]; // i32::MAX + 1
         let maximum = [0xff, 0xff, 0xff, 0xff, 7]; // i32::MAX, no payload
@@ -1368,6 +1492,40 @@ pub(crate) mod tests {
     crate::thrift_struct! {
         struct KnownField {
             2: required i32 value;
+        }
+    }
+
+    #[test]
+    fn test_unknown_integer_before_known_field() {
+        // `last` is the tenth varint byte, after nine continuation bytes.
+        // 0 terminates a padded zero; 2 exceeds the single remaining bit in u64;
+        // 0x80 sets the continuation bit, requesting an invalid eleventh byte.
+        for last in [0, 2, 0x80] {
+            // Unknown I64 field 1, then known field 2 containing i32(42).
+            // The decoder will call skip_vlq for field 1, and then read field 2.
+            // A malformed field 1 should now error.
+            let mut bytes = vec![0x16];
+            bytes.extend_from_slice(&[0x80; 9]);
+            bytes.extend_from_slice(&[last, 0x15, 84, 0]);
+            let mut slice = ThriftSliceInputProtocol::new(&bytes);
+            let mut stream = ThriftReadInputProtocol::new(bytes.as_slice());
+            if last == 0 {
+                assert_eq!(KnownField::read_thrift(&mut slice).unwrap().value, 42);
+                assert_eq!(KnownField::read_thrift(&mut stream).unwrap().value, 42);
+            } else {
+                assert!(
+                    KnownField::read_thrift(&mut slice)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("integer overflow")
+                );
+                assert!(
+                    KnownField::read_thrift(&mut stream)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("integer overflow")
+                );
+            }
         }
     }
 
