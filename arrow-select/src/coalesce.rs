@@ -1795,6 +1795,14 @@ mod tests {
     /// (<https://github.com/apache/arrow-rs/issues/12305>)
     #[test]
     fn test_string_view_copied_blocks_track_each_batch() {
+        // 1000 rows fill more than half of a 64 KiB block; 100 rows close one
+        // that is mostly empty, which only the shrink keeps within bounds
+        for batch_size in [1000, 100] {
+            assert_copied_blocks_fit_strings(batch_size);
+        }
+    }
+
+    fn assert_copied_blocks_fit_strings(batch_size: usize) {
         let source = StringViewArray::from_iter_values(
             (0..100_000).map(|i| format!("this string is longer than 12 bytes {i}")),
         );
@@ -1803,7 +1811,7 @@ mod tests {
             DataType::Utf8View,
             false,
         )]));
-        let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), 1000);
+        let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), batch_size);
         let mut output = vec![];
         // small takes of a large array point into buffers they barely use, so
         // the coalescer copies their strings
@@ -1816,7 +1824,7 @@ mod tests {
                 output.push(batch);
             }
         }
-        assert_eq!(output.len(), 100);
+        assert_eq!(output.len(), 100_000 / batch_size);
         for batch in &output {
             let array = col_as_string_view("c0", batch);
             let len: usize = array.data_buffers().iter().map(|b| b.len()).sum();
