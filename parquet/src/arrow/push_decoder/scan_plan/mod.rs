@@ -13,7 +13,7 @@ use std::sync::Arc;
 use super::reader_builder::StageSchedule;
 use crate::arrow::arrow_reader::{ReadPlanBuilder, RowSelection};
 use crate::arrow::in_memory_row_group::{
-    ColumnFetch, column_selection, columns_to_fetch, dictionary_range, page_range,
+    ColumnFetch, columns_to_fetch, dictionary_range, page_range,
 };
 use crate::errors::ParquetError;
 use crate::file::metadata::ParquetMetaData;
@@ -95,10 +95,7 @@ pub enum PageKind {
     ColumnChunk,
 }
 
-/// A decoding stage of a row group.
-///
-/// The decoder reads a column once per row group. A column that a predicate
-/// reads is not read again for the output.
+#[cfg(test)]
 pub(crate) use super::reader_builder::Stage as ScanStage;
 
 /// The byte ranges that a push decoder may still read, in the order that
@@ -257,7 +254,7 @@ struct Planner {
 /// The decoder's batch size and decoding stages.
 #[derive(Debug)]
 struct StageColumns {
-    /// The output batch size, which aligns cached predicate reads.
+    /// The output batch size, for the read plan of each row group.
     batch_size: usize,
     /// What each decoding stage fetches, shared with the decoder.
     stages: Arc<StageSchedule>,
@@ -372,34 +369,28 @@ impl Planner {
             .cloned();
         let row_group = metadata.row_group(row_group_idx);
 
-        // Predicate columns that are cached for the output are fetched with the
-        // selection expanded to batch boundaries. See `fetch_ranges`.
         let stages = &self.columns.stages;
-        let expanded_selection = match (&selection, stages.cache_projection()) {
-            (Some(selection), Some(_)) => {
-                Some(selection.expand_to_batch_boundaries(self.columns.batch_size, row_count))
-            }
-            _ => None,
-        };
 
         let num_columns = row_group.columns().len();
         let mut planned_columns = vec![false; num_columns];
         let mut stage_plans = vec![];
-        for (stage, fetch) in stages.stages() {
+        for stage in stages.stages() {
             // The decoder reuses a column that an earlier stage read.
             // `columns_to_fetch` filters, so it gives no size hint. Reserve
             // for every column to avoid growing the vector one column at a time.
             let mut columns = Vec::with_capacity(num_columns);
-            columns.extend(columns_to_fetch(fetch.projection, num_columns, |idx| {
-                planned_columns[idx]
-            }));
+            columns.extend(columns_to_fetch(
+                stages.projection(stage),
+                num_columns,
+                |idx| planned_columns[idx],
+            ));
             // The plan keeps `columns` until the end of the row group. Release
             // the capacity that a narrow projection does not use.
             columns.shrink_to_fit();
             for &column_idx in &columns {
                 planned_columns[column_idx] = true;
             }
-            stage_plans.push(StagePlan { stage, columns });
+            stage_plans.push(columns);
         }
 
         self.current = Some(RowGroupRanges {
@@ -409,8 +400,6 @@ impl Planner {
                 first_row,
                 rows,
                 selection,
-                expanded_selection,
-                stages: Arc::clone(&self.columns.stages),
                 metadata: Arc::clone(metadata),
                 page_index,
             },
@@ -454,14 +443,6 @@ impl Planner {
 /// Once [`ScanPlan::next`] returns `None`, it always returns `None`.
 impl FusedIterator for ScanPlan {}
 
-/// The columns that one decoding stage of a row group reads first.
-#[derive(Debug, Clone)]
-struct StagePlan {
-    stage: ScanStage,
-    /// Leaf column indexes, in file order.
-    columns: Vec<usize>,
-}
-
 /// The planned ranges of one row group, in decode order.
 ///
 /// Each stage is a merge of one cursor per column chunk. A cursor
@@ -472,8 +453,9 @@ struct StagePlan {
 #[derive(Debug, Clone)]
 struct RowGroupRanges {
     row_group: RowGroupContext,
-    /// Stages not yet started.
-    stages: std::vec::IntoIter<StagePlan>,
+    /// For each stage not yet started, the leaf column indexes that it reads
+    /// first, in file order.
+    stages: std::vec::IntoIter<Vec<usize>>,
     /// The stage being merged.
     stage: Option<StageRanges>,
 }
@@ -488,11 +470,6 @@ struct RowGroupContext {
     rows: SelectedRows,
     /// The selection the decoder uses to choose pages.
     selection: Option<RowSelection>,
-    /// The selection expanded to batch boundaries, for cached predicate
-    /// columns.
-    expanded_selection: Option<RowSelection>,
-    /// What each decoding stage fetches.
-    stages: Arc<StageSchedule>,
     /// The file metadata, for the byte ranges of the column chunks.
     metadata: Arc<ParquetMetaData>,
     /// The file's page index, if it has offset indexes.
@@ -520,9 +497,7 @@ struct StageRanges {
 }
 
 /// How the heap orders the next ranges of different column chunks: by first
-/// row, then more rows first (a dictionary page), then by file offset. The
-/// ranges of one column chunk keep file order, also a page with no planned
-/// rows that the predicate cache reads.
+/// row, then more rows first (a dictionary page), then by file offset.
 ///
 /// The key is `(first row, Reverse(last row), range start)`.
 type RangeOrder = (u64, Reverse<u64>, u64);
@@ -625,21 +600,20 @@ impl RowGroupRanges {
                     last_row,
                 });
             }
-            let plan = self.stages.next()?;
+            let columns = self.stages.next()?;
             let mut selected = None;
-            let mut heap = Vec::with_capacity(plan.columns.len());
-            for (slot, &column_idx) in plan.columns.iter().enumerate() {
-                let (head, pages) = self.row_group.first_range(column_idx, plan.stage);
+            let mut heap = Vec::with_capacity(columns.len());
+            for (slot, &column_idx) in columns.iter().enumerate() {
+                let (head, pages) = self.row_group.first_range(column_idx);
                 if let Some(pages) = pages {
-                    selected.get_or_insert_with(|| vec![None; plan.columns.len()])[slot] =
-                        Some(pages);
+                    selected.get_or_insert_with(|| vec![None; columns.len()])[slot] = Some(pages);
                 }
                 if let Some((order, head)) = head {
                     heap.push(Reverse((order, position(slot), head)));
                 }
             }
             self.stage = Some(StageRanges {
-                columns: plan.columns,
+                columns,
                 selected,
                 heap: BinaryHeap::from(heap),
             });
@@ -707,16 +681,13 @@ impl RowGroupContext {
     fn first_range(
         &self,
         column_idx: usize,
-        stage: ScanStage,
     ) -> (Option<(RangeOrder, HeadPosition)>, Option<Vec<usize>>) {
-        let fetch_selection = column_selection(
-            self.selection.as_ref(),
-            self.expanded_selection.as_ref(),
-            self.stages.fetch(stage).cache_projection,
-            column_idx,
-        );
         let all_locations = self.locations(column_idx);
-        let fetch = ColumnFetch::new(self.chunk(column_idx), all_locations, fetch_selection);
+        let fetch = ColumnFetch::new(
+            self.chunk(column_idx),
+            all_locations,
+            self.selection.as_ref(),
+        );
         // The decoder fetches a whole column chunk as one range. If page
         // locations are known, the plan splits it into the same bytes, page
         // by page.

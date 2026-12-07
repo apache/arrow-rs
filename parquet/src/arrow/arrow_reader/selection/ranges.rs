@@ -2,16 +2,14 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Mapping row selections onto ranges: the byte ranges
-//! of the data pages that must be fetched ([`RowSelection::scan_ranges`]) and
-//! the expansion of a selection to batch boundaries.
+//! Mapping row selections onto the byte ranges of the data pages that must
+//! be fetched ([`RowSelection::scan_ranges`]).
 //!
-//! Page selection checks bitmap-backed selections directly, while batch
-//! expansion streams their runs using [`MaskRunIter`].
+//! Page selection checks bitmap-backed selections directly.
 //!
-//! [`MaskRunIter`]: crate::arrow::arrow_reader::MaskRunIter
+//! [`RowSelection::scan_ranges`]: super::RowSelection::scan_ranges
 
-use super::{RowSelection, RowSelector};
+use super::RowSelector;
 use crate::file::page_index::offset_index::PageLocation;
 use arrow_buffer::BooleanBuffer;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
@@ -98,47 +96,10 @@ where
     ranges
 }
 
-/// Grows each selected run to the batch boundaries containing it, merging
-/// overlapping or adjacent ranges.
-#[inline]
-pub(super) fn expand_to_batch_boundaries_from_selectors<I>(
-    selectors: I,
-    batch_size: usize,
-    total_rows: usize,
-) -> RowSelection
-where
-    I: IntoIterator<Item = RowSelector>,
-{
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut row_offset = 0;
-
-    // Selectors advance in row order, so expanded ranges can be merged as we go.
-    for selector in selectors {
-        let row_start = row_offset;
-        row_offset += selector.row_count;
-        if selector.skip {
-            continue;
-        }
-
-        // Round the start down and the end up to cover complete batches.
-        let batch_start = (row_start / batch_size) * batch_size;
-        let batch_end = row_offset.next_multiple_of(batch_size).min(total_rows);
-
-        // Ends are non-decreasing because selectors advance in row order.
-        match ranges.last_mut() {
-            // The ranges overlap or touch, so extend the last range.
-            Some(last) if batch_start <= last.end => last.end = batch_end,
-            // There is a gap, or this is the first selected range.
-            _ => ranges.push(batch_start..batch_end),
-        }
-    }
-
-    RowSelection::from_consecutive_ranges(ranges.into_iter(), total_rows)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::arrow_reader::RowSelection;
 
     fn page_locations(starts: impl IntoIterator<Item = usize>) -> Vec<PageLocation> {
         starts

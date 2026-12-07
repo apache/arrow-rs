@@ -40,26 +40,16 @@ impl InMemoryRowGroup<'_> {
     /// Returns the byte ranges to fetch for the columns specified in
     /// `projection` and `selection`.
     ///
-    /// `cache_mask` indicates which columns, if any, are being cached by
-    /// [`RowGroupCache`](crate::arrow::array_reader::RowGroupCache).
-    /// The `selection` for Cached columns is expanded to batch boundaries to simplify
-    /// accounting for what data is cached.
-    ///
     /// The ranges of each column chunk come from [`ColumnFetch`].
     pub(crate) fn fetch_ranges(
         &self,
         projection: &ProjectionMask,
         selection: Option<&RowSelection>,
-        batch_size: usize,
-        cache_mask: Option<&ProjectionMask>,
     ) -> FetchRanges {
         let metadata = self.metadata.row_group(self.row_group_idx);
         // With a `RowSelection` and an `OffsetIndex`, only fetch the pages
         // required for the `RowSelection`
         let page_index = self.page_index.as_ref().filter(|_| selection.is_some());
-        let expanded_selection = selection
-            .filter(|_| page_index.is_some() && cache_mask.is_some())
-            .map(|selection| selection.expand_to_batch_boundaries(batch_size, self.row_count));
 
         // Consider preallocating outer vec: https://github.com/apache/arrow-rs/issues/8667
         let mut page_start_offsets: Option<Vec<Option<Vec<u64>>>> = page_index.map(|_| vec![]);
@@ -71,10 +61,8 @@ impl InMemoryRowGroup<'_> {
             let locations = page_index
                 .and_then(|page_index| page_index.offset_index(idx))
                 .map(|offset_index| offset_index.page_locations().as_slice());
-            let column_selection =
-                column_selection(selection, expanded_selection.as_ref(), cache_mask, idx);
             let (start, len) = metadata.column(idx).byte_range();
-            let fetch = ColumnFetch::new(start..start + len, locations, column_selection);
+            let fetch = ColumnFetch::new(start..start + len, locations, selection);
             let first = ranges.len();
             ranges.extend(fetch.ranges());
             if let Some(page_start_offsets) = page_start_offsets.as_mut() {
@@ -173,22 +161,6 @@ pub(crate) fn columns_to_fetch<'a>(
     is_read: impl Fn(usize) -> bool + 'a,
 ) -> impl Iterator<Item = usize> + 'a {
     (0..num_columns).filter(move |&idx| projection.leaf_included(idx) && !is_read(idx))
-}
-
-/// The selection that [`InMemoryRowGroup::fetch_ranges`] uses to choose the
-/// pages of column `idx`: `expanded_selection` (the selection expanded to
-/// batch boundaries) if `cache_mask` includes the column, else `selection`.
-#[inline]
-pub(crate) fn column_selection<'a>(
-    selection: Option<&'a RowSelection>,
-    expanded_selection: Option<&'a RowSelection>,
-    cache_mask: Option<&ProjectionMask>,
-    idx: usize,
-) -> Option<&'a RowSelection> {
-    match expanded_selection {
-        Some(expanded) if cache_mask.is_some_and(|mask| mask.leaf_included(idx)) => Some(expanded),
-        _ => selection,
-    }
 }
 
 /// What [`InMemoryRowGroup::fetch_ranges`] fetches for one column chunk.
