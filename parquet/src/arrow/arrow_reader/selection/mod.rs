@@ -30,6 +30,7 @@ mod cursor;
 mod ranges;
 mod selector;
 
+pub(crate) use algebra::and_then_dense_masks;
 use algebra::{
     and_then_mask, and_then_row_selections, and_then_selectors_with_mask, combine_mixed_selection,
     intersect_masks, intersect_row_selections, union_masks, union_row_selections,

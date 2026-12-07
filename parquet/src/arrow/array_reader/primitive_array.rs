@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::arrow::array_reader::boolean_values::BooleanValueDecoder;
 use crate::arrow::array_reader::{ArrayReader, read_records, skip_records};
-use crate::arrow::record_reader::RecordReader;
+use crate::arrow::record_reader::GenericRecordReader;
+use crate::arrow::record_reader::buffer::ValuesBuffer;
 use crate::arrow::schema::parquet_to_arrow_field;
 use crate::basic::Type as PhysicalType;
 use crate::column::page::PageIterator;
-use crate::data_type::{DataType, Int96};
+use crate::column::reader::decoder::{ColumnValueDecoder, ColumnValueDecoderImpl};
+use crate::data_type::{BoolType, DataType, Int96};
 use crate::errors::Result;
 use crate::schema::types::ColumnDescPtr;
 use arrow_array::{
@@ -20,7 +23,7 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt32Array, UInt64Array,
 };
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer, i256};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType as ArrowType, TimeUnit};
 use std::any::Any;
 use std::sync::Arc;
@@ -40,12 +43,6 @@ macro_rules! native_buffer {
     };
 }
 native_buffer!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64);
-
-impl IntoBuffer for Vec<bool> {
-    fn into_buffer(self, _target_type: &ArrowType) -> Buffer {
-        BooleanBuffer::from(self.as_slice()).into_inner()
-    }
-}
 
 impl IntoBuffer for Vec<Int96> {
     fn into_buffer(self, target_type: &ArrowType) -> Buffer {
@@ -69,27 +66,46 @@ impl IntoBuffer for Vec<Int96> {
     }
 }
 
+/// The values buffer and decoder a [`PrimitiveArrayReader`] uses for a physical type
+pub trait PrimitiveValues: DataType {
+    /// Buffer the decoded values are collected in
+    type Buffer: ValuesBuffer + IntoBuffer + Send;
+    /// Decoder that appends values to [`Self::Buffer`]
+    type Decoder: ColumnValueDecoder<Buffer = Self::Buffer> + Send;
+}
+
+macro_rules! vec_values {
+    ($($t:ty),*) => {
+        $(impl PrimitiveValues for $t {
+            type Buffer = Vec<<$t as DataType>::T>;
+            type Decoder = ColumnValueDecoderImpl<$t>;
+        })*
+    };
+}
+vec_values!(
+    crate::data_type::Int32Type,
+    crate::data_type::Int64Type,
+    crate::data_type::Int96Type,
+    crate::data_type::FloatType,
+    crate::data_type::DoubleType
+);
+
+impl PrimitiveValues for BoolType {
+    type Buffer = BooleanBufferBuilder;
+    type Decoder = BooleanValueDecoder;
+}
+
 /// Primitive array readers are leaves of array reader tree. They accept page iterator
 /// and read them into primitive arrays.
-pub struct PrimitiveArrayReader<T>
-where
-    T: DataType,
-    T::T: Copy + Default,
-    Vec<T::T>: IntoBuffer,
-{
+pub struct PrimitiveArrayReader<T: PrimitiveValues> {
     data_type: ArrowType,
     pages: Box<dyn PageIterator>,
     def_levels_buffer: Option<Vec<i16>>,
     rep_levels_buffer: Option<Vec<i16>>,
-    record_reader: RecordReader<T>,
+    record_reader: GenericRecordReader<T::Buffer, T::Decoder>,
 }
 
-impl<T> PrimitiveArrayReader<T>
-where
-    T: DataType,
-    T::T: Copy + Default,
-    Vec<T::T>: IntoBuffer,
-{
+impl<T: PrimitiveValues> PrimitiveArrayReader<T> {
     /// Construct primitive array reader.
     ///
     /// `padding_threshold` controls how null padding is applied. When
@@ -111,7 +127,7 @@ where
                 .clone(),
         };
 
-        let mut record_reader = RecordReader::<T>::new(column_desc, batch_size);
+        let mut record_reader = GenericRecordReader::new(column_desc, batch_size);
         if let Some(threshold) = padding_threshold {
             record_reader.set_padding_threshold(threshold);
         }
@@ -127,12 +143,7 @@ where
 }
 
 /// Implementation of primitive array reader.
-impl<T> ArrayReader for PrimitiveArrayReader<T>
-where
-    T: DataType,
-    T::T: Copy + Default,
-    Vec<T::T>: IntoBuffer,
-{
+impl<T: PrimitiveValues> ArrayReader for PrimitiveArrayReader<T> {
     fn as_any(&self) -> &dyn Any {
         self
     }

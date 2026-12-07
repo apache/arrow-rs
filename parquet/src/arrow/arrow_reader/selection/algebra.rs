@@ -389,7 +389,7 @@ fn and_then_sparse_masks(mask: &BooleanBuffer, other: &BooleanBuffer) -> Boolean
 /// Scatters the next `mask_word.count_ones()` bits of `other` into each mask word.
 /// Requires `other.len() == mask.count_set_bits()`.
 #[inline(never)]
-fn and_then_dense_masks(mask: &BooleanBuffer, other: &BooleanBuffer) -> BooleanBuffer {
+pub(crate) fn and_then_dense_masks(mask: &BooleanBuffer, other: &BooleanBuffer) -> BooleanBuffer {
     debug_assert_eq!(other.len(), mask.count_set_bits());
 
     let mut other_chunks = other.bit_chunks().iter_padded();
