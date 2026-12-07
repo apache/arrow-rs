@@ -1457,6 +1457,7 @@ fn test_list_format_options() {
     let options = CastOptions {
         safe: false,
         format_options: FormatOptions::default().with_null("null"),
+        ..Default::default()
     };
     let array = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
         Some(vec![Some(0), Some(1), Some(2)]),

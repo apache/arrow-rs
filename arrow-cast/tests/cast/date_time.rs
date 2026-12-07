@@ -238,7 +238,7 @@ fn test_cast_string_to_date32() {
 
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
@@ -261,7 +261,7 @@ fn test_cast_string_with_large_date_to_date32() {
     let to_type = DataType::Date32;
     let options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let b = cast_with_options(&array, &to_type, &options).unwrap();
     let c = b.as_primitive::<Date32Type>();
@@ -281,7 +281,7 @@ fn test_cast_invalid_string_with_large_date_to_date32() {
     let to_type = DataType::Date32;
     let options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let err = cast_with_options(&array, &to_type, &options).unwrap_err();
     assert_eq!(
@@ -309,7 +309,7 @@ fn test_cast_string_format_yyyymmdd_to_date32() {
         let to_type = DataType::Date32;
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let result = cast_with_options(&array, &to_type, &options).unwrap();
         let c = result.as_primitive::<Date32Type>();
@@ -359,7 +359,7 @@ fn test_cast_string_to_time32second() {
 
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
@@ -404,7 +404,7 @@ fn test_cast_string_to_time32millisecond() {
 
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
@@ -441,7 +441,7 @@ fn test_cast_string_to_time64microsecond() {
 
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
@@ -478,7 +478,7 @@ fn test_cast_string_to_time64nanosecond() {
 
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
@@ -515,7 +515,7 @@ fn test_cast_string_to_date64() {
 
         let options = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
@@ -1077,7 +1077,7 @@ fn test_cast_string_to_timestamp() {
 
             let options = CastOptions {
                 safe: false,
-                format_options: FormatOptions::default(),
+                ..Default::default()
             };
             let err = cast_with_options(array, &to_type, &options).unwrap_err();
             assert_eq!(
@@ -1110,7 +1110,7 @@ fn test_cast_string_to_duration() {
 
     let options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let err = cast_with_options(&array, &to_type, &options).unwrap_err();
     assert_eq!(
@@ -1152,7 +1152,7 @@ fn test_cast_string_with_units_to_duration() {
 
     let options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let err = cast_with_options(&array, &to_type, &options).unwrap_err();
     assert_eq!(
@@ -1192,7 +1192,7 @@ fn test_cast_fractional_calendar_units_to_duration() {
 
     let options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let err = cast_with_options(&array, &to_type, &options).unwrap_err();
     assert_eq!(
@@ -1460,7 +1460,7 @@ fn test_cast_timestamp_to_date64() {
     let array = TimestampSecondArray::from(vec![Some(i64::MAX)]);
     let options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let b = cast_with_options(&array, &DataType::Date64, &options);
     assert!(b.is_err());
@@ -2370,6 +2370,7 @@ fn test_cast_timestamp_to_strings_opt() {
         format_options: FormatOptions::default()
             .with_timestamp_format(Some(ts_format))
             .with_timestamp_tz_format(Some(ts_format)),
+        ..Default::default()
     };
 
     // "2018-12-25T00:00:02.001", "1997-05-19T00:00:03.005", None
@@ -2452,7 +2453,7 @@ fn test_cast_outside_supported_range_for_nanoseconds() {
 
     let cast_options = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     let result = cast_with_options(
@@ -2535,7 +2536,7 @@ fn test_cast_date32_to_timestamp_us_overflow() {
         &DataType::Timestamp(TimeUnit::Microsecond, None),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(err.is_err());
@@ -2558,7 +2559,7 @@ fn test_cast_date32_to_timestamp_ns_overflow() {
         &DataType::Timestamp(TimeUnit::Nanosecond, None),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(err.is_err());
@@ -2625,7 +2626,7 @@ fn test_cast_utf8_to_timestamp() {
             &DataType::Timestamp(TimeUnit::Nanosecond, Some(tz.clone())),
             &CastOptions {
                 safe: false,
-                format_options: FormatOptions::default(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2703,7 +2704,7 @@ fn test_cast_below_unixtimestamp() {
         &DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     )
     .unwrap();

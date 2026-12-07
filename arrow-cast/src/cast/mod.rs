@@ -68,7 +68,9 @@ use arrow_schema::*;
 use arrow_select::take::take;
 use num_traits::{NumCast, ToPrimitive, cast::AsPrimitive};
 
-pub use decimal::{DecimalCast, float_to_decimal, float_to_decimal_opt, rescale_decimal};
+pub use decimal::{
+    DecimalCast, DecimalRoundingMode, float_to_decimal, float_to_decimal_opt, rescale_decimal,
+};
 #[expect(deprecated)]
 pub use decimal::{parse_string_to_decimal_native, single_float_to_decimal};
 pub use string::cast_single_string_to_boolean_default;
@@ -222,6 +224,17 @@ pub struct CastOptions<'a> {
     pub safe: bool,
     /// Formatting options when casting from temporal types to string
     pub format_options: FormatOptions<'a>,
+    /// How to round values that have more fractional digits than the scale of
+    /// the target type when casting to a decimal type.
+    ///
+    /// Applies to casts from strings, from floating point values and from
+    /// decimals with a larger scale. Floating point values are rounded after
+    /// being multiplied by `10^scale` in floating point arithmetic, so the
+    /// result reflects their binary value: for example `1.005_f64` scales to
+    /// `100.49999999999999` and becomes `1.00` at scale 2 in every mode.
+    ///
+    /// Defaults to [`DecimalRoundingMode::HalfAwayFromZero`].
+    pub decimal_rounding: DecimalRoundingMode,
 }
 
 impl Default for CastOptions<'_> {
@@ -229,6 +242,7 @@ impl Default for CastOptions<'_> {
         Self {
             safe: true,
             format_options: FormatOptions::default(),
+            decimal_rounding: DecimalRoundingMode::default(),
         }
     }
 }

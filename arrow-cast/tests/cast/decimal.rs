@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use arrow_array::{cast::*, types::*, *};
 use arrow_buffer::i256;
-use arrow_cast::display::FormatOptions;
 use arrow_cast::parse::parse_decimal;
 use arrow_cast::{
-    CastOptions, DecimalCast, can_cast_types, cast, cast_with_options,
+    CastOptions, DecimalCast, DecimalRoundingMode, can_cast_types, cast, cast_with_options,
     single_decimal_to_float_lossy,
 };
 use arrow_schema::{ArrowError, DataType};
@@ -41,7 +40,7 @@ macro_rules! generate_cast_test_case {
 
         let cast_option = CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         };
         let result = cast_with_options($INPUT_ARRAY, $OUTPUT_TYPE, &cast_option).unwrap();
         assert_eq!($OUTPUT_TYPE, result.data_type());
@@ -258,6 +257,288 @@ fn test_cast_decimal_to_decimal_round() {
     );
 }
 
+/// Casts `array` to `to_type` with the given rounding mode and returns the
+/// unscaled values of the result as `i128`
+fn cast_to_decimal_with_rounding(
+    array: &dyn Array,
+    to_type: &DataType,
+    rounding: DecimalRoundingMode,
+    safe: bool,
+) -> Result<Vec<Option<i128>>, ArrowError> {
+    let options = CastOptions {
+        safe,
+        decimal_rounding: rounding,
+        ..Default::default()
+    };
+    let result = cast_with_options(array, to_type, &options)?;
+    assert_eq!(result.data_type(), to_type);
+    // Widening to Decimal128(38, scale) neither rounds nor fails
+    let (DataType::Decimal32(_, scale)
+    | DataType::Decimal64(_, scale)
+    | DataType::Decimal128(_, scale)
+    | DataType::Decimal256(_, scale)) = to_type
+    else {
+        unreachable!()
+    };
+    let result = cast(&result, &DataType::Decimal128(38, *scale))?;
+    Ok(result.as_primitive::<Decimal128Type>().iter().collect())
+}
+
+#[test]
+fn test_cast_string_to_decimal_rounding() {
+    use DecimalRoundingMode::*;
+    let values = [
+        Some("1.005"),
+        Some("1.015"),
+        Some("-1.005"),
+        Some("1.0051"),
+        Some("-1.009"),
+        Some("2.5e-2"),
+        None,
+    ];
+    let expected = [
+        (
+            HalfAwayFromZero,
+            [
+                Some(101),
+                Some(102),
+                Some(-101),
+                Some(101),
+                Some(-101),
+                Some(3),
+                None,
+            ],
+        ),
+        (
+            HalfToEven,
+            [
+                Some(100),
+                Some(102),
+                Some(-100),
+                Some(101),
+                Some(-101),
+                Some(2),
+                None,
+            ],
+        ),
+        (
+            TowardZero,
+            [
+                Some(100),
+                Some(101),
+                Some(-100),
+                Some(100),
+                Some(-100),
+                Some(2),
+                None,
+            ],
+        ),
+    ];
+    let arrays: [ArrayRef; 3] = [
+        Arc::new(StringArray::from(values.to_vec())),
+        Arc::new(LargeStringArray::from(values.to_vec())),
+        Arc::new(StringViewArray::from(values.to_vec())),
+    ];
+    for array in &arrays {
+        for to_type in [
+            DataType::Decimal32(9, 2),
+            DataType::Decimal64(18, 2),
+            DataType::Decimal128(38, 2),
+            DataType::Decimal256(76, 2),
+        ] {
+            for (rounding, expected) in &expected {
+                for safe in [true, false] {
+                    let result =
+                        cast_to_decimal_with_rounding(array, &to_type, *rounding, safe).unwrap();
+                    assert_eq!(
+                        result,
+                        expected,
+                        "{} to {to_type} with {rounding:?}",
+                        array.data_type()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cast_float_to_decimal_rounding() {
+    use DecimalRoundingMode::*;
+    let array = Float64Array::from(vec![
+        Some(2.5),
+        Some(3.5),
+        Some(-2.5),
+        Some(-2.9),
+        Some(2.4),
+        None,
+    ]);
+    let expected = [
+        (
+            HalfAwayFromZero,
+            [Some(3), Some(4), Some(-3), Some(-3), Some(2), None],
+        ),
+        (
+            HalfToEven,
+            [Some(2), Some(4), Some(-2), Some(-3), Some(2), None],
+        ),
+        (
+            TowardZero,
+            [Some(2), Some(3), Some(-2), Some(-2), Some(2), None],
+        ),
+    ];
+    let arrays: [ArrayRef; 3] = [
+        Arc::new(array.clone()),
+        cast(&array, &DataType::Float32).unwrap(),
+        cast(&array, &DataType::Float16).unwrap(),
+    ];
+    for array in &arrays {
+        for to_type in [
+            DataType::Decimal32(9, 0),
+            DataType::Decimal64(18, 0),
+            DataType::Decimal128(38, 0),
+            DataType::Decimal256(76, 0),
+        ] {
+            for (rounding, expected) in &expected {
+                for safe in [true, false] {
+                    let result =
+                        cast_to_decimal_with_rounding(array, &to_type, *rounding, safe).unwrap();
+                    assert_eq!(
+                        result,
+                        expected,
+                        "{} to {to_type} with {rounding:?}",
+                        array.data_type()
+                    );
+                }
+            }
+        }
+    }
+
+    // Rounding applies to the scaled binary value: 0.125 is exact, while
+    // 1.005 is slightly below 1.005 and scales to 100.49999999999999
+    let array = Float64Array::from(vec![0.125, -0.125, 1.005]);
+    let to_type = DataType::Decimal128(10, 2);
+    for (rounding, expected) in [
+        (HalfAwayFromZero, [13, -13, 100]),
+        (HalfToEven, [12, -12, 100]),
+        (TowardZero, [12, -12, 100]),
+    ] {
+        let result = cast_to_decimal_with_rounding(&array, &to_type, rounding, false).unwrap();
+        assert_eq!(result, expected.map(Some), "{rounding:?}");
+    }
+}
+
+#[test]
+fn test_cast_decimal_to_decimal_rounding() {
+    use DecimalRoundingMode::*;
+    let values = vec![
+        Some(2500),
+        Some(3500),
+        Some(-2500),
+        Some(-3500),
+        Some(2501),
+        Some(-2501),
+        Some(2499),
+        None,
+    ];
+    let expected = [
+        (
+            HalfAwayFromZero,
+            [
+                Some(3),
+                Some(4),
+                Some(-3),
+                Some(-4),
+                Some(3),
+                Some(-3),
+                Some(2),
+                None,
+            ],
+        ),
+        (
+            HalfToEven,
+            [
+                Some(2),
+                Some(4),
+                Some(-2),
+                Some(-4),
+                Some(3),
+                Some(-3),
+                Some(2),
+                None,
+            ],
+        ),
+        (
+            TowardZero,
+            [
+                Some(2),
+                Some(3),
+                Some(-2),
+                Some(-3),
+                Some(2),
+                Some(-2),
+                Some(2),
+                None,
+            ],
+        ),
+    ];
+    let array = create_decimal128_array(values, 10, 3).unwrap();
+    let arrays: [ArrayRef; 2] = [
+        Arc::new(array.clone()),
+        cast(&array, &DataType::Decimal256(10, 3)).unwrap(),
+    ];
+    for array in &arrays {
+        // Decimal(10, 0) cannot overflow and uses the infallible path,
+        // Decimal(7, 0) must check the precision of every value
+        for to_type in [
+            DataType::Decimal32(7, 0),
+            DataType::Decimal64(10, 0),
+            DataType::Decimal64(7, 0),
+            DataType::Decimal128(10, 0),
+            DataType::Decimal128(7, 0),
+            DataType::Decimal256(10, 0),
+            DataType::Decimal256(7, 0),
+        ] {
+            for (rounding, expected) in &expected {
+                for safe in [true, false] {
+                    let result =
+                        cast_to_decimal_with_rounding(array, &to_type, *rounding, safe).unwrap();
+                    assert_eq!(
+                        result,
+                        expected,
+                        "{} to {to_type} with {rounding:?}",
+                        array.data_type()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cast_to_decimal_rounding_checks_precision_after_rounding() {
+    use DecimalRoundingMode::*;
+    // Each input only fits Decimal(4, 2) when it is not rounded up
+    let to_type = DataType::Decimal128(4, 2);
+    let arrays: [ArrayRef; 3] = [
+        Arc::new(StringArray::from(vec!["99.995"])),
+        Arc::new(Float64Array::from(vec![99.996])),
+        Arc::new(create_decimal128_array(vec![Some(999950)], 6, 4).unwrap()),
+    ];
+    for array in &arrays {
+        for rounding in [HalfAwayFromZero, HalfToEven] {
+            let err = cast_to_decimal_with_rounding(array, &to_type, rounding, false);
+            assert!(err.is_err(), "{} with {rounding:?}", array.data_type());
+            let result = cast_to_decimal_with_rounding(array, &to_type, rounding, true);
+            assert_eq!(result.unwrap(), [None]);
+        }
+        for safe in [true, false] {
+            let result = cast_to_decimal_with_rounding(array, &to_type, TowardZero, safe);
+            assert_eq!(result.unwrap(), [Some(9999)], "{}", array.data_type());
+        }
+    }
+}
+
 #[test]
 fn test_cast_decimal32_to_decimal32() {
     // test changing precision
@@ -443,7 +724,7 @@ fn test_cast_decimal32_to_decimal32_overflow() {
         &output_type,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -491,7 +772,7 @@ fn test_cast_decimal64_to_decimal64_overflow() {
         &output_type,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -549,7 +830,7 @@ fn test_cast_floating_to_decimals() {
             &output_type,
             &CastOptions {
                 safe: false,
-                format_options: FormatOptions::default(),
+                ..Default::default()
             },
         );
         assert!(
@@ -652,7 +933,7 @@ fn test_cast_decimal128_to_decimal128_overflow() {
         &output_type,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -674,7 +955,7 @@ fn test_cast_decimal128_to_decimal256_overflow() {
         &output_type,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -753,7 +1034,7 @@ fn test_cast_decimal256_to_decimal128_overflow() {
         &output_type,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -774,7 +1055,7 @@ fn test_cast_decimal256_to_decimal256_overflow() {
         &output_type,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -968,7 +1249,7 @@ fn test_cast_decimal128_to_numeric() {
         &DataType::UInt8,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -981,7 +1262,7 @@ fn test_cast_decimal128_to_numeric() {
         &DataType::UInt8,
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -995,7 +1276,7 @@ fn test_cast_decimal128_to_numeric() {
         &DataType::Int8,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1008,7 +1289,7 @@ fn test_cast_decimal128_to_numeric() {
         &DataType::Int8,
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -1185,7 +1466,7 @@ fn test_cast_decimal256_to_numeric() {
         &DataType::Int8,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1198,7 +1479,7 @@ fn test_cast_decimal256_to_numeric() {
         &DataType::Int8,
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -1213,7 +1494,7 @@ fn test_cast_decimal256_to_numeric() {
         &DataType::Int64,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1226,7 +1507,7 @@ fn test_cast_decimal256_to_numeric() {
         &DataType::Int64,
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -1452,7 +1733,7 @@ fn test_cast_decimal_to_numeric_negative_scale() {
         &DataType::Int64,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1465,7 +1746,7 @@ fn test_cast_decimal_to_numeric_negative_scale() {
         &DataType::Int64,
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -1477,7 +1758,7 @@ fn test_cast_decimal_to_numeric_negative_scale() {
         &DataType::Int8,
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1490,7 +1771,7 @@ fn test_cast_decimal_to_numeric_negative_scale() {
         &DataType::Int8,
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -1944,7 +2225,7 @@ fn test_cast_numeric_to_decimal128_overflow() {
         &DataType::Decimal128(38, 30),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -1955,7 +2236,7 @@ fn test_cast_numeric_to_decimal128_overflow() {
         &DataType::Decimal128(38, 30),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_err());
@@ -1970,7 +2251,7 @@ fn test_cast_numeric_to_decimal256_overflow() {
         &DataType::Decimal256(76, 76),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -1981,7 +2262,7 @@ fn test_cast_numeric_to_decimal256_overflow() {
         &DataType::Decimal256(76, 76),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_err());
@@ -1992,11 +2273,11 @@ fn test_cast_integer_to_decimal32_does_not_truncate() {
     let array = Int64Array::from(vec![5_000_000_000i64, 10_000_000_000, 42]);
     let safe = CastOptions {
         safe: true,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let unsafe_opts = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     let result = cast_with_options(&array, &DataType::Decimal32(9, 0), &safe).unwrap();
@@ -2029,11 +2310,11 @@ fn test_cast_integer_to_decimal32_scales_before_narrowing() {
     let array = Int64Array::from(vec![5_000_000_000i64]);
     let safe = CastOptions {
         safe: true,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let unsafe_opts = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let data_type = DataType::Decimal32(9, -1);
 
@@ -2051,11 +2332,11 @@ fn test_cast_uint_to_decimal32_does_not_wrap() {
     let array = UInt32Array::from(vec![4_000_000_000u32]);
     let safe = CastOptions {
         safe: true,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let unsafe_opts = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     let result = cast_with_options(&array, &DataType::Decimal32(9, 0), &safe).unwrap();
@@ -2084,7 +2365,7 @@ fn test_cast_uint64_max_to_decimal64_does_not_wrap() {
     let array = UInt64Array::from(vec![u64::MAX]);
     let unsafe_opts = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
 
     let err = cast_with_options(&array, &DataType::Decimal64(18, 0), &unsafe_opts)
@@ -2107,7 +2388,7 @@ fn test_cast_floating_point_to_decimal128_precision_overflow() {
         &DataType::Decimal128(2, 2),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -2118,7 +2399,7 @@ fn test_cast_floating_point_to_decimal128_precision_overflow() {
         &DataType::Decimal128(2, 2),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     let err = casted_array.unwrap_err().to_string();
@@ -2139,7 +2420,7 @@ fn test_cast_float16_to_decimal128_precision_overflow() {
         &DataType::Decimal128(2, 2),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -2150,7 +2431,7 @@ fn test_cast_float16_to_decimal128_precision_overflow() {
         &DataType::Decimal128(2, 2),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     let err = casted_array.unwrap_err().to_string();
@@ -2168,7 +2449,7 @@ fn test_cast_float16_to_decimal256_precision_overflow() {
         &DataType::Decimal256(2, 2),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -2179,7 +2460,7 @@ fn test_cast_float16_to_decimal256_precision_overflow() {
         &DataType::Decimal256(2, 2),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     let err = casted_array.unwrap_err().to_string();
@@ -2197,7 +2478,7 @@ fn test_cast_float16_to_decimal128_non_finite() {
         &DataType::Decimal128(38, 2),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2211,7 +2492,7 @@ fn test_cast_float16_to_decimal128_non_finite() {
         &DataType::Decimal128(38, 2),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     let err = casted_array.unwrap_err().to_string();
@@ -2231,7 +2512,7 @@ fn test_cast_floating_point_to_decimal256_precision_overflow() {
         &DataType::Decimal256(2, 2),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -2242,7 +2523,7 @@ fn test_cast_floating_point_to_decimal256_precision_overflow() {
         &DataType::Decimal256(2, 2),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     let err = casted_array.unwrap_err().to_string();
@@ -2259,7 +2540,7 @@ fn test_cast_floating_point_to_decimal128_overflow() {
         &DataType::Decimal128(38, 30),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -2270,7 +2551,7 @@ fn test_cast_floating_point_to_decimal128_overflow() {
         &DataType::Decimal128(38, 30),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     let err = casted_array.unwrap_err().to_string();
@@ -2290,7 +2571,7 @@ fn test_cast_floating_point_to_decimal256_overflow() {
         &DataType::Decimal256(76, 50),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -2301,7 +2582,7 @@ fn test_cast_floating_point_to_decimal256_overflow() {
         &DataType::Decimal256(76, 50),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     let err = casted_array.unwrap_err().to_string();
@@ -3054,7 +3335,7 @@ fn test_cast_invalid_utf8_to_decimal() {
     let array = Arc::new(str_array) as ArrayRef;
     let option = CastOptions {
         safe: false,
-        format_options: FormatOptions::default(),
+        ..Default::default()
     };
     let casted_err = cast_with_options(&array, &output_type, &option).unwrap_err();
     assert!(
@@ -3109,7 +3390,7 @@ fn test_cast_string_to_decimal128_precision_overflow() {
         &DataType::Decimal128(10, 8),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -3120,7 +3401,7 @@ fn test_cast_string_to_decimal128_precision_overflow() {
         &DataType::Decimal128(10, 8),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -3195,7 +3476,7 @@ fn test_cast_string_to_decimal256_precision_overflow() {
         &DataType::Decimal256(10, 8),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -3206,7 +3487,7 @@ fn test_cast_string_to_decimal256_precision_overflow() {
         &DataType::Decimal256(10, 8),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -3390,7 +3671,7 @@ fn test_cast_numeric_to_decimal128_precision_overflow() {
         &DataType::Decimal128(7, 3),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -3401,7 +3682,7 @@ fn test_cast_numeric_to_decimal128_precision_overflow() {
         &DataType::Decimal128(7, 3),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -3419,7 +3700,7 @@ fn test_cast_numeric_to_decimal256_precision_overflow() {
         &DataType::Decimal256(7, 3),
         &CastOptions {
             safe: true,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert!(casted_array.is_ok());
@@ -3430,7 +3711,7 @@ fn test_cast_numeric_to_decimal256_precision_overflow() {
         &DataType::Decimal256(7, 3),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -3849,7 +4130,7 @@ fn test_cast_decimal_error_output() {
         &DataType::Decimal32(1, 1),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     )
     .unwrap_err();
@@ -3864,7 +4145,7 @@ fn test_cast_decimal_error_output() {
         &DataType::Decimal32(1, 1),
         &CastOptions {
             safe: false,
-            format_options: FormatOptions::default(),
+            ..Default::default()
         },
     )
     .unwrap_err();
