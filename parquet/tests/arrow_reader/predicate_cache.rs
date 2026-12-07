@@ -17,7 +17,9 @@ use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use futures::StreamExt;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
-use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilter};
+use parquet::arrow::arrow_reader::{
+    ArrowPredicateFn, ArrowReaderOptions, RowFilter, RowSelection, RowSelectionPolicy, RowSelector,
+};
 use parquet::arrow::arrow_reader::{ArrowReaderBuilder, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::{ArrowWriter, ParquetRecordBatchStreamBuilder, ProjectionMask};
 use parquet::file::properties::WriterProperties;
@@ -78,6 +80,175 @@ async fn test_cache_projection_excludes_nested_columns() {
 
     let async_builder = test.async_builder().await.add_nested_filter();
     test.run_async(async_builder).await;
+}
+
+/// With a sparse selection, the output reads the cached predicate column from
+/// the cache only, and the result equals a read without the cache.
+#[tokio::test]
+async fn test_async_cache_with_sparse_selection_matches_uncached() {
+    let read = |max_cache_size: usize| async move {
+        let metrics = ArrowReaderMetrics::enabled();
+        let builder = ParquetPredicateCacheTest::new().async_builder().await;
+        let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
+        // Rows 10..20, 150..160, 210..220 and 390..400
+        let selection = RowSelection::from(vec![
+            RowSelector::skip(10),
+            RowSelector::select(10),
+            RowSelector::skip(130),
+            RowSelector::select(10),
+            RowSelector::skip(50),
+            RowSelector::select(10),
+            RowSelector::skip(170),
+            RowSelector::select(10),
+        ]);
+        let odd_b = ArrowPredicateFn::new(
+            ProjectionMask::columns(&schema_descr, ["b"]),
+            |batch: RecordBatch| {
+                let b = batch.column(0).as_primitive::<Int64Type>();
+                Ok(b.iter().map(|v| v.map(|v| v % 2 == 1)).collect())
+            },
+        );
+        let stream = builder
+            .with_batch_size(7)
+            .with_projection(ProjectionMask::columns(&schema_descr, ["a", "b"]))
+            .with_row_selection(selection)
+            // A mask policy decodes unselected rows too. Selectors make
+            // the inner read counts exact.
+            .with_row_selection_policy(RowSelectionPolicy::Selectors)
+            .with_row_filter(RowFilter::new(vec![Box::new(odd_b)]))
+            .with_max_predicate_cache_size(max_cache_size)
+            .with_metrics(metrics.clone())
+            .build()
+            .unwrap();
+        let batches: Vec<RecordBatch> = stream.map(|b| b.unwrap()).collect().await;
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+        (batch, metrics)
+    };
+
+    let (cached, metrics) = read(usize::MAX).await;
+    let (uncached, _) = read(0).await;
+    assert_eq!(cached, uncached);
+    let b = cached.column(1).as_primitive::<Int64Type>();
+    let expected: Vec<i64> = [10..20, 150..160, 210..220, 390..400]
+        .into_iter()
+        .flatten()
+        .map(|row| row + 400)
+        .filter(|b| b % 2 == 1)
+        .collect();
+    assert_eq!(b.values().to_vec(), expected);
+    // The cache decodes whole `batch_size` buckets, so the inner reader
+    // decodes 13 rows that the selection skips.
+    assert_eq!(metrics.records_read_from_inner(), Some(53));
+    assert_eq!(metrics.records_read_from_cache(), Some(20));
+}
+
+/// Reads with the cache equal reads without it, for every selection policy,
+/// cache size and batch size, with two predicates on the same column.
+#[tokio::test]
+async fn test_cache_matches_uncached_across_policies() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    const ROWS: usize = 3000;
+    let mut rng = StdRng::seed_from_u64(42);
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(
+        (0..ROWS).map(|_| rng.random_range(0..100)),
+    ));
+    let s: ArrayRef =
+        Arc::new(StringArray::from_iter((0..ROWS).map(|i| {
+            (i % 7 != 0).then(|| format!("value {i} {}", "x".repeat(i % 13)))
+        })));
+    let batch = RecordBatch::try_from_iter([("x", x), ("s", s)]).unwrap();
+    let mut output = Vec::new();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(1000))
+        .set_data_page_row_count_limit(64)
+        .set_write_batch_size(64)
+        .build();
+    let mut writer = ArrowWriter::try_new(&mut output, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(output);
+
+    // Alternating runs of 1 to 150 rows, so that selectors skip whole pages
+    let mut selectors = vec![];
+    let mut total = 0;
+    while total < ROWS {
+        let len = rng.random_range(1..150).min(ROWS - total);
+        selectors.push(if selectors.len() % 2 == 0 {
+            RowSelector::skip(len)
+        } else {
+            RowSelector::select(len)
+        });
+        total += len;
+    }
+    let selection = RowSelection::from(selectors);
+
+    let read = |policy: RowSelectionPolicy, max_cache_size: usize, batch_size: usize| {
+        let bytes = bytes.clone();
+        let selection = selection.clone();
+        async move {
+            let metrics = ArrowReaderMetrics::enabled();
+            let options = ArrowReaderOptions::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required);
+            let builder =
+                ParquetRecordBatchStreamBuilder::new_with_options(TestReader::new(bytes), options)
+                    .await
+                    .unwrap();
+            let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
+            let x_mask = ProjectionMask::columns(&schema_descr, ["x"]);
+            let first = ArrowPredicateFn::new(x_mask.clone(), |batch: RecordBatch| {
+                let x = batch.column(0).as_primitive::<Int64Type>();
+                Ok(x.iter().map(|v| v.map(|v| v % 3 != 0)).collect())
+            });
+            let second = ArrowPredicateFn::new(x_mask, |batch: RecordBatch| {
+                let x = batch.column(0).as_primitive::<Int64Type>();
+                Ok(x.iter().map(|v| v.map(|v| v < 60)).collect())
+            });
+            // A predicate on the string column, so that the output reads
+            // string entries that hold skipped rows
+            let s_mask = ProjectionMask::columns(&schema_descr, ["s"]);
+            let third = ArrowPredicateFn::new(s_mask, |batch: RecordBatch| {
+                let s = batch.column(0).as_string::<i32>();
+                Ok(s.iter()
+                    .map(|v| Some(v.is_none_or(|v| v.len() % 3 != 0)))
+                    .collect())
+            });
+            let stream = builder
+                .with_batch_size(batch_size)
+                .with_row_selection(selection)
+                .with_row_selection_policy(policy)
+                .with_row_filter(RowFilter::new(vec![
+                    Box::new(first),
+                    Box::new(second),
+                    Box::new(third),
+                ]))
+                .with_max_predicate_cache_size(max_cache_size)
+                .with_metrics(metrics.clone())
+                .build()
+                .unwrap();
+            let batches: Vec<RecordBatch> = stream.map(|b| b.unwrap()).collect().await;
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+            (batch, metrics.records_read_from_cache().unwrap())
+        }
+    };
+
+    let policies = [
+        RowSelectionPolicy::Selectors,
+        RowSelectionPolicy::Mask,
+        RowSelectionPolicy::Auto { threshold: 32 },
+    ];
+    for policy in policies {
+        for batch_size in [7, 256] {
+            let (expected, _) = read(policy, 0, batch_size).await;
+            assert!(expected.num_rows() > 0);
+            for max_cache_size in [5_000, usize::MAX] {
+                let (actual, from_cache) = read(policy, max_cache_size, batch_size).await;
+                let case = format!("{policy:?} batch {batch_size} cache {max_cache_size}");
+                assert_eq!(actual, expected, "{case}");
+                assert!(from_cache > 0, "{case}");
+            }
+        }
+    }
 }
 
 /// Regression: cache must match no-cache for a nullable single-leaf struct.
