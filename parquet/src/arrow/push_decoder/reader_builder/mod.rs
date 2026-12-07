@@ -228,24 +228,17 @@ impl RowGroupReaderBuilder {
         buffers: PushBuffers,
         row_selection_policy: RowSelectionPolicy,
     ) -> Self {
-        let (predicate_projections, cache_projection) = match &filter {
-            Some(filter) => (
-                filter
-                    .predicates
-                    .iter()
-                    .map(|predicate| predicate.projection().clone())
-                    .collect(),
-                Self::compute_cache_projection_inner(
-                    filter,
-                    &projection,
-                    &metadata,
-                    max_predicate_cache_size,
-                ),
-            ),
-            None => (vec![], None),
+        let predicate_projections = match &filter {
+            Some(filter) => filter
+                .predicates
+                .iter()
+                .map(|predicate| predicate.projection().clone())
+                .collect(),
+            None => vec![],
         };
-        let stages =
-            StageSchedule::new(projection.clone(), predicate_projections, cache_projection);
+        // The predicate cache reads only rows that a reader selected, so
+        // cached columns are fetched with the selection, like other columns.
+        let stages = StageSchedule::new(projection.clone(), predicate_projections, None);
         Self {
             batch_size,
             projection,

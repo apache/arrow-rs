@@ -812,15 +812,10 @@ async fn test_predicate_cache_disabled() {
     let requests_with_cache = requests_with_cache.lock().unwrap();
     let requests_without_cache = requests_without_cache.lock().unwrap();
 
-    // less requests will be made without the predicate cache
-    assert_eq!(requests_with_cache.len(), 11);
+    // The predicate cache does not fetch pages outside the selection, so
+    // both readers make the same requests.
+    assert_eq!(*requests_with_cache, *requests_without_cache);
     assert_eq!(requests_without_cache.len(), 2);
-
-    // less bytes will be retrieved without the predicate cache
-    assert_eq!(
-        requests_with_cache.iter().map(|r| r.len()).sum::<usize>(),
-        433
-    );
     assert_eq!(
         requests_without_cache
             .iter()
