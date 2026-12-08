@@ -377,13 +377,17 @@ impl FFI_ArrowSchema {
         unsafe { self.children.add(index).as_ref().unwrap().as_ref().unwrap() }
     }
 
-    fn try_child(&self, index: usize) -> Result<&Self, ArrowError> {
-        let child_count = usize::try_from(self.n_children).map_err(|_| {
+    fn child_count(&self) -> Result<usize, ArrowError> {
+        usize::try_from(self.n_children).map_err(|_| {
             ArrowError::CDataInterface(format!(
                 "Expected a non-negative child count, found {}",
                 self.n_children
             ))
-        })?;
+        })
+    }
+
+    fn try_child(&self, index: usize) -> Result<&Self, ArrowError> {
+        let child_count = self.child_count()?;
 
         if index >= child_count {
             return Err(ArrowError::CDataInterface(format!(
@@ -409,12 +413,7 @@ impl FFI_ArrowSchema {
     }
 
     fn try_children(&self) -> Result<impl Iterator<Item = Result<&Self, ArrowError>>, ArrowError> {
-        let child_count = usize::try_from(self.n_children).map_err(|_| {
-            ArrowError::CDataInterface(format!(
-                "Expected a non-negative child count, found {}",
-                self.n_children
-            ))
-        })?;
+        let child_count = self.child_count()?;
         Ok((0..child_count).map(|index| self.try_child(index)))
     }
 
@@ -674,16 +673,15 @@ impl TryFrom<&FFI_ArrowSchema> for DataType {
                                 })
                             })
                             .collect::<Result<Vec<_>, ArrowError>>()?;
-                        let children = c_schema.try_children()?.collect::<Result<Vec<_>, _>>()?;
-                        if children.len() != type_ids.len() {
+                        if c_schema.child_count()? != type_ids.len() {
                             return Err(ArrowError::CDataInterface(
                                 "The Union type requires same number of fields and type ids"
                                     .to_string(),
                             ));
                         }
-                        let fields = children
-                            .into_iter()
-                            .map(Field::try_from)
+                        let fields = c_schema
+                            .try_children()?
+                            .map(|child| child.and_then(Field::try_from))
                             .collect::<Result<Vec<_>, _>>()?;
 
                         DataType::Union(UnionFields::try_new(type_ids, fields)?, UnionMode::Dense)
@@ -700,16 +698,15 @@ impl TryFrom<&FFI_ArrowSchema> for DataType {
                                 })
                             })
                             .collect::<Result<Vec<_>, ArrowError>>()?;
-                        let children = c_schema.try_children()?.collect::<Result<Vec<_>, _>>()?;
-                        if children.len() != type_ids.len() {
+                        if c_schema.child_count()? != type_ids.len() {
                             return Err(ArrowError::CDataInterface(
                                 "The Union type requires same number of fields and type ids"
                                     .to_string(),
                             ));
                         }
-                        let fields = children
-                            .into_iter()
-                            .map(Field::try_from)
+                        let fields = c_schema
+                            .try_children()?
+                            .map(|child| child.and_then(Field::try_from))
                             .collect::<Result<Vec<_>, _>>()?;
 
                         DataType::Union(UnionFields::try_new(type_ids, fields)?, UnionMode::Sparse)
@@ -1030,6 +1027,14 @@ mod tests {
         );
 
         schema.children = children;
+    }
+
+    #[test]
+    fn union_child_count_is_validated_before_traversal() {
+        let mut schema = FFI_ArrowSchema::try_new("+ud:0", vec![], None).unwrap();
+        schema.n_children = i64::MAX;
+
+        assert!(DataType::try_from(&schema).is_err());
     }
 
     #[test]
