@@ -6,7 +6,7 @@
 
 # `arrow-bitutils`
 
-Bit and byte manipulation primitives shared by [Apache Arrow] and Apache Parquet, so that each is implemented, tested, and tuned once.
+Bit and byte manipulation primitives shared by the [`arrow`] and [`parquet`] crates, so that each is implemented, tested, and tuned once.
 
 See the [main repository README] and the [API documentation] for more details.
 
@@ -14,7 +14,8 @@ See the [main repository README] and the [API documentation] for more details.
 
 See the [Security Policy] for information on the security model and how to report vulnerabilities.
 
-[Apache Arrow]: https://arrow.apache.org/
+[`arrow`]: https://crates.io/crates/arrow
+[`parquet`]: https://crates.io/crates/parquet
 [main repository README]: https://github.com/apache/arrow-rs
 [API documentation]: https://docs.rs/arrow-bitutils/latest
 [Security Policy]: https://github.com/apache/arrow-rs/blob/main/SECURITY.md
