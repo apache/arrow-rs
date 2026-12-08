@@ -5,6 +5,7 @@
 //! Module for transforming a batch of Variants into JSON strings.
 
 use crate::VariantArray;
+use crate::unshred_variant::unshred_if_nested;
 use arrow::array::{ArrayRef, BooleanBufferBuilder, StringArray};
 use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::ArrowError;
@@ -12,7 +13,7 @@ use parquet_variant_json::VariantToJson;
 
 /// Transform a [`VariantArray`] to a batch of JSON strings where nulls are preserved.
 pub fn variant_to_json(input: &ArrayRef) -> Result<StringArray, ArrowError> {
-    let array = VariantArray::try_new(input)?;
+    let array = unshred_if_nested(VariantArray::try_new(input)?)?;
 
     // Zero-copy builder
     // The size per JSON string is assumed to be 128 bytes. If this holds true, resizing could be

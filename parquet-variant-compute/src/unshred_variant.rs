@@ -97,6 +97,15 @@ pub fn unshred_variant(array: &VariantArray) -> Result<VariantArray> {
     ))
 }
 
+/// Unshreds `array` only if its top-level `typed_value` is a struct or list, which
+/// [`VariantArray::try_value`] cannot read.
+pub(crate) fn unshred_if_nested(array: VariantArray) -> Result<VariantArray> {
+    match array.typed_value_column() {
+        Some(typed_value) if typed_value.data_type().is_nested() => unshred_variant(&array),
+        _ => Ok(array),
+    }
+}
+
 fn value_field_is_non_nullable(array: &VariantArray) -> bool {
     array
         .inner()
