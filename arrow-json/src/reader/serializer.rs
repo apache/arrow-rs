@@ -245,7 +245,6 @@ impl<'a, 'b> Serializer for &'a mut TapeSerializer<'b> {
         )))
     }
 
-    // Maps are represented in JSON as `{ K: V, K: V, ... }`.
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, SerializerError> {
         Ok(ObjectSerializer::new(self))
     }
