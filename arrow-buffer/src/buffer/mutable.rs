@@ -423,6 +423,8 @@ impl MutableBuffer {
                 unsafe { std::alloc::dealloc(self.as_mut_ptr(), self.layout) };
                 self.data = dangling_ptr();
                 self.layout = new_layout;
+                #[cfg(feature = "pool")]
+                self.reservation.resize(0);
             }
             return Ok(());
         }
@@ -1602,6 +1604,37 @@ mod tests {
             // The capacity is exactly the requested size, not rounded up
             assert_eq!(buffer.capacity(), 50);
             assert_eq!(pool.used(), 50);
+
+            // Reallocate to zero frees the allocation
+            buffer.try_reallocate(0).unwrap();
+            assert_eq!(buffer.capacity(), 0);
+            assert_eq!(pool.used(), 0);
+        }
+
+        #[test]
+        fn test_shrink_to_fit_with_pool() {
+            let pool = TrackingMemoryPool::default();
+
+            let mut nonzero = MutableBuffer::with_capacity(128);
+            nonzero.resize(10, 1);
+            nonzero.claim(&pool);
+            nonzero.shrink_to_fit();
+            assert_eq!(nonzero.capacity(), 64);
+            assert_eq!(pool.used(), 64);
+            drop(nonzero);
+            assert_eq!(pool.used(), 0);
+
+            let mut zero = MutableBuffer::with_capacity(128);
+            zero.claim(&pool);
+            zero.shrink_to_fit();
+            assert_eq!(zero.capacity(), 0);
+            assert_eq!(pool.used(), 0);
+
+            // A zero-capacity buffer can grow again and is still tracked
+            zero.resize(10, 1);
+            assert_eq!(pool.used(), 10);
+            drop(zero);
+            assert_eq!(pool.used(), 0);
         }
 
         #[test]
