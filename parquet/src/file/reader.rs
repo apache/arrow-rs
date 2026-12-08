@@ -117,14 +117,13 @@ impl ChunkReader for Bytes {
     type T = bytes::buf::Reader<Bytes>;
 
     fn get_read(&self, start: u64) -> Result<Self::T> {
-        let start = usize::try_from(start)?;
-        if start > self.len() {
+        if start > self.len() as u64 {
             return Err(eof_err!(
                 "Expected to read at offset {start}, while file has length {}",
                 self.len()
             ));
         }
-        Ok(self.slice(start..).reader())
+        Ok(self.slice(start as usize..).reader())
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> Result<Bytes> {
@@ -322,11 +321,24 @@ mod tests {
     #[test]
     fn test_bytes_chunk_reader_get_read_out_of_bounds() {
         let data = Bytes::from(vec![0, 1, 2, 3]);
-        let err = data.get_read(5).unwrap_err();
         assert_eq!(
-            err.to_string(),
-            "EOF: Expected to read at offset 5, while file has length 4"
+            data.get_read(1).unwrap().into_inner(),
+            Bytes::from(vec![1, 2, 3])
         );
+        assert!(data.get_read(4).unwrap().into_inner().is_empty());
+        assert!(data.get_bytes(4, 0).unwrap().is_empty());
+
+        // The larger offsets cannot fit in usize on 32-bit targets.
+        for start in [5, u64::from(u32::MAX) + 1, u64::MAX] {
+            let err = data.get_read(start).unwrap_err();
+            assert!(matches!(&err, ParquetError::EOF(_)), "{err}");
+            assert_eq!(
+                err.to_string(),
+                format!("EOF: Expected to read at offset {start}, while file has length 4")
+            );
+            let err = data.get_bytes(start, 0).unwrap_err();
+            assert!(matches!(err, ParquetError::EOF(_)), "{err}");
+        }
     }
 
     #[test]
