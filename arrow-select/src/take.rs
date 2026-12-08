@@ -932,12 +932,12 @@ fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     indices: &PrimitiveArray<I>,
 ) -> BooleanBuffer {
     let len = indices.len();
-    let src_offset = values.offset();
-    let src_ptr = values.values().as_ptr();
     let out_bytes = len.div_ceil(8);
 
     match indices.nulls().filter(|nulls| nulls.null_count() > 0) {
         Some(index_nulls) => {
+            let src_offset = values.offset();
+            let src_ptr = values.values().as_ptr();
             let mut output = vec![0u8; out_bytes];
             let out_ptr = output.as_mut_ptr();
             index_nulls.valid_indices().for_each(|valid_idx| {
@@ -955,6 +955,12 @@ fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
             });
             BooleanBuffer::new(Buffer::from(output), 0, len)
         }
+        None if !VALIDATE_INDICES => {
+            let mut output = vec![0u8; out_bytes];
+            // SAFETY: when `VALIDATE_INDICES` is false, the caller guarantees every index is `< values.len()`.
+            unsafe { gather_bits_aligned::<I>(&mut output, values, indices.values()) };
+            BooleanBuffer::new(Buffer::from(output), 0, len)
+        }
         None => {
             // Build the output byte-by-byte with an 8-element inner loop so the
             // compiler can fully unroll it and issue the 8 source loads in parallel.
@@ -969,12 +975,7 @@ fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
                     // SAFETY: base + bit < full_bytes * 8 <= len, so base + bit is a valid
                     // position in the indices array.
                     let index_val = unsafe { indices.value_unchecked(base + bit) }.as_usize();
-                    if VALIDATE_INDICES {
-                        byte |= (values.value(index_val) as u8) << bit;
-                    } else {
-                        // SAFETY: caller guarantees index_val < values.len().
-                        byte |= unsafe { pack_bit(src_ptr, index_val + src_offset, bit) };
-                    }
+                    byte |= (values.value(index_val) as u8) << bit;
                 }
                 *out_byte = byte;
             }
@@ -986,12 +987,7 @@ fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
                     // SAFETY: base + bit < len (remainder loop bound), so base + bit is a
                     // valid position in the indices array.
                     let index_val = unsafe { indices.value_unchecked(base + bit) }.as_usize();
-                    if VALIDATE_INDICES {
-                        byte |= (values.value(index_val) as u8) << bit;
-                    } else {
-                        // SAFETY: caller guarantees index_val < values.len().
-                        byte |= unsafe { pack_bit(src_ptr, index_val + src_offset, bit) };
-                    }
+                    byte |= (values.value(index_val) as u8) << bit;
                 }
                 out_slice[full_bytes] = byte;
             }
@@ -2909,6 +2905,26 @@ mod tests {
             i32_nulls.build().unwrap().iter().collect::<Vec<_>>(),
             expected_i32
         );
+    }
+
+    #[test]
+    fn test_take_arrays_unchecked_boolean_and_nulls() {
+        let bool_col =
+            BooleanArray::from_iter((0..40).map(|i| Some(i % 3 == 0 || i % 5 == 1))).slice(5, 31);
+        let int_col =
+            Int32Array::from_iter((0..40).map(|i| (i % 4 != 0).then_some(i))).slice(3, 31);
+        let columns: Vec<ArrayRef> = vec![Arc::new(bool_col), Arc::new(int_col)];
+
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17] {
+            let raw_idx: Vec<u32> = (0..len + 2).map(|i| ((i * 7 + 3) % 31) as u32).collect();
+            let indices = UInt32Array::from(raw_idx).slice(2, len);
+            // SAFETY: all indices are non-null and `< 31` (`columns[i].len()`).
+            let unchecked = unsafe { take_arrays_unchecked(&columns, &indices).unwrap() };
+            for (col, actual) in columns.iter().zip(unchecked.iter()) {
+                let expected = take(col.as_ref(), &indices, None).unwrap();
+                assert_eq!(actual.as_ref(), expected.as_ref(), "mismatch for len={len}");
+            }
+        }
     }
 
     fn _test_take_string<'a, K>()
