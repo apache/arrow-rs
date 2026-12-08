@@ -24,6 +24,10 @@ all-features = true
 [features]
 # Enable memory tracking support
 pool = []
+# force_validate runs full data validation for all arrays that are created
+# this is not enabled by default as it is too computationally expensive
+# but is run as part of our CI checks
+force_validate = []
 
 [dependencies]
 bytes = { version = "1.4" }
@@ -34,6 +38,7 @@ half = { version = "2.1", default-features = false }
 [dev-dependencies]
 criterion = { workspace = true, default-features = false }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+rstest = { workspace = true }
 
 [[bench]]
 name = "bit_mask"
@@ -52,6 +57,10 @@ name = "offset"
 harness = false
 
 [[bench]]
+name = "set_bit_counter"
+harness = false
+
+[[bench]]
 name = "mutable_buffer_repeat_slice"
 harness = false
 
@@ -61,6 +70,10 @@ harness = false
 
 [[bench]]
 name = "null_buffer_builder"
+harness = false
+
+[[bench]]
+name = "boolean_buffer_builder"
 harness = false
 
 [lints]

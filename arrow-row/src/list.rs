@@ -207,7 +207,7 @@ pub(crate) unsafe fn decode<ListLikeImpl: GenericListArrayOrMap>(
     }
     ListLikeImpl::Offset::from_usize(offset).expect("overflow");
 
-    let nulls = crate::variable::decode_nulls_sentinel(rows, opts);
+    let nulls = crate::variable::decode_nulls_sentinel(rows, opts)?;
 
     let mut values_offsets = Vec::with_capacity(offset);
     let mut values_bytes = Vec::with_capacity(values_bytes);
@@ -376,14 +376,18 @@ pub unsafe fn decode_fixed_size_list(
     };
 
     let num_rows = rows.len();
-    let nulls = fixed::decode_nulls(rows);
+    let nulls = fixed::try_decode_nulls(rows)?;
 
     let null_element_encoded =
         converter.convert_columns(&[new_null_array(element_field.data_type(), 1)])?;
     let null_element_encoded = null_element_encoded.row(0);
     let null_element_slice = null_element_encoded.as_ref();
 
-    let mut child_rows = Vec::new();
+    // Every element of these types, null or not, has the encoded length of a null element
+    let element_width =
+        is_fixed_width(element_field.data_type()).then_some(null_element_slice.len());
+
+    let mut child_rows = Vec::with_capacity(num_rows * value_length);
     for row in rows {
         let valid = row[0] == 1;
         let mut row_offset = 1;
@@ -391,6 +395,10 @@ pub unsafe fn decode_fixed_size_list(
             for _ in 0..value_length {
                 child_rows.push(null_element_slice);
             }
+        } else if let Some(width) = element_width {
+            let end = row_offset + width * value_length;
+            child_rows.extend(row[row_offset..end].chunks_exact(width));
+            row_offset = end;
         } else {
             for _ in 0..value_length {
                 let mut temp_child_rows = vec![&row[row_offset..]];
@@ -423,6 +431,15 @@ pub unsafe fn decode_fixed_size_list(
         nulls,
         num_rows,
     )
+}
+
+/// Returns true if the row format encodes every value of `data_type` with the same length
+fn is_fixed_width(data_type: &DataType) -> bool {
+    data_type.is_primitive()
+        || matches!(
+            data_type,
+            DataType::Null | DataType::Boolean | DataType::FixedSizeBinary(_)
+        )
 }
 
 /// Computes the encoded length for a single list/map element given its child rows.
@@ -544,11 +561,12 @@ pub unsafe fn decode_list_view<O: OffsetSizeTrait>(
 
     let null_sentinel = null_sentinel(opts);
     let mut null_count = 0;
-    let nulls = MutableBuffer::collect_bool(rows.len(), |x| {
+    let nulls = MutableBuffer::try_collect_bool(rows.len(), |x| {
         let valid = rows[x][0] != null_sentinel;
         null_count += !valid as usize;
         valid
-    });
+    })
+    .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
 
     let mut values_offsets_vec = Vec::with_capacity(child_count);
     let mut values_bytes = Vec::with_capacity(values_bytes);

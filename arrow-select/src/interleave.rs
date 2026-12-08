@@ -137,19 +137,29 @@ impl<'a, T: Array + 'static> Interleave<'a, T> {
             })
             .collect();
 
-        let nulls = match has_nulls {
-            true => {
-                let nulls = BooleanBuffer::collect_bool(indices.len(), |i| {
-                    let (a, b) = indices[i];
-                    arrays[a].is_valid(b)
-                });
-                Some(nulls.into())
-            }
-            false => None,
-        };
+        let nulls = has_nulls.then(|| interleave_nulls(values, indices));
 
         Self { arrays, nulls }
     }
+}
+
+/// The validity of the rows at `indices` of `values`, at least one of which has nulls.
+///
+/// Each array's validity bytes and bit offset are looked up once, so a row costs one bit
+/// read rather than a walk from the array to its null buffer.
+fn interleave_nulls(values: &[&dyn Array], indices: &[(usize, usize)]) -> NullBuffer {
+    let validity: Vec<Option<(&[u8], usize)>> = values
+        .iter()
+        .map(|a| a.nulls().map(|n| (n.validity(), n.offset())))
+        .collect();
+    let nulls = BooleanBuffer::collect_bool(indices.len(), |i| {
+        let (a, b) = indices[i];
+        match validity[a] {
+            Some((bytes, offset)) => bit_util::get_bit(bytes, offset + b),
+            None => true,
+        }
+    });
+    nulls.into()
 }
 
 fn interleave_primitive<T: ArrowPrimitiveType>(
@@ -272,23 +282,25 @@ fn interleave_dictionaries<K: ArrowDictionaryKeyType>(
         };
     }
 
-    let masks: Vec<_> = dictionaries
+    let masks_and_lookups: Result<Vec<_>, ArrowError> = dictionaries
         .iter()
         .enumerate()
         .map(|(a_idx, dictionary)| {
-            let mut key_mask = BooleanBufferBuilder::new_from_buffer(
-                MutableBuffer::new_null(dictionary.len()),
-                dictionary.len(),
-            );
+            let buffer = MutableBuffer::try_from_len_zeroed(bit_util::ceil(dictionary.len(), 8))
+                .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+            let mut key_mask = BooleanBufferBuilder::new_from_buffer(buffer, dictionary.len());
 
+            let mut lookups = 0;
             for (_, key_idx) in indices.iter().filter(|(a, _)| *a == a_idx) {
                 key_mask.set_bit(*key_idx, true);
+                lookups += 1;
             }
-            key_mask.finish()
+            Ok((key_mask.finish(), lookups))
         })
         .collect();
+    let (masks, key_lookups): (Vec<_>, Vec<_>) = masks_and_lookups?.into_iter().unzip();
 
-    let merged = merge_dictionary_values(&dictionaries, Some(&masks))?;
+    let merged = merge_dictionary_values(&dictionaries, Some(&masks), Some(&key_lookups))?;
 
     // Recompute keys
     let mut keys = PrimitiveBuilder::<K>::with_capacity(indices.len());
@@ -297,7 +309,11 @@ fn interleave_dictionaries<K: ArrowDictionaryKeyType>(
         match old_keys.is_valid(*b) {
             true => {
                 let old_key = old_keys.values()[*b];
-                keys.append_value(merged.key_mappings[*a][old_key.as_usize()])
+                keys.append_value(
+                    merged.key_mappings[*a]
+                        .get(old_key.as_usize())
+                        .expect("referenced dictionary key should be mapped"),
+                )
             }
             false => keys.append_null(),
         }
@@ -420,7 +436,7 @@ fn interleave_list_like_primitive_child<L: ListLikeArray, T: ArrowPrimitiveType>
     indices: &[(usize, usize)],
     capacity: usize,
     data_type: &DataType,
-) -> ArrayRef {
+) -> Result<ArrayRef, ArrowError> {
     let child_arrays: Vec<&PrimitiveArray<T>> = interleaved
         .arrays
         .iter()
@@ -443,7 +459,8 @@ fn interleave_list_like_primitive_child<L: ListLikeArray, T: ArrowPrimitiveType>
     // - Sources without nulls: set the bit range to all 1s directly.
     let nulls = if has_child_nulls {
         let null_byte_len = bit_util::ceil(capacity, 8);
-        let mut output_null_buf = MutableBuffer::from_len_zeroed(null_byte_len);
+        let mut output_null_buf = MutableBuffer::try_from_len_zeroed(null_byte_len)
+            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
 
         let mut offset_write = 0;
         let mut output_null_count = 0usize;
@@ -482,7 +499,9 @@ fn interleave_list_like_primitive_child<L: ListLikeArray, T: ArrowPrimitiveType>
         None
     };
 
-    Arc::new(PrimitiveArray::<T>::new(values.into(), nulls).with_data_type(data_type.clone()))
+    Ok(Arc::new(
+        PrimitiveArray::<T>::new(values.into(), nulls).with_data_type(data_type.clone()),
+    ))
 }
 
 /// Interleave child values for non-primitive child types, shared by List and FixedSizeList.
@@ -533,7 +552,7 @@ fn interleave_list<O: OffsetSizeTrait>(
                 indices,
                 capacity,
                 field.data_type(),
-            )
+            )?
         };
     }
 
@@ -561,7 +580,10 @@ fn interleave_fixed_size_list(
     size: i32,
 ) -> Result<ArrayRef, ArrowError> {
     let interleaved = Interleave::<'_, FixedSizeListArray>::new(values, indices);
-    let capacity = indices.len() * size as usize;
+    let capacity = indices
+        .len()
+        .checked_mul(size as usize)
+        .ok_or_else(|| ArrowError::MemoryError("interleave output size overflow".into()))?;
 
     macro_rules! fsl_primitive_helper {
         ($t:ty) => {
@@ -570,7 +592,7 @@ fn interleave_fixed_size_list(
                 indices,
                 capacity,
                 field.data_type(),
-            )
+            )?
         };
     }
 
@@ -745,7 +767,7 @@ fn interleave_list_view_copy<O: OffsetSizeTrait>(
         .map(|list| list.values().to_data())
         .collect();
     let child_data_refs: Vec<_> = child_data.iter().collect();
-    let mut mutable_child = MutableArrayData::new(child_data_refs, false, capacity);
+    let mut mutable_child = MutableArrayData::try_new(child_data_refs, false, capacity)?;
     for &(array_idx, row_idx) in indices {
         let list = interleaved.arrays[array_idx];
         let start = list.offsets()[row_idx].as_usize();
@@ -1011,6 +1033,17 @@ mod tests {
     }
 
     #[test]
+    fn test_primitive_nulls_sliced() {
+        // Offset 1 is not byte aligned; reading `a`'s validity without it would flip every bit.
+        let a = Int32Array::from(vec![Some(0), None, Some(2), None, Some(4)]).slice(1, 4);
+        let b = Int32Array::from_iter_values([5, 6]);
+        let values =
+            interleave(&[&a, &b], &[(0, 0), (1, 0), (0, 1), (0, 2), (1, 1), (0, 3)]).unwrap();
+        let v: Vec<_> = values.as_primitive::<Int32Type>().into_iter().collect();
+        assert_eq!(&v, &[None, Some(5), Some(2), None, Some(6), Some(4)]);
+    }
+
+    #[test]
     fn test_interleave_boolean() {
         let a = BooleanArray::from(vec![Some(true), Some(false), None, Some(true)]);
         let b = BooleanArray::from(vec![Some(false), Some(true), Some(true), None]);
@@ -1122,6 +1155,43 @@ mod tests {
         let vc = v.downcast_dict::<StringArray>().unwrap();
         let collected: Vec<_> = vc.into_iter().map(Option::unwrap).collect();
         assert_eq!(&collected, &["c", "c", "c"]);
+    }
+
+    #[test]
+    fn test_interleave_sparse_primitive_dictionaries_with_nulls() {
+        let values_len = 2 * crate::dictionary::MAX_DENSE_MAPPING_VALUES_PER_ROW + 1;
+        let last = values_len as i32 - 1;
+        let make_dictionary = |offset, null_value, keys| {
+            let values = Int32Array::from_iter(
+                (0..values_len).map(|idx| (idx != null_value).then_some(offset + idx as i32)),
+            );
+            DictionaryArray::<Int32Type>::new(Int32Array::from(keys), Arc::new(values))
+        };
+        let a = make_dictionary(0, 1, vec![Some(last), None, Some(1)]);
+        let b = make_dictionary(10_000, 2, vec![Some(2), Some(last - 1), None]);
+        let indices = [(0, 2), (1, 0), (0, 0), (1, 2)];
+        let masks = [
+            BooleanBuffer::from_iter([true, false, true]),
+            BooleanBuffer::from_iter([true, false, true]),
+        ];
+
+        let merged = merge_dictionary_values(&[&a, &b], Some(&masks), Some(&[2, 2])).unwrap();
+        assert!(
+            merged
+                .key_mappings
+                .iter()
+                .all(|mapping| matches!(mapping, crate::dictionary::KeyMapping::Sparse(_)))
+        );
+
+        let result = interleave(&[&a, &b], &indices).unwrap();
+        let actual = result
+            .as_dictionary::<Int32Type>()
+            .downcast_dict::<Int32Array>()
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+
+        assert_eq!(actual, [None, None, Some(last), None]);
     }
 
     #[test]

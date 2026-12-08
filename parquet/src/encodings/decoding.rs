@@ -594,7 +594,7 @@ where
     fn next_block(&mut self) -> Result<()> {
         let min_delta = self
             .bit_reader
-            .get_zigzag_vlq_int()
+            .get_zigzag_vlq_int()?
             .ok_or_else(|| eof_err!("Not enough data to decode 'min_delta'"))?;
 
         self.min_delta =
@@ -668,14 +668,14 @@ where
         // Read header information
         self.block_size = self
             .bit_reader
-            .get_vlq_int()
+            .get_vlq_int()?
             .ok_or_else(|| eof_err!("Not enough data to decode 'block_size'"))?
             .try_into()
             .map_err(|_| general_err!("invalid 'block_size'"))?;
 
         self.mini_blocks_per_block = self
             .bit_reader
-            .get_vlq_int()
+            .get_vlq_int()?
             .ok_or_else(|| eof_err!("Not enough data to decode 'mini_blocks_per_block'"))?
             .try_into()
             .map_err(|_| general_err!("invalid 'mini_blocks_per_block'"))?;
@@ -686,14 +686,14 @@ where
 
         self.values_left = self
             .bit_reader
-            .get_vlq_int()
+            .get_vlq_int()?
             .ok_or_else(|| eof_err!("Not enough data to decode 'values_left'"))?
             .try_into()
             .map_err(|_| general_err!("invalid 'values_left'"))?;
 
         let first_value = self
             .bit_reader
-            .get_zigzag_vlq_int()
+            .get_zigzag_vlq_int()?
             .ok_or_else(|| eof_err!("Not enough data to decode 'first_value'"))?;
 
         self.first_value =
@@ -976,7 +976,24 @@ impl<T: DataType> Decoder<T> for DeltaLengthByteArrayDecoder<T> {
                 self.lengths.resize(num_lengths, 0);
                 len_decoder.get(&mut self.lengths[..])?;
 
-                self.data = Some(data.slice(len_decoder.get_offset()..));
+                let data = data.slice(len_decoder.get_offset()..);
+                let mut total_bytes = 0usize;
+                for l in &self.lengths {
+                    let len = usize::try_from(*l)
+                        .map_err(|_| general_err!("Invalid DELTA_LENGTH_BYTE_ARRAY length {l}"))?;
+                    total_bytes = total_bytes
+                        .checked_add(len)
+                        .ok_or_else(|| general_err!("DELTA_LENGTH_BYTE_ARRAY length overflow"))?;
+                }
+                if total_bytes > data.len() {
+                    return Err(general_err!(
+                        "Insufficient DELTA_LENGTH_BYTE_ARRAY data: lengths need {} bytes, page has {}",
+                        total_bytes,
+                        data.len()
+                    ));
+                }
+
+                self.data = Some(data);
                 self.offset = 0;
                 self.current_idx = 0;
                 self.num_values = num_lengths;
@@ -1026,6 +1043,7 @@ impl<T: DataType> Decoder<T> for DeltaLengthByteArrayDecoder<T> {
             Type::BYTE_ARRAY => {
                 let num_values = cmp::min(num_values, self.num_values);
 
+                // set_data checked the lengths are nonnegative and fit in the page, so no overflow.
                 let next_offset: i32 = self.lengths
                     [self.current_idx..self.current_idx + num_values]
                     .iter()
@@ -1276,6 +1294,62 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Invalid DELTA_BYTE_ARRAY prefix length"),
+            "{}",
+            err
+        );
+    }
+
+    fn encode_delta_binary_packed(values: &[i32]) -> Vec<u8> {
+        let mut encoder = get_encoder::<Int32Type>(
+            Encoding::DELTA_BINARY_PACKED,
+            &create_test_col_desc_ptr(-1, Type::INT32),
+        )
+        .unwrap();
+        encoder.put(values).unwrap();
+        encoder.flush_buffer().unwrap().as_ref().to_vec()
+    }
+
+    #[test]
+    fn test_delta_length_byte_array_negative_length() {
+        let mut page = encode_delta_binary_packed(&[1, -1]);
+        page.extend_from_slice(b"ab");
+
+        let mut decoder = DeltaLengthByteArrayDecoder::<ByteArrayType>::new();
+        let err = decoder.set_data(Bytes::from(page), 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid DELTA_LENGTH_BYTE_ARRAY length"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_delta_length_byte_array_length_past_end() {
+        let mut page = encode_delta_binary_packed(&[1, 5]);
+        page.extend_from_slice(b"ab");
+
+        let mut decoder = DeltaLengthByteArrayDecoder::<ByteArrayType>::new();
+        let err = decoder.set_data(Bytes::from(page), 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Insufficient DELTA_LENGTH_BYTE_ARRAY"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_delta_byte_array_negative_suffix_length() {
+        let mut page = encode_delta_binary_packed(&[0, 0]);
+        page.extend_from_slice(&encode_delta_binary_packed(&[1, -1]));
+        page.extend_from_slice(b"ab");
+
+        let mut decoder = DeltaByteArrayDecoder::<ByteArrayType>::new();
+        let err = decoder.set_data(Bytes::from(page), 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid DELTA_LENGTH_BYTE_ARRAY length"),
             "{}",
             err
         );
@@ -2002,10 +2076,10 @@ mod tests {
 
         let ptr = Bytes::from(data);
         let mut reader = BitReader::new(ptr.clone());
-        assert_eq!(reader.get_vlq_int().unwrap(), 256);
-        assert_eq!(reader.get_vlq_int().unwrap(), 4);
-        assert_eq!(reader.get_vlq_int().unwrap(), 419);
-        assert_eq!(reader.get_vlq_int().unwrap(), 7);
+        assert_eq!(reader.get_vlq_int().unwrap().unwrap(), 256);
+        assert_eq!(reader.get_vlq_int().unwrap().unwrap(), 4);
+        assert_eq!(reader.get_vlq_int().unwrap().unwrap(), 419);
+        assert_eq!(reader.get_vlq_int().unwrap().unwrap(), 7);
 
         // Test output buffer larger than needed and not exact multiple of block size
         let mut output = vec![0_i32; 420];
@@ -2432,6 +2506,33 @@ mod tests {
             }
             v
         }
+    }
+
+    #[test]
+    fn test_delta_bit_packed_corrupt_vlq_header() {
+        // 'block_size' encoded with more than MAX_VLQ_BYTE_LEN bytes
+        let mut buffer = vec![0x80; 11];
+        buffer.push(0x01);
+        let mut decoder = DeltaBitPackDecoder::<Int64Type>::new();
+        let err = decoder.set_data(Bytes::from(buffer), 0).unwrap_err();
+        assert!(err.to_string().contains("VLQ"), "{err}");
+
+        // 'first_value' whose 10th byte overflows 64 bits
+        let mut buffer = vec![0x80, 0x01, 0x04, 0x20];
+        buffer.extend([0xFF; 9]);
+        buffer.push(0x02);
+        let mut decoder = DeltaBitPackDecoder::<Int64Type>::new();
+        let err = decoder.set_data(Bytes::from(buffer), 0).unwrap_err();
+        assert!(err.to_string().contains("VLQ"), "{err}");
+
+        // Valid page header, but 'min_delta' of the first block is overlong
+        let mut buffer = vec![0x80, 0x01, 0x04, 0x20, 0x00];
+        buffer.extend([0xFF; 16]);
+        let mut decoder = DeltaBitPackDecoder::<Int64Type>::new();
+        decoder.set_data(Bytes::from(buffer), 0).unwrap();
+        let mut out = vec![0; 32];
+        let err = decoder.get(&mut out).unwrap_err();
+        assert!(err.to_string().contains("VLQ"), "{err}");
     }
 
     #[test]

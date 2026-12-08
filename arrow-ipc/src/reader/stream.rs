@@ -317,7 +317,8 @@ impl StreamDecoder {
 /// takes a fully materialized [`Buffer`] and decodes message bodies directly
 /// from it. Use this when the entire IPC stream is already in memory, such as
 /// an HTTP body, a memory-mapped file, a shared-memory segment, or
-/// [`bytes::Bytes`] from object storage.
+/// `bytes::Bytes` from object storage. `Buffer::from(bytes)` converts a
+/// `bytes::Bytes` without copying.
 ///
 /// For a streaming push-based interface that handles partial buffers (e.g. a
 /// chunked byte stream from object storage), use [`StreamDecoder`] directly.
@@ -457,19 +458,6 @@ impl BufferStreamReader {
             pending,
             finished: false,
         })
-    }
-
-    /// Create a new reader from an owned [`bytes::Bytes`].
-    ///
-    /// Conversion to [`Buffer`] shares the existing allocation without copying.
-    /// Decoding may still allocate for alignment or decompression, as described
-    /// in [buffer sharing](Self#buffer-sharing).
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`try_new`](Self::try_new).
-    pub fn try_new_from_bytes(bytes: bytes::Bytes) -> Result<Self, ArrowError> {
-        Self::try_new(Buffer::from(bytes))
     }
 
     /// The schema of the stream.
@@ -755,7 +743,6 @@ mod tests {
         }
     }
 
-
     fn make_int_batch(rows: usize) -> (RecordBatch, Arc<Schema>) {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
         let batch = RecordBatch::try_new(
@@ -872,7 +859,7 @@ mod tests {
 
         for mut reader in [
             BufferStreamReader::try_new(input.clone()).unwrap(),
-            BufferStreamReader::try_new_from_bytes(bytes::Bytes::from(input.clone())).unwrap(),
+            BufferStreamReader::try_new(Buffer::from(bytes::Bytes::from(input.clone()))).unwrap(),
         ] {
             for _ in 0..2 {
                 let decoded = reader.next().unwrap().unwrap();
@@ -992,7 +979,7 @@ mod tests {
     fn buffer_stream_reader_from_bytes() {
         let (batch, schema) = make_int_batch(4);
         let bytes = serialize_stream(std::slice::from_ref(&batch), schema.as_ref());
-        let mut r = BufferStreamReader::try_new_from_bytes(bytes::Bytes::from(bytes)).unwrap();
+        let mut r = BufferStreamReader::try_new(Buffer::from(bytes::Bytes::from(bytes))).unwrap();
         assert_eq!(r.next().unwrap().unwrap(), batch);
     }
 }

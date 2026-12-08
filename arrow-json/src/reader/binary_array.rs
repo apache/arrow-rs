@@ -134,7 +134,7 @@ impl ArrayDecoder for FixedSizeBinaryArrayDecoder {
                     builder.append_value(&scratch)?;
                 }
                 TapeElement::Null => builder.append_null(),
-                _ => unreachable!(),
+                _ => return Err(tape.error(*p, "binary data encoded as string")),
             }
         }
 
@@ -241,6 +241,21 @@ mod tests {
             None => {}
             Some(Err(_)) => {}
             Some(Ok(_)) => panic!("expected terminal error after invalid hex"),
+        }
+    }
+
+    #[test]
+    fn test_fixed_size_binary_reader_non_string() {
+        let field = Field::new("item", DataType::FixedSizeBinary(2), true);
+        for value in ["1", "true", "[1]"] {
+            let mut reader = ReaderBuilder::new_with_field(field.clone())
+                .build(Cursor::new(format!("{value}\n")))
+                .unwrap();
+            let err = reader.next().unwrap().unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!("Json error: expected binary data encoded as string got {value}")
+            );
         }
     }
 }
