@@ -25,8 +25,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{
-    ArrowNativeType, BooleanBufferBuilder, MutableBuffer, NullBuffer, OffsetBuffer, RunEndBuffer,
-    ScalarBuffer,
+    ArrowNativeType, BooleanBufferBuilder, MutableBuffer, NullBuffer, OffsetBufferBuilder,
+    RunEndBuffer, ScalarBuffer,
 };
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{ArrowError, DataType, FieldRef, Fields, SchemaRef};
@@ -244,12 +244,14 @@ fn concat_lists<OffsetSize: OffsetSizeTrait>(
     let concatenated_values = concat(values.as_slice())?;
 
     // Merge value offsets from the lists
-    let value_offset_buffer =
-        OffsetBuffer::<OffsetSize>::from_lengths(lists.iter().flat_map(|x| x.offsets().lengths()));
+    let mut value_offsets = OffsetBufferBuilder::<OffsetSize>::new(output_len);
+    for length in lists.iter().flat_map(|x| x.offsets().lengths()) {
+        value_offsets.push_length(length);
+    }
 
     let array = GenericListArray::<OffsetSize>::try_new(
         Arc::clone(field),
-        value_offset_buffer,
+        value_offsets.finish(),
         concatenated_values,
         lists_nulls,
     )?;
@@ -308,12 +310,14 @@ fn concat_maps(
     let concatenated_entries = concat(entries.as_slice())?;
 
     // Merge value offsets from the maps
-    let value_offset_buffer =
-        OffsetBuffer::<i32>::from_lengths(maps.iter().flat_map(|m| m.offsets().lengths()));
+    let mut value_offsets = OffsetBufferBuilder::<i32>::new(output_len);
+    for length in maps.iter().flat_map(|m| m.offsets().lengths()) {
+        value_offsets.push_length(length);
+    }
 
     let array = MapArray::try_new(
         Arc::clone(field),
-        value_offset_buffer,
+        value_offsets.finish(),
         // Safety: Map entries are always StructArrays, so this downcast is guaranteed to succeed
         concatenated_entries.as_struct().clone(),
         map_nulls,
@@ -1864,6 +1868,44 @@ mod tests {
         // len("foo") * 40 + len("cupcakes") * 10
         assert_eq!(data.buffers()[1].len(), 200);
         assert_eq!(data.buffers()[1].capacity(), 200);
+
+        let a = ListArray::from_iter_primitive::<Int32Type, _, _>(std::iter::repeat_n(
+            Some([Some(1)]),
+            100,
+        ));
+        let b = ListArray::from_iter_primitive::<Int32Type, _, _>(std::iter::repeat_n(
+            Some([Some(2), Some(3)]),
+            4,
+        ));
+        let data = concat(&[&a, &b]).unwrap().to_data();
+        // (100 + 4 + 1) * size_of<i32>()
+        assert_eq!(data.buffers()[0].len(), 420);
+        assert_eq!(data.buffers()[0].capacity(), 420);
+
+        let a = LargeListArray::from_iter_primitive::<Int32Type, _, _>(std::iter::repeat_n(
+            Some([Some(1)]),
+            100,
+        ));
+        let b = LargeListArray::from_iter_primitive::<Int32Type, _, _>(std::iter::repeat_n(
+            Some([Some(2), Some(3)]),
+            4,
+        ));
+        let data = concat(&[&a.slice(10, 40), &b]).unwrap().to_data();
+        // (40 + 4 + 1) * size_of<i64>()
+        assert_eq!(data.buffers()[0].len(), 360);
+        assert_eq!(data.buffers()[0].capacity(), 360);
+
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), Int32ArrayBuilder::new());
+        for value in 0..100 {
+            builder.keys().append_value("k");
+            builder.values().append_value(value);
+            builder.append(true).unwrap();
+        }
+        let a = builder.finish();
+        let data = concat(&[&a, &a.slice(0, 4)]).unwrap().to_data();
+        // (100 + 4 + 1) * size_of<i32>()
+        assert_eq!(data.buffers()[0].len(), 420);
+        assert_eq!(data.buffers()[0].capacity(), 420);
     }
 
     #[test]
