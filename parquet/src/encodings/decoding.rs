@@ -446,6 +446,20 @@ impl<T: DataType> RleValueDecoder<T> {
     }
 }
 
+impl RleValueDecoder<BoolType> {
+    /// Appends up to `num_values` booleans to `out`, returning the number read
+    pub(crate) fn get_bitmap(
+        &mut self,
+        out: &mut arrow_buffer::BooleanBufferBuilder,
+        num_values: usize,
+    ) -> Result<usize> {
+        let num_values = cmp::min(num_values, self.values_left);
+        let values_read = self.decoder.get_bitmap(out, num_values)?;
+        self.values_left -= values_read;
+        Ok(values_read)
+    }
+}
+
 impl<T: DataType> Decoder<T> for RleValueDecoder<T>
 where
     T::T: BitPacking,
