@@ -819,6 +819,59 @@ mod tests {
         );
     }
 
+    fn column_index_with_nan_counts(nan_counts: Option<Vec<i64>>) -> ThriftColumnIndex<'static> {
+        ThriftColumnIndex {
+            null_pages: vec![false, false],
+            min_values: vec![&[0, 0, 0, 0]; 2],
+            max_values: vec![&[0, 0, 128, 63]; 2],
+            boundary_order: BoundaryOrder::UNORDERED,
+            null_counts: None,
+            nan_counts,
+            repetition_level_histograms: None,
+            definition_level_histograms: None,
+        }
+    }
+
+    #[test]
+    fn test_column_index_rejects_mismatched_nan_counts() {
+        // Valid bounds for two pages isolate the optional nan_counts length check.
+        for nan_counts in [vec![], vec![0], vec![0, 1, 0]] {
+            let primitive_error = PrimitiveColumnIndex::<f32>::try_from_thrift(
+                column_index_with_nan_counts(Some(nan_counts.clone())),
+            )
+            .unwrap_err();
+            let byte_array_error = ByteArrayColumnIndex::try_from_thrift(
+                column_index_with_nan_counts(Some(nan_counts)),
+            )
+            .unwrap_err();
+            for err in [primitive_error, byte_array_error] {
+                assert!(
+                    err.to_string().contains("nan_counts length mismatch"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_column_index_preserves_optional_nan_counts() {
+        for nan_counts in [None, Some(vec![0, 1])] {
+            let primitive = PrimitiveColumnIndex::<f32>::try_from_thrift(
+                column_index_with_nan_counts(nan_counts.clone()),
+            )
+            .unwrap();
+            let byte_array = ByteArrayColumnIndex::try_from_thrift(column_index_with_nan_counts(
+                nan_counts.clone(),
+            ))
+            .unwrap();
+            for page in 0..2 {
+                let expected = nan_counts.as_ref().map(|counts| counts[page]);
+                assert_eq!(primitive.nan_count(page), expected);
+                assert_eq!(byte_array.nan_count(page), expected);
+            }
+        }
+    }
+
     #[test]
     fn test_column_index_rejects_mismatched_min_max_lengths() {
         // Two pages, but only one min/max entry. The entry itself is valid i32 bytes,
