@@ -401,14 +401,14 @@ fn setup_logging(args: LoggingArgs) -> Result<()> {
 
 /// Selects a gRPC endpoint, preferring reuse of the original connection (`None`).
 ///
-/// An empty list or explicit reuse location permits reuse. Otherwise, select the first
-/// valid, supported location in server order that satisfies `require_tls`.
+/// An empty list, empty URI, or explicit reuse location permits reuse. Otherwise,
+/// select the first valid, supported location in server order that satisfies `require_tls`.
 /// Skip unsupported or malformed locations, and return an error if none qualify.
 fn select_endpoint(locations: &[Location], require_tls: bool) -> Result<Option<Endpoint>> {
     if locations.is_empty()
-        || locations
-            .iter()
-            .any(|location| location.uri == "arrow-flight-reuse-connection://?")
+        || locations.iter().any(|location| {
+            location.uri.is_empty() || location.uri == "arrow-flight-reuse-connection://?"
+        })
     {
         return Ok(None);
     }
@@ -419,9 +419,9 @@ fn select_endpoint(locations: &[Location], require_tls: bool) -> Result<Option<E
         };
         // Flight's HTTP/HTTPS locations are direct downloads, not gRPC servers.
         // Only translate gRPC schemes to tonic's HTTP/HTTPS transport URIs.
-        let scheme = match uri.scheme_str() {
-            Some("grpc" | "grpc+tcp") if !require_tls => "http",
-            Some("grpc+tls") => "https",
+        let scheme = match uri.scheme() {
+            Some(scheme) if scheme == "grpc+tls" => "https",
+            Some(scheme) if !require_tls && (scheme == "grpc" || scheme == "grpc+tcp") => "http",
             _ => continue,
         };
         let Some(authority) = uri.authority() else {

@@ -110,7 +110,7 @@ async fn test_endpoint_multiple_locations() {
         // Unreachable alternatives make choosing HTTP or the later gRPC location fail.
         vec![
             "http://127.0.0.1:0".into(),
-            format!("grpc+tcp://{addr}"),
+            format!("Grpc+Tcp://{addr}"),
             "grpc+tcp://127.0.0.1:0".into(),
         ]
     })
