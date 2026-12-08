@@ -453,8 +453,6 @@ impl MutableBuffer {
             return;
         }
         self.len = len;
-        #[cfg(feature = "pool")]
-        self.reservation.resize(self.len);
     }
 
     /// Fallible version of [`MutableBuffer::resize`].
@@ -469,8 +467,6 @@ impl MutableBuffer {
         }
         // this truncates the buffer when new_len < self.len
         self.len = new_len;
-        #[cfg(feature = "pool")]
-        self.reservation.resize(self.len);
         Ok(())
     }
     /// Resizes the buffer, either truncating its contents (with no change in capacity), or
@@ -554,8 +550,6 @@ impl MutableBuffer {
     /// Clear all existing data from this buffer.
     pub fn clear(&mut self) {
         self.len = 0;
-        #[cfg(feature = "pool")]
-        self.reservation.resize(self.len);
     }
 
     /// Returns the data stored in this buffer as a slice.
@@ -1632,7 +1626,8 @@ mod tests {
 
             // A zero-capacity buffer can grow again and is still tracked
             zero.resize(10, 1);
-            assert_eq!(pool.used(), 10);
+            assert_eq!(zero.capacity(), 64);
+            assert_eq!(pool.used(), 64);
             drop(zero);
             assert_eq!(pool.used(), 0);
         }
@@ -1652,11 +1647,15 @@ mod tests {
             // Truncate buffer
             buffer.truncate(40);
             assert_eq!(buffer.len(), 40);
-            assert_eq!(pool.used(), 40);
+            assert_eq!(pool.used(), 128);
 
             // Truncate to zero
             buffer.clear();
             assert_eq!(buffer.len(), 0);
+            assert_eq!(pool.used(), 128);
+
+            buffer.shrink_to_fit();
+            assert_eq!(buffer.capacity(), 0);
             assert_eq!(pool.used(), 0);
         }
 
@@ -1673,18 +1672,18 @@ mod tests {
             // Resize to increase length
             buffer.resize(50, 1);
             assert_eq!(buffer.len(), 50);
-            assert_eq!(pool.used(), 50);
+            assert_eq!(pool.used(), 128);
 
             // Resize to increase length beyond capacity
             buffer.resize(150, 1);
             assert_eq!(buffer.len(), 150);
             assert_eq!(buffer.capacity(), 256);
-            assert_eq!(pool.used(), 150);
+            assert_eq!(pool.used(), 256);
 
             // Resize to decrease length
             buffer.resize(30, 1);
             assert_eq!(buffer.len(), 30);
-            assert_eq!(pool.used(), 30);
+            assert_eq!(pool.used(), 256);
         }
 
         #[test]
