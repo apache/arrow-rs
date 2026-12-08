@@ -4,13 +4,22 @@
 
 mod common;
 
-use std::{pin::Pin, sync::Arc};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    process::Output,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::common::fixture::TestFixture;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray};
 use arrow_flight::{
     Action, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
-    HandshakeResponse, IpcMessage, SchemaAsIpc, Ticket,
+    HandshakeResponse, IpcMessage, Location, SchemaAsIpc, Ticket,
     decode::FlightRecordBatchStream,
     encode::FlightDataEncoderBuilder,
     flight_service_server::{FlightService, FlightServiceServer},
@@ -27,11 +36,15 @@ use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use assert_cmd::Command;
 use bytes::Bytes;
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
-use tonic::{Request, Response, Status, Streaming};
+use tokio::{io::AsyncReadExt, net::TcpListener};
+use tonic::{Request, Response, Status, Streaming, metadata::MetadataMap};
 
 const QUERY: &str = "SELECT * FROM table;";
+const ENDPOINT_TOKEN: &str = "endpoint-token";
+const QUERY_HEADER: &str = "x-query-header";
+const QUERY_HEADER_VALUE: &str = "query-only";
 
 /// Return a Command instance for running the `flight_sql_client` CLI
 fn flight_sql_client_cmd() -> Command {
@@ -76,6 +89,199 @@ async fn test_simple() {
         \n| FlightSQL!   | 1337      | 2024-10-30T11:36:57       | 2024-10-30T12:36:57+01:00   |\
         \n+--------------+-----------+---------------------------+-----------------------------+",
     );
+}
+
+#[tokio::test]
+async fn test_endpoint_token() {
+    test_endpoint_location(&["--token", ENDPOINT_TOKEN], true, |addr| {
+        vec![format!("grpc://{addr}")]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_endpoint_handshake_token() {
+    test_endpoint_location(
+        &["--username", "user", "--password", "password"],
+        true,
+        |addr| vec![format!("grpc+tcp://{addr}")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_endpoint_without_credential_forwarding() {
+    test_endpoint_location(&["--token", ENDPOINT_TOKEN], false, |addr| {
+        vec![format!("grpc://{addr}")]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_endpoint_multiple_locations() {
+    test_endpoint_location(&["--token", ENDPOINT_TOKEN], false, |addr| {
+        // Unreachable alternatives make choosing HTTP or the later gRPC location fail.
+        vec![
+            "http://127.0.0.1:0".into(),
+            format!("Grpc+Tcp://{addr}"),
+            "grpc+tcp://127.0.0.1:0".into(),
+        ]
+    })
+    .await;
+}
+
+async fn test_endpoint_location(
+    args: &[&str],
+    forward_token: bool,
+    locations: impl FnOnce(SocketAddr) -> Vec<String>,
+) {
+    let authorization = format!("Bearer {ENDPOINT_TOKEN}");
+    let data_server = FlightSqlServiceImpl {
+        expected_do_get_credentials: Some(ExpectedCredentials {
+            authorization: forward_token.then(|| authorization.clone()),
+            query_header: None,
+        }),
+        ..Default::default()
+    };
+    let data = TestFixture::new(data_server.service()).await;
+    let query_server = FlightSqlServiceImpl {
+        locations: locations(data.addr)
+            .into_iter()
+            .map(|uri| Location { uri })
+            .collect(),
+        reject_do_get: true,
+        expected_query_credentials: Some(ExpectedCredentials {
+            authorization: Some(authorization),
+            query_header: Some(QUERY_HEADER_VALUE),
+        }),
+        handshake_token: Some(ENDPOINT_TOKEN),
+        ..Default::default()
+    };
+    let query = TestFixture::new(query_server.service()).await;
+    let query_header = format!("{QUERY_HEADER}={QUERY_HEADER_VALUE}");
+    let trusted_endpoint = format!("grpc://{}", data.addr);
+    let mut args = args.to_vec();
+    args.extend(["-H", &query_header]);
+    if forward_token {
+        args.extend(["--trusted-endpoint", &trusted_endpoint]);
+    }
+    let output = run_statement_query(query.addr, &args).await;
+    query.shutdown_and_wait().await;
+    data.shutdown_and_wait().await;
+
+    assert_eq!(data_server.handshakes.load(Ordering::SeqCst), 0);
+    assert_query_result(output);
+}
+
+#[tokio::test]
+async fn test_endpoint_reuse_connection() {
+    let server = FlightSqlServiceImpl {
+        locations: vec![
+            Location {
+                uri: "grpc+tcp://127.0.0.1:0".into(),
+            },
+            Location {
+                uri: "arrow-flight-reuse-connection://?".into(),
+            },
+        ],
+        expected_do_get_credentials: Some(ExpectedCredentials {
+            authorization: Some(format!("Bearer {ENDPOINT_TOKEN}")),
+            query_header: Some(QUERY_HEADER_VALUE),
+        }),
+        ..Default::default()
+    };
+    let fixture = TestFixture::new(server.service()).await;
+    let query_header = format!("{QUERY_HEADER}={QUERY_HEADER_VALUE}");
+    let output = run_statement_query(
+        fixture.addr,
+        &["--token", ENDPOINT_TOKEN, "-H", &query_header],
+    )
+    .await;
+    fixture.shutdown_and_wait().await;
+    assert_query_result(output);
+}
+
+#[tokio::test]
+async fn test_endpoint_unsupported_location() {
+    let server = FlightSqlServiceImpl {
+        locations: vec![Location {
+            uri: "http://127.0.0.1:0".into(),
+        }],
+        ..Default::default()
+    };
+    let fixture = TestFixture::new(server.service()).await;
+    let output = run_statement_query(fixture.addr, &[]).await;
+    fixture.shutdown_and_wait().await;
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("No supported endpoint location"),
+        "{stderr}"
+    );
+}
+
+async fn run_statement_query(addr: SocketAddr, args: &[&str]) -> Output {
+    let mut cmd = flight_sql_client_cmd();
+    cmd.env_clear()
+        .timeout(Duration::from_secs(10))
+        .args([
+            "--host",
+            &addr.ip().to_string(),
+            "--port",
+            &addr.port().to_string(),
+        ])
+        .args(args)
+        .args(["statement-query", QUERY]);
+    tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap()
+}
+
+fn assert_query_result(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected =
+        arrow_cast::pretty::pretty_format_batches(&[FlightSqlServiceImpl::fake_result().unwrap()])
+            .unwrap()
+            .to_string();
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+}
+
+#[tokio::test]
+async fn test_endpoint_tls() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let query_server = FlightSqlServiceImpl {
+        locations: vec![Location {
+            uri: format!("grpc+tls://{}", listener.local_addr().unwrap()),
+        }],
+        reject_do_get: true,
+        ..Default::default()
+    };
+    let query = TestFixture::new(query_server.service()).await;
+    let client = tokio::spawn(run_statement_query(query.addr, &[]));
+    // A ClientHello proves grpc+tls enabled TLS without --tls or a test CA.
+    let hello = tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut socket, _) = listener.accept().await?;
+        let mut prefix = [0; 6];
+        socket.read_exact(&mut prefix).await?;
+        Ok::<_, std::io::Error>(prefix)
+    })
+    .await;
+    let output = client.await.unwrap();
+    query.shutdown_and_wait().await;
+
+    // The listener closes after the prefix; it does not complete the TLS handshake.
+    assert!(!output.status.success());
+    let prefix = hello
+        .expect("CLI did not connect to the TLS endpoint")
+        .unwrap();
+    assert_eq!(prefix[0], 0x16, "expected a TLS handshake record");
+    assert_eq!(prefix[1], 0x03, "expected the TLS record version");
+    assert_eq!(prefix[5], 0x01, "expected a ClientHello");
 }
 
 #[tokio::test]
@@ -320,6 +526,7 @@ async fn test_do_put_prepared_statement(test_server: FlightSqlServiceImpl) {
 pub async fn test_do_put_prepared_statement_stateless() {
     test_do_put_prepared_statement(FlightSqlServiceImpl {
         stateless_prepared_statements: true,
+        ..Default::default()
     })
     .await
 }
@@ -328,8 +535,28 @@ pub async fn test_do_put_prepared_statement_stateless() {
 pub async fn test_do_put_prepared_statement_stateful() {
     test_do_put_prepared_statement(FlightSqlServiceImpl {
         stateless_prepared_statements: false,
+        ..Default::default()
     })
     .await
+}
+
+#[derive(Clone)]
+struct ExpectedCredentials {
+    authorization: Option<String>,
+    query_header: Option<&'static str>,
+}
+
+impl ExpectedCredentials {
+    fn check(&self, metadata: &MetadataMap) -> Result<(), Status> {
+        if metadata.get("authorization").map(|value| value.as_bytes())
+            != self.authorization.as_deref().map(str::as_bytes)
+            || metadata.get(QUERY_HEADER).map(|value| value.as_bytes())
+                != self.query_header.map(str::as_bytes)
+        {
+            return Err(Status::unauthenticated("Unexpected request credentials"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -338,12 +565,24 @@ pub struct FlightSqlServiceImpl {
     /// prepared statements. stateful servers will not return an updated
     /// handle after executing `DoPut(CommandPreparedStatementQuery)`
     stateless_prepared_statements: bool,
+    locations: Vec<Location>,
+    reject_do_get: bool,
+    expected_query_credentials: Option<ExpectedCredentials>,
+    expected_do_get_credentials: Option<ExpectedCredentials>,
+    handshake_token: Option<&'static str>,
+    handshakes: Arc<AtomicUsize>,
 }
 
 impl Default for FlightSqlServiceImpl {
     fn default() -> Self {
         Self {
             stateless_prepared_statements: true,
+            locations: Vec::new(),
+            reject_do_get: false,
+            expected_query_credentials: None,
+            expected_do_get_credentials: None,
+            handshake_token: None,
+            handshakes: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -412,7 +651,7 @@ impl FlightSqlServiceImpl {
     fn fake_flight_info(&self) -> Result<FlightInfo, ArrowError> {
         let batch = Self::fake_result()?;
 
-        Ok(FlightInfo::new()
+        let mut info = FlightInfo::new()
             .try_with_schema(batch.schema_ref())
             .expect("encoding schema")
             .with_endpoint(
@@ -435,7 +674,11 @@ impl FlightSqlServiceImpl {
             )
             .with_total_records(batch.num_rows() as i64)
             .with_total_bytes(batch.get_array_memory_size() as i64)
-            .with_ordered(false))
+            .with_ordered(false);
+        for endpoint in &mut info.endpoint {
+            endpoint.location.clone_from(&self.locations);
+        }
+        Ok(info)
     }
 }
 
@@ -454,14 +697,29 @@ impl FlightSqlService for FlightSqlServiceImpl {
         Response<Pin<Box<dyn Stream<Item = Result<HandshakeResponse, Status>> + Send>>>,
         Status,
     > {
-        Err(Status::unimplemented("do_handshake not implemented"))
+        self.handshakes.fetch_add(1, Ordering::SeqCst);
+        let Some(token) = self.handshake_token else {
+            return Err(Status::unimplemented("do_handshake not implemented"));
+        };
+        let stream = futures::stream::iter([Ok(HandshakeResponse::default())]);
+        let mut response = Response::new(stream.boxed());
+        response
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        Ok(response)
     }
 
     async fn do_get_fallback(
         &self,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
         message: Any,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        if self.reject_do_get {
+            return Err(Status::unimplemented("DoGet belongs on the data server"));
+        }
+        if let Some(credentials) = &self.expected_do_get_credentials {
+            credentials.check(request.metadata())?;
+        }
         let part = message.unpack::<FetchResults>().unwrap().unwrap().handle;
         let batch = Self::fake_result().unwrap();
         let batch = match part.as_str() {
@@ -563,9 +821,12 @@ impl FlightSqlService for FlightSqlServiceImpl {
     async fn get_flight_info_statement(
         &self,
         query: CommandStatementQuery,
-        _request: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         assert_eq!(query.query, QUERY);
+        if let Some(credentials) = &self.expected_query_credentials {
+            credentials.check(request.metadata())?;
+        }
 
         let resp = Response::new(self.fake_flight_info().unwrap());
         Ok(resp)
