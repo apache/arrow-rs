@@ -123,8 +123,21 @@ pub unsafe trait Array: std::fmt::Debug + Send + Sync {
     /// that it can be downcast with [`Arc::downcast`]. This is the `Arc` counterpart of
     /// [`Self::as_any`]. See also [`downcast_arc`](crate::cast::downcast_arc).
     ///
-    /// If `self` is or wraps an `Arc` of the concrete array, clone that `Arc`. Otherwise, shallow
+    /// If `self` is or wraps an `Arc` of the concrete array, return that `Arc`. Otherwise, shallow
     /// clone the concrete array into a new `Arc` as if by [`Self::to_arc`].
+    ///
+    /// # Example:
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, ArrayRef, Int32Array};
+    /// let array = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    /// let erased = Arc::clone(&array) as ArrayRef;
+    ///
+    /// // Downcasting shares the `Arc` instead of cloning the array
+    /// let shared: Arc<Int32Array> = erased.into_any_arc().downcast().unwrap();
+    /// assert!(Arc::ptr_eq(&shared, &array));
+    /// ```
     fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 
     /// Returns an [`ArrayRef`] with the same contents as `self`, sharing its buffers.
