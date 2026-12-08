@@ -5,13 +5,14 @@
 //! [`merge`] and [`merge_n`]: Combine values from two or more arrays
 
 use crate::filter::{SlicesIterator, prep_null_mask_filter};
-use crate::zip::zip;
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, Datum, make_array, new_empty_array, new_null_array,
+use crate::nullability::{
+    data_type_can_represent_null, ensure_can_represent_null, try_new_null_array,
 };
+use crate::zip::zip;
+use arrow_array::{Array, ArrayRef, BooleanArray, Datum, make_array, new_empty_array};
 use arrow_data::ArrayData;
 use arrow_data::transform::MutableArrayData;
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::ArrowError;
 
 /// An index for the [merge_n] function.
 ///
@@ -118,17 +119,8 @@ pub fn merge_n(values: &[&dyn Array], indices: &[impl MergeIndex]) -> Result<Arr
         return Ok(new_empty_array(data_type));
     }
 
-    // A run-end encoded null lives in its values child, so it needs a nullable
-    // values field. Checked here because a union or struct parent can mask
-    // the nulls `MutableArrayData` writes into such a child.
-    if let DataType::RunEndEncoded(_, values_field) = data_type
-        && !values_field.is_nullable()
-        && indices.iter().any(|ix| ix.index().is_none())
-    {
-        return Err(ArrowError::InvalidArgumentError(
-            "Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field"
-                .to_string(),
-        ));
+    if !data_type_can_represent_null(data_type) && indices.iter().any(|ix| ix.index().is_none()) {
+        ensure_can_represent_null(data_type)?;
     }
 
     #[cfg(debug_assertions)]
@@ -199,11 +191,15 @@ fn merge_n_with_interleave(
     values: &[&dyn Array],
     indices: &[impl MergeIndex],
 ) -> Result<ArrayRef, ArrowError> {
-    // `interleave` has no null index, so null rows read from an extra
-    // single null array
-    let nulls = new_null_array(values[0].data_type(), 1);
     let mut arrays = values.to_vec();
-    arrays.push(nulls.as_ref());
+    let nulls = indices
+        .iter()
+        .any(|ix| ix.index().is_none())
+        .then(|| try_new_null_array(values[0].data_type(), 1))
+        .transpose()?;
+    if let Some(nulls) = nulls.as_ref() {
+        arrays.push(nulls.as_ref());
+    }
 
     let mut take_offsets = vec![0; values.len()];
     let interleave_indices: Vec<_> = indices
@@ -388,15 +384,15 @@ pub fn merge(
 
 #[cfg(test)]
 mod tests {
-    use crate::merge::{MergeIndex, merge, merge_n};
+    use crate::merge::{MergeIndex, merge, merge_n, merge_n_with_interleave};
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int8Type, Int32Type};
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Datum, DictionaryArray, Int8Array, Int32Array, RunArray,
-        Scalar, StringArray, UInt64Array, UnionArray, make_array,
+        Scalar, StringArray, StructArray, UInt64Array, UnionArray, make_array,
     };
     use arrow_schema::ArrowError::InvalidArgumentError;
-    use arrow_schema::{DataType, Field, UnionFields};
+    use arrow_schema::{DataType, Field, UnionFields, UnionMode};
     use std::sync::Arc;
 
     #[derive(PartialEq, Eq, Copy, Clone)]
@@ -795,55 +791,285 @@ mod tests {
         )
     }
 
+    fn logical_run_values(array: &dyn Array) -> Vec<Option<i32>> {
+        let run = array.as_run::<Int32Type>();
+        let values = run.values().as_primitive::<Int32Type>();
+        (0..run.len())
+            .map(|row| {
+                let physical = run.get_physical_index(row);
+                values.is_valid(physical).then(|| values.value(physical))
+            })
+            .collect()
+    }
+
     #[test]
-    fn merge_n_run_end_encoded_values_nullability() {
-        let cases = [
-            // Issue 10992: a kernel returns an error when it would put a null in a
-            // run-end encoded array whose values field is not nullable.
-            (
-                false,
-                vec![Some(0_usize), None],
-                Err(
-                    "Invalid argument error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field",
-                ),
-            ),
-            // A nullable values field can hold the null: row 0 is the first 7, row 1 is null.
-            (true, vec![Some(0), None], Ok(vec![Some(7), None])),
-            // No `None` index introduces no null: both rows are taken from [7, 7].
-            (false, vec![Some(0), Some(0)], Ok(vec![Some(7), Some(7)])),
-        ];
-        for (i, (values_nullable, indices, expected)) in cases.into_iter().enumerate() {
-            let input = ree(2, values_nullable);
-            let result = merge_n(&[input.as_ref()], &indices);
-            match expected {
-                Err(message) => {
-                    let err = result
-                        .err()
-                        .unwrap_or_else(|| panic!("case {i}: expected an error"));
-                    assert_eq!(err.to_string(), message, "case {i}");
-                }
-                Ok(expected) => {
-                    let merged = result.unwrap_or_else(|e| panic!("case {i}: {e}"));
-                    merged
-                        .to_data()
-                        .validate_full()
-                        .unwrap_or_else(|e| panic!("case {i}: {e}"));
-                    let merged = merged.as_run::<Int32Type>();
-                    let values = merged.values().as_primitive::<Int32Type>();
-                    let logical = (0..merged.len())
-                        .map(|row| {
-                            let physical = merged.get_physical_index(row);
-                            values.is_valid(physical).then(|| values.value(physical))
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(logical, expected, "case {i}");
-                }
+    fn test_merge_n_run_end_encoded_non_nullable_values_errors() {
+        let input = ree(2, false);
+        // Issue 10992: a kernel returns an error when it would put a null in a
+        // run-end encoded array whose values field is not nullable.
+        let err = merge_n(&[input.as_ref()], &[Some(0_usize), None]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field"
+        );
+    }
+
+    #[test]
+    fn test_merge_n_run_end_encoded_nullable_values() {
+        let input = ree(2, true);
+        // A nullable values field can hold the null: row 0 is the first 7, row 1 is null.
+        let merged = merge_n(&[input.as_ref()], &[Some(0_usize), None]).unwrap();
+        merged.to_data().validate_full().unwrap();
+        assert_eq!(logical_run_values(merged.as_ref()), vec![Some(7), None]);
+    }
+
+    #[test]
+    fn test_merge_n_run_end_encoded_non_nullable_values_without_nulls() {
+        let input = ree(2, false);
+        // No `None` index introduces no null: both rows are taken from [7, 7].
+        let merged = merge_n(&[input.as_ref()], &[Some(0_usize), Some(0)]).unwrap();
+        merged.to_data().validate_full().unwrap();
+        assert_eq!(logical_run_values(merged.as_ref()), vec![Some(7), Some(7)]);
+    }
+
+    #[test]
+    fn test_merge_n_nested_non_nullable_ree_and_union_errors() {
+        let non_nullable_ree = ree(2, false);
+
+        // REE whose nullable values field is itself an REE with non-nullable values.
+        let nested_ree: ArrayRef = Arc::new(
+            RunArray::<Int32Type>::try_new(
+                &Int32Array::from(vec![1, 2]),
+                non_nullable_ree.as_ref(),
+            )
+            .unwrap(),
+        );
+        let err = merge_n(&[nested_ree.as_ref()], &[Some(0_usize), None]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field"
+        );
+
+        // REE whose nullable values field is a Union with no nullable field.
+        let non_nullable_union_fields =
+            UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap();
+        let non_nullable_union: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                non_nullable_union_fields.clone(),
+                vec![0].into(),
+                None,
+                vec![Arc::new(Int32Array::from(vec![1])) as ArrayRef],
+            )
+            .unwrap(),
+        );
+        let ree_of_union: ArrayRef = Arc::new(
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2]), non_nullable_union.as_ref())
+                .unwrap(),
+        );
+        let err = merge_n(&[ree_of_union.as_ref()], &[Some(0_usize), None]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls"
+        );
+
+        // Union (sparse and dense) whose only child marked nullable is a non-nullable REE.
+        let union_fields = UnionFields::try_new(
+            [0],
+            [Field::new("r", non_nullable_ree.data_type().clone(), true)],
+        )
+        .unwrap();
+        for mode in [UnionMode::Sparse, UnionMode::Dense] {
+            let union = match mode {
+                UnionMode::Sparse => UnionArray::try_new(
+                    union_fields.clone(),
+                    vec![0, 0].into(),
+                    None,
+                    vec![Arc::clone(&non_nullable_ree)],
+                )
+                .unwrap(),
+                UnionMode::Dense => UnionArray::try_new(
+                    union_fields.clone(),
+                    vec![0, 0].into(),
+                    Some(vec![0, 1].into()),
+                    vec![Arc::clone(&non_nullable_ree)],
+                )
+                .unwrap(),
+            };
+            let err = merge_n(&[&union as &dyn Array], &[Some(0_usize), None]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls",
+                "{mode:?}"
+            );
+        }
+
+        // Union whose only child marked nullable is a Union with no nullable field.
+        let outer_union_fields = UnionFields::try_new(
+            [0],
+            [Field::new(
+                "inner",
+                DataType::Union(non_nullable_union_fields, UnionMode::Sparse),
+                true,
+            )],
+        )
+        .unwrap();
+        let outer_union = UnionArray::try_new(
+            outer_union_fields,
+            vec![0].into(),
+            None,
+            vec![non_nullable_union],
+        )
+        .unwrap();
+        let err = merge_n(&[&outer_union as &dyn Array], &[Some(0_usize), None]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls"
+        );
+    }
+
+    #[test]
+    fn test_merge_n_union_skips_nested_non_nullable_child() {
+        let non_nullable_ree = ree(1, false);
+        let non_nullable_union_fields =
+            UnionFields::try_new([0], [Field::new("x", DataType::Int32, false)]).unwrap();
+        let non_nullable_union: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                non_nullable_union_fields,
+                vec![0].into(),
+                Some(vec![0].into()),
+                vec![Arc::new(Int32Array::from(vec![5])) as ArrayRef],
+            )
+            .unwrap(),
+        );
+        let fields = UnionFields::try_new(
+            [0, 1, 2],
+            [
+                Field::new("r", non_nullable_ree.data_type().clone(), true),
+                Field::new("u", non_nullable_union.data_type().clone(), true),
+                Field::new("b", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+
+        // Issue 10992: fields "r" and "u" are marked nullable, but their nested types cannot
+        // store nulls, so the null row selects "b" (type id 2) in both dense and sparse modes
+        // without introducing nulls into "r" or "u".
+        for mode in [UnionMode::Dense, UnionMode::Sparse] {
+            let union = match mode {
+                UnionMode::Dense => UnionArray::try_new(
+                    fields.clone(),
+                    vec![0].into(),
+                    Some(vec![0].into()),
+                    vec![
+                        Arc::clone(&non_nullable_ree),
+                        Arc::clone(&non_nullable_union),
+                        Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
+                    ],
+                )
+                .unwrap(),
+                UnionMode::Sparse => UnionArray::try_new(
+                    fields.clone(),
+                    vec![0].into(),
+                    None,
+                    vec![
+                        Arc::clone(&non_nullable_ree),
+                        Arc::clone(&non_nullable_union),
+                        Arc::new(Int32Array::from(vec![9])) as ArrayRef,
+                    ],
+                )
+                .unwrap(),
+            };
+
+            let merged = merge_n(&[&union as &dyn Array], &[Some(0_usize), None]).unwrap();
+            let merged = merged.as_union();
+            assert_eq!(merged.type_ids(), &[0, 2], "{mode:?}");
+            assert_eq!(merged.child(0).logical_null_count(), 0, "{mode:?}");
+            assert_eq!(merged.child(1).logical_null_count(), 0, "{mode:?}");
+            if mode == UnionMode::Dense {
+                assert!(merged.child(1).is_empty());
+            } else {
+                assert_eq!(merged.child(1).len(), 2);
             }
+            assert_eq!(merged.child(2).null_count(), 1, "{mode:?}");
+            assert_eq!(merged.logical_null_count(), 1, "{mode:?}");
+            merged.to_data().validate_full().unwrap();
         }
     }
 
     #[test]
-    fn merge_n_union_with_non_nullable_run_end_encoded_child() {
+    fn test_merge_n_ree_with_union_values_skips_nested_non_nullable_child() {
+        let non_nullable_ree = ree(1, false);
+        let union_fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("r", non_nullable_ree.data_type().clone(), true),
+                Field::new("b", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+
+        // Issue 10992: the REE null run delegates to its union values child, which must skip
+        // "r" (marked nullable, but wrapping a non-nullable REE) and select "b" (type id 1).
+        for mode in [UnionMode::Dense, UnionMode::Sparse] {
+            let values_union: ArrayRef = match mode {
+                UnionMode::Dense => Arc::new(
+                    UnionArray::try_new(
+                        union_fields.clone(),
+                        vec![0].into(),
+                        Some(vec![0].into()),
+                        vec![
+                            Arc::clone(&non_nullable_ree),
+                            Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
+                        ],
+                    )
+                    .unwrap(),
+                ),
+                UnionMode::Sparse => Arc::new(
+                    UnionArray::try_new(
+                        union_fields.clone(),
+                        vec![0].into(),
+                        None,
+                        vec![
+                            Arc::clone(&non_nullable_ree),
+                            Arc::new(Int32Array::from(vec![9])) as ArrayRef,
+                        ],
+                    )
+                    .unwrap(),
+                ),
+            };
+            let run =
+                RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), values_union.as_ref())
+                    .unwrap();
+
+            let merged = merge_n(&[&run as &dyn Array], &[Some(0_usize), None]).unwrap();
+            merged.to_data().validate_full().unwrap();
+            let merged = merged.as_run::<Int32Type>();
+            let values = merged.values().as_union();
+            assert_eq!(values.type_ids(), &[0, 1], "{mode:?}");
+            assert_eq!(values.child(0).logical_null_count(), 0, "{mode:?}");
+            assert_eq!(values.child(1).null_count(), 1, "{mode:?}");
+            assert_eq!(merged.logical_null_count(), 1, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn test_merge_n_struct_with_non_nullable_run_end_encoded_child() {
+        let child = ree(1, false);
+        let s = StructArray::from(vec![(
+            Arc::new(Field::new("r", child.data_type().clone(), false)),
+            child,
+        )]);
+
+        let merged = merge_n(&[&s as &dyn Array], &[Some(0_usize), None]).unwrap();
+        let merged = merged.as_struct();
+        // The struct's own validity bitmap masks row 1, so the merge succeeds.
+        assert!(merged.is_valid(0));
+        assert!(merged.is_null(1));
+        merged.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_merge_n_union_with_non_nullable_run_end_encoded_child() {
         // Sparse union {a: nullable Int32, b: non-nullable REE}; the only row selects a = 1
         let child = ree(1, false);
         let fields = UnionFields::try_new(
@@ -865,10 +1091,116 @@ mod tests {
         let merged = merge_n(&[&union as &dyn Array], &[Some(0), None]).unwrap();
         let merged = merged.as_union();
         // The union stores the new null in "a", its only nullable field (issue 10992),
-        // and row 1 does not select "b", so the type of "b" does not limit the merge.
+        // and copies a placeholder into unselected non-nullable "b" without introducing nulls.
         assert_eq!(merged.type_ids(), &[0, 0]);
         assert_eq!(merged.value(0).as_primitive::<Int32Type>().value(0), 1);
         assert!(merged.child(0).is_null(1));
+        assert_eq!(merged.child(1).logical_null_count(), 0);
+        merged.to_data().validate_full().unwrap();
+    }
+
+    fn overflowing_ree_dictionary(keys: Vec<Option<i8>>, values_nullable: bool) -> ArrayRef {
+        let dict = overflowing_dictionary(keys);
+        let run = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![dict.len() as i32]),
+            dict.as_ref(),
+        )
+        .unwrap();
+        let data_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new(
+                "values",
+                dict.data_type().clone(),
+                values_nullable,
+            )),
+        );
+        make_array(
+            run.into_data()
+                .into_builder()
+                .data_type(data_type)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn logical_run_dictionary_strings(array: &dyn Array) -> Vec<Option<&str>> {
+        let run = array.as_run::<Int32Type>();
+        let values = dictionary_strings(run.values().as_ref());
+        (0..run.len())
+            .map(|row| values[run.get_physical_index(row)])
+            .collect()
+    }
+
+    #[test]
+    fn test_merge_n_non_nullable_ree_overflowing_dictionary_without_nulls() {
+        let a = overflowing_ree_dictionary(vec![Some(0)], false);
+        let b = overflowing_ree_dictionary(vec![Some(50)], false);
+
+        // Two 100-entry Int8 dictionaries overflow MutableArrayData and fall back to
+        // `merge_n_with_interleave`; with no `None` index, no null array should be built.
+        let merged = merge_n(&[a.as_ref(), b.as_ref()], &[Some(0_usize), Some(1)]).unwrap();
+        merged.to_data().validate_full().unwrap();
+        assert_eq!(
+            logical_run_dictionary_strings(merged.as_ref()),
+            vec![Some("v0"), Some("v50")]
+        );
+    }
+
+    #[test]
+    fn test_merge_n_nullable_ree_overflowing_dictionary_with_nulls() {
+        let a = overflowing_ree_dictionary(vec![Some(0)], true);
+        let b = overflowing_ree_dictionary(vec![Some(50)], true);
+
+        // Same DictionaryKeyOverflowError fallback with a `None` index produces a null run.
+        let merged = merge_n(&[a.as_ref(), b.as_ref()], &[Some(0_usize), None, Some(1)]).unwrap();
+        merged.to_data().validate_full().unwrap();
+        assert_eq!(
+            logical_run_dictionary_strings(merged.as_ref()),
+            vec![Some("v0"), None, Some("v50")]
+        );
+    }
+
+    #[test]
+    fn test_merge_n_with_interleave_non_nullable_ree_errors() {
+        let input = ree(1, false);
+        // Issue 10992: `merge_n_with_interleave` uses `try_new_null_array`, so a `None` index
+        // for a non-nullable REE returns an error instead of inserting a null via `new_null_array`.
+        let err = merge_n_with_interleave(&[input.as_ref()], &[Some(0_usize), None]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field"
+        );
+    }
+
+    #[test]
+    fn test_merge_n_with_interleave_union_puts_null_in_nullable_field() {
+        let fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            fields,
+            vec![0].into(),
+            None,
+            vec![
+                Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        // Issue 10992: `merge_n_with_interleave` builds the null row via `try_new_null_array`,
+        // placing it in nullable field "b" (type id 1) while leaving non-nullable "a" null-free.
+        let merged =
+            merge_n_with_interleave(&[&union as &dyn Array], &[Some(0_usize), None]).unwrap();
+        let merged = merged.as_union();
+        assert_eq!(merged.type_ids(), &[0, 1]);
+        assert_eq!(merged.child(0).null_count(), 0);
+        assert!(merged.child(1).is_null(1));
         merged.to_data().validate_full().unwrap();
     }
 }

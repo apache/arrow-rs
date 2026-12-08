@@ -4,10 +4,10 @@
 
 //! Defines union_extract kernel for [UnionArray]
 
+use crate::nullability::try_new_null_array;
 use crate::take::take;
 use arrow_array::{
-    Array, ArrayRef, Int32Array, UInt64Array, UnionArray, make_array, new_empty_array,
-    new_null_array,
+    Array, ArrayRef, BooleanArray, Int32Array, Scalar, UnionArray, make_array, new_empty_array,
 };
 use arrow_buffer::{BooleanBuffer, MutableBuffer, NullBuffer, ScalarBuffer, bit_util};
 use arrow_data::layout;
@@ -147,7 +147,7 @@ fn extract_sparse(
                     Ok(make_array(data))
                 } else {
                     // case 3.2: target can't contain a null mask
-                    new_null_target(target, target.len())
+                    try_new_null_array(target.data_type(), target.len())
                 }
             }
             // case 4: some but not all type_id matches our target
@@ -175,10 +175,12 @@ fn extract_sparse(
 
                     Ok(make_array(data))
                 } else {
-                    // case 4.2: target can't contain a null mask, take the values that match and a null otherwise
-                    let indices =
-                        UInt64Array::new((0..target.len() as u64).collect(), Some(selected.into()));
-                    Ok(take(target, &indices, None)?)
+                    // case 4.2: target can't contain a null mask, zip the values that match with a null value
+                    Ok(crate::zip::zip(
+                        &BooleanArray::new(selected, None),
+                        target,
+                        &Scalar::new(try_new_null_array(target.data_type(), 1)?),
+                    )?)
                 }
             }
         }
@@ -204,12 +206,12 @@ fn extract_dense(
         }
     } else if target.is_empty() {
         // case 2: the union is not empty but the target is, which implies that none type_id points to it. The result is a null array
-        new_null_target(target, union_array.len())
+        try_new_null_array(target.data_type(), union_array.len())
     } else if target.null_count() == target.len() || target.data_type().is_null() {
         // case 3: since all values on our target are null, regardless of selected type ids and offsets, the result is a null array
         match target.len().cmp(&union_array.len()) {
             // case 3.1: since the target is smaller than the union, allocate a new correctly sized null array
-            Ordering::Less => Ok(new_null_array(target.data_type(), union_array.len())),
+            Ordering::Less => try_new_null_array(target.data_type(), union_array.len()),
             // case 3.2: target equals the union len, return it directly
             Ordering::Equal => Ok(Arc::clone(target)),
             // case 3.3: target len is bigger than the union len, slice it
@@ -239,7 +241,7 @@ fn extract_dense(
                 match (target.len().cmp(&union_array.len()), layout(target.data_type()).can_contain_null_mask) {
                     (Ordering::Less, _) // case 5.1A: our target is smaller than the parent union, allocate a new correctly sized null array
                     | (_, false) => { // case 5.1B: target array can't contain a null mask
-                        new_null_target(target, union_array.len())
+                        try_new_null_array(target.data_type(), union_array.len())
                     }
                     // case 5.2: target and parent union lengths are equal, and the target can contain a null mask, let's set it to a all-null null-buffer
                     (Ordering::Equal, true) => {
@@ -279,19 +281,6 @@ fn extract_dense(
                 )?)
             }
         }
-    }
-}
-
-/// Returns `len` nulls of the type of `target`.
-///
-/// A union or run-end encoded array has no validity bitmap, so `take` puts the
-/// nulls in a field that can hold them, or returns an error when none can.
-fn new_null_target(target: &ArrayRef, len: usize) -> Result<ArrayRef, ArrowError> {
-    match target.data_type() {
-        DataType::Union(_, _) | DataType::RunEndEncoded(_, _) => {
-            take(target, &UInt64Array::new_null(len), None)
-        }
-        data_type => Ok(new_null_array(data_type, len)),
     }
 }
 
@@ -1380,8 +1369,8 @@ mod tests {
         );
     }
 
-    const REE_NULL_ERROR: &str = "Compute error: Cannot take null indices from a RunEndEncoded array with a non-nullable values field";
-    const UNION_NULL_ERROR: &str = "Compute error: Cannot take null indices from a union with no field that can represent nulls";
+    const REE_NULL_ERROR: &str = "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field";
+    const UNION_NULL_ERROR: &str = "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls";
 
     /// A run-end encoded array of `len` sevens.
     fn ree(len: usize, values_nullable: bool) -> ArrayRef {
@@ -1423,8 +1412,7 @@ mod tests {
     }
 
     // Issue 10992: a kernel returns an error when it would put a null in a run-end
-    // encoded array whose values field is not nullable. The message is the one
-    // `take` returns for null indices.
+    // encoded array whose values field is not nullable.
     #[test]
     fn sparse_ree_target_cannot_hold_null() {
         let child = ree(2, false);
@@ -1595,6 +1583,99 @@ mod tests {
         assert!(extracted.child(0).is_empty());
         assert_eq!(extracted.child(1).null_count(), 1);
         assert!(extracted.logical_nulls().unwrap().is_null(0));
+        extracted.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn sparse_nested_ree_target_cannot_hold_null() {
+        let inner_ree = ree(2, false);
+        let nested_ree: ArrayRef = Arc::new(
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2]), inner_ree.as_ref())
+                .unwrap(),
+        );
+        // Issue 10992: outer REE values is nullable, but inner REE values is not.
+        // [0, 0] hits case 3.2, [1, 0] hits case 4.2.
+        for type_ids in [vec![0, 0], vec![1, 0]] {
+            let union = UnionArray::try_new(
+                int_and(nested_ree.data_type().clone()),
+                ScalarBuffer::from(type_ids),
+                None,
+                vec![
+                    Arc::new(Int32Array::from(vec![1, 2])),
+                    Arc::clone(&nested_ree),
+                ],
+            )
+            .unwrap();
+            let err = union_extract(&union, "b").unwrap_err();
+            assert_eq!(err.to_string(), REE_NULL_ERROR);
+        }
+    }
+
+    #[test]
+    fn union_target_skips_nested_non_nullable_child() {
+        let inner_ree = ree(2, false);
+        let target_fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("r", inner_ree.data_type().clone(), true),
+                Field::new("y", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+
+        // Sparse target inside sparse outer union: covers case 3.2 ([0, 0]) and case 4.2 ([1, 0]).
+        let sparse_target = UnionArray::try_new(
+            target_fields.clone(),
+            ScalarBuffer::from(vec![0, 0]),
+            None,
+            vec![
+                Arc::clone(&inner_ree),
+                Arc::new(Int32Array::from(vec![8, 9])),
+            ],
+        )
+        .unwrap();
+        for (type_ids, expected_ids) in [(vec![0, 0], vec![1, 1]), (vec![1, 0], vec![0, 1])] {
+            let union = UnionArray::try_new(
+                int_and(sparse_target.data_type().clone()),
+                ScalarBuffer::from(type_ids),
+                None,
+                vec![
+                    Arc::new(Int32Array::from(vec![1, 2])),
+                    Arc::new(sparse_target.clone()),
+                ],
+            )
+            .unwrap();
+            let extracted = union_extract(&union, "b").unwrap();
+            let extracted = extracted.as_union();
+            // Issue 10992: field "r" is nullable, but its REE values field is not, so nulls go to "y".
+            assert_eq!(extracted.type_ids(), &expected_ids[..]);
+            assert_eq!(extracted.child(0).logical_null_count(), 0);
+            extracted.to_data().validate_full().unwrap();
+        }
+
+        // Empty dense target inside dense outer union (case 2).
+        let dense_target = UnionArray::try_new(
+            target_fields,
+            ScalarBuffer::from(Vec::<i8>::new()),
+            Some(ScalarBuffer::from(Vec::<i32>::new())),
+            vec![
+                inner_ree.slice(0, 0),
+                Arc::new(Int32Array::from(Vec::<i32>::new())),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            int_and(dense_target.data_type().clone()),
+            ScalarBuffer::from(vec![0]),
+            Some(ScalarBuffer::from(vec![0])),
+            vec![Arc::new(Int32Array::from(vec![1])), Arc::new(dense_target)],
+        )
+        .unwrap();
+        let extracted = union_extract(&union, "b").unwrap();
+        let extracted = extracted.as_union();
+        assert_eq!(extracted.type_ids(), &[1]);
+        assert!(extracted.child(0).is_empty());
+        assert_eq!(extracted.child(1).null_count(), 1);
         extracted.to_data().validate_full().unwrap();
     }
 }

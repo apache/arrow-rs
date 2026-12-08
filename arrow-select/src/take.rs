@@ -453,36 +453,11 @@ fn take_union_type_ids<IndexType: ArrowPrimitiveType>(
 
 /// Type id of a union child that can represent a newly introduced null.
 fn union_null_type_id(fields: &UnionFields) -> Result<i8, ArrowError> {
-    fields
-        .iter()
-        .find_map(|(type_id, field)| field_can_represent_take_null(field).then_some(type_id))
-        .ok_or_else(|| {
-            ArrowError::ComputeError(
-                "Cannot take null indices from a union with no field that can represent nulls"
-                    .into(),
-            )
-        })
-}
-
-/// Whether `field` can physically store a newly introduced null.
-///
-/// Union and RunEndEncoded have no top-level validity bitmap, so a null must
-/// be represented by a descendant that is marked nullable. A field marked
-/// nullable is not sufficient if its nested type cannot store a null.
-fn field_can_represent_take_null(field: &FieldRef) -> bool {
-    field.is_nullable() && data_type_can_represent_take_null(field.data_type())
-}
-
-/// Whether an array of `data_type` can physically store a newly introduced
-/// null, whatever the nullability of the field that holds it.
-fn data_type_can_represent_take_null(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::RunEndEncoded(_, values) => field_can_represent_take_null(values),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, child)| field_can_represent_take_null(child)),
-        _ => true,
-    }
+    crate::nullability::union_null_type_id(fields).ok_or_else(|| {
+        ArrowError::ComputeError(
+            "Cannot take null indices from a union with no field that can represent nulls".into(),
+        )
+    })
 }
 
 /// Takes a sparse union child for `indices`.
@@ -527,7 +502,7 @@ fn take_masked_child<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool
     indices: &PrimitiveArray<IndexType>,
 ) -> Result<ArrayRef, ArrowError> {
     if indices.null_count() == 0
-        || data_type_can_represent_take_null(values.data_type())
+        || crate::nullability::data_type_can_represent_null(values.data_type())
         || values.is_empty()
     {
         return take_impl::<_, VALIDATE_INDICES>(values, indices);

@@ -39,7 +39,7 @@ pub(super) fn extend_nulls(mutable: &mut _MutableArrayData, len: usize) -> Resul
     Ok(())
 }
 
-fn wrap_column_error(e: ArrowError, col_idx: usize, data_type: &DataType) -> ArrowError {
+pub(super) fn wrap_column_error(e: ArrowError, col_idx: usize, data_type: &DataType) -> ArrowError {
     let name_ctx = if let DataType::Struct(fields) = data_type {
         fields
             .get(col_idx)
