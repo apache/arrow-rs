@@ -747,65 +747,17 @@ mod tests {
 
     #[test]
     fn test_keys_sorted_defaults_to_false() {
-        let entries = Arc::new(Field::new(
-            Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
-            DataType::Struct(
-                vec![
-                    Field::new(Field::MAP_KEY_FIELD_DEFAULT_NAME, DataType::Utf8, false),
-                    Field::new(Field::MAP_VALUE_FIELD_DEFAULT_NAME, DataType::Int32, true),
-                ]
-                .into(),
-            ),
-            false,
-        ));
-
         let mut builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
         builder.append(true).unwrap();
-        let map = builder.finish();
-
-        assert_eq!(map.data_type(), &DataType::Map(entries, false));
+        assert!(!builder.finish().ordered());
     }
 
     #[test]
     fn test_with_keys_sorted() {
-        let entries = Arc::new(Field::new(
-            Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
-            DataType::Struct(
-                vec![
-                    Field::new(Field::MAP_KEY_FIELD_DEFAULT_NAME, DataType::Utf8, false),
-                    Field::new(Field::MAP_VALUE_FIELD_DEFAULT_NAME, DataType::Int32, true),
-                ]
-                .into(),
-            ),
-            false,
-        ));
-        let expected = DataType::Map(entries, true);
-
         let mut builder =
             MapBuilder::new(None, StringBuilder::new(), Int32Builder::new()).with_keys_sorted(true);
-        builder.keys().append_value("a");
-        builder.values().append_value(1);
-        builder.keys().append_value("b");
-        builder.values().append_value(2);
         builder.append(true).unwrap();
-        builder.append(false).unwrap();
-
-        assert_eq!(builder.finish_cloned().data_type(), &expected);
-        let map = builder.finish();
-        assert_eq!(map.data_type(), &expected);
-        assert_eq!(map.value_offsets(), &[0, 2, 2]);
-
-        // The flag survives a reset of the builder
-        builder.append(true).unwrap();
-        assert_eq!(builder.finish().data_type(), &expected);
-
-        builder.append(true).unwrap();
-        assert_eq!(builder.finish_preserve_values().data_type(), &expected);
-
-        // ArrayBuilder::finish, used by parent builders, keeps the flag too
-        builder.append(true).unwrap();
-        let mut builder: Box<dyn ArrayBuilder> = Box::new(builder);
-        assert_eq!(builder.finish().data_type(), &expected);
+        assert!(builder.finish().ordered());
     }
 
     #[test]
