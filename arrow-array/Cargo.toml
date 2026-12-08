@@ -100,5 +100,9 @@ harness = false
 name = "primitive_array"
 harness = false
 
+[[bench]]
+name = "run_array"
+harness = false
+
 [lints]
 workspace = true
