@@ -5,8 +5,8 @@
 #[macro_use]
 extern crate criterion;
 
-use arrow::array::{ArrayRef, DictionaryArray, Int32Array, StringArray};
-use arrow::datatypes::{Int64Type, UInt64Type};
+use arrow::array::{ArrayRef, DictionaryArray, FixedSizeListArray, Int32Array, StringArray};
+use arrow::datatypes::{Float32Type, Int64Type, UInt64Type};
 use arrow::row::{RowConverter, SortField};
 use arrow::util::bench_util::{
     create_boolean_array, create_boolean_array_with_seed, create_dict_from_values,
@@ -516,6 +516,25 @@ fn row_bench(c: &mut Criterion) {
         .slice(10, 20),
     ];
     do_bench(c, "4096 large_list(0) sliced to 10 of u64(0)", cols);
+
+    // FixedSizeList
+
+    for (len, size) in [(4096, 8), (1024, 768)] {
+        let values = create_primitive_array::<Float32Type>(len * size, 0.);
+        let item = Arc::new(Field::new_list_field(DataType::Float32, true));
+        let cols = vec![Arc::new(FixedSizeListArray::new(
+            item,
+            size as i32,
+            Arc::new(values),
+            None,
+        )) as ArrayRef];
+        do_bench(c, &format!("{len} fixed_size_list({size}) of f32(0)"), cols);
+    }
+
+    let values = create_string_array_with_len::<i32>(4096 * 8, 0., 10);
+    let item = Arc::new(Field::new_list_field(DataType::Utf8, true));
+    let cols = vec![Arc::new(FixedSizeListArray::new(item, 8, Arc::new(values), None)) as ArrayRef];
+    do_bench(c, "4096 fixed_size_list(8) of utf8(10, 0)", cols);
 
     run_benchmark_on_medium_amount_and_types_of_columns_without_nesting(4096, c);
     run_benchmark_on_medium_amount_and_types_of_columns_without_nesting(8192, c);
