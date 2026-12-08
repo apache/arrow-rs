@@ -64,7 +64,7 @@ impl From<CompressionEncoding> for tonic::codec::CompressionEncoding {
 
 #[derive(Debug, Parser)]
 struct ClientArgs {
-    /// Additional headers.
+    /// Additional headers sent to the original server.
     ///
     /// Can be given multiple times. Headers and values are separated by '='.
     ///
@@ -87,6 +87,13 @@ struct ClientArgs {
     /// Auth token.
     #[clap(long)]
     token: Option<String>,
+
+    /// Allow a gRPC result endpoint to receive the original bearer token.
+    ///
+    /// May be given multiple times. The transport, host, and port must match
+    /// the advertised endpoint, for example `grpc+tls://data.example.com:443`.
+    #[clap(long, value_parser = parse_trusted_endpoint)]
+    trusted_endpoint: Vec<Uri>,
 
     /// Use TLS.
     ///
@@ -239,7 +246,7 @@ enum Command {
 async fn main() -> Result<()> {
     let args = Args::parse();
     setup_logging(args.logging_args)?;
-    let mut client = setup_client(&args.client_args)
+    let (mut client, original_uri) = setup_client(&args.client_args)
         .await
         .context("setup client")?;
 
@@ -305,7 +312,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let batches = execute_flight(&mut client, flight_info, &args.client_args)
+    let batches = execute_flight(&mut client, flight_info, &original_uri, &args.client_args)
         .await
         .context("read flight data")?;
 
@@ -318,6 +325,7 @@ async fn main() -> Result<()> {
 async fn execute_flight(
     client: &mut FlightSqlServiceClient<Channel>,
     info: FlightInfo,
+    original_uri: &Uri,
     args: &ClientArgs,
 ) -> Result<Vec<RecordBatch>> {
     let schema = Arc::new(Schema::try_from(info.clone()).context("valid schema")?);
@@ -328,15 +336,18 @@ async fn execute_flight(
     for endpoint in info.endpoint {
         let mut endpoint_client;
         let client = match select_endpoint(&endpoint.location, args.tls)? {
-            None => &mut *client,
-            Some(endpoint) => {
+            Some(endpoint) if !same_origin(endpoint.uri(), original_uri) => {
+                let trusted = args
+                    .trusted_endpoint
+                    .iter()
+                    .any(|uri| same_origin(endpoint.uri(), uri));
                 endpoint_client = connect_client(endpoint, args).await?;
-                // Advertised Flight servers are assumed to share the original server's auth domain.
-                if let Some(token) = client.token() {
+                if trusted && let Some(token) = client.token() {
                     endpoint_client.set_token(token.clone());
                 }
                 &mut endpoint_client
             }
+            _ => &mut *client,
         };
         let Some(ticket) = &endpoint.ticket else {
             bail!("did not get ticket");
@@ -414,39 +425,69 @@ fn select_endpoint(locations: &[Location], require_tls: bool) -> Result<Option<E
     }
 
     for location in locations {
-        let Ok(uri) = location.uri.parse::<Uri>() else {
-            continue;
-        };
-        // Flight's HTTP/HTTPS locations are direct downloads, not gRPC servers.
-        // Only translate gRPC schemes to tonic's HTTP/HTTPS transport URIs.
-        let scheme = match uri.scheme() {
-            Some(scheme) if scheme == "grpc+tls" => "https",
-            Some(scheme) if !require_tls && (scheme == "grpc" || scheme == "grpc+tcp") => "http",
-            _ => continue,
-        };
-        let Some(authority) = uri.authority() else {
-            continue;
-        };
-        // Avoid silently dropping URI components or replacing an invalid port with a default.
-        if uri.host().is_none_or(str::is_empty)
-            || authority.as_str().contains('@')
-            || (authority.as_str() != authority.host() && authority.port_u16().is_none())
-            || uri.query().is_some()
-            || !matches!(uri.path(), "" | "/")
+        if let Some(uri) = parse_grpc_uri(&location.uri)
+            && (!require_tls || uri.scheme_str() == Some("https"))
         {
-            continue;
+            return Ok(Some(Endpoint::from(uri)));
         }
-        let uri = Uri::builder()
-            .scheme(scheme)
-            .authority(authority.clone())
-            .path_and_query("/")
-            .build()
-            .context("create endpoint URI")?;
-        return Ok(Some(Endpoint::from(uri)));
     }
     bail!(
         "No supported endpoint location satisfies the TLS requirement; only grpc/grpc+tcp and grpc+tls are supported"
     )
+}
+
+fn parse_grpc_uri(value: &str) -> Option<Uri> {
+    let uri: Uri = value.parse().ok()?;
+    // Flight HTTP/HTTPS locations are direct downloads. Only translate gRPC schemes.
+    let scheme = match uri.scheme() {
+        Some(scheme) if scheme == "grpc+tls" => "https",
+        Some(scheme) if scheme == "grpc" || scheme == "grpc+tcp" => "http",
+        _ => return None,
+    };
+    let authority = uri.authority()?;
+    let host = authority.host();
+    let suffix = authority.as_str().strip_prefix(host)?;
+    // The full authority must identify the same host and port used for the trust check.
+    if host.is_empty()
+        || authority.as_str().contains('@')
+        || (!suffix.is_empty()
+            && authority
+                .port()
+                .is_none_or(|port| suffix.strip_prefix(':') != Some(port.as_str())))
+        || uri.query().is_some()
+        || !matches!(uri.path(), "" | "/")
+    {
+        return None;
+    }
+    Uri::builder()
+        .scheme(scheme)
+        .authority(authority.clone())
+        .path_and_query("/")
+        .build()
+        .ok()
+}
+
+fn parse_trusted_endpoint(value: &str) -> Result<Uri, &'static str> {
+    if !value.contains('#')
+        && let Some(uri) = parse_grpc_uri(value)
+    {
+        return Ok(uri);
+    }
+    Err("expected a grpc, grpc+tcp, or grpc+tls URI with a host and optional port")
+}
+
+fn same_origin(left: &Uri, right: &Uri) -> bool {
+    let default_port = if left.scheme_str() == Some("https") {
+        443
+    } else {
+        80
+    };
+    left.scheme() == right.scheme()
+        && left.host().zip(right.host()).is_some_and(|(left, right)| {
+            // Scoped IPv6 literals can contain case-sensitive interface names.
+            left == right || (!left.contains('%') && left.eq_ignore_ascii_case(right))
+        })
+        && left.port_u16().unwrap_or(default_port) == right.port_u16().unwrap_or(default_port)
 }
 
 async fn connect_client(
@@ -480,21 +521,20 @@ async fn connect_client(
     if let Some(encoding) = args.send_compression {
         client = client.send_compressed(encoding.into());
     }
-    let mut client = FlightSqlServiceClient::new_from_inner(client);
     info!("connected");
-
-    for (k, v) in &args.headers {
-        client.set_header(k, v);
-    }
-    Ok(client)
+    Ok(FlightSqlServiceClient::new_from_inner(client))
 }
 
-async fn setup_client(args: &ClientArgs) -> Result<FlightSqlServiceClient<Channel>> {
+async fn setup_client(args: &ClientArgs) -> Result<(FlightSqlServiceClient<Channel>, Uri)> {
     let port = args.port.unwrap_or(if args.tls { 443 } else { 80 });
     let protocol = if args.tls { "https" } else { "http" };
     let endpoint = Endpoint::new(format!("{}://{}:{}", protocol, args.host, port))
         .context("create endpoint")?;
+    let uri = endpoint.uri().clone();
     let mut client = connect_client(endpoint, args).await?;
+    for (key, value) in &args.headers {
+        client.set_header(key, value);
+    }
     if let Some(token) = &args.token {
         client.set_token(token.clone());
         info!("token set");
@@ -516,7 +556,7 @@ async fn setup_client(args: &ClientArgs) -> Result<FlightSqlServiceClient<Channe
             bail!("when password is set, you also need to set a username")
         }
     }
-    Ok(client)
+    Ok((client, uri))
 }
 
 /// Parse a single key-value pair
@@ -548,5 +588,46 @@ fn log_metadata(map: &MetadataMap, what: &'static str) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Location, parse_grpc_uri, parse_trusted_endpoint, same_origin, select_endpoint};
+
+    #[test]
+    fn test_trusted_endpoint_origin() {
+        let trusted = parse_trusted_endpoint("grpc+tls://data.example.com").unwrap();
+        for (location, matches) in [
+            ("Grpc+Tls://DATA.example.com:443", true),
+            ("grpc+tls://data.example.com:444", false),
+            ("grpc+tls://other.example.com:443", false),
+            ("grpc+tcp://data.example.com:443", false),
+        ] {
+            assert_eq!(
+                same_origin(&trusted, &parse_grpc_uri(location).unwrap()),
+                matches,
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_trusted_endpoint_ipv6_scope() {
+        let trusted = parse_trusted_endpoint("grpc://[fe80::1%25En0]:80").unwrap();
+        let same = parse_grpc_uri("grpc+tcp://[fe80::1%25En0]").unwrap();
+        let different = parse_grpc_uri("grpc+tcp://[fe80::1%25en0]").unwrap();
+        assert!(same_origin(&trusted, &same));
+        assert!(!same_origin(&trusted, &different));
+    }
+
+    #[test]
+    fn test_select_endpoint_requires_tls() {
+        let locations =
+            ["grpc://data.example.com", "grpc+tls://data.example.com"].map(|uri| Location {
+                uri: uri.to_owned(),
+            });
+        let endpoint = select_endpoint(&locations, true).unwrap().unwrap();
+        assert_eq!(endpoint.uri().scheme_str(), Some("https"));
     }
 }
