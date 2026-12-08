@@ -723,6 +723,10 @@ unsafe fn gather_bits_aligned<I: ArrowPrimitiveType>(
     indices: &[I::Native],
 ) {
     debug_assert!(out.len() >= indices.len().div_ceil(8));
+    debug_assert!(
+        indices.iter().all(|idx| idx.as_usize() < values.len()),
+        "gather_bits_aligned requires in-bounds indices",
+    );
     let src_offset = values.offset();
     let src_ptr = values.values().as_ptr();
     let (chunks, remainder) = indices.as_chunks::<8>();
