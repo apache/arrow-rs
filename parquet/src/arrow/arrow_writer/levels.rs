@@ -1279,26 +1279,10 @@ impl ArrayLevels {
         // When nni is empty (all-null chunk), start=0, end=0 → zero-length
         // array slice; write_batch_internal will process only the def/rep
         // levels and write no values.
-        // Non-nested indices are strictly increasing, so first/last give
-        // min/max in O(1). Nested indices are in level order, not sorted: list
-        // views can list leaf slots backwards or repeat them, so span the full
-        // min..=max range.
-        let (start, end) = if self.max_rep_level == 0 {
-            debug_assert!(nni.windows(2).all(|w| w[0] < w[1]));
-            (
-                nni.first().copied().unwrap_or(0),
-                nni.last().map_or(0, |&i| i + 1),
-            )
-        } else if let Some((&first, rest)) = nni.split_first() {
-            let (mut min, mut max) = (first, first);
-            for &idx in rest {
-                min = min.min(idx);
-                max = max.max(idx);
-            }
-            (min, max + 1)
-        } else {
-            (0, 0)
-        };
+        // Nested indices are in level order, not sorted: list views can list
+        // leaf slots backwards or repeat them, so span the full min..=max range.
+        let start = nni.iter().copied().min().unwrap_or(0);
+        let end = nni.iter().copied().max().map_or(0, |i| i + 1);
         // Shift indices to be relative to the sliced array.
         let non_null_indices = nni.iter().map(|&idx| idx - start).collect();
         // Slice the array to the computed range.
