@@ -363,7 +363,7 @@ impl<'a> BitChunks<'a> {
     /// # Example
     ///
     /// ```
-    /// # use arrow_bitutils::bit_chunk_iterator::BitChunks;
+    /// # use arrow_bit_utils::bit_chunk_iterator::BitChunks;
     /// let buffer: Vec<u8> = (0..17).collect();
     /// // Start at bit 8, so chunk 1 holds bytes 9 through 16
     /// let chunks = BitChunks::new(&buffer, 8, 128);

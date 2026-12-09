@@ -3,7 +3,7 @@
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 [package]
-name = "arrow-bitutils"
+name = "arrow-bit-utils"
 version = { workspace = true }
 description = "Bit and byte manipulation primitives shared by Apache Arrow and Apache Parquet"
 repository = { workspace = true }
@@ -15,7 +15,7 @@ edition = { workspace = true }
 rust-version = { workspace = true }
 
 [lib]
-name = "arrow_bitutils"
+name = "arrow_bit_utils"
 bench = false
 
 [package.metadata.docs.rs]

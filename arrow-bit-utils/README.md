@@ -4,7 +4,7 @@
   SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
-# `arrow-bitutils`
+# `arrow-bit-utils`
 
 Bit and byte manipulation primitives shared by the [`arrow`] and [`parquet`] crates, so that each is implemented, tested, and tuned once.
 
@@ -17,5 +17,5 @@ See the [Security Policy] for information on the security model and how to repor
 [`arrow`]: https://crates.io/crates/arrow
 [`parquet`]: https://crates.io/crates/parquet
 [main repository README]: https://github.com/apache/arrow-rs
-[API documentation]: https://docs.rs/arrow-bitutils/latest
+[API documentation]: https://docs.rs/arrow-bit-utils/latest
 [Security Policy]: https://github.com/apache/arrow-rs/blob/main/SECURITY.md

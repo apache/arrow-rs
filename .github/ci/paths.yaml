@@ -18,7 +18,7 @@ suites:
   arrow:
     - arrow-arith/**
     - arrow-array/**
-    - arrow-bitutils/**
+    - arrow-bit-utils/**
     - arrow-buffer/**
     - arrow-cast/**
     - arrow-cmp/**
@@ -37,7 +37,7 @@ suites:
     - arrow/**
   arrow-flight:
     - arrow-array/**
-    - arrow-bitutils/**
+    - arrow-bit-utils/**
     - arrow-buffer/**
     - arrow-cast/**
     - arrow-data/**
@@ -49,7 +49,7 @@ suites:
     - arrow/**
     - arrow-arith/**
     - arrow-array/**
-    - arrow-bitutils/**
+    - arrow-bit-utils/**
     - arrow-buffer/**
     - arrow-cast/**
     - arrow-cmp/**
@@ -72,7 +72,7 @@ suites:
   integration:
     - arrow-arith/**
     - arrow-array/**
-    - arrow-bitutils/**
+    - arrow-bit-utils/**
     - arrow-buffer/**
     - arrow-cast/**
     - arrow-cmp/**

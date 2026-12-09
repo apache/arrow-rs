@@ -132,7 +132,7 @@ test_source_distribution() {
   # we can't verify crates that depend on others
   # (because the others haven't yet been published to crates.io)
 
-  pushd arrow-bitutils
+  pushd arrow-bit-utils
     cargo publish --dry-run
   popd
 

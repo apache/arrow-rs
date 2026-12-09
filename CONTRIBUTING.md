@@ -336,7 +336,7 @@ If your PR proposes a performance improvement, include a summary of the benchmar
 
 A benchmark that improves is not enough on its own. State which part of the change produces the gain, for example by removing it and rerunning. Cover both well-predicted input (constant lengths, all valid) and poorly predicted input (random), because branchless code wins on the second and can lose on the first. Name the inputs that get slower and say whether real workloads are likely to hit them.
 
-Before writing a loop that processes bytes or bits a word at a time, check [`arrow-bitutils`](arrow-bitutils) and [`arrow_buffer::bit_util`]. When a second call site needs a loop that already exists at one call site, move it into `arrow-bitutils` instead of copying it. Every caller inherits a change to these functions, so a PR that tunes one shows benchmark results on both x86-64 and aarch64.
+Before writing a loop that processes bytes or bits a word at a time, check [`arrow-bit-utils`](arrow-bit-utils) and [`arrow_buffer::bit_util`]. When a second call site needs a loop that already exists at one call site, move it into `arrow-bit-utils` instead of copying it. Every caller inherits a change to these functions, so a PR that tunes one shows benchmark results on both x86-64 and aarch64.
 
 [`arrow_buffer::bit_util`]: https://docs.rs/arrow-buffer/latest/arrow_buffer/bit_util/index.html
 
