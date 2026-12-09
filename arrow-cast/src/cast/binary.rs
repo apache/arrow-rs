@@ -169,13 +169,26 @@ where
     let view_array = GenericByteViewArray::<FROM>::from(data);
 
     let len = view_array.len();
+    // Null slots may hold views with a non-zero length, so they must not count.
+    // The sum uses `u64` so that it cannot wrap on 32-bit targets.
     let bytes = view_array
         .views()
         .iter()
-        .map(|v| ByteView::from(*v).length as usize)
-        .sum::<usize>();
+        .enumerate()
+        .filter(|(i, _)| view_array.is_valid(*i))
+        .map(|(_, v)| ByteView::from(*v).length as u64)
+        .sum::<u64>();
+    if bytes > TO::Offset::MAX_OFFSET as u64 {
+        return Err(ArrowError::ComputeError(format!(
+            "Offset overflow when casting from {} to {}: {bytes} value bytes exceed the maximum offset {}",
+            array.data_type(),
+            TO::DATA_TYPE,
+            TO::Offset::MAX_OFFSET
+        )));
+    }
 
-    let mut byte_array_builder = GenericByteBuilder::<TO>::with_capacity(len, bytes);
+    // `bytes` fits in `usize` because it is at most `MAX_OFFSET`.
+    let mut byte_array_builder = GenericByteBuilder::<TO>::with_capacity(len, bytes as usize);
 
     for val in &view_array {
         byte_array_builder.append_option(val);

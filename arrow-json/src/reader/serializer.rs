@@ -31,7 +31,7 @@ impl serde_core::ser::Error for SerializerError {
 
 /// [`Serializer`] for [`TapeElement`]
 ///
-/// Heavily based on <https://serde.rs/impl-serializer.html>
+/// Inspired by <https://serde.rs/impl-serializer.html>
 pub struct TapeSerializer<'a> {
     elements: &'a mut Vec<TapeElement>,
 
@@ -245,7 +245,6 @@ impl<'a, 'b> Serializer for &'a mut TapeSerializer<'b> {
         )))
     }
 
-    // Maps are represented in JSON as `{ K: V, K: V, ... }`.
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, SerializerError> {
         Ok(ObjectSerializer::new(self))
     }
