@@ -421,6 +421,30 @@ mod tests {
             );
         }
 
+        // The zero branches still check lengths through binary and try_binary
+        let empty = Decimal128Array::from(Vec::<i128>::new())
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        let expected = Decimal128Array::from(Vec::<i128>::new())
+            .with_precision_and_scale(38, -77)
+            .unwrap();
+        assert_eq!(multiply_fixed_point(&empty, &empty, -77).unwrap(), expected);
+        assert_eq!(
+            multiply_fixed_point_checked(&empty, &empty, -77).unwrap(),
+            expected
+        );
+        for result in [
+            multiply_fixed_point(&a, &b.slice(0, 4), -77),
+            multiply_fixed_point_checked(&a, &b.slice(0, 4), -77),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("arrays of different length")
+            );
+        }
+
         // The exponent 76 - -90 does not fit in an i8
         let c = Decimal128Array::from(vec![Some(i128::MIN), None])
             .with_precision_and_scale(38, 38)
