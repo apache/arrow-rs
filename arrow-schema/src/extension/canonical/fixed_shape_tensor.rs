@@ -99,8 +99,7 @@ impl FixedShapeTensor {
     ) -> Result<&'a DataType, ArrowError> {
         match data_type {
             DataType::FixedSizeList(field, list_size) if !field.is_nullable() => {
-                metadata.validate()?;
-                let expected_size = i32::try_from(metadata.list_size()).expect("overflow");
+                let expected_size = metadata.validate()?;
                 if *list_size != expected_size {
                     Err(ArrowError::InvalidArgumentError(format!(
                         "FixedShapeTensor list size mismatch, expected {expected_size} (metadata), found {list_size} (data type)"
@@ -355,23 +354,24 @@ impl FixedShapeTensorMetadata {
         Ok(metadata)
     }
 
-    fn validate(&self) -> Result<(), ArrowError> {
+    fn validate(&self) -> Result<i32, ArrowError> {
         let dimensions = self.dimensions();
 
-        if !self.shape.contains(&0)
-            && self
-                .shape
+        let list_size = if self.shape.contains(&0) {
+            0
+        } else {
+            self.shape
                 .iter()
                 .try_fold(1_i32, |size, &dimension| {
                     let dimension = i32::try_from(dimension).ok()?;
                     size.checked_mul(dimension)
                 })
-                .is_none()
-        {
-            return Err(ArrowError::InvalidArgumentError(
-                "FixedShapeTensor shape product exceeds i32::MAX".to_owned(),
-            ));
-        }
+                .ok_or_else(|| {
+                    ArrowError::InvalidArgumentError(
+                        "FixedShapeTensor shape product exceeds i32::MAX".to_owned(),
+                    )
+                })?
+        };
 
         if let Some(dimension_names) = &self.dim_names
             && dimension_names.len() != dimensions
@@ -401,7 +401,7 @@ impl FixedShapeTensorMetadata {
             }
         }
 
-        Ok(())
+        Ok(list_size)
     }
 
     /// Returns the physical shape of the contained tensors.
