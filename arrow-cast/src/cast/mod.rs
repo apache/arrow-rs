@@ -42,7 +42,9 @@ use crate::cast::dictionary::*;
 use crate::cast::list::*;
 use crate::cast::map::*;
 pub(crate) use crate::cast::numeric::{
-    cast_bool_to_numeric, cast_numeric_arrays, cast_numeric_to_bool, f64_to_f16,
+    cast_bool_to_numeric, cast_f64_to_f16, cast_numeric_arrays, cast_numeric_to_bool,
+    cmp_decimal_text_to_f16_midpoint, f16_from_nearest_f64, fix_f16_midpoints, narrow_f64_to_f16,
+    round_to_f16_via_f64,
 };
 pub use crate::cast::numeric::{cast_num_to_bool, num_cast, single_bool_to_numeric};
 use crate::cast::run_array::*;
@@ -213,6 +215,80 @@ where
         })
     };
     Ok(Arc::new(values))
+}
+
+/// Casts a decimal array to `Float16`, rounding each value once. Each value
+/// converts to the nearest `f64` as in [`cast_decimal_to_f64`], and the array
+/// narrows by [`round_to_f16_via_f64`]. An `f64` that lands on an `f16` midpoint is
+/// compared with the decimal: by the sign of `nearest * 10^scale - unscaled`, which
+/// `mul_add` computes with one rounding, or else by the decimal's text.
+fn cast_decimal_to_f16<D, F>(
+    array: &dyn Array,
+    as_float: &F,
+    scale: i8,
+) -> Result<ArrayRef, ArrowError>
+where
+    D: DecimalType + ArrowPrimitiveType,
+    D::Native: ToPrimitive,
+    F: Fn(D::Native) -> f64,
+{
+    let array = array.as_primitive::<D>();
+    // The unscaled value when it is below 2^53, where an integer converts to
+    // `f64` exactly. `as_float` gives the same value there, but for `i128` it
+    // calls `__floattidf`, which this conversion through `i64` avoids.
+    let small = |x: D::Native| {
+        x.to_i64()
+            .map(|x| x as f64)
+            .filter(|x| x.abs() < F64_EXACT_INT_LIMIT)
+    };
+    let text = |x: D::Native, nearest: f64| {
+        cmp_decimal_text_to_f16_midpoint(&D::format_decimal(x, u8::MAX, scale), nearest)
+    };
+    let values = array.values();
+    // No power of ten outside this range is exactly representable.
+    let values = if !(-22..=22).contains(&scale) {
+        round_to_f16_via_f64(
+            values,
+            |x| decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            text,
+        )
+    } else if scale >= 0 {
+        let pow = 10_f64.powi(scale.into());
+        round_to_f16_via_f64(
+            values,
+            |x| match small(x) {
+                Some(unscaled) => unscaled / pow,
+                None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            },
+            |x, nearest| match small(x) {
+                Some(unscaled) => {
+                    // The operands are finite, so `partial_cmp` returns `Some`.
+                    let above = nearest.mul_add(pow, -unscaled);
+                    0.0.partial_cmp(&above).unwrap_or(Ordering::Equal)
+                }
+                None => text(x, nearest),
+            },
+        )
+    } else {
+        let pow = 10_f64.powi(scale.unsigned_abs().into());
+        round_to_f16_via_f64(
+            values,
+            |x| match small(x) {
+                Some(unscaled) => unscaled * pow,
+                None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            },
+            |x, nearest| match small(x) {
+                // Exact whenever it is small enough to be an f16 midpoint: below
+                // 2^53, an integer product is an f64.
+                Some(_) => Ordering::Equal,
+                None => text(x, nearest),
+            },
+        )
+    };
+    Ok(Arc::new(PrimitiveArray::<Float16Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
 }
 
 /// CastOptions provides a way to override the default cast behaviors
@@ -1119,7 +1195,7 @@ pub fn cast_with_options(
             Int16 => parse_string::<Int16Type, i32>(array, cast_options),
             Int32 => parse_string::<Int32Type, i32>(array, cast_options),
             Int64 => parse_string::<Int64Type, i32>(array, cast_options),
-            Float16 => parse_string::<Float16Type, i32>(array, cast_options),
+            Float16 => parse_string_to_f16(array.as_string::<i32>(), cast_options),
             Float32 => parse_string::<Float32Type, i32>(array, cast_options),
             Float64 => parse_string::<Float64Type, i32>(array, cast_options),
             Date32 => parse_string::<Date32Type, i32>(array, cast_options),
@@ -1202,7 +1278,7 @@ pub fn cast_with_options(
             Int16 => parse_string_view::<Int16Type>(array, cast_options),
             Int32 => parse_string_view::<Int32Type>(array, cast_options),
             Int64 => parse_string_view::<Int64Type>(array, cast_options),
-            Float16 => parse_string_view::<Float16Type>(array, cast_options),
+            Float16 => parse_string_to_f16(array.as_string_view(), cast_options),
             Float32 => parse_string_view::<Float32Type>(array, cast_options),
             Float64 => parse_string_view::<Float64Type>(array, cast_options),
             Date32 => parse_string_view::<Date32Type>(array, cast_options),
@@ -1272,7 +1348,7 @@ pub fn cast_with_options(
             Int16 => parse_string::<Int16Type, i64>(array, cast_options),
             Int32 => parse_string::<Int32Type, i64>(array, cast_options),
             Int64 => parse_string::<Int64Type, i64>(array, cast_options),
-            Float16 => parse_string::<Float16Type, i64>(array, cast_options),
+            Float16 => parse_string_to_f16(array.as_string::<i64>(), cast_options),
             Float32 => parse_string::<Float32Type, i64>(array, cast_options),
             Float64 => parse_string::<Float64Type, i64>(array, cast_options),
             Date32 => parse_string::<Date32Type, i64>(array, cast_options),
@@ -1561,11 +1637,7 @@ pub fn cast_with_options(
         (Float64, Int16) => cast_numeric_arrays::<Float64Type, Int16Type>(array, cast_options),
         (Float64, Int32) => cast_numeric_arrays::<Float64Type, Int32Type>(array, cast_options),
         (Float64, Int64) => cast_numeric_arrays::<Float64Type, Int64Type>(array, cast_options),
-        (Float64, Float16) => Ok(Arc::new(
-            array
-                .as_primitive::<Float64Type>()
-                .unary::<_, Float16Type>(f64_to_f16),
-        )),
+        (Float64, Float16) => Ok(Arc::new(cast_f64_to_f16(array.as_primitive()))),
         (Float64, Float32) => cast_numeric_arrays::<Float64Type, Float32Type>(array, cast_options),
         // end numeric casts
 

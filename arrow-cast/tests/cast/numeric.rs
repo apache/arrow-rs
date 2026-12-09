@@ -203,6 +203,162 @@ fn test_cast_f64_to_f16_rounds_once() {
     assert_eq!(out.value(2), f16::ONE);
 }
 
+// Each value with the bits of the f16 nearest it, ties to even.
+const F64_TO_F16: [(f64, u16); 18] = [
+    (f64::MAX, 0x7c00),
+    (f64::MIN, 0xfc00),
+    (3.5e38, 0x7c00), // past f32::MAX
+    (65519.99999999999, 0x7bff),
+    (65520.0, 0x7c00), // the midpoint of f16::MAX and 2^16 rounds to infinity
+    (-65520.0, 0xfc00),
+    (2.9802322387695312e-8, 0x0000), // 2^-25, the midpoint of 0 and the smallest subnormal
+    (f64::from_bits(0x3e60000000000001), 0x0001), // the next f64 up
+    (f64::from_bits(0xbe60000000000001), 0x8001),
+    (1.4901161193847656e-7, 0x0002), // 2.5 * 2^-24, the midpoint of two subnormals
+    (f64::from_bits(0x3e84000000000020), 0x0003),
+    (1.0014648437499716, 0x3c01), // just below the midpoint of 0x3c01 and 0x3c02
+    (-1e-300, 0x8000),
+    (-0.0, 0x8000),
+    (0.0, 0x0000),
+    (f64::INFINITY, 0x7c00),
+    (f64::NEG_INFINITY, 0xfc00),
+    (1.0, 0x3c00),
+];
+
+#[test]
+fn test_cast_f64_to_f16_edge_cases() {
+    let input = Float64Array::from_iter_values(F64_TO_F16.iter().map(|(v, _)| *v));
+    let out = cast(&input, &Float16).unwrap();
+    let out = out.as_primitive::<Float16Type>();
+    for (i, (v, bits)) in F64_TO_F16.iter().enumerate() {
+        assert_eq!(out.value(i).to_bits(), *bits, "{v:e}");
+    }
+    let nan = cast(&Float64Array::from(vec![f64::NAN, -f64::NAN]), &Float16).unwrap();
+    assert!(
+        nan.as_primitive::<Float16Type>()
+            .values()
+            .iter()
+            .all(|v| v.is_nan())
+    );
+}
+
+// Longer than one chunk and not a multiple of it, sliced, and with nulls.
+#[test]
+fn test_cast_f64_to_f16_long_sliced_array_with_nulls() {
+    let n = 1001;
+    let values = (0..n).map(|i| (i % 7 != 0).then_some(F64_TO_F16[i % F64_TO_F16.len()].0));
+    let input = Float64Array::from_iter(values);
+    let sliced = input.slice(3, n - 5);
+    let out = cast(&sliced, &Float16).unwrap();
+    let out = out.as_primitive::<Float16Type>();
+    assert_eq!(out.len(), sliced.len());
+    assert_eq!(out.nulls(), sliced.nulls());
+    for i in (0..out.len()).filter(|&i| out.is_valid(i)) {
+        assert_eq!(
+            out.value(i).to_bits(),
+            F64_TO_F16[(i + 3) % F64_TO_F16.len()].1
+        );
+    }
+    assert!(
+        cast(&Float64Array::from(Vec::<f64>::new()), &Float16)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// Midpoints at every offset within the 64-value blocks and 256-value chunks
+// the cast works in, with nulls and strings that don't parse.
+#[test]
+fn test_cast_long_string_array_to_f16_with_midpoints() {
+    let n = 1000;
+    let text = |i: usize| match i % 5 {
+        0 => Some("1.000488281250000000001"), // just above a midpoint
+        1 => Some("1.00048828125"),           // a midpoint
+        2 => None,
+        3 => Some("not a number"),
+        _ => Some(" 2049 "),
+    };
+    let expected = |i: usize| match i % 5 {
+        0 => Some(0x3c01),
+        1 => Some(0x3c00),
+        4 => Some(0x6800),
+        _ => None,
+    };
+    let strings: Vec<Option<&str>> = (0..n).map(text).collect();
+    let arrays = [
+        Arc::new(StringArray::from(strings.clone())) as ArrayRef,
+        Arc::new(LargeStringArray::from(strings.clone())),
+        Arc::new(StringViewArray::from(strings)),
+    ];
+    for array in arrays {
+        let sliced = array.slice(3, n - 5);
+        let out = cast(&sliced, &Float16).unwrap();
+        let out = out.as_primitive::<Float16Type>();
+        assert_eq!(out.len(), n - 5);
+        for i in 0..out.len() {
+            let actual = out.is_valid(i).then(|| out.value(i).to_bits());
+            assert_eq!(actual, expected(i + 3), "{i} as {}", array.data_type());
+        }
+        let options = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let err = cast_with_options(&array, &Float16, &options).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Cast error: Cannot cast string 'not a number' to value of Float16 type"
+        );
+    }
+}
+
+// The f16 nearest each string's exact decimal value, ties to even. Rounding
+// through f32 or f64 first gets the strings just off a midpoint wrong.
+#[test]
+fn test_cast_string_to_f16_rounds_once() {
+    let cases = [
+        ("1.00048829", 0x3c01),
+        ("-1.00048829", 0xbc01),
+        ("1.00048828125", 0x3c00), // the midpoint of 0x3c00 and 0x3c01
+        ("1.00146484375", 0x3c02), // the midpoint of 0x3c01 and 0x3c02
+        ("1.000488281250000000001", 0x3c01),
+        ("1.000488281249999999999", 0x3c00),
+        ("+1.000488281250000000001", 0x3c01),
+        (" 1.000488281250000000001\t", 0x3c01),
+        ("100048828125000000000001e-23", 0x3c01),
+        (".1000488281250000000001E1", 0x3c01),
+        ("0.0000001490116119384765625", 0x0002), // 2.5 * 2^-24
+        ("0.0000001490116119384765625000000000001", 0x0003),
+        ("2.98023223876953125e-8", 0x0000), // 2^-25
+        ("2.98023223876953125000001e-8", 0x0001),
+        ("65519.99", 0x7bff),
+        ("65519.999999999999999999", 0x7bff),
+        ("65520", 0x7c00),
+        ("65520.000000000000000001", 0x7c00),
+        ("-65519.999999999999999999", 0xfbff),
+        ("1e-30", 0x0000),
+        ("inf", 0x7c00),
+        ("-inf", 0xfc00),
+    ];
+    let strings: Vec<&str> = cases.iter().map(|(s, _)| *s).collect();
+    let arrays = [
+        Arc::new(StringArray::from(strings.clone())) as ArrayRef,
+        Arc::new(LargeStringArray::from(strings.clone())),
+        Arc::new(StringViewArray::from(strings)),
+    ];
+    for array in arrays {
+        let out = cast(&array, &Float16).unwrap();
+        let out = out.as_primitive::<Float16Type>();
+        for (i, (s, bits)) in cases.iter().enumerate() {
+            assert_eq!(
+                out.value(i).to_bits(),
+                *bits,
+                "{s:?} as {}",
+                array.data_type()
+            );
+        }
+    }
+}
+
 #[test]
 fn test_cast_with_options_utf8_to_i32() {
     let array = StringArray::from(vec!["5", "6", "seven", "8", "9.1"]);

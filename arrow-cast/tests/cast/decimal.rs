@@ -3920,6 +3920,155 @@ fn test_cast_decimal_to_float_is_correctly_rounded() {
     }
 }
 
+// The f16 nearest each decimal's exact value, ties to even. Rounding through
+// f32 or f64 first gets the values just off a midpoint wrong.
+#[test]
+fn test_cast_decimal_to_float16_is_correctly_rounded() {
+    for (unscaled, scale, bits) in [
+        (100048829i128, 8i8, 0x3c01u16),
+        (10004882812500000000000000000000000001, 37, 0x3c01),
+        (-10004882812500000000000000000000000001, 37, 0xbc01),
+        (10004882812499999999999999999999999999, 37, 0x3c00),
+        (100048828125, 11, 0x3c00), // the midpoint of 0x3c00 and 0x3c01
+        (65519999999999999999999999999999999999, 33, 0x7bff),
+        (6552, -1, 0x7c00), // the midpoint of f16::MAX and 2^16 rounds to infinity
+        (6551, -1, 0x7bff),
+        (298023223876953125, 25, 0x0000), // 2^-25
+        (298023223876953125000000000001, 37, 0x0001),
+        // Small enough to convert by one f64 division, which lands on a midpoint
+        (9005069732666016, 19, 0x1361),
+        (9000301361083984, 19, 0x135f),
+        // Midpoints that are the decimal's exact value, at each sign of the scale
+        (2049, 0, 0x6800),
+        (2051, 0, 0x6802),
+        (15005, 1, 0x65dc),
+        (826, -1, 0x7008),
+        (827, -1, 0x700a),
+        // Too many digits for one f64 division
+        (1500500000000000000000000000000000, 30, 0x65dc),
+        (1500500000000000000000000000000001, 30, 0x65dd),
+        (-1500500000000000000000000000000001, 30, 0xe5dd),
+    ] {
+        let out = cast(&decimal128(unscaled, 38, scale), &DataType::Float16).unwrap();
+        assert_eq!(
+            out.as_primitive::<Float16Type>().value(0).to_bits(),
+            bits,
+            "Decimal128({unscaled}, scale={scale}) -> Float16"
+        );
+    }
+
+    let wide = |last: &str| {
+        let unscaled = format!("1000488281250{}{last}", "0".repeat(62));
+        let array = Decimal256Array::from(vec![i256::from_string(&unscaled).unwrap()]);
+        array.with_precision_and_scale(76, 75).unwrap()
+    };
+    for (array, bits) in [
+        (Arc::new(wide("1")) as ArrayRef, 0x3c01),
+        (Arc::new(wide("0")), 0x3c00),
+        (
+            Arc::new(
+                Decimal64Array::from(vec![100048828125000001])
+                    .with_precision_and_scale(18, 17)
+                    .unwrap(),
+            ),
+            0x3c01,
+        ),
+        (
+            Arc::new(
+                Decimal32Array::from(vec![100048829])
+                    .with_precision_and_scale(9, 8)
+                    .unwrap(),
+            ),
+            0x3c01,
+        ),
+        (
+            Arc::new(
+                Decimal32Array::from(vec![2051])
+                    .with_precision_and_scale(9, 0)
+                    .unwrap(),
+            ),
+            0x6802,
+        ),
+        (
+            Arc::new(
+                Decimal64Array::from(vec![826])
+                    .with_precision_and_scale(18, -1)
+                    .unwrap(),
+            ),
+            0x7008,
+        ),
+        (
+            Arc::new(
+                Decimal256Array::from(vec![i256::from_i128(2049)])
+                    .with_precision_and_scale(76, 0)
+                    .unwrap(),
+            ),
+            0x6800,
+        ),
+    ] {
+        let out = cast(&array, &DataType::Float16).unwrap();
+        assert_eq!(
+            out.as_primitive::<Float16Type>().value(0).to_bits(),
+            bits,
+            "{array:?} -> Float16"
+        );
+    }
+}
+
+// Midpoints at every offset within the 64-value blocks and 256-value chunks
+// the cast works in, with nulls, at each kind of scale.
+#[test]
+fn test_cast_long_decimal_array_to_float16_with_midpoints() {
+    let n = 1000;
+    // Repeats every 5, which no block or chunk length is a multiple of
+    const PATTERN: [Option<usize>; 5] = [Some(0), Some(1), Some(2), None, Some(0)];
+    for (scale, values, bits) in [
+        // One f64 division, which lands on midpoints, and a midpoint with too
+        // many digits for it
+        (
+            19i8,
+            [
+                9005069732666016i128,
+                9000301361083984,
+                100048828125 * 10i128.pow(8),
+            ],
+            [0x1361u16, 0x135f, 0x3c00],
+        ),
+        (0, [2049, 2051, 2050], [0x6800, 0x6802, 0x6801]),
+        (-1, [826, 827, 6552], [0x7008, 0x700a, 0x7c00]),
+        // Text path: too many digits, and a scale with no exact power of ten
+        (
+            30,
+            [
+                1500500000000000000000000000000001,
+                1500500000000000000000000000000000,
+                -1500500000000000000000000000000001,
+            ],
+            [0x65dd, 0x65dc, 0xe5dd],
+        ),
+        (
+            25,
+            [298023223876953125, 298023223876953126, 0],
+            [0x0000, 0x0001, 0x0000],
+        ),
+    ] {
+        let array: Decimal128Array = (0..n).map(|i| PATTERN[i % 5].map(|k| values[k])).collect();
+        let array = array.with_precision_and_scale(38, scale).unwrap();
+        let sliced = array.slice(3, n - 5);
+        let out = cast(&sliced, &DataType::Float16).unwrap();
+        let out = out.as_primitive::<Float16Type>();
+        assert_eq!(out.len(), n - 5);
+        for i in 0..out.len() {
+            let actual = out.is_valid(i).then(|| out.value(i).to_bits());
+            assert_eq!(
+                actual,
+                PATTERN[(i + 3) % 5].map(|k| bits[k]),
+                "scale {scale}, index {i}"
+            );
+        }
+    }
+}
+
 // Both sides of every boundary the conversion switches on.
 #[test]
 fn test_cast_decimal_to_float_matches_parsing_its_own_text() {

@@ -919,23 +919,6 @@ where
     Ok(Arc::new(value_builder.finish()))
 }
 
-/// Cast a decimal array to a floating point array.
-///
-/// Conversion is lossy and follows standard floating point semantics. Values
-/// that exceed the representable range become `INFINITY` or `-INFINITY` without
-/// returning an error.
-pub(crate) fn cast_decimal_to_float<D: DecimalType, T: ArrowPrimitiveType, F>(
-    array: &dyn Array,
-    op: F,
-) -> Result<ArrayRef, ArrowError>
-where
-    F: Fn(D::Native) -> T::Native,
-{
-    let array = array.as_primitive::<D>();
-    let array = array.unary::<_, T>(op);
-    Ok(Arc::new(array))
-}
-
 /// Convert an integer to a decimal native value without wrapping.
 ///
 /// `AsPrimitive` / `as` silently truncates when the source is wider than `M`
@@ -1109,13 +1092,7 @@ where
         Int16 => cast_decimal_to_integer::<D, Int16Type>(array, *scale, cast_options),
         Int32 => cast_decimal_to_integer::<D, Int32Type>(array, *scale, cast_options),
         Int64 => cast_decimal_to_integer::<D, Int64Type>(array, *scale, cast_options),
-        Float16 => cast_decimal_to_float::<D, Float16Type, _>(array, |x| {
-            half::f16::from_f64(single_decimal_to_float_lossy::<D, F>(
-                &as_float,
-                x,
-                <i32 as From<i8>>::from(*scale),
-            ))
-        }),
+        Float16 => cast_decimal_to_f16::<D, F>(array, &as_float, *scale),
         Float32 => cast_decimal_to_f32::<D, F>(array, &as_float, *scale),
         Float64 => cast_decimal_to_f64::<D, F>(array, &as_float, *scale),
         Utf8View => value_to_string_view(array, cast_options),

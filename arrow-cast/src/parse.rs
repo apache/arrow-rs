@@ -5,6 +5,7 @@
 //! [`Parser`] implementations for converting strings to Arrow types
 //!
 //! Used by the CSV and JSON readers to convert strings to Arrow types
+use crate::cast::{cmp_decimal_text_to_f16_midpoint, f16_from_nearest_f64};
 use crate::local_time::resolve_local_datetime;
 use arrow_array::ArrowNativeTypeOp;
 use arrow_array::timezone::Tz;
@@ -455,13 +456,13 @@ pub trait Parser: ArrowPrimitiveType {
 
 impl Parser for Float16Type {
     fn parse(string: &str) -> Option<f16> {
-        if let Ok(raw_float) = lexical_core::parse(string.as_bytes()) {
-            return Some(f16::from_f32(raw_float));
-        }
-        let string = trim_pre_and_post_whitespace(string);
-        lexical_core::parse(string.as_bytes())
-            .ok()
-            .map(f16::from_f32)
+        let parse = |s: &str| {
+            let nearest = lexical_core::parse::<f64>(s.as_bytes()).ok()?;
+            Some(f16_from_nearest_f64(nearest, || {
+                cmp_decimal_text_to_f16_midpoint(s, nearest)
+            }))
+        };
+        parse(string).or_else(|| parse(trim_pre_and_post_whitespace(string)))
     }
 }
 
@@ -487,7 +488,7 @@ impl Parser for Float64Type {
 
 /// this is a no-op if the string starts and ends with a digit, otherwise it will trim whitespace from the start and end of the string.
 #[inline]
-fn trim_pre_and_post_whitespace(string: &str) -> &str {
+pub(crate) fn trim_pre_and_post_whitespace(string: &str) -> &str {
     let bytes = string.as_bytes();
     let prefix = bytes.first().is_some_and(|b| !b.is_ascii_digit());
     let suffix = bytes.last().is_some_and(|b| !b.is_ascii_digit());
@@ -3688,6 +3689,27 @@ mod tests {
         assert_eq!(Float64Type::parse("+"), None);
         assert_eq!(TimestampNanosecondType::parse(""), None);
         assert_eq!(Date32Type::parse(""), None);
+    }
+
+    // The f16 nearest each string's exact decimal value, ties to even, as arrow-csv
+    // parses it. Rounding through f32 or f64 first gets the strings just off a
+    // midpoint wrong.
+    #[test]
+    fn test_parse_float16_rounds_once() {
+        for (text, bits) in [
+            ("1.00048828125", Some(0x3c00)), // the midpoint of 0x3c00 and 0x3c01
+            ("1.000488281250000000001", Some(0x3c01)),
+            ("1.000488281249999999999", Some(0x3c00)),
+            (" 1.000488281250000000001\t", Some(0x3c01)),
+            ("-1.000488281250000000001E0", Some(0xbc01)),
+            ("2049", Some(0x6800)),
+            ("2049.0000000000000000001", Some(0x6801)),
+            ("2.98023223876953125000001e-8", Some(0x0001)),
+            ("65520", Some(0x7c00)),
+            ("1.0.0", None),
+        ] {
+            assert_eq!(Float16Type::parse(text).map(f16::to_bits), bits, "{text:?}");
+        }
     }
 
     #[test]
