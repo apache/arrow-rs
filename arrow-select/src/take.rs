@@ -1269,6 +1269,77 @@ fn take_fixed_size_list<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: b
     )
 }
 
+/// Copies `src` into `dst`, which has the same length.
+///
+/// `copy_from_slice` of a length known only at run time calls `memcpy`, which costs more
+/// than copying a short row. Rows of 4 to 32 bytes are copied as two integers, which may
+/// overlap. Unlike fixed-size `copy_from_slice` calls, LLVM does not merge integer copies
+/// across the branches back into one `memcpy` of the run-time length.
+#[inline(always)]
+fn copy_row(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    if (16..=32).contains(&n) {
+        let head = u128::from_ne_bytes(src[..16].try_into().unwrap());
+        let tail = u128::from_ne_bytes(src[n - 16..].try_into().unwrap());
+        dst[..16].copy_from_slice(&head.to_ne_bytes());
+        dst[n - 16..].copy_from_slice(&tail.to_ne_bytes());
+    } else if (8..16).contains(&n) {
+        let head = u64::from_ne_bytes(src[..8].try_into().unwrap());
+        let tail = u64::from_ne_bytes(src[n - 8..].try_into().unwrap());
+        dst[..8].copy_from_slice(&head.to_ne_bytes());
+        dst[n - 8..].copy_from_slice(&tail.to_ne_bytes());
+    } else if (4..8).contains(&n) {
+        let head = u32::from_ne_bytes(src[..4].try_into().unwrap());
+        let tail = u32::from_ne_bytes(src[n - 4..].try_into().unwrap());
+        dst[..4].copy_from_slice(&head.to_ne_bytes());
+        dst[n - 4..].copy_from_slice(&tail.to_ne_bytes());
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
+/// Copies the `row_bytes` long row of `src` at each valid index into the same position of
+/// `out`. Rows start `src_offset` bytes into `src`. The rows of null indices are left as they
+/// are, because a null index can be out of bounds.
+///
+/// `SHORT` copies with [`copy_row`] when there are no null indices. It is a constant, so each
+/// kind of copy gets its own loop.
+#[inline(always)]
+fn copy_rows<I: ArrowPrimitiveType, const SHORT: bool>(
+    out: &mut [u8],
+    src: &[u8],
+    src_offset: usize,
+    row_bytes: usize,
+    indices: &PrimitiveArray<I>,
+) {
+    let copy = |dst: &mut [u8], src: &[u8]| {
+        if SHORT {
+            copy_row(dst, src)
+        } else {
+            dst.copy_from_slice(src)
+        }
+    };
+    if indices.null_count() == 0 {
+        for (out_row, index) in indices.values().iter().enumerate() {
+            let start = src_offset + index.as_usize() * row_bytes;
+            copy(
+                &mut out[out_row * row_bytes..(out_row + 1) * row_bytes],
+                &src[start..start + row_bytes],
+            );
+        }
+    } else {
+        // Not `copy_row`: after the branch on validity, which is hard to predict, it measured
+        // slower than `copy_from_slice` on Linux aarch64
+        for (out_row, index) in indices.values().iter().enumerate() {
+            if indices.is_valid(out_row) {
+                let start = src_offset + index.as_usize() * row_bytes;
+                out[out_row * row_bytes..(out_row + 1) * row_bytes]
+                    .copy_from_slice(&src[start..start + row_bytes]);
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
     child: &ArrayRef,
@@ -1297,20 +1368,10 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     let out_slice = out.as_slice_mut();
 
-    if indices.null_count() == 0 {
-        for (out_row, index) in indices.values().iter().enumerate() {
-            let src_start = child_byte_offset + index.as_usize() * row_bytes;
-            out_slice[out_row * row_bytes..(out_row + 1) * row_bytes]
-                .copy_from_slice(&src[src_start..src_start + row_bytes]);
-        }
+    if row_bytes <= 32 {
+        copy_rows::<_, true>(out_slice, src, child_byte_offset, row_bytes, indices);
     } else {
-        for (out_row, index) in indices.values().iter().enumerate() {
-            if indices.is_valid(out_row) {
-                let src_start = child_byte_offset + index.as_usize() * row_bytes;
-                out_slice[out_row * row_bytes..(out_row + 1) * row_bytes]
-                    .copy_from_slice(&src[src_start..src_start + row_bytes]);
-            }
-        }
+        copy_rows::<_, false>(out_slice, src, child_byte_offset, row_bytes, indices);
     }
     // Expand the per-row null bitmap to per-element: each null row produces `list_size` null elements.
     let child_null_buf = taken_row_nulls
@@ -1373,6 +1434,11 @@ fn take_fixed_size_binary<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES:
         size_usize: usize,
     ) -> Buffer {
         let values_buffer = values.values().as_slice();
+        if size_usize <= 32 {
+            let mut output = vec![0; indices.len() * size_usize];
+            copy_rows::<_, true>(&mut output, values_buffer, 0, size_usize, indices);
+            return output.into();
+        }
         let mut output = Vec::with_capacity(indices.len() * size_usize);
 
         if indices.null_count() == 0 {
@@ -2988,6 +3054,56 @@ mod tests {
             result.nulls().unwrap().iter().collect::<Vec<_>>(),
             vec![true, false, false, true]
         );
+    }
+
+    #[test]
+    fn test_take_fixed_size_widths() {
+        // Widths up to 40 reach each copy of `copy_row` and the `copy_from_slice` fallback.
+        // The null indices hold values out of bounds, which must not be read.
+        let null_indices = UInt32Array::new(
+            vec![6, u32::MAX, 0, 3, 100, 6].into(),
+            Some(NullBuffer::from(vec![true, false, true, true, false, true])),
+        );
+        let valid_indices = UInt32Array::from(vec![6, 2, 0, 3, 5, 6]);
+        let rows = 7;
+        for width in 0..=40 {
+            let bytes: Vec<u8> = (0..rows * width).map(|i| i as u8).collect();
+            let fsb = FixedSizeBinaryArray::try_new_with_len(
+                width as i32,
+                bytes.clone().into(),
+                None,
+                rows,
+            )
+            .unwrap();
+            let field = Arc::new(Field::new_list_field(DataType::UInt8, false));
+            let child = Arc::new(UInt8Array::from(bytes));
+            let fsl =
+                FixedSizeListArray::try_new_with_length(field, width as i32, child, None, rows)
+                    .unwrap();
+            for indices in [&null_indices, &valid_indices] {
+                let taken_fsb = take(&fsb, indices, None).unwrap();
+                let taken_fsb = taken_fsb.as_fixed_size_binary();
+                let taken_fsl = take(&fsl, indices, None).unwrap();
+                let taken_fsl = taken_fsl.as_fixed_size_list();
+                for (i, index) in indices.iter().enumerate() {
+                    match index {
+                        Some(index) => {
+                            let index = index as usize;
+                            assert_eq!(taken_fsb.value(i), fsb.value(index), "width {width}");
+                            assert_eq!(
+                                taken_fsl.value(i).to_data(),
+                                fsl.value(index).to_data(),
+                                "width {width}"
+                            );
+                        }
+                        None => {
+                            assert!(taken_fsb.is_null(i), "width {width}");
+                            assert!(taken_fsl.is_null(i), "width {width}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
