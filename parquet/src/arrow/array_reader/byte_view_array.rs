@@ -767,7 +767,8 @@ mod tests {
     use crate::{
         arrow::{
             array_reader::test_util::{
-                byte_array_all_encodings, delta_pages_declaring, encode_byte_array, utf8_column,
+                byte_array_all_encodings, declared_count_error, delta_pages_declaring,
+                encode_byte_array, utf8_column,
             },
             buffer::view_buffer::ViewBuffer,
             record_reader::buffer::ValuesBuffer,
@@ -789,7 +790,7 @@ mod tests {
                 let mut decoder = ByteViewArrayColumnValueDecoder::new(&column_desc);
                 let err = decoder.set_data(encoding, page, 4, Some(4)).unwrap_err();
                 assert!(
-                    err.to_string().contains("but the page has at most 4"),
+                    err.to_string().contains(&declared_count_error(count, 4)),
                     "{err}"
                 );
             }

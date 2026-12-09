@@ -638,7 +638,7 @@ enum Decoder {
 mod tests {
     use super::*;
     use crate::arrow::ArrowWriter;
-    use crate::arrow::array_reader::test_util::delta_pages_declaring;
+    use crate::arrow::array_reader::test_util::{declared_count_error, delta_pages_declaring};
     use crate::arrow::arrow_reader::{
         ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
     };
@@ -729,7 +729,7 @@ mod tests {
                 let mut decoder = ValueDecoder::new(&column_desc);
                 let err = decoder.set_data(encoding, page, 4, Some(4)).unwrap_err();
                 assert!(
-                    err.to_string().contains("but the page has at most 4"),
+                    err.to_string().contains(&declared_count_error(count, 4)),
                     "{err}"
                 );
             }

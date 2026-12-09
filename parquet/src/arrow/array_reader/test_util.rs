@@ -61,6 +61,16 @@ pub fn delta_pages_declaring(count: u64, num_values: usize) -> Vec<(Encoding, By
     ]
 }
 
+/// Returns the error a `DELTA_BINARY_PACKED` header declaring `count` values gets on a
+/// page holding at most `max_values` values; a count that does not fit a `usize`
+/// (2^60 on 32-bit targets) is refused while parsing the header
+pub fn declared_count_error(count: u64, max_values: usize) -> String {
+    match usize::try_from(count) {
+        Ok(_) => format!("but the page has at most {max_values}"),
+        Err(_) => "invalid 'values_left'".to_string(),
+    }
+}
+
 /// Returns a `DELTA_BINARY_PACKED` header declaring `count` values, with no blocks
 fn delta_binary_packed_header(count: u64) -> Bytes {
     let mut writer = BitWriter::new(32);

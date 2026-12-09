@@ -607,12 +607,8 @@ where
         }
 
         // Each block after the first value carries its min delta (at least one byte)
-        // and one bit width byte per mini block
-        let blocks = match (values.saturating_sub(1), self.block_size) {
-            (0, _) => 0,
-            (_, 0) => return Err(general_err!("'block_size' must not be zero")),
-            (rest, block_size) => rest.div_ceil(block_size),
-        };
+        // and one bit width byte per mini block; `set_data` refuses a zero block size
+        let blocks = values.saturating_sub(1).div_ceil(self.block_size);
         let min_bytes = blocks.saturating_mul(self.mini_blocks_per_block.saturating_add(1));
         let bytes_left = self.bit_reader.bytes_left();
         if min_bytes > bytes_left {
@@ -716,6 +712,10 @@ where
             .ok_or_else(|| eof_err!("Not enough data to decode 'mini_blocks_per_block'"))?
             .try_into()
             .map_err(|_| general_err!("invalid 'mini_blocks_per_block'"))?;
+
+        if self.block_size == 0 {
+            return Err(general_err!("'block_size' must not be zero"));
+        }
 
         if self.mini_blocks_per_block == 0 {
             return Err(general_err!("cannot have zero miniblocks per block"));
@@ -1144,9 +1144,17 @@ impl<T: DataType> Decoder<T> for DeltaByteArrayDecoder<T> {
                 self.prefix_lengths.resize(num_prefixes, 0);
                 prefix_len_decoder.get(&mut self.prefix_lengths[..])?;
 
+                // There is one suffix per prefix
                 let mut suffix_decoder = DeltaLengthByteArrayDecoder::new();
                 suffix_decoder
-                    .set_data(data.slice(prefix_len_decoder.get_offset()..), num_values)?;
+                    .set_data(data.slice(prefix_len_decoder.get_offset()..), num_prefixes)?;
+                if suffix_decoder.num_values != num_prefixes {
+                    return Err(general_err!(
+                        "inconsistent DELTA_BYTE_ARRAY lengths, prefixes: {}, suffixes: {}",
+                        num_prefixes,
+                        suffix_decoder.num_values
+                    ));
+                }
                 self.suffix_decoder = Some(suffix_decoder);
                 self.num_values = num_prefixes;
                 self.current_idx = 0;
@@ -1318,6 +1326,16 @@ mod tests {
         errors.into_iter().map(|e| e.to_string()).collect()
     }
 
+    /// Returns the error a DELTA_BINARY_PACKED header declaring `count` values gets on a
+    /// page holding at most `max_values` values; a count that does not fit a `usize`
+    /// (2^60 on 32-bit targets) is refused while parsing the header
+    fn declared_count_error(count: u64, max_values: usize) -> String {
+        match usize::try_from(count) {
+            Ok(_) => format!("but the page has at most {max_values}"),
+            Err(_) => "invalid 'values_left'".to_string(),
+        }
+    }
+
     #[test]
     fn test_delta_length_count_exceeds_num_values() {
         let mut zeros = get_encoder::<Int32Type>(
@@ -1331,13 +1349,14 @@ mod tests {
         for count in [1 << 31, 1 << 60, 5] {
             let declaring = delta_binary_packed_header(count);
             // Lengths for DELTA_LENGTH_BYTE_ARRAY, prefix lengths for DELTA_BYTE_ARRAY
+            let expected = declared_count_error(count, 4);
             for err in delta_set_data_errors(declaring.clone(), 4, true) {
-                assert!(err.contains("but the page has at most 4"), "{err}");
+                assert!(err.contains(&expected), "{err}");
             }
             // Suffix lengths for DELTA_BYTE_ARRAY
             let suffix: Bytes = [zeros.clone(), declaring].concat().into();
             for err in delta_set_data_errors(suffix, 4, false) {
-                assert!(err.contains("but the page has at most 4"), "{err}");
+                assert!(err.contains(&expected), "{err}");
             }
         }
 
@@ -1365,6 +1384,47 @@ mod tests {
             {
                 assert!(err.contains("but the page has at most 2"), "{err}");
             }
+        }
+    }
+
+    #[test]
+    fn test_delta_byte_array_suffix_count_bounded_by_prefix_count() {
+        let mut prefixes = get_encoder::<Int32Type>(
+            Encoding::DELTA_BINARY_PACKED,
+            &create_test_col_desc_ptr(-1, Type::INT32),
+        )
+        .unwrap();
+        prefixes.put(&[0; 2]).unwrap();
+        let prefixes = prefixes.flush_buffer().unwrap();
+
+        // On a page with many nulls, a suffix stream declaring more values than the
+        // prefix stream is refused before its lengths are sized or decoded
+        let suffix: Bytes = [prefixes.clone(), delta_binary_packed_header(1000)]
+            .concat()
+            .into();
+        for err in delta_set_data_errors(suffix, 1000, false) {
+            assert!(err.contains("but the page has at most 2"), "{err}");
+        }
+
+        // A suffix stream declaring fewer values than the prefix stream
+        let mut suffixes = get_encoder::<Int32Type>(
+            Encoding::DELTA_BINARY_PACKED,
+            &create_test_col_desc_ptr(-1, Type::INT32),
+        )
+        .unwrap();
+        suffixes.put(&[1]).unwrap();
+        let suffix: Bytes = [
+            prefixes,
+            suffixes.flush_buffer().unwrap(),
+            Bytes::from_static(b"a"),
+        ]
+        .concat()
+        .into();
+        for err in delta_set_data_errors(suffix, 2, false) {
+            assert!(
+                err.contains("inconsistent DELTA_BYTE_ARRAY lengths, prefixes: 2, suffixes: 1"),
+                "{err}"
+            );
         }
     }
 
@@ -1991,6 +2051,23 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Parquet error: cannot have zero miniblocks per block"
+        );
+    }
+
+    #[test]
+    fn test_delta_bit_packed_zero_block_size() {
+        // It is invalid for block_size to be 0
+        let data = vec![
+            0, // block_size = 0
+            4, // mini_blocks_per_block = 4
+            3, // values = 3
+            0, // first value = 0
+        ];
+        let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
+        let err = decoder.set_data(data.into(), 3).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: 'block_size' must not be zero"
         );
     }
 

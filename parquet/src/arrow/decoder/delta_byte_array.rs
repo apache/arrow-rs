@@ -29,18 +29,19 @@ impl DeltaByteArrayDecoder {
         let mut prefix_lengths = vec![0; num_prefix];
         assert_eq!(prefix.get(&mut prefix_lengths)?, num_prefix);
 
+        // There is one suffix per prefix
         let mut suffix = DeltaBitPackDecoder::<Int32Type>::new();
-        suffix.set_data(data.slice(prefix.get_offset()..), num_values)?;
+        suffix.set_data(data.slice(prefix.get_offset()..), num_prefix)?;
 
-        let num_suffix = suffix.checked_values_left(num_values)?;
-        let mut suffix_lengths = vec![0; num_suffix];
-        assert_eq!(suffix.get(&mut suffix_lengths)?, num_suffix);
-
+        let num_suffix = suffix.checked_values_left(num_prefix)?;
         if num_prefix != num_suffix {
             return Err(general_err!(format!(
                 "inconsistent DELTA_BYTE_ARRAY lengths, prefixes: {num_prefix}, suffixes: {num_suffix}"
             )));
         }
+
+        let mut suffix_lengths = vec![0; num_suffix];
+        assert_eq!(suffix.get(&mut suffix_lengths)?, num_suffix);
 
         assert_eq!(prefix_lengths.len(), suffix_lengths.len());
 
@@ -140,6 +141,7 @@ impl DeltaByteArrayDecoder {
 mod tests {
     use super::*;
     use crate::encodings::encoding::{DeltaBitPackEncoder, Encoder};
+    use crate::util::bit_util::BitWriter;
 
     fn page(prefixes: &[i32], suffixes: &[i32], payload: &[u8]) -> Bytes {
         let mut page = vec![];
@@ -150,6 +152,28 @@ mod tests {
         }
         page.extend_from_slice(payload);
         page.into()
+    }
+
+    #[test]
+    fn test_suffix_count_bounded_by_prefix_count() {
+        // On a page with many nulls, a suffix stream declaring more values than the
+        // prefix stream is refused before its lengths are sized or decoded
+        let mut prefixes = DeltaBitPackEncoder::<Int32Type>::new();
+        prefixes.put(&[0, 0]).unwrap();
+        let mut data = prefixes.flush_buffer().unwrap().to_vec();
+        let mut suffixes = BitWriter::new(32);
+        suffixes.put_vlq_int(128); // block size
+        suffixes.put_vlq_int(4); // mini blocks per block
+        suffixes.put_vlq_int(1000); // values
+        suffixes.put_zigzag_vlq_int(0); // first value
+        data.extend_from_slice(&suffixes.consume());
+        let Err(err) = DeltaByteArrayDecoder::new(data.into(), 1000) else {
+            panic!("expected error");
+        };
+        assert!(
+            err.to_string().contains("but the page has at most 2"),
+            "{err}"
+        );
     }
 
     #[test]
