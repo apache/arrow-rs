@@ -51,7 +51,9 @@ use arrow_array::builder::*;
 use arrow_array::cast::AsArray;
 use arrow_array::*;
 use arrow_buffer::{BooleanBuffer, IntervalDayTime};
-use arrow_schema::{DataType as ArrowDataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{
+    DataType as ArrowDataType, Field, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit,
+};
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 
