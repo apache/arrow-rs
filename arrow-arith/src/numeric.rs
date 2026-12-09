@@ -1426,7 +1426,9 @@ trait SignBits: ArrowNativeTypeOp + Shr<u8, Output = Self> + BitXor<Output = Sel
 
 impl<T> SignBits for T where T: ArrowNativeTypeOp + Shr<u8, Output = T> + BitXor<Output = T> {}
 
-/// -1 if `v` is negative, otherwise 0, by an arithmetic shift of the sign bit across `v`
+/// -1 if `v` is negative, otherwise 0, by an arithmetic shift of the sign bit across `v`. This is
+/// `XSIGN` in table 3.1 of
+/// [Granlund and Montgomery, "Division by Invariant Integers using Multiplication" (1994)](https://gmplib.org/~tege/divcnst-pldi94.pdf)
 #[inline]
 fn sign_mask<T: SignBits>(v: T) -> T {
     // Below 256, so it fits the `u8` that `i256` shifts by
@@ -1434,7 +1436,9 @@ fn sign_mask<T: SignBits>(v: T) -> T {
 }
 
 /// `-|v|`, which unlike `|v|` is defined for every `v`, including `MIN`. With `s = sign_mask(v)`,
-/// `v ^ s` is `v` when `v >= 0` and `-v - 1` when `v < 0`, so `s - (v ^ s)` is `-v` or `v`
+/// `v ^ s` is `v` when `v >= 0` and `-v - 1` when `v < 0`, so `s - (v ^ s)` is `-v` or `v`. It is
+/// the negation of `(v ^ s) - s`, the conditional negation that figure 5.1 of the paper
+/// [`sign_mask`] cites applies to the quotient
 #[inline]
 fn neg_abs<T: SignBits>(v: T) -> T {
     let s = sign_mask(v);
@@ -1447,14 +1451,20 @@ fn neg_abs<T: SignBits>(v: T) -> T {
 /// Whether a value rounds depends on the data, so this uses only arithmetic and bit operations,
 /// leaving nothing that LLVM lowers to a branch:
 ///
-/// - `excess` is `2|r| - |d|`, computed as `(-|d| + |r|) + |r|`. `|r| < |d|`, so both sums
-///   stay between `-|d|` and `|d|`, where `2 * |r|` would overflow for `|d|` above `MAX / 2`.
-///   When `r` is 0, `excess` is `-|d|`, which is negative.
+/// - `excess` is `2|r| - |d|`, computed as `(-|d| + |r|) + |r|`. This is the test
+///   `|r| >= |d| - |r|` from
+///   [apache/arrow-rs#12426](https://github.com/apache/arrow-rs/issues/12426#issuecomment-7119576580),
+///   in negative magnitudes so that it holds for `d = MIN`. `|r| < |d|`, so both sums stay
+///   between `-|d|` and `|d|`, where `2 * |r|` would overflow for `|d|` above `MAX / 2`. When `r`
+///   is 0, `excess` is `-|d|`, which is negative.
 /// - `b` is 1 when `excess >= 0`, that is when `|r|` is at least half of `|d|`, and 0 otherwise,
 ///   because `sign_mask(excess)` is 0 or -1.
 /// - `r` has the sign of the dividend whenever it isn't 0, so `s = sign_mask(r ^ d)` is -1 when
-///   the exact quotient is negative and 0 otherwise. `(b ^ s) - s` is then `b` or `-b`, the
-///   step away from zero.
+///   the exact quotient is negative and 0 otherwise. The sign bit of `r ^ d` is the XOR of the
+///   sign bits, so `s` is the EOR of two sign masks, as `q_sign` is in section 6 of
+///   [Granlund and Montgomery, "Division by Invariant Integers using Multiplication" (1994)](https://gmplib.org/~tege/divcnst-pldi94.pdf).
+///   `(b ^ s) - s` is then `b` or `-b`, the step away from zero, by the conditional negation in
+///   figure 5.1 of that paper.
 ///
 /// Simpler forms of the last step compiled to a branch on each value for `i128` on x86_64: an
 /// `if`, an AND of the step with a mask from the sign of `excess`, which LLVM turns into a
