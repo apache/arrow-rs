@@ -39,9 +39,7 @@ impl PageEncryptor {
                 Ok(Some(Self {
                     file_encryptor: file_encryptor.clone(),
                     block_encryptor,
-                    ctr: file_encryptor
-                        .column_ctr_encryptor(column_path)?
-                        .map(Box::new),
+                    ctr: file_encryptor.column_ctr_encryptor(column_path)?,
                     row_group_index,
                     column_index,
                     page_index: 0,
@@ -58,7 +56,7 @@ impl PageEncryptor {
 
     fn encrypt_page(&mut self, page: &CompressedPage) -> Result<Vec<u8>> {
         if let Some(ctr) = &mut self.ctr {
-            return ctr.encrypt(page.data(), &[]);
+            return ctr.encrypt(page.data());
         }
         let module_type = if page.compressed_page().is_data_page() {
             ModuleType::DataPage

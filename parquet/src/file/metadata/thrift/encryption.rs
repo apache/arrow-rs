@@ -5,7 +5,10 @@
 //! Encryption support for Thrift serialization
 
 use crate::{
-    encryption::decrypt::{FileDecryptionProperties, FileDecryptor},
+    encryption::{
+        decrypt::{FileDecryptionProperties, FileDecryptor},
+        encrypt::ParquetCipher,
+    },
     errors::{ParquetError, Result},
     file::{
         column_crypto_metadata::ColumnCryptoMetaData,
@@ -301,9 +304,9 @@ fn get_file_decryptor(
     footer_key_metadata: Option<&[u8]>,
     file_decryption_properties: &Arc<FileDecryptionProperties>,
 ) -> Result<FileDecryptor> {
-    let (algo, use_ctr) = match encryption_algorithm {
-        EncryptionAlgorithm::AES_GCM_V1(algo) => (algo, false),
-        EncryptionAlgorithm::AES_GCM_CTR_V1(algo) => (algo, true),
+    let (algo, algorithm) = match encryption_algorithm {
+        EncryptionAlgorithm::AES_GCM_V1(algo) => (algo, ParquetCipher::AesGcmV1),
+        EncryptionAlgorithm::AES_GCM_CTR_V1(algo) => (algo, ParquetCipher::AesGcmCtrV1),
     };
     let aad_file_unique = algo
         .aad_file_unique
@@ -319,6 +322,6 @@ fn get_file_decryptor(
         footer_key_metadata,
         aad_file_unique,
         aad_prefix,
-        use_ctr,
+        algorithm,
     )
 }

@@ -61,8 +61,8 @@ half = { version = "2.1", default-features = false, features = ["num-traits"] }
 crc32fast = { version = "1.4.2", optional = true, default-features = false }
 simdutf8 = { workspace = true , optional = true }
 ring = { version = "0.17", default-features = false, features = ["std"], optional = true }
-aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"], optional = true }
-ctr = { version = "0.9.2", default-features = false, optional = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"], optional = true }
+ctr = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
 chrono = { workspace = true }

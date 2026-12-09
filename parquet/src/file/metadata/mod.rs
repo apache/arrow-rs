@@ -2301,6 +2301,7 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn test_memory_size_with_decryptor() {
         use crate::encryption::decrypt::FileDecryptionProperties;
+        use crate::encryption::encrypt::ParquetCipher;
         use crate::file::metadata::thrift::encryption::AesParameters;
 
         let schema_descr = get_test_schema_descr();
@@ -2355,7 +2356,7 @@ mod tests {
             footer_key_metadata.as_deref(),
             aad_file_unique,
             aad_prefix,
-            false,
+            ParquetCipher::AesGcmV1,
         )
         .unwrap();
 
@@ -2364,7 +2365,7 @@ mod tests {
             .set_file_decryptor(Some(decryptor))
             .build();
 
-        let expected_size_with_decryptor = 3104;
+        let expected_size_with_decryptor = 3112;
         assert!(expected_size_with_decryptor > base_expected_size);
 
         assert_eq!(

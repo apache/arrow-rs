@@ -50,7 +50,7 @@ The `parquet` crate provides the following features which may be enabled in your
 - `crc` - enables functionality to automatically verify checksums of each page (if present) when decoding
 - `experimental` - Experimental APIs which may change, even between minor releases
 - `simdutf8` (default) - Use the [`simdutf8`] crate for SIMD-accelerated UTF-8 validation
-- `encryption` - read and write AES_GCM_V1 and AES_GCM_CTR_V1 files with 128-, 192-, or 256-bit keys
+- `encryption` - support for reading / writing encrypted Parquet files (`AES_GCM_V1` and `AES_GCM_CTR_V1` with 128-, 192-, or 256-bit keys)
 - `variant_experimental` - ⚠️ Experimental [Parquet Variant] support, which may change, even between minor releases.
 - `file_experimental` - ⚠️ Experimental [Parquet FILE] logical type support, which may change, even between minor releases.
 - `geospatial` - ⚠️ Experimental geospatial support, which may change, even between minor releases.
