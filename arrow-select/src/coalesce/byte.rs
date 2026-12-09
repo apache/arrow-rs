@@ -211,6 +211,10 @@ where
         Ok(())
     }
 
+    fn start_array(&mut self, rows: usize, _compact: bool) {
+        self.batch_size = rows;
+    }
+
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
         Ok(Arc::new(self.direct.finish()))
     }

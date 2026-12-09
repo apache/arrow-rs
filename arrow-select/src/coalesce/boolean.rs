@@ -231,6 +231,11 @@ impl InProgressArray for InProgressBooleanArray {
         Ok(())
     }
 
+    fn start_array(&mut self, rows: usize, _compact: bool) {
+        self.batch_size = rows;
+        self.nulls = NullBufferBuilder::new(rows);
+    }
+
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
         let values = self
             .values

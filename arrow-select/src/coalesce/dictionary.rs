@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::{InProgressArray, generic::GenericInProgressArray};
+use super::{InProgressArray, RowBytes, array_bytes, generic::GenericInProgressArray};
 use crate::dictionary::{KeyMapping, child_values_ptr_eq, merge_dictionary_values_with_masks};
 use crate::take::{TakeOptions, take};
 use ahash::RandomState;
@@ -271,6 +271,24 @@ impl<K: ArrowDictionaryKeyType> InProgressArray for InProgressDictionaryArray<K>
         });
         self.len += indices.len();
         Ok(())
+    }
+
+    fn source_bytes(&self, source: &dyn Array) -> RowBytes {
+        let dictionary = source.as_dictionary::<K>();
+        let values = dictionary.values();
+        let keys_bytes = array_bytes(dictionary.keys());
+        let values_bytes = array_bytes(values.as_ref());
+        let is_kept = |kept| child_values_ptr_eq(kept, values);
+        RowBytes {
+            whole_bytes: keys_bytes,
+            split_bytes: keys_bytes,
+            batch_rows: source.len(),
+            shared_bytes: values_bytes,
+            added_shared_bytes: match self.sources.iter().any(is_kept) {
+                true => 0,
+                false => values_bytes,
+            },
+        }
     }
 
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {

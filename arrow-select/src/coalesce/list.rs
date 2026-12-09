@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::InProgressArray;
+use super::{InProgressArray, array_bytes, compact_array};
 use crate::concat::concat;
 use crate::filter::{FilterPredicate, FilterSelection};
 use crate::interleave::interleave;
@@ -31,6 +31,10 @@ pub(crate) struct InProgressListArray {
     source_data_referenced_in_buffers: bool,
     /// Memory retained by buffered arrays that is not counted by `source`.
     total_size_of_non_shared_buffers: usize,
+    /// Should the finished array own its buffers. See [`InProgressArray::start_array`].
+    compact: bool,
+    /// Does the last slice taken by `copy_rows` hold every row of its source.
+    last_slice_is_whole: bool,
 }
 
 impl InProgressListArray {
@@ -44,6 +48,8 @@ impl InProgressListArray {
             sparse_source_bytes: 0,
             source_data_referenced_in_buffers: false,
             total_size_of_non_shared_buffers: 0,
+            compact: false,
+            last_slice_is_whole: false,
         }
     }
 
@@ -91,6 +97,7 @@ impl InProgressArray for InProgressListArray {
             ArrowError::InvalidArgumentError("InProgressListArray source not set".into())
         })?;
         self.source_data_referenced_in_buffers = true;
+        self.last_slice_is_whole = offset == 0 && len == source.len();
         self.buffered_arrays.push(source.slice(offset, len));
         Ok(())
     }
@@ -130,10 +137,23 @@ impl InProgressArray for InProgressListArray {
         Ok(())
     }
 
+    fn start_array(&mut self, _rows: usize, compact: bool) {
+        self.compact = compact;
+    }
+
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
         self.flush_sparse()?;
         let result = match self.buffered_arrays.len() {
             0 => new_empty_array(&self.data_type),
+            // Under a target a slice keeps its source's buffers only if it is the whole
+            // source and they hold at most twice its bytes, as views do
+            1 if self.compact
+                && !(self.last_slice_is_whole
+                    && self.buffered_arrays[0].get_buffer_memory_size()
+                        <= 2 * array_bytes(self.buffered_arrays[0].as_ref())) =>
+            {
+                compact_array(&self.buffered_arrays[0])?
+            }
             1 => self.buffered_arrays.pop().unwrap(),
             _ => concat(
                 &self
