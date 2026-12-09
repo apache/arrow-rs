@@ -2924,31 +2924,77 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_zero_width_fixed_size_list_roundtrip() {
+    #[rstest]
+    #[case::boolean(DataType::Boolean)]
+    #[case::sparse_union(DataType::Union(UnionFields::empty(), UnionMode::Sparse))]
+    #[case::dense_union(DataType::Union(UnionFields::empty(), UnionMode::Dense))]
+    fn test_zero_width_fixed_size_list_roundtrip(#[case] element_type: DataType) {
         for sort_option in all_sort_options() {
-            // With a zero byte width and no nulls, the decoded length cannot be
-            // inferred from the value or null buffers and must come from the row count
-            for with_null in [true, false] {
-                let nulls = if with_null {
-                    Some(NullBuffer::from(vec![true, false, true, false, true]))
-                } else {
-                    None
-                };
+            for nulls in [
+                None,
+                Some(NullBuffer::from(vec![true, false, true, false, true])),
+                Some(NullBuffer::new_null(5)),
+            ] {
                 let col: ArrayRef = Arc::new(
                     FixedSizeListArray::try_new_with_length(
-                        Arc::new(Field::new("item", DataType::Boolean, false)),
+                        Arc::new(Field::new("item", element_type.clone(), false)),
                         0,
-                        new_empty_array(&DataType::Boolean),
+                        new_empty_array(&element_type),
                         nulls,
                         5,
                     )
                     .unwrap(),
                 );
 
-                test_roundtrip(sort_option, col);
+                test_roundtrip(sort_option, Arc::clone(&col));
+                test_roundtrip(sort_option, col.slice(0, 0));
+
+                // The zero-width list must still consume its validity byte.
+                let tail: ArrayRef = Arc::new(Int32Array::from(vec![4, 3, 2, 1, 0]));
+                let columns = [col, tail];
+                let converter = RowConverter::new(
+                    columns
+                        .iter()
+                        .map(|col| {
+                            SortField::new_with_options(col.data_type().clone(), sort_option)
+                        })
+                        .collect(),
+                )
+                .unwrap();
+                let rows = converter.convert_columns(&columns).unwrap();
+                let back = converter.convert_rows(&rows).unwrap();
+                assert_eq!(back, columns);
+                for col in back {
+                    col.to_data().validate_full().unwrap();
+                }
             }
         }
+    }
+
+    #[test]
+    fn test_zero_width_fixed_size_list_dictionary_roundtrip() {
+        let element_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let col: ArrayRef = Arc::new(
+            FixedSizeListArray::try_new_with_length(
+                Arc::new(Field::new("item", element_type.clone(), true)),
+                0,
+                new_empty_array(&element_type),
+                Some(NullBuffer::from(vec![true, false])),
+                2,
+            )
+            .unwrap(),
+        );
+        let converter = RowConverter::new(vec![SortField::new(col.data_type().clone())]).unwrap();
+        let rows = converter.convert_columns(&[Arc::clone(&col)]).unwrap();
+        let back = converter.convert_rows(&rows).unwrap();
+        let out = back[0].as_fixed_size_list();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.value_length(), 0);
+        assert_eq!(out.nulls(), col.nulls());
+        assert_eq!(out.values().data_type(), &DataType::Utf8);
+        assert_eq!(out.values().len(), 0);
+        out.to_data().validate_full().unwrap();
     }
 
     #[rstest]

@@ -378,14 +378,18 @@ pub unsafe fn decode_fixed_size_list(
     let num_rows = rows.len();
     let nulls = fixed::try_decode_nulls(rows)?;
 
-    let null_element_encoded =
-        converter.convert_columns(&[new_null_array(element_field.data_type(), 1)])?;
-    let null_element_encoded = null_element_encoded.row(0);
-    let null_element_slice = null_element_encoded.as_ref();
+    // Zero-width lists have no child values; an empty union cannot represent a null element.
+    let null_element_encoded = (value_length != 0)
+        .then(|| converter.convert_columns(&[new_null_array(element_field.data_type(), 1)]))
+        .transpose()?;
+    let null_element_encoded = null_element_encoded.as_ref().map(|rows| rows.row(0));
+    let null_element_slice = null_element_encoded
+        .as_ref()
+        .map_or(&[][..], |row| row.as_ref());
 
     // Every element of these types, null or not, has the encoded length of a null element
-    let element_width =
-        is_fixed_width(element_field.data_type()).then_some(null_element_slice.len());
+    let element_width = (value_length != 0 && is_fixed_width(element_field.data_type()))
+        .then_some(null_element_slice.len());
 
     let mut child_rows = Vec::with_capacity(num_rows * value_length);
     for row in rows {
