@@ -1428,7 +1428,8 @@ impl<T> SignBits for T where T: ArrowNativeTypeOp + Shr<u8, Output = T> + BitXor
 
 /// -1 if `v` is negative, otherwise 0, by an arithmetic shift of the sign bit across `v`. This is
 /// `XSIGN` in table 3.1 of
-/// [Granlund and Montgomery, "Division by Invariant Integers using Multiplication" (1994)](https://gmplib.org/~tege/divcnst-pldi94.pdf)
+/// [Granlund and Montgomery, "Division by Invariant Integers using Multiplication" (1994)](https://gmplib.org/~tege/divcnst-pldi94.pdf),
+/// and the shift that sections 2-4 and 2-10 of Warren, "Hacker's Delight", 2nd edition, start from
 #[inline]
 fn sign_mask<T: SignBits>(v: T) -> T {
     // Below 256, so it fits the `u8` that `i256` shifts by
@@ -1436,9 +1437,8 @@ fn sign_mask<T: SignBits>(v: T) -> T {
 }
 
 /// `-|v|`, which unlike `|v|` is defined for every `v`, including `MIN`. With `s = sign_mask(v)`,
-/// `v ^ s` is `v` when `v >= 0` and `-v - 1` when `v < 0`, so `s - (v ^ s)` is `-v` or `v`. It is
-/// the negation of `(v ^ s) - s`, the conditional negation that figure 5.1 of the paper
-/// [`sign_mask`] cites applies to the quotient
+/// `v ^ s` is `v` when `v >= 0` and `-v - 1` when `v < 0`, so `s - (v ^ s)` is `-v` or `v`. This is
+/// `nabs` in section 2-4 of Warren, "Hacker's Delight", 2nd edition
 #[inline]
 fn neg_abs<T: SignBits>(v: T) -> T {
     let s = sign_mask(v);
@@ -1460,11 +1460,10 @@ fn neg_abs<T: SignBits>(v: T) -> T {
 /// - `b` is 1 when `excess >= 0`, that is when `|r|` is at least half of `|d|`, and 0 otherwise,
 ///   because `sign_mask(excess)` is 0 or -1.
 /// - `r` has the sign of the dividend whenever it isn't 0, so `s = sign_mask(r ^ d)` is -1 when
-///   the exact quotient is negative and 0 otherwise. The sign bit of `r ^ d` is the XOR of the
-///   sign bits, so `s` is the EOR of two sign masks, as `q_sign` is in section 6 of
-///   [Granlund and Montgomery, "Division by Invariant Integers using Multiplication" (1994)](https://gmplib.org/~tege/divcnst-pldi94.pdf).
-///   `(b ^ s) - s` is then `b` or `-b`, the step away from zero, by the conditional negation in
-///   figure 5.1 of that paper.
+///   the exact quotient is negative and 0 otherwise. `(b ^ s) - s` is then `b` or `-b`, the step
+///   away from zero. Because `b >= 0`, this is `ISIGN(b, r ^ d)`, computed as `(abs(x) ^ t) - t`
+///   with `t = y >> 31`, the transfer of sign function in section 2-10 of Warren, "Hacker's
+///   Delight", 2nd edition, which gives `b` the sign of `r ^ d`.
 ///
 /// Simpler forms of the last step compiled to a branch on each value for `i128` on x86_64: an
 /// `if`, an AND of the step with a mask from the sign of `excess`, which LLVM turns into a
