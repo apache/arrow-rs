@@ -18,6 +18,7 @@ use arrow_buffer::bit_chunk_iterator::BitChunks;
 use std::ops::Range;
 
 /// Checks each page for a selected bit without expanding the mask into runs.
+#[inline(never)]
 pub(super) fn scan_ranges_from_mask(
     mask: &BooleanBuffer,
     page_locations: &[PageLocation],
