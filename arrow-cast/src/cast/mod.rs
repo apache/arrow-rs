@@ -43,8 +43,7 @@ use crate::cast::list::*;
 use crate::cast::map::*;
 pub(crate) use crate::cast::numeric::{
     cast_bool_to_numeric, cast_f64_to_f16, cast_numeric_arrays, cast_numeric_to_bool,
-    cmp_decimal_text_to_f16_midpoint, f16_from_nearest_f64, fix_f16_midpoints, narrow_f64_to_f16,
-    round_to_f16_via_f64,
+    cmp_decimal_text_to_f16_midpoint, round_to_f16_via_f64,
 };
 pub use crate::cast::numeric::{cast_num_to_bool, num_cast, single_bool_to_numeric};
 use crate::cast::run_array::*;
@@ -1189,7 +1188,7 @@ pub fn cast_with_options(
             Int16 => parse_string::<Int16Type, i32>(array, cast_options),
             Int32 => parse_string::<Int32Type, i32>(array, cast_options),
             Int64 => parse_string::<Int64Type, i32>(array, cast_options),
-            Float16 => parse_string_to_f16(array.as_string::<i32>(), cast_options),
+            Float16 => parse_string::<Float16Type, i32>(array, cast_options),
             Float32 => parse_string::<Float32Type, i32>(array, cast_options),
             Float64 => parse_string::<Float64Type, i32>(array, cast_options),
             Date32 => parse_string::<Date32Type, i32>(array, cast_options),
@@ -1272,7 +1271,7 @@ pub fn cast_with_options(
             Int16 => parse_string_view::<Int16Type>(array, cast_options),
             Int32 => parse_string_view::<Int32Type>(array, cast_options),
             Int64 => parse_string_view::<Int64Type>(array, cast_options),
-            Float16 => parse_string_to_f16(array.as_string_view(), cast_options),
+            Float16 => parse_string_view::<Float16Type>(array, cast_options),
             Float32 => parse_string_view::<Float32Type>(array, cast_options),
             Float64 => parse_string_view::<Float64Type>(array, cast_options),
             Date32 => parse_string_view::<Date32Type>(array, cast_options),
@@ -1342,7 +1341,7 @@ pub fn cast_with_options(
             Int16 => parse_string::<Int16Type, i64>(array, cast_options),
             Int32 => parse_string::<Int32Type, i64>(array, cast_options),
             Int64 => parse_string::<Int64Type, i64>(array, cast_options),
-            Float16 => parse_string_to_f16(array.as_string::<i64>(), cast_options),
+            Float16 => parse_string::<Float16Type, i64>(array, cast_options),
             Float32 => parse_string::<Float32Type, i64>(array, cast_options),
             Float64 => parse_string::<Float64Type, i64>(array, cast_options),
             Date32 => parse_string::<Date32Type, i64>(array, cast_options),

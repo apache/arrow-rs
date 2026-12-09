@@ -5,9 +5,8 @@
 use crate::cast::*;
 use crate::parse::{
     IntervalParseConfig, IntervalUnit as IntervalParseUnit, NANOS_PER_DAY,
-    parse_interval_month_day_nano_config, trim_pre_and_post_whitespace,
+    parse_interval_month_day_nano_config,
 };
-use arrow_array::iterator::ArrayIter;
 use arrow_buffer::NullBuffer;
 
 pub(crate) fn cast_bool_to_string<A>(array: &dyn Array) -> Result<ArrayRef, ArrowError>
@@ -98,24 +97,7 @@ fn parse_string_iter<
     cast_options: &CastOptions,
     nulls: F,
 ) -> Result<ArrayRef, ArrowError> {
-    let array = parse_strings_as::<P, _, _>(iter, cast_options, nulls, &P::DATA_TYPE)?;
-    Ok(Arc::new(array) as ArrayRef)
-}
-
-/// Parses each string with `P`, naming `to_type` in the error for a string that
-/// does not parse.
-fn parse_strings_as<
-    'a,
-    P: Parser,
-    I: Iterator<Item = Option<&'a str>>,
-    F: FnOnce() -> Option<NullBuffer>,
->(
-    iter: I,
-    cast_options: &CastOptions,
-    nulls: F,
-    to_type: &DataType,
-) -> Result<PrimitiveArray<P>, ArrowError> {
-    Ok(if cast_options.safe {
+    let array = if cast_options.safe {
         let iter = iter.map(|x| x.and_then(P::parse));
 
         // Benefit:
@@ -128,42 +110,17 @@ fn parse_strings_as<
             .map(|x| match x {
                 Some(v) => P::parse(v).ok_or_else(|| {
                     ArrowError::CastError(format!(
-                        "Cannot cast string '{v}' to value of {to_type} type"
+                        "Cannot cast string '{v}' to value of {} type",
+                        P::DATA_TYPE
                     ))
                 }),
                 None => Ok(P::Native::default()),
             })
             .collect::<Result<Vec<_>, ArrowError>>()?;
         PrimitiveArray::try_new(v.into(), nulls())?
-    })
-}
+    };
 
-/// Parses to `f64`, narrows, and corrects midpoints from each string's text.
-pub(crate) fn parse_string_to_f16<'a, A>(
-    strings: A,
-    cast_options: &CastOptions,
-) -> Result<ArrayRef, ArrowError>
-where
-    A: ArrayAccessor<Item = &'a str> + Copy,
-{
-    let nearest = parse_strings_as::<Float64Type, _, _>(
-        ArrayIter::new(strings),
-        cast_options,
-        || strings.nulls().cloned(),
-        &DataType::Float16,
-    )?;
-    let mut values = narrow_f64_to_f16(nearest.values());
-    fix_f16_midpoints(nearest.values(), &mut values, |i, w| {
-        if nearest.is_null(i) {
-            return Ordering::Equal;
-        }
-        // The trimmed text is what parsed.
-        cmp_decimal_text_to_f16_midpoint(trim_pre_and_post_whitespace(strings.value(i)), w)
-    });
-    Ok(Arc::new(PrimitiveArray::<Float16Type>::new(
-        values.into(),
-        nearest.nulls().cloned(),
-    )))
+    Ok(Arc::new(array) as ArrayRef)
 }
 
 /// Parse a string to a duration, accepting integer strings (interpreted

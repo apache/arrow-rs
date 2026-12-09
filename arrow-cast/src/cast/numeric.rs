@@ -142,7 +142,7 @@ fn narrow_chunk_to_f16(wide: &[f64], out: &mut [f16], narrowed: &mut [f32; F16_C
 }
 
 /// Rounds each value in `wide` to the nearest `f16`, ties to even.
-pub(crate) fn narrow_f64_to_f16(wide: &[f64]) -> Vec<f16> {
+fn narrow_f64_to_f16(wide: &[f64]) -> Vec<f16> {
     let mut values = vec![f16::ZERO; wide.len()];
     let mut narrowed = [0f32; F16_CHUNK];
     for (out, chunk) in values.chunks_mut(F16_CHUNK).zip(wide.chunks(F16_CHUNK)) {
@@ -181,11 +181,7 @@ pub(crate) fn round_to_f16_via_f64<T: Copy>(
 
 /// Corrects `out[i]` where `wide[i]` is an `f16` midpoint. `cmp(i, wide[i])`
 /// compares the exact value with it.
-pub(crate) fn fix_f16_midpoints(
-    wide: &[f64],
-    out: &mut [f16],
-    mut cmp: impl FnMut(usize, f64) -> Ordering,
-) {
+fn fix_f16_midpoints(wide: &[f64], out: &mut [f16], mut cmp: impl FnMut(usize, f64) -> Ordering) {
     for (block, (wide, out)) in wide.chunks(64).zip(out.chunks_mut(64)).enumerate() {
         let mut candidates = 0u64;
         for (j, w) in wide.iter().enumerate() {
@@ -202,7 +198,7 @@ pub(crate) fn fix_f16_midpoints(
 /// Rounds a value to `f16` given `nearest`, the `f64` nearest it. Every `f16`
 /// midpoint is an `f64`, so only a midpoint can round the wrong way, and only
 /// then is `exact_cmp` called to compare the value with it.
-pub(crate) fn f16_from_nearest_f64(nearest: f64, exact_cmp: impl FnOnce() -> Ordering) -> f16 {
+fn f16_from_nearest_f64(nearest: f64, exact_cmp: impl FnOnce() -> Ordering) -> f16 {
     if !is_f16_midpoint(nearest) {
         return f64_to_f16(nearest);
     }
