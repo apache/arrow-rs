@@ -48,6 +48,7 @@ pub struct MapBuilder<K: ArrayBuilder, V: ArrayBuilder> {
     value_builder: V,
     key_field: Option<FieldRef>,
     value_field: Option<FieldRef>,
+    keys_sorted: bool,
 }
 
 /// The [`Field`] names for a [`MapArray`]
@@ -95,6 +96,7 @@ impl<K: ArrayBuilder, V: ArrayBuilder> MapBuilder<K, V> {
             value_builder,
             key_field: None,
             value_field: None,
+            keys_sorted: false,
         }
     }
 
@@ -120,6 +122,21 @@ impl<K: ArrayBuilder, V: ArrayBuilder> MapBuilder<K, V> {
     pub fn with_values_field(self, field: impl Into<FieldRef>) -> Self {
         Self {
             value_field: Some(field.into()),
+            ..self
+        }
+    }
+
+    /// Sets whether the keys of the built [`MapArray`] are declared as sorted
+    ///
+    /// By default, the keys are declared as unsorted
+    ///
+    /// Note: this only sets the `keys_sorted` flag of [`DataType::Map`], see
+    /// [`MapArray::ordered`]. The builder does not check the order of the keys
+    ///
+    /// [`DataType::Map`]: arrow_schema::DataType::Map
+    pub fn with_keys_sorted(self, keys_sorted: bool) -> Self {
+        Self {
+            keys_sorted,
             ..self
         }
     }
@@ -313,7 +330,9 @@ impl<K: ArrayBuilder, V: ArrayBuilder> MapBuilder<K, V> {
         // non-decreasing, and the last offset was checked above to be within the
         // finished key and value arrays.
         let offsets = unsafe { OffsetBuffer::new_unchecked(offset_buffer.into()) };
-        unsafe { MapArray::new_unchecked(map_field, offsets, struct_array, nulls, false) }
+        unsafe {
+            MapArray::new_unchecked(map_field, offsets, struct_array, nulls, self.keys_sorted)
+        }
     }
 
     /// Returns the current null buffer as a slice
@@ -724,5 +743,43 @@ mod tests {
         assert_eq!(map.value_offsets(), &[0, 1]);
         assert_eq!(map.keys().len(), 2);
         assert_eq!(map.values().len(), 2);
+    }
+
+    #[test]
+    fn test_keys_sorted_defaults_to_false() {
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        builder.append(true).unwrap();
+        assert!(!builder.finish().ordered());
+    }
+
+    #[test]
+    fn test_with_keys_sorted() {
+        let mut builder =
+            MapBuilder::new(None, StringBuilder::new(), Int32Builder::new()).with_keys_sorted(true);
+        builder.append(true).unwrap();
+        assert!(builder.finish().ordered());
+    }
+
+    #[test]
+    fn test_make_builder_keeps_keys_sorted() {
+        let entries = Field::new_struct(
+            "entries",
+            vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::Int32, true),
+            ],
+            false,
+        );
+        for sorted in [false, true] {
+            let data_type = DataType::Map(Arc::new(entries.clone()), sorted);
+            let mut builder = make_builder(&data_type, 1);
+            builder
+                .as_any_mut()
+                .downcast_mut::<MapBuilder<Box<dyn ArrayBuilder>, Box<dyn ArrayBuilder>>>()
+                .unwrap()
+                .append(true)
+                .unwrap();
+            assert_eq!(builder.finish().data_type(), &data_type);
+        }
     }
 }
