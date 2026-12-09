@@ -160,19 +160,17 @@ pub(crate) fn normalize_fixed_len_byte_array_payload(
 /// Reject a dictionary page whose declared `num_values` exceeds what its
 /// decompressed bytes can hold at the smallest plain width, before any
 /// allocation is sized from the count.
+///
+/// `num_bytes` is the length of the already-decompressed `Page::DictionaryPage`
+/// payload (decompressed in `decode_page`), so page compression is already
+/// accounted for before this check runs.
 pub(crate) fn check_dictionary_page_values(
     physical_type: Type,
     type_length: i32,
     num_bytes: usize,
     num_values: usize,
 ) -> Result<()> {
-    let max_values = match physical_type {
-        Type::BOOLEAN => num_bytes.saturating_mul(8),
-        Type::INT32 | Type::FLOAT | Type::BYTE_ARRAY => num_bytes / 4,
-        Type::INT64 | Type::DOUBLE => num_bytes / 8,
-        Type::INT96 => num_bytes / 12,
-        Type::FIXED_LEN_BYTE_ARRAY => num_bytes / type_length.max(1) as usize,
-    };
+    let max_values = physical_type.max_plain_values(num_bytes, type_length);
     if num_values > max_values {
         return Err(general_err!(
             "dictionary page declares {num_values} values but holds at most {max_values}"
