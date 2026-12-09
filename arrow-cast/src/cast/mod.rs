@@ -217,11 +217,9 @@ where
     Ok(Arc::new(values))
 }
 
-/// Casts a decimal array to `Float16`, rounding each value once. Each value
-/// converts to the nearest `f64` as in [`cast_decimal_to_f64`], and the array
-/// narrows by [`round_to_f16_via_f64`]. An `f64` that lands on an `f16` midpoint is
-/// compared with the decimal: by the sign of `nearest * 10^scale - unscaled`, which
-/// `mul_add` computes with one rounding, or else by the decimal's text.
+/// Converts to `f64` as [`cast_decimal_to_f64`] does, then rounds to `f16` with
+/// [`round_to_f16_via_f64`]. A midpoint is resolved by the sign of
+/// `nearest * 10^scale - unscaled`, which `mul_add` rounds once, or by the text.
 fn cast_decimal_to_f16<D, F>(
     array: &dyn Array,
     as_float: &F,
@@ -233,9 +231,7 @@ where
     F: Fn(D::Native) -> f64,
 {
     let array = array.as_primitive::<D>();
-    // The unscaled value when it is below 2^53, where an integer converts to
-    // `f64` exactly. `as_float` gives the same value there, but for `i128` it
-    // calls `__floattidf`, which this conversion through `i64` avoids.
+    // Exact below 2^53, like `as_float`, but without `__floattidf` for `i128`.
     let small = |x: D::Native| {
         x.to_i64()
             .map(|x| x as f64)
@@ -262,7 +258,6 @@ where
             },
             |x, nearest| match small(x) {
                 Some(unscaled) => {
-                    // The operands are finite, so `partial_cmp` returns `Some`.
                     let above = nearest.mul_add(pow, -unscaled);
                     0.0.partial_cmp(&above).unwrap_or(Ordering::Equal)
                 }
@@ -278,8 +273,7 @@ where
                 None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
             },
             |x, nearest| match small(x) {
-                // Exact whenever it is small enough to be an f16 midpoint: below
-                // 2^53, an integer product is an f64.
+                // Exact for any product small enough to be a midpoint.
                 Some(_) => Ordering::Equal,
                 None => text(x, nearest),
             },

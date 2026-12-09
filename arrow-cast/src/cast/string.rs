@@ -138,9 +138,7 @@ fn parse_strings_as<
     })
 }
 
-/// Parses strings to `Float16`. Each string parses to the `f64` nearest it, the
-/// array narrows in vectorized loops, and [`fix_f16_midpoints`] corrects the values
-/// whose `f64` can round the wrong way from their text.
+/// Parses to `f64`, narrows, and corrects midpoints from each string's text.
 pub(crate) fn parse_string_to_f16<'a, A>(
     strings: A,
     cast_options: &CastOptions,
@@ -159,8 +157,7 @@ where
         if nearest.is_null(i) {
             return Ordering::Equal;
         }
-        // Lexical rejects surrounding whitespace, so the text that parsed is the
-        // trimmed one.
+        // The trimmed text is what parsed.
         cmp_decimal_text_to_f16_midpoint(trim_pre_and_post_whitespace(strings.value(i)), w)
     });
     Ok(Arc::new(PrimitiveArray::<Float16Type>::new(

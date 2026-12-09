@@ -3957,62 +3957,25 @@ fn test_cast_decimal_to_float16_is_correctly_rounded() {
         );
     }
 
-    let wide = |last: &str| {
-        let unscaled = format!("1000488281250{}{last}", "0".repeat(62));
-        let array = Decimal256Array::from(vec![i256::from_string(&unscaled).unwrap()]);
-        array.with_precision_and_scale(76, 75).unwrap()
+    // The other widths
+    let f16_bits = |array: &dyn Array| {
+        let out = cast(array, &DataType::Float16).unwrap();
+        out.as_primitive::<Float16Type>().value(0).to_bits()
     };
-    for (array, bits) in [
-        (Arc::new(wide("1")) as ArrayRef, 0x3c01),
-        (Arc::new(wide("0")), 0x3c00),
-        (
-            Arc::new(
-                Decimal64Array::from(vec![100048828125000001])
-                    .with_precision_and_scale(18, 17)
-                    .unwrap(),
-            ),
-            0x3c01,
-        ),
-        (
-            Arc::new(
-                Decimal32Array::from(vec![100048829])
-                    .with_precision_and_scale(9, 8)
-                    .unwrap(),
-            ),
-            0x3c01,
-        ),
-        (
-            Arc::new(
-                Decimal32Array::from(vec![2051])
-                    .with_precision_and_scale(9, 0)
-                    .unwrap(),
-            ),
-            0x6802,
-        ),
-        (
-            Arc::new(
-                Decimal64Array::from(vec![826])
-                    .with_precision_and_scale(18, -1)
-                    .unwrap(),
-            ),
-            0x7008,
-        ),
-        (
-            Arc::new(
-                Decimal256Array::from(vec![i256::from_i128(2049)])
-                    .with_precision_and_scale(76, 0)
-                    .unwrap(),
-            ),
-            0x6800,
-        ),
-    ] {
-        let out = cast(&array, &DataType::Float16).unwrap();
-        assert_eq!(
-            out.as_primitive::<Float16Type>().value(0).to_bits(),
-            bits,
-            "{array:?} -> Float16"
-        );
-    }
+    let d32 = |v, s| Decimal32Array::from(vec![v]).with_precision_and_scale(9, s);
+    let d64 = |v, s| Decimal64Array::from(vec![v]).with_precision_and_scale(18, s);
+    let d256 = |v: &str, s| {
+        let v = i256::from_string(v).unwrap();
+        Decimal256Array::from(vec![v]).with_precision_and_scale(76, s)
+    };
+    let wide = |last: &str| format!("1000488281250{}{last}", "0".repeat(62));
+    assert_eq!(f16_bits(&d256(&wide("1"), 75).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d256(&wide("0"), 75).unwrap()), 0x3c00);
+    assert_eq!(f16_bits(&d256("2049", 0).unwrap()), 0x6800);
+    assert_eq!(f16_bits(&d64(100048828125000001, 17).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d64(826, -1).unwrap()), 0x7008);
+    assert_eq!(f16_bits(&d32(100048829, 8).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d32(2051, 0).unwrap()), 0x6802);
 }
 
 // Midpoints at every offset within the 64-value blocks and 256-value chunks

@@ -113,20 +113,14 @@ where
     num_traits::cast::cast::<I, O>(value)
 }
 
-/// Rounds to `f32` by round to odd: clears the 29 fraction bits an `f32` drops,
-/// which rounds toward zero, and sets the lowest kept bit when any of them was set.
-/// An `f32` has 13 more significand bits than an `f16`, so the result lies on an
-/// `f16` midpoint only when `v` does, and rounding it to `f16` rounds `v` once.
-/// `f16::from_f64` can't be used: with F16C and in software it rounds twice.
-///
-/// In the `f32` normal range the cleared value is an `f32`, so `as f32` is exact.
-/// Outside it, `as f32` rounds, but every such value rounds to a signed zero or
-/// an infinity in `f16` either way. A NaN stays a NaN, since bits are only set.
+/// Rounds to `f32` by round to odd, so that rounding the result to `f16` rounds
+/// `v` once (`f16::from_f64` goes through `f32` and rounds twice). Adding
+/// `0x1fff_ffff` to the 29 dropped bits carries into the lowest kept bit when any
+/// is set. Outside the `f32` normal range `as f32` rounds, but those values are
+/// zero or infinity in `f16` either way.
 #[inline]
 fn round_to_odd_f32(v: f64) -> f32 {
     let bits = v.to_bits();
-    // Adding 0x1fff_ffff to the dropped bits carries into bit 29, the lowest kept
-    // bit, exactly when one of them is set. This vectorizes without a compare.
     let sticky = (bits & 0x1fff_ffff) + 0x1fff_ffff;
     f64::from_bits((bits | sticky) & !0x1fff_ffff) as f32
 }
@@ -136,12 +130,9 @@ pub(crate) fn f64_to_f16(v: f64) -> f16 {
     f16::from_f32(round_to_odd_f32(v))
 }
 
-/// Values per chunk of the `Float16` casts, small enough for the stack buffers.
 const F16_CHUNK: usize = 256;
 
-/// Narrows a chunk of at most [`F16_CHUNK`] values into `out`, in two loops, so
-/// both the round to odd and `half`'s slice conversion, which uses F16C or NEON
-/// when the build enables them, vectorize.
+/// Two loops, so the round to odd and `half`'s F16C or NEON conversion vectorize.
 fn narrow_chunk_to_f16(wide: &[f64], out: &mut [f16], narrowed: &mut [f32; F16_CHUNK]) {
     let narrowed = &mut narrowed[..wide.len()];
     for (n, w) in narrowed.iter_mut().zip(wide) {
@@ -167,11 +158,8 @@ pub(crate) fn cast_f64_to_f16(array: &PrimitiveArray<Float64Type>) -> PrimitiveA
     )
 }
 
-/// Rounds each value to the nearest `f16`, ties to even, given `nearest`, which
-/// returns the `f64` nearest a value. Each chunk is converted to `f64` one value
-/// at a time and narrowed in vectorized loops, and [`fix_f16_midpoints`] then
-/// corrects the values whose `f64` can round the wrong way, calling `cmp` to
-/// compare a value with its `f64`.
+/// Rounds each value to `f16` through `nearest`, the `f64` nearest it, correcting
+/// midpoints with `cmp` as in [`fix_f16_midpoints`].
 pub(crate) fn round_to_f16_via_f64<T: Copy>(
     values: &[T],
     nearest: impl Fn(T) -> f64,
@@ -191,10 +179,8 @@ pub(crate) fn round_to_f16_via_f64<T: Copy>(
     out
 }
 
-/// Corrects `out[i]`, narrowed from `wide[i]` by [`narrow_f64_to_f16`], where
-/// `wide[i]` is an `f16` midpoint, calling `cmp(i, wide[i])` to compare the exact
-/// value with it. It tests 64 values at a time into a bitmask with
-/// [`may_be_f16_midpoint`] and visits only the set bits.
+/// Corrects `out[i]` where `wide[i]` is an `f16` midpoint. `cmp(i, wide[i])`
+/// compares the exact value with it.
 pub(crate) fn fix_f16_midpoints(
     wide: &[f64],
     out: &mut [f16],
@@ -213,10 +199,9 @@ pub(crate) fn fix_f16_midpoints(
     }
 }
 
-/// Rounds a value to the nearest `f16`, ties to even, given `nearest`, the `f64`
-/// nearest it. Every `f16` midpoint is an `f64`, so `nearest` can only round the
-/// wrong way when it is one. Only then is `exact_cmp` called, to compare the
-/// value with `nearest`.
+/// Rounds a value to `f16` given `nearest`, the `f64` nearest it. Every `f16`
+/// midpoint is an `f64`, so only a midpoint can round the wrong way, and only
+/// then is `exact_cmp` called to compare the value with it.
 pub(crate) fn f16_from_nearest_f64(nearest: f64, exact_cmp: impl FnOnce() -> Ordering) -> f16 {
     if !is_f16_midpoint(nearest) {
         return f64_to_f16(nearest);
@@ -228,16 +213,12 @@ pub(crate) fn f16_from_nearest_f64(nearest: f64, exact_cmp: impl FnOnce() -> Ord
     })
 }
 
-/// Whether `v` might be an `f16` midpoint, with constant masks, so a loop over
-/// many values vectorizes. From 2^-14, where `f16` is normal, the highest bit a
-/// midpoint drops is bit 41, so its low 42 bits are exactly that bit. That
-/// rejects small integers and short binary fractions, which are common and never
-/// midpoints. Below 2^-14 the bit moves up, so every value from 2^-25 to 2^-14
-/// passes. [`is_f16_midpoint`] decides.
+/// A superset of [`is_f16_midpoint`] that vectorizes. From 2^-14 a midpoint's low
+/// 42 bits are exactly bit 41, which rejects small integers. Below 2^-14 every
+/// value down to 2^-25 passes.
 fn may_be_f16_midpoint(v: f64) -> bool {
     let bits = v.to_bits();
-    // Floats order as integers by magnitude, so this compares |v| with
-    // 2^-25 and 2^-14 as one unsigned range check.
+    // |v| in [2^-25, 2^-14), comparing the bits as integers.
     let magnitude = bits & 0x7fff_ffff_ffff_ffff;
     let subnormal = magnitude.wrapping_sub(0x3e60_0000_0000_0000) < 0xb0_0000_0000_0000;
     (bits & 0x3ff_ffff_ffff == 0x200_0000_0000) | subnormal
@@ -248,11 +229,10 @@ fn may_be_f16_midpoint(v: f64) -> bool {
 fn is_f16_midpoint(v: f64) -> bool {
     let bits = v.to_bits();
     let exponent = (bits >> 52) & 0x7ff;
-    // Midpoints run from 2^-25 to 2^15, biased exponents 998 to 1038.
+    // From 2^-25 to 2^15.
     let in_range = exponent.wrapping_sub(998) <= 40;
-    // An f16 keeps 10 of the 52 fraction bits, and fewer below 2^-14 (biased
-    // 1009), where it is subnormal. A midpoint's lowest set bit is the highest
-    // one dropped, and `x & -x` isolates the lowest set bit.
+    // The lowest set bit is the highest one an f16 drops: bit 41, or higher below
+    // 2^-14 (biased 1009), where f16 is subnormal.
     let half_ulp = 41 + 1009u64.saturating_sub(exponent).min(11);
     let significand = (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000;
     in_range & (significand & significand.wrapping_neg() == 1 << half_ulp)
@@ -261,13 +241,12 @@ fn is_f16_midpoint(v: f64) -> bool {
 /// Compares the exact value of the decimal literal `text` with `midpoint`, which
 /// must be an `f16` midpoint. Returns `Equal` if `text` is not a decimal literal.
 pub(crate) fn cmp_decimal_text_to_f16_midpoint(text: &str, midpoint: f64) -> Ordering {
-    // The integer arithmetic below holds only for a midpoint's exponent range.
     debug_assert!(is_f16_midpoint(midpoint), "{midpoint:e}");
     let (negative, rest) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    // `b | 0x20` lowercases an ASCII letter, so this finds `e` or `E`.
+    // `b | 0x20` lowercases `E`.
     let (mantissa, exponent) = match rest.bytes().position(|b| b | 0x20 == b'e') {
         Some(e) => match rest[e + 1..].parse::<i64>() {
             Ok(exponent) => (&rest[..e], exponent),
@@ -286,9 +265,8 @@ pub(crate) fn cmp_decimal_text_to_f16_midpoint(text: &str, midpoint: f64) -> Ord
         .bytes()
         .chain(fraction.bytes())
         .map(|b| b.wrapping_sub(b'0'));
-    // A midpoint is `odd * 2^e`, with `odd` below 2^12 and `e` from -25 to 4, so
-    // `|midpoint| * 10^k` is an integer below 2^71 for `k = max(0, -e)`, and the
-    // literal's magnitude times 10^k is its digits times 10^shift.
+    // `|midpoint| = odd * 2^e`, with `odd < 2^12` and `-25 <= e <= 4`, so
+    // `|midpoint| * 10^k` is an integer below 2^71 for `k = max(0, -e)`.
     let bits = midpoint.abs().to_bits();
     let significand = (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000;
     let zeros = significand.trailing_zeros();
@@ -316,9 +294,8 @@ pub(crate) fn cmp_decimal_text_to_f16_midpoint(text: &str, midpoint: f64) -> Ord
     }
 }
 
-/// Compares the integer with decimal `digits` times 10^`shift` with `target`,
-/// in one pass that also checks every digit is below 10, or returns `None`. It
-/// stops growing the value once it passes `target`, so it can't overflow.
+/// Compares `digits * 10^shift` with `target`, or returns `None` if a digit is
+/// above 9. The value stops growing once it passes `target`, so it can't overflow.
 fn cmp_scaled_digits(
     digits: impl Iterator<Item = u8>,
     len: usize,
@@ -512,91 +489,49 @@ mod tests {
 
     #[test]
     fn test_cmp_decimal_text_to_f16_midpoint() {
-        let midpoint = 1.00048828125;
-        for (text, ordering) in [
-            ("1.00048828125", Ordering::Equal),
-            ("+001.000488281250000e0", Ordering::Equal),
-            ("100048828125e-11", Ordering::Equal),
-            (".100048828125E+1", Ordering::Equal),
-            ("1.000488281250000000001E0", Ordering::Greater),
-            ("1.000488281250000000001", Ordering::Greater),
-            ("1.000488281249999999999", Ordering::Less),
-            ("1.0004882812", Ordering::Less),
-            ("2", Ordering::Greater),
-            ("0", Ordering::Less),
-            ("-1.00048828125", Ordering::Less),
-            ("1e99999999999999999999", Ordering::Equal), // not a literal this can decode
-            ("1.0.0", Ordering::Equal),
-            ("", Ordering::Equal),
-        ] {
-            assert_eq!(
-                cmp_decimal_text_to_f16_midpoint(text, midpoint),
-                ordering,
-                "{text:?}"
-            );
-        }
-        assert_eq!(
-            cmp_decimal_text_to_f16_midpoint("-1.000488281250000000001", -midpoint),
-            Ordering::Less
-        );
-        // 2^-25, the smallest midpoint.
-        let smallest = 2f64.powi(-25);
-        assert_eq!(
-            cmp_decimal_text_to_f16_midpoint("0.0000000298023223876953125000001", smallest),
-            Ordering::Greater
-        );
-
-        // More digits than any integer type holds, and integer midpoints.
+        use Ordering::*;
+        let check = |text: &str, midpoint: f64, expected| {
+            let actual = cmp_decimal_text_to_f16_midpoint(text, midpoint);
+            assert_eq!(actual, expected, "{text:?} {midpoint}");
+        };
+        let m = 1.00048828125;
+        check("1.00048828125", m, Equal);
+        check("+001.000488281250000e0", m, Equal);
+        check("100048828125e-11", m, Equal);
+        check(".100048828125E+1", m, Equal);
+        check("1.000488281250000000001E0", m, Greater);
+        check("1.000488281250000000001", m, Greater);
+        check("1.000488281249999999999", m, Less);
+        check("1.0004882812", m, Less);
+        check("2", m, Greater);
+        check("0", m, Less);
+        check("-0", m, Less);
+        check("0", -m, Greater);
+        check("-1.00048828125", m, Less);
+        check("-1.000488281250000000001", -m, Less);
+        check("1e-9999", m, Less);
+        check("1e9999", m, Greater);
+        check("0e999999999999999999", m, Less);
+        // Not literals this can decode
+        check("1e99999999999999999999", m, Equal);
+        check("1.0.0", m, Equal);
+        check("", m, Equal);
+        // More digits than any integer type holds
         let zeros = "0".repeat(100);
-        for (text, midpoint, ordering) in [
-            (format!("1.00048828125{zeros}"), midpoint, Ordering::Equal),
-            (
-                format!("1.00048828125{zeros}1"),
-                midpoint,
-                Ordering::Greater,
-            ),
-            (
-                format!("1.00048828124{}", "9".repeat(100)),
-                midpoint,
-                Ordering::Less,
-            ),
-            (format!("{zeros}1.00048828125"), midpoint, Ordering::Equal),
-            (
-                format!("0.{zeros}100048828125e101"),
-                midpoint,
-                Ordering::Equal,
-            ),
-            (
-                format!("100048828125{zeros}e-111"),
-                midpoint,
-                Ordering::Equal,
-            ),
-            ("1e-9999".to_string(), midpoint, Ordering::Less),
-            ("1e9999".to_string(), midpoint, Ordering::Greater),
-            ("0e999999999999999999".to_string(), midpoint, Ordering::Less),
-            ("-0".to_string(), midpoint, Ordering::Less),
-            ("0".to_string(), -midpoint, Ordering::Greater),
-            ("2049".to_string(), 2049.0, Ordering::Equal),
-            ("2.049e3".to_string(), 2049.0, Ordering::Equal),
-            ("20490e-1".to_string(), 2049.0, Ordering::Equal),
-            (
-                "2049.0000000000000000000001".to_string(),
-                2049.0,
-                Ordering::Greater,
-            ),
-            (
-                "2048.9999999999999999999999".to_string(),
-                2049.0,
-                Ordering::Less,
-            ),
-            ("65520".to_string(), 65520.0, Ordering::Equal),
-            ("65520.5".to_string(), 65520.0, Ordering::Greater),
-        ] {
-            assert_eq!(
-                cmp_decimal_text_to_f16_midpoint(&text, midpoint),
-                ordering,
-                "{text:?} {midpoint}"
-            );
-        }
+        check(&format!("1.00048828125{zeros}"), m, Equal);
+        check(&format!("1.00048828125{zeros}1"), m, Greater);
+        check(&format!("1.00048828124{}", "9".repeat(100)), m, Less);
+        check(&format!("{zeros}1.00048828125"), m, Equal);
+        check(&format!("0.{zeros}100048828125e101"), m, Equal);
+        check(&format!("100048828125{zeros}e-111"), m, Equal);
+        // The smallest midpoint, 2^-25, and integer midpoints
+        check("0.0000000298023223876953125000001", 2f64.powi(-25), Greater);
+        check("2049", 2049.0, Equal);
+        check("2.049e3", 2049.0, Equal);
+        check("20490e-1", 2049.0, Equal);
+        check("2049.0000000000000000000001", 2049.0, Greater);
+        check("2048.9999999999999999999999", 2049.0, Less);
+        check("65520", 65520.0, Equal);
+        check("65520.5", 65520.0, Greater);
     }
 }
