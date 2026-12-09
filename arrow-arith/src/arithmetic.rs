@@ -17,9 +17,6 @@ use arrow_schema::*;
 use std::cmp::min;
 use std::sync::Arc;
 
-/// The largest `n` for which `10^n` fits in an `i256`.
-const MAX_I256_POW10: i16 = 76;
-
 /// Returns the precision and scale of the result of a multiplication of two decimal types,
 /// and the divisor for fixed point multiplication.
 ///
@@ -40,9 +37,9 @@ fn get_fixed_point_info(
         )));
     }
 
-    let exponent = product_scale - i16::from(required_scale);
-    let divisor =
-        (exponent <= MAX_I256_POW10).then(|| i256::from_i128(10).pow_wrapping(exponent as u32));
+    // Not negative because of the check above
+    let exponent = (product_scale - i16::from(required_scale)).unsigned_abs();
+    let divisor = i256::from_i128(10).checked_pow(u32::from(exponent));
 
     Ok((precision, product_scale, divisor))
 }
