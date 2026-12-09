@@ -305,6 +305,26 @@ fn select_wanted(
     Ok((out, wanted_count))
 }
 
+/// Index of the shortest value of `array`, if its values are offset-based
+///
+/// A `take` copies an offset-based value once per index, so filler rows that
+/// repeat a large value can use a lot of memory or overflow the offsets.
+/// Other types copy a fixed number of bytes per index, so index 0 is fine.
+fn shortest_value_index(array: &ArrayRef) -> usize {
+    fn shortest<O: arrow_array::OffsetSizeTrait>(offsets: &[O]) -> usize {
+        (0..offsets.len() - 1)
+            .min_by_key(|&i| offsets[i + 1] - offsets[i])
+            .unwrap_or(0)
+    }
+    match array.data_type() {
+        ArrowType::Utf8 => shortest(array.as_string::<i32>().value_offsets()),
+        ArrowType::LargeUtf8 => shortest(array.as_string::<i64>().value_offsets()),
+        ArrowType::Binary => shortest(array.as_binary::<i32>().value_offsets()),
+        ArrowType::LargeBinary => shortest(array.as_binary::<i64>().value_offsets()),
+        _ => 0,
+    }
+}
+
 /// Selects the `wanted` rows of `array` with one `take`
 ///
 /// `held` is the bitmap of the same rows. Bit `i` of it set means that the
@@ -315,7 +335,7 @@ fn take_with_fill(
     held: &BooleanBuffer,
     wanted: &BooleanBuffer,
 ) -> Result<ArrayRef> {
-    let fill_index = 0;
+    let fill_index = shortest_value_index(array) as u32;
     let mut indices = Vec::with_capacity(wanted.count_set_bits());
     let mut next = base as u32;
     let held_chunks = held.bit_chunks();
@@ -1091,5 +1111,49 @@ mod tests {
         assert_eq!(metrics.records_read_from_cache(), Some(10));
         assert_eq!(metrics.records_read_from_inner(), Some(0));
         assert!(entries(&cache).is_empty());
+    }
+
+    /// Filler rows repeat the shortest value of the entry, not a large one.
+    #[test]
+    fn test_fill_uses_shortest_value() {
+        use arrow_array::StringArray;
+        let cache = Arc::new(RwLock::new(RowGroupCache::new(usize::MAX)));
+        let big = "x".repeat(64 * 1024);
+        let values: ArrayRef = Arc::new(StringArray::from(vec![big.as_str(), "a", "bc"]));
+        assert_eq!(shortest_value_index(&values), 1);
+        // The entry holds rows 0, 5000 and 9999 of the span 0..10000
+        let held = BooleanBuffer::from_iter((0..10000).map(|row| matches!(row, 0 | 5000 | 9999)));
+        assert!(
+            cache
+                .write()
+                .unwrap()
+                .insert(0, CacheEntry::new(values, 0, held))
+        );
+
+        let metrics = ArrowReaderMetrics::enabled();
+        let mut consumer = CachedArrayReader::new(
+            Box::new(MockArrayReader::new(vec![])),
+            Arc::clone(&cache),
+            0,
+            CacheRole::Consumer,
+            metrics.clone(),
+        );
+        assert_eq!(consumer.read_records(10000).unwrap(), 10000);
+        let array = consumer.consume_batch().unwrap();
+        assert_eq!(array.len(), 10000);
+        // 9997 filler rows of "a" and the 3 held values
+        let held_bytes = big.len() + 3;
+        assert_eq!(array.as_string::<i32>().values().len(), held_bytes + 9997);
+
+        let mask = BooleanArray::from(
+            (0..10000)
+                .map(|row| matches!(row, 0 | 5000 | 9999))
+                .collect::<Vec<_>>(),
+        );
+        let filtered = arrow_select::filter::filter(&array, &mask).unwrap();
+        let filtered: Vec<_> = filtered.as_string::<i32>().iter().flatten().collect();
+        assert_eq!(filtered, vec![big.as_str(), "a", "bc"]);
+        assert_eq!(metrics.records_read_from_cache(), Some(3));
+        assert_eq!(metrics.records_read_from_inner(), Some(0));
     }
 }
