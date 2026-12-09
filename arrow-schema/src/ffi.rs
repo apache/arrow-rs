@@ -369,12 +369,12 @@ impl FFI_ArrowSchema {
     ///
     /// # Panics
     ///
-    /// Panics if `index` is greater than or equal to the number of children.
+    /// Panics if the child count is negative, `index` is greater than or equal
+    /// to the number of children, or a required child pointer is null.
     ///
     /// This is to make sure that the unsafe access to raw pointer is sound.
     pub fn child(&self, index: usize) -> &Self {
-        assert!(index < self.n_children as usize);
-        unsafe { self.children.add(index).as_ref().unwrap().as_ref().unwrap() }
+        self.try_child(index).unwrap()
     }
 
     fn child_count(&self) -> Result<usize, ArrowError> {
@@ -419,7 +419,7 @@ impl FFI_ArrowSchema {
 
     /// Returns an iterator to the schema's children.
     pub fn children(&self) -> impl Iterator<Item = &Self> {
-        (0..self.n_children as usize).map(move |i| self.child(i))
+        (0..self.child_count().unwrap()).map(move |i| self.child(i))
     }
 
     /// Returns if the field is semantically nullable,
@@ -1030,11 +1030,42 @@ mod tests {
     }
 
     #[test]
-    fn union_child_count_is_validated_before_traversal() {
-        let mut schema = FFI_ArrowSchema::try_new("+ud:0", vec![], None).unwrap();
-        schema.n_children = i64::MAX;
+    fn null_child_pointer_returns_error() {
+        let schema = FFI_ArrowSchema::try_from(&DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Int32,
+            true,
+        ))))
+        .unwrap();
+        // The release callback frees the entries of this array, so restore it.
+        let child = unsafe { std::mem::replace(&mut *schema.children, std::ptr::null_mut()) };
 
-        assert!(DataType::try_from(&schema).is_err());
+        let error = DataType::try_from(&schema);
+
+        unsafe { *schema.children = child };
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "C Data interface error: Expected a non-null child pointer at index 0"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Expected a non-negative child count, found -1")]
+    fn child_panics_on_negative_child_count() {
+        let mut schema = FFI_ArrowSchema::try_from(&DataType::Struct(Fields::empty())).unwrap();
+        schema.n_children = -1;
+
+        schema.child(0);
+    }
+
+    #[test]
+    fn union_child_count_is_validated_before_traversal() {
+        for format in ["+ud:0", "+us:0"] {
+            let mut schema = FFI_ArrowSchema::try_new(format, vec![], None).unwrap();
+            schema.n_children = i64::MAX;
+
+            assert!(DataType::try_from(&schema).is_err());
+        }
     }
 
     #[test]
