@@ -64,13 +64,6 @@ fn page_starts_for(bytes: &Bytes, row_group: usize, column: usize) -> Vec<i64> {
     pages.iter().map(|page| page.first_row_index).collect()
 }
 
-/// Writes `array` with content-defined chunking and returns the first row of each page.
-fn page_starts(array: ArrayRef) -> Vec<i64> {
-    let batch = RecordBatch::try_from_iter([("c", array)]).unwrap();
-    let bytes = write_cdc(&[batch], None);
-    page_starts_for(&bytes, 0, 0)
-}
-
 /// Reads back the single column from `bytes` concatenated across all batches.
 fn read_column(bytes: &Bytes) -> ArrayRef {
     let reader = ParquetRecordBatchReader::try_new(bytes.clone(), 4096).unwrap();
@@ -81,6 +74,56 @@ fn read_column(bytes: &Bytes) -> ArrayRef {
     concat(&refs).unwrap()
 }
 
+/// Writes `a` and `b` with CDC and asserts every leaf column produces multiple
+/// pages with identical page boundaries.
+fn assert_same_pages(a: ArrayRef, b: ArrayRef) {
+    let a_bytes = write_cdc(&[RecordBatch::try_from_iter([("c", a)]).unwrap()], None);
+    let b_bytes = write_cdc(&[RecordBatch::try_from_iter([("c", b)]).unwrap()], None);
+    let num_cols = SerializedFileReader::new(a_bytes.clone())
+        .unwrap()
+        .metadata()
+        .row_group(0)
+        .num_columns();
+    for col in 0..num_cols {
+        let a_pages = page_starts_for(&a_bytes, 0, col);
+        assert!(a_pages.len() > 1);
+        assert_eq!(a_pages, page_starts_for(&b_bytes, 0, col));
+    }
+}
+
+/// Slices `array` and checks that its CDC page boundaries match a zero-based copy.
+fn assert_slice_matches_copy(array: &dyn Array, offset: usize, length: usize) {
+    let sliced = array.slice(offset, length);
+    let copy = take(
+        &sliced,
+        &UInt32Array::from_iter_values(0..length as u32),
+        None,
+    )
+    .unwrap();
+    assert_eq!(sliced.to_data(), copy.to_data());
+    assert_same_pages(sliced, copy);
+}
+
+/// Writes `actual` with CDC, verifies it roundtrips identically, and checks that
+/// its page boundaries match `expected_pages`.
+fn assert_matches_pages_and_roundtrip(actual: ArrayRef, expected_pages: &[i64]) {
+    let bytes = write_cdc(
+        &[RecordBatch::try_from_iter([("c", actual.clone())]).unwrap()],
+        None,
+    );
+    let pages = page_starts_for(&bytes, 0, 0);
+    assert!(pages.len() > 1);
+    assert_eq!(pages, expected_pages);
+    assert_eq!(read_column(&bytes).to_data(), actual.to_data());
+}
+
+/// Writes `array` with content-defined chunking and returns the first row of each page.
+fn page_starts(array: ArrayRef) -> Vec<i64> {
+    let batch = RecordBatch::try_from_iter([("c", array)]).unwrap();
+    let bytes = write_cdc(&[batch], None);
+    page_starts_for(&bytes, 0, 0)
+}
+
 fn values(n: i32) -> impl Iterator<Item = Option<Vec<Option<i32>>>> {
     (0..n).map(|i| Some(vec![Some(i), (i % 7 != 0).then_some(i * 3)]))
 }
@@ -89,13 +132,7 @@ fn values(n: i32) -> impl Iterator<Item = Option<Vec<Option<i32>>>> {
 #[cfg_attr(miri, ignore)] // Takes too long
 fn sliced_list() {
     let list = ListArray::from_iter_primitive::<Int32Type, _, _>(values(10_000));
-    let sliced = list.slice(1000, 5000);
-    // The same rows, with offsets that start at 0
-    let copy = take(&sliced, &UInt32Array::from_iter_values(0..5000), None).unwrap();
-    assert_eq!(sliced.to_data(), copy.to_data());
-    let sliced_pages = page_starts(Arc::new(sliced));
-    assert!(sliced_pages.len() > 1);
-    assert_eq!(sliced_pages, page_starts(copy));
+    assert_slice_matches_copy(&list, 1000, 5000);
 }
 
 #[test]
@@ -114,9 +151,7 @@ fn fixed_size_list_with_null_rows() {
     };
     let (a, b) = (list(0), list(1_000_000));
     assert_eq!(a.to_data(), b.to_data());
-    let a_pages = page_starts(Arc::new(a));
-    assert!(a_pages.len() > 1);
-    assert_eq!(a_pages, page_starts(Arc::new(b)));
+    assert_same_pages(Arc::new(a), Arc::new(b));
 }
 
 #[test]
@@ -136,9 +171,7 @@ fn list_with_null_entries_owning_child_values() {
     };
     let (a, b) = (list(0), list(1_000_000));
     assert_eq!(a.to_data(), b.to_data());
-    let a_pages = page_starts(Arc::new(a));
-    assert!(a_pages.len() > 1);
-    assert_eq!(a_pages, page_starts(Arc::new(b)));
+    assert_same_pages(Arc::new(a), Arc::new(b));
 }
 
 #[test]
@@ -156,19 +189,13 @@ fn list_view_in_reverse() {
         None,
     ));
 
-    let view_batch = RecordBatch::try_from_iter([("c", view.clone() as ArrayRef)]).unwrap();
-    let view_bytes = write_cdc(&[view_batch], None);
-    let view_pages = page_starts_for(&view_bytes, 0, 0);
-    assert!(view_pages.len() > 1);
-    assert_eq!(read_column(&view_bytes).to_data(), view.to_data());
-
     // Equivalent ListArray with the same logical rows in reversed order
     let reversed = ListArray::from_iter_primitive::<Int32Type, _, _>(
         (0..10_000)
             .rev()
             .map(|i| Some(vec![Some(i), (i % 7 != 0).then_some(i * 3)])),
     );
-    assert_eq!(view_pages, page_starts(Arc::new(reversed)));
+    assert_matches_pages_and_roundtrip(view, &page_starts(Arc::new(reversed)));
 }
 
 #[test]
@@ -180,17 +207,11 @@ fn overlapping_list_views() {
     let values = Arc::new(Int32Array::from(vec![Some(1), None]));
     let view = Arc::new(ListViewArray::new(item, offsets, sizes, values, None));
 
-    let view_batch = RecordBatch::try_from_iter([("c", view.clone() as ArrayRef)]).unwrap();
-    let view_bytes = write_cdc(&[view_batch], None);
-    let view_pages = page_starts_for(&view_bytes, 0, 0);
-    assert!(view_pages.len() > 1);
-    assert_eq!(read_column(&view_bytes).to_data(), view.to_data());
-
     // Equivalent ListArray with non-overlapping storage
     let repeated = ListArray::from_iter_primitive::<Int32Type, _, _>(
         (0..10_000).map(|_| Some(vec![Some(1), None])),
     );
-    assert_eq!(view_pages, page_starts(Arc::new(repeated)));
+    assert_matches_pages_and_roundtrip(view, &page_starts(Arc::new(repeated)));
 }
 
 #[test]
@@ -240,7 +261,6 @@ fn list_view_with_nulls_empty_and_out_of_order_offsets() {
     let nulls = NullBuffer::from(valid);
     let canonical = ListArray::from_iter_primitive::<Int32Type, _, _>(logical_rows);
     let canonical_pages = page_starts(Arc::new(canonical));
-    assert!(canonical_pages.len() > 1);
 
     let list_view = Arc::new(ListViewArray::new(
         item.clone(),
@@ -249,12 +269,7 @@ fn list_view_with_nulls_empty_and_out_of_order_offsets() {
         leaf_values.clone(),
         Some(nulls.clone()),
     ));
-    let lv_bytes = write_cdc(
-        &[RecordBatch::try_from_iter([("c", list_view.clone() as ArrayRef)]).unwrap()],
-        None,
-    );
-    assert_eq!(page_starts_for(&lv_bytes, 0, 0), canonical_pages);
-    assert_eq!(read_column(&lv_bytes).to_data(), list_view.to_data());
+    assert_matches_pages_and_roundtrip(list_view, &canonical_pages);
 
     let large_list_view = Arc::new(LargeListViewArray::new(
         item,
@@ -263,12 +278,7 @@ fn list_view_with_nulls_empty_and_out_of_order_offsets() {
         leaf_values,
         Some(nulls),
     ));
-    let llv_bytes = write_cdc(
-        &[RecordBatch::try_from_iter([("c", large_list_view.clone() as ArrayRef)]).unwrap()],
-        None,
-    );
-    assert_eq!(page_starts_for(&llv_bytes, 0, 0), canonical_pages);
-    assert_eq!(read_column(&llv_bytes).to_data(), large_list_view.to_data());
+    assert_matches_pages_and_roundtrip(large_list_view, &canonical_pages);
 }
 
 #[test]
@@ -320,12 +330,7 @@ fn sliced_list_of_strings_booleans_and_dictionary() {
     );
 
     for list in [string_list, bool_list, dict_list] {
-        let sliced = list.slice(500, 2_500);
-        let copy = take(&sliced, &UInt32Array::from_iter_values(0..2_500), None).unwrap();
-        assert_eq!(sliced.to_data(), copy.to_data());
-        let sliced_pages = page_starts(Arc::new(sliced));
-        assert!(sliced_pages.len() > 1);
-        assert_eq!(sliced_pages, page_starts(copy));
+        assert_slice_matches_copy(&list, 500, 2_500);
     }
 }
 
@@ -341,12 +346,7 @@ fn sliced_nested_list() {
         None,
     );
 
-    let sliced = outer.slice(500, 2_500);
-    let copy = take(&sliced, &UInt32Array::from_iter_values(0..2_500), None).unwrap();
-    assert_eq!(sliced.to_data(), copy.to_data());
-    let sliced_pages = page_starts(Arc::new(sliced));
-    assert!(sliced_pages.len() > 1);
-    assert_eq!(sliced_pages, page_starts(copy));
+    assert_slice_matches_copy(&outer, 500, 2_500);
 }
 
 #[test]
@@ -374,21 +374,7 @@ fn sliced_map() {
         false,
     );
 
-    let sliced = map.slice(1000, 5000);
-    let copy = take(&sliced, &UInt32Array::from_iter_values(0..5000), None).unwrap();
-    assert_eq!(sliced.to_data(), copy.to_data());
-
-    let sliced_bytes = write_cdc(
-        &[RecordBatch::try_from_iter([("c", Arc::new(sliced) as ArrayRef)]).unwrap()],
-        None,
-    );
-    let copy_bytes = write_cdc(&[RecordBatch::try_from_iter([("c", copy)]).unwrap()], None);
-
-    for col in 0..2 {
-        let sliced_pages = page_starts_for(&sliced_bytes, 0, col);
-        assert!(sliced_pages.len() > 1);
-        assert_eq!(sliced_pages, page_starts_for(&copy_bytes, 0, col));
-    }
+    assert_slice_matches_copy(&map, 1000, 5000);
 }
 
 #[test]
