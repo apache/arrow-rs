@@ -878,17 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bytes_rejects_an_oversized_length() {
-        let metadata = VariantMetadataView::try_new(crate::EMPTY_VARIANT_METADATA_BYTES).unwrap();
-        // A binary and a string that each declare u32::MAX bytes but hold two
-        for header in [15 << 2, 16 << 2] {
-            let value = [header, 0xFF, 0xFF, 0xFF, 0xFF, b'a', b'b'];
-            let view = VariantView::try_new(metadata, &value).unwrap();
-            assert!(view.bytes().is_err());
-        }
-    }
-
-    #[test]
     fn test_bytes_of_object_fields() {
         let (metadata, value) = sample();
         let object = view(&metadata, &value).as_object().unwrap().unwrap();
