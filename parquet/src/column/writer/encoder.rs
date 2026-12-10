@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use bytes::Bytes;
-use std::collections::HashSet;
+use hashbrown::hash_table::{Entry, HashTable};
 use twox_hash::XxHash64;
 
 use crate::basic::{ConvertedType, Encoding, LogicalType, Type};
@@ -43,18 +43,60 @@ impl<T: ParquetValueType> ColumnValues for [T] {
 /// While the chunk is dictionary encoded its dictionary holds exactly its distinct values, so
 /// only values written without a dictionary are hashed here, after the dictionary's own values
 /// if the encoder fell back from one.
-#[derive(Debug, Default)]
-pub(crate) struct DistinctValues(HashSet<u64>);
+///
+/// Hashes are buffered and added to the set in batches. Encoding between single inserts streams
+/// the values through the cache and evicts the set, so each insert would miss; a batch reuses
+/// the lines it brings in. A batch is a fraction of the set, so small sets keep a small buffer.
+#[derive(Debug)]
+pub(crate) struct DistinctValues {
+    /// A per-chunk seed: the set uses the hashes as is, so values must not be able to target
+    /// its buckets
+    seed: u64,
+    pending: Vec<u64>,
+    seen: HashTable<u64>,
+}
+
+impl Default for DistinctValues {
+    fn default() -> Self {
+        Self {
+            seed: ahash::RandomState::new().hash_one(0u8),
+            pending: Vec::new(),
+            seen: HashTable::new(),
+        }
+    }
+}
 
 impl DistinctValues {
+    const MIN_BATCH: usize = 1024;
+    const MAX_BATCH: usize = 64 * 1024;
+
     pub(crate) fn insert<T: AsBytes + ?Sized>(&mut self, value: &T) {
-        self.0.insert(XxHash64::oneshot(0, value.as_bytes()));
+        self.pending
+            .push(XxHash64::oneshot(self.seed, value.as_bytes()));
+        if self.pending.len() >= (self.seen.len() / 16).clamp(Self::MIN_BATCH, Self::MAX_BATCH) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        for hash in self.pending.drain(..) {
+            if let Entry::Vacant(entry) = self.seen.entry(hash, |&seen| seen == hash, |&seen| seen)
+            {
+                entry.insert(hash);
+            }
+        }
     }
 
     /// The distinct count of a chunk whose dictionary, if it still has one, holds
     /// `dictionary_len` values, or `None` if it has no non-null values
-    pub(crate) fn count(&self, dictionary_len: Option<usize>) -> Option<u64> {
-        let count = dictionary_len.unwrap_or(self.0.len());
+    pub(crate) fn count(mut self, dictionary_len: Option<usize>) -> Option<u64> {
+        let count = match dictionary_len {
+            Some(len) => len,
+            None => {
+                self.flush();
+                self.seen.len()
+            }
+        };
         (count > 0).then_some(count as u64)
     }
 }

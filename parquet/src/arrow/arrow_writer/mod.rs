@@ -5926,6 +5926,24 @@ mod tests {
     }
 
     #[test]
+    fn test_number_distinct_values_across_insert_batches() {
+        // Enough distinct values that the set's insert batches grow past their minimum, each
+        // value repeated in a later batch
+        let ints: ArrayRef = Arc::new((0..200_000).map(|i| i % 40_000).collect::<Int64Array>());
+        let batch = RecordBatch::try_from_iter([("ints", ints)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_write_row_group_number_distinct_values(true)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+
+        let statistics = metadata.row_group(0).column(0).statistics().unwrap();
+        assert_eq!(statistics.distinct_count_opt(), Some(40_000));
+    }
+
+    #[test]
     fn test_number_distinct_values_view_types() {
         // 5 distinct values repeated across 30 rows, with every 4th row null.
         // Verifies Utf8View is counted correctly (BinaryView shares the same code path).
