@@ -262,14 +262,11 @@ impl i256 {
     /// Converts this `i256` into an `i128` returning `None` if this would result
     /// in truncation/overflow
     pub const fn to_i128(self) -> Option<i128> {
-        let as_i128 = self.low as i128;
-
-        let high_negative = self.high < 0;
-        let low_negative = as_i128 < 0;
-        let high_valid = self.high == -1 || self.high == 0;
-
-        if (high_negative == low_negative) && high_valid {
-            Some(self.low as i128)
+        let low = self.low as i128;
+        // It fits when `high` is the sign extension of `low`. Testing that directly
+        // compiles without a branch on the sign, which mixed-sign input mispredicts.
+        if self.high == low >> 127 {
+            Some(low)
         } else {
             None
         }
@@ -1452,6 +1449,13 @@ mod tests {
             BigInt::from_i128(i128::MIN).unwrap(),
             BigInt::from_u128(u128::MIN).unwrap(),
             BigInt::from_u128(u128::MAX).unwrap(),
+            // One past each bound, where the high half is 0 or -1 with the wrong sign
+            BigInt::from(1u8) << 127u32,
+            -(BigInt::from(1u8) << 127u32) - 1,
+            -(BigInt::from(1u8) << 128u32),
+            // A high half just past 0 or -1
+            BigInt::from(1u8) << 128u32,
+            -(BigInt::from(1u8) << 128u32) - 1,
         ];
 
         for v in vals {
