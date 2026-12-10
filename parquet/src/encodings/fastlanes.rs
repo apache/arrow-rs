@@ -18,6 +18,10 @@
 //! run start, so a difference down a lane is the difference of adjacent values. Step `k` of every
 //! lane sits in the chain row of `k`, so a lane's running sum visits the rows in chain order, not
 //! 0, 1, 2, and so on.
+//!
+//! The decode kernel for one block of an FL_ORDER delta vector, [`prefix_sum_and_untranspose`],
+//! runs each lane's running sum from its base down the chain rows, over a block the container has
+//! already unpacked, and writes the result in file order.
 
 #![cfg_attr(
     not(test),
@@ -185,6 +189,30 @@ fn untranspose(grid: &[u32; BLOCK_SIZE], out: &mut [i32; BLOCK_SIZE]) {
     }
 }
 
+/// Running sums down every lane in chain order, in place: lane `l` starts from `bases[l]`, and each
+/// step adds one row, which is one vector add across the 32 lanes.
+fn prefix_sum_in_place(grid: &mut [u32; BLOCK_SIZE], bases: &[u32; LANES]) {
+    let mut acc = *bases;
+    for &row_index in &CHAIN_ROWS {
+        let row = &mut grid[row_index * LANES..][..LANES];
+        for (a, d) in acc.iter_mut().zip(row.iter_mut()) {
+            *a = a.wrapping_add(*d);
+            *d = *a;
+        }
+    }
+}
+
+/// The running sums of a grid of differences in FL_ORDER, lane `l` starting from `bases[l]`,
+/// written to `out` in file order. `grid` is scratch, and what it holds afterwards is unspecified.
+pub(crate) fn prefix_sum_and_untranspose(
+    grid: &mut [u32; BLOCK_SIZE],
+    bases: &[u32; LANES],
+    out: &mut [i32; BLOCK_SIZE],
+) {
+    prefix_sum_in_place(grid, bases);
+    untranspose(grid, out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +373,32 @@ mod tests {
         let mut back = [0i32; BLOCK_SIZE];
         untranspose(&grid, &mut back);
         assert_eq!(back.map(|v| v as u32), values);
+    }
+
+    /// A block of random values, the differences down each run from the lane bases in FL_ORDER,
+    /// and the bases: lane `l > 0` starts from the value before its run, lane 0 from its first.
+    fn differenced_block(rng: &mut Rng) -> ([u32; BLOCK_SIZE], [u32; BLOCK_SIZE], [u32; LANES]) {
+        let values = random_block(rng, 32);
+        let mut differences = [0u32; BLOCK_SIZE];
+        let mut bases = [0u32; LANES];
+        for (l, base) in bases.iter_mut().enumerate() {
+            let start = run_start(l);
+            *base = values[start.saturating_sub(1)];
+            for k in 0..ROWS {
+                let previous = if k == 0 { *base } else { values[start + k - 1] };
+                differences[start + k] = values[start + k].wrapping_sub(previous);
+            }
+        }
+        let mut grid = [0u32; BLOCK_SIZE];
+        transpose(&differences, &mut grid);
+        (values, grid, bases)
+    }
+
+    #[test]
+    fn test_prefix_sum_and_untranspose_matches_a_sum_down_each_run() {
+        let (values, mut grid, bases) = differenced_block(&mut Rng(11));
+        let mut out = [0i32; BLOCK_SIZE];
+        prefix_sum_and_untranspose(&mut grid, &bases, &mut out);
+        assert_eq!(out.map(|v| v as u32), values);
     }
 }
