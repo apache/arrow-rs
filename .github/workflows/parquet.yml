@@ -55,6 +55,26 @@ jobs:
       - name: Test parquet-geospatial
         run: cargo test -p parquet-geospatial
 
+  # test the explicit AVX2 form of the PFOR FastLanes delta decode, which the default build of
+  # linux-test does not compile
+  linux-test-avx2:
+    if: ${{ !inputs.cache-refresh-only }}
+    name: Test PFOR FastLanes with AVX2
+    runs-on: ubuntu-latest
+    container:
+      image: amd64/rust@sha256:5b5938cbb2951fc2869eaf891a6616f722ef5bf28c90dc6a074c35c141e31537 # v1.99.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        uses: $/.github/actions/setup-builder
+      - name: Test PFOR FastLanes with AVX2
+        run: cargo test -p parquet --features experimental --lib -- pfor fastlanes
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2"
+
   # test compilation
   linux-features:
     if: ${{ !inputs.cache-refresh-only }}
