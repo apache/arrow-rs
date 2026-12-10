@@ -92,6 +92,13 @@ pub(crate) fn get_encoder_with_properties<T: DataType>(
 
 pub(crate) mod private {
     use super::*;
+    use crate::file::properties::DEFAULT_PFOR_DELTA_ENABLED;
+
+    /// Whether a PFOR column may difference its vectors, from the column's properties if it has
+    /// them.
+    fn pfor_delta_enabled(options: Option<&ResolvedColumnProperties>) -> bool {
+        options.map_or(DEFAULT_PFOR_DELTA_ENABLED, |props| props.pfor_delta_enabled)
+    }
 
     /// A trait that allows getting an [`Encoder`] implementation for a [`DataType`]
     /// with the corresponding [`ParquetValueType`]. This is necessary to support
@@ -198,7 +205,9 @@ pub(crate) mod private {
             options: Option<&ResolvedColumnProperties>,
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
-                Encoding::PFOR => Ok(Box::new(PforEncoder::new())),
+                Encoding::PFOR => Ok(Box::new(
+                    PforEncoder::new().with_delta_enabled(pfor_delta_enabled(options))?,
+                )),
                 _ => get_encoder_default(descr, encoding, options),
             }
         }
@@ -215,7 +224,9 @@ pub(crate) mod private {
             options: Option<&ResolvedColumnProperties>,
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
-                Encoding::PFOR => Ok(Box::new(PforEncoder::new())),
+                Encoding::PFOR => Ok(Box::new(
+                    PforEncoder::new().with_delta_enabled(pfor_delta_enabled(options))?,
+                )),
                 _ => get_encoder_default(descr, encoding, options),
             }
         }

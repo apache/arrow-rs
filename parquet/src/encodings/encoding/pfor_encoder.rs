@@ -90,7 +90,6 @@ impl<T: DataType> PforEncoder<T> {
 
     /// Sets whether the planner may difference a vector. Every vector of a page is planned with
     /// the same setting, so it cannot change once values have been put.
-    #[cfg(test)]
     pub(crate) fn with_delta_enabled(mut self, delta_enabled: bool) -> Result<Self> {
         self.check_nothing_buffered("delta setting")?;
         self.delta_enabled = delta_enabled;
@@ -101,7 +100,6 @@ impl<T: DataType> PforEncoder<T> {
         self.vector_starts.len() * self.vector_size + self.pending.len()
     }
 
-    #[cfg(test)]
     fn check_nothing_buffered(&self, setting: &str) -> Result<()> {
         if self.num_values() > 0 {
             return Err(general_err!(
