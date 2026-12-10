@@ -49,6 +49,8 @@ pub struct PforEncoder<T: DataType> {
     vector_size: usize,
     /// Whether the planner may difference a vector.
     delta_enabled: bool,
+    /// Whether every vector is differenced, whatever the cost model says.
+    force_delta: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -73,6 +75,7 @@ impl<T: DataType> PforEncoder<T> {
             },
             vector_size: DEFAULT_VECTOR_SIZE,
             delta_enabled: true,
+            force_delta: false,
             _phantom: PhantomData,
         }
     }
@@ -94,6 +97,17 @@ impl<T: DataType> PforEncoder<T> {
         self.check_nothing_buffered("delta setting")?;
         self.delta_enabled = delta_enabled;
         Ok(self)
+    }
+
+    /// Sets whether every vector is differenced even where the raw form is cheaper.
+    ///
+    /// Off by default. It lets a test write the differenced payload of an input the planner would
+    /// leave raw. The vector it writes is an ordinary delta vector that any reader decodes.
+    /// It has no effect while differencing is disabled.
+    #[cfg(test)]
+    pub(crate) fn with_force_delta(mut self, force_delta: bool) -> Self {
+        self.force_delta = force_delta;
+        self
     }
 
     fn num_values(&self) -> usize {
@@ -134,7 +148,7 @@ where
             exception_positions,
             exception_values,
         } = &mut self.scratch;
-        let plan = choose_vector_plan(values, deltas, self.delta_enabled);
+        let plan = choose_vector_plan(values, deltas, self.delta_enabled, self.force_delta);
         let source: &[T::T] = if plan.delta { &deltas[..] } else { values };
 
         // Unsigned modular residuals put values on either side of the packed window in the same
@@ -353,7 +367,7 @@ mod tests {
             ("width 32", full_width),
             ("delta", ramp),
         ] {
-            let plan = choose_vector_plan(&values, &mut Vec::new(), true);
+            let plan = choose_vector_plan(&values, &mut Vec::new(), true, false);
             let mut encoder = PforEncoder::<Int32Type>::new();
             encoder.put(&values).unwrap();
             let page = encoder.flush_buffer().unwrap();
@@ -803,6 +817,33 @@ mod tests {
         let page = round_trip::<Int32Type>(&values, 8);
         let header = PforHeader::read::<i32>(&page).unwrap();
         assert_eq!(header.num_vectors(), 1250);
+    }
+
+    #[test]
+    fn test_forced_delta_differences_every_vector() {
+        // Unclustered draws, which the planner leaves raw.
+        let mut rng = Rng(0xFEED_FACE_0BAD_F00D);
+        let values: Vec<i32> = (0..2048).map(|_| (rng.next() % 4096) as i32).collect();
+
+        let mut encoder = PforEncoder::<Int32Type>::new().with_force_delta(true);
+        encoder.put(&values).unwrap();
+        let page = encoder.flush_buffer().unwrap();
+        assert!(vector_info::<i32>(&page, 0).is_delta);
+        assert!(vector_info::<i32>(&page, 1).is_delta);
+
+        assert_eq!(
+            decode_page::<Int32Type>(&page, values.len()).unwrap(),
+            values
+        );
+
+        // Differencing off wins over the force.
+        let mut encoder = PforEncoder::<Int32Type>::new()
+            .with_delta_enabled(false)
+            .unwrap()
+            .with_force_delta(true);
+        encoder.put(&values).unwrap();
+        let page = encoder.flush_buffer().unwrap();
+        assert!(!vector_info::<i32>(&page, 0).is_delta);
     }
 
     /// Check every `<name><suffix>` page in parquet-testing's `data/pfor` against its values,
