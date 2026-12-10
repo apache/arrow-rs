@@ -3,14 +3,14 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! PFOR encoder. See [`crate::encodings::pfor`] for the wire format, and [`super::pfor_plan`]
-//! for how each vector's frame of reference and bit width are chosen.
+//! for how each vector's mode, frame of reference and bit width are chosen.
 
 use std::marker::PhantomData;
 
 use bytes::Bytes;
 
 use super::Encoder;
-use super::pfor_plan::choose_frame_and_width;
+use super::pfor_plan::choose_vector_plan;
 use crate::basic::Encoding;
 use crate::data_type::DataType;
 use crate::encodings::pfor::{
@@ -22,62 +22,11 @@ use crate::util::bit_util::BitWriter;
 
 /// Scratch space for encoding one vector, kept across vectors so that a page allocates once.
 struct VectorScratch<V> {
+    /// One vector's differences, when the planner takes them.
+    deltas: Vec<V>,
     residuals: Vec<u64>,
     exception_positions: Vec<u16>,
     exception_values: Vec<V>,
-}
-
-/// Encode one vector onto the end of `out`.
-fn encode_vector<V: PforInt>(values: &[V], scratch: &mut VectorScratch<V>, out: &mut Vec<u8>) {
-    debug_assert!(!values.is_empty());
-    let plan = choose_frame_and_width(values);
-
-    // Unsigned modular residuals put values on either side of the packed window in the same
-    // exception path.
-    let frame_bits = plan.frame_of_reference.to_bits();
-    let mask = low_mask(plan.bit_width);
-    let VectorScratch {
-        residuals,
-        exception_positions,
-        exception_values,
-    } = scratch;
-    residuals.clear();
-    exception_positions.clear();
-    exception_values.clear();
-
-    for (i, &value) in values.iter().enumerate() {
-        let mut residual = value.residual_from(frame_bits);
-        if residual > mask {
-            exception_positions.push(i as u16);
-            exception_values.push(value);
-            residual = 0;
-        }
-        residuals.push(residual);
-    }
-
-    let info = PforVectorInfo::<V> {
-        frame_of_reference: plan.frame_of_reference,
-        bit_width: plan.bit_width,
-        // Serialize the count produced by this pass, not an earlier estimate.
-        num_exceptions: exception_positions.len() as u16,
-    };
-    info.write(out);
-
-    if plan.bit_width > 0 {
-        // `consume` flushes to a byte boundary, which is where the packed section ends.
-        let mut writer = BitWriter::new_from_buf(std::mem::take(out));
-        for &residual in residuals.iter() {
-            writer.put_value(residual, plan.bit_width as usize);
-        }
-        *out = writer.consume();
-    }
-
-    for position in exception_positions.iter() {
-        out.extend_from_slice(&position.to_le_bytes());
-    }
-    for value in exception_values.iter() {
-        value.write_le(out);
-    }
 }
 
 /// Encoder for [`Encoding::PFOR`].
@@ -98,6 +47,8 @@ pub struct PforEncoder<T: DataType> {
     scratch: VectorScratch<T::T>,
     /// Elements per vector.
     vector_size: usize,
+    /// Whether the planner may difference a vector.
+    delta_enabled: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -115,11 +66,13 @@ impl<T: DataType> PforEncoder<T> {
             encoded: Vec::new(),
             vector_starts: Vec::new(),
             scratch: VectorScratch {
+                deltas: Vec::new(),
                 residuals: Vec::new(),
                 exception_positions: Vec::new(),
                 exception_values: Vec::new(),
             },
             vector_size: DEFAULT_VECTOR_SIZE,
+            delta_enabled: true,
             _phantom: PhantomData,
         }
     }
@@ -130,18 +83,34 @@ impl<T: DataType> PforEncoder<T> {
     #[cfg(test)]
     pub(crate) fn with_vector_size(mut self, vector_size: usize) -> Result<Self> {
         validate_vector_size(vector_size)?;
-        if self.num_values() > 0 {
-            return Err(general_err!(
-                "PFOR vector size cannot change while {} values are buffered",
-                self.num_values()
-            ));
-        }
+        self.check_nothing_buffered("vector size")?;
         self.vector_size = vector_size;
+        Ok(self)
+    }
+
+    /// Sets whether the planner may difference a vector. Every vector of a page is planned with
+    /// the same setting, so it cannot change once values have been put.
+    #[cfg(test)]
+    pub(crate) fn with_delta_enabled(mut self, delta_enabled: bool) -> Result<Self> {
+        self.check_nothing_buffered("delta setting")?;
+        self.delta_enabled = delta_enabled;
         Ok(self)
     }
 
     fn num_values(&self) -> usize {
         self.vector_starts.len() * self.vector_size + self.pending.len()
+    }
+
+    #[cfg(test)]
+    fn check_nothing_buffered(&self, setting: &str) -> Result<()> {
+        if self.num_values() > 0 {
+            return Err(general_err!(
+                "PFOR {} cannot change while {} values are buffered",
+                setting,
+                self.num_values()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -151,8 +120,71 @@ where
 {
     fn encode_pending(&mut self) {
         self.vector_starts.push(self.encoded.len());
-        encode_vector(&self.pending, &mut self.scratch, &mut self.encoded);
+        let values = std::mem::take(&mut self.pending);
+        let mut out = std::mem::take(&mut self.encoded);
+        self.encode_vector(&values, &mut out);
+        self.encoded = out;
+        self.pending = values;
         self.pending.clear();
+    }
+
+    fn encode_vector(&mut self, values: &[T::T], out: &mut Vec<u8>) {
+        debug_assert!(!values.is_empty());
+        let VectorScratch {
+            deltas,
+            residuals,
+            exception_positions,
+            exception_values,
+        } = &mut self.scratch;
+        let plan = choose_vector_plan(values, deltas, self.delta_enabled);
+        let source: &[T::T] = if plan.delta { &deltas[..] } else { values };
+
+        // Unsigned modular residuals put values on either side of the packed window in the same
+        // exception path.
+        let frame_bits = plan.frame_of_reference.to_bits();
+        let mask = low_mask(plan.bit_width);
+        residuals.clear();
+        exception_positions.clear();
+        exception_values.clear();
+
+        for (i, &value) in source.iter().enumerate() {
+            let mut residual = value.residual_from(frame_bits);
+            if residual > mask {
+                exception_positions.push(i as u16);
+                // Delta vectors store exception deltas; the decoder patches them before summing.
+                exception_values.push(value);
+                residual = 0;
+            }
+            residuals.push(residual);
+        }
+
+        let info = PforVectorInfo::<T::T> {
+            frame_of_reference: plan.frame_of_reference,
+            bit_width: plan.bit_width,
+            num_exceptions: exception_positions.len() as u16,
+            is_delta: plan.delta,
+        };
+        info.write(out);
+
+        if plan.delta {
+            plan.start_value.write_le(out);
+        }
+
+        if plan.bit_width > 0 {
+            // `consume` flushes to a byte boundary, which is where the packed section ends.
+            let mut writer = BitWriter::new_from_buf(std::mem::take(out));
+            for &residual in residuals.iter() {
+                writer.put_value(residual, plan.bit_width as usize);
+            }
+            *out = writer.consume();
+        }
+
+        for position in exception_positions.iter() {
+            out.extend_from_slice(&position.to_le_bytes());
+        }
+        for value in exception_values.iter() {
+            value.write_le(out);
+        }
     }
 }
 
@@ -192,6 +224,7 @@ where
         self.pending.capacity() * std::mem::size_of::<T::T>()
             + self.encoded.capacity()
             + self.vector_starts.capacity() * std::mem::size_of::<usize>()
+            + self.scratch.deltas.capacity() * std::mem::size_of::<T::T>()
             + self.scratch.residuals.capacity() * std::mem::size_of::<u64>()
             + self.scratch.exception_positions.capacity() * POSITION_SIZE
             + self.scratch.exception_values.capacity() * std::mem::size_of::<T::T>()
@@ -212,7 +245,11 @@ where
         let saved_starts_len = self.vector_starts.len();
         if !self.pending.is_empty() {
             self.vector_starts.push(self.encoded.len());
-            encode_vector(&self.pending, &mut self.scratch, &mut self.encoded);
+            let values = std::mem::take(&mut self.pending);
+            let mut out = std::mem::take(&mut self.encoded);
+            self.encode_vector(&values, &mut out);
+            self.encoded = out;
+            self.pending = values;
         }
 
         let header = PforHeader {
@@ -255,6 +292,7 @@ where
 mod tests {
     use super::*;
     use crate::data_type::{Int32Type, Int64Type};
+    use crate::encodings::decoding::{Decoder, PforDecoder};
     use crate::encodings::pfor::test_util::{Rng, decode_page, encode_page};
     use crate::encodings::pfor::{
         MAX_LOG_VECTOR_SIZE, MIN_LOG_VECTOR_SIZE, max_compressed_size, read_offset,
@@ -300,6 +338,20 @@ mod tests {
         PforVectorInfo::<T>::read(&page[at..]).unwrap()
     }
 
+    /// Encode `values` with the delta mode off, in one vector of 1024, and decode them back.
+    fn delta_off_round_trip(values: &[i32]) -> Bytes {
+        let mut encoder = PforEncoder::<Int32Type>::new()
+            .with_delta_enabled(false)
+            .unwrap();
+        encoder.put(values).unwrap();
+        let page = encoder.flush_buffer().unwrap();
+        assert_eq!(
+            decode_page::<Int32Type>(&page, values.len()).unwrap(),
+            values
+        );
+        page
+    }
+
     /// The planner's cost for each plan kind is the size of the vector the encoder writes. The
     /// offset-table entry is not part of the vector and is left out.
     #[test]
@@ -310,25 +362,23 @@ mod tests {
         let full_width: Vec<i32> = (0..1024)
             .map(|i| if i % 2 == 0 { i32::MIN } else { i32::MAX })
             .collect();
+        let ramp: Vec<i32> = (0..1024).map(|i| i * 3).collect();
         for (name, values) in [
             ("frame", uniform),
             ("width 0", vec![42; 1024]),
             ("width 32", full_width),
+            ("delta", ramp),
         ] {
-            let page = encode_page::<Int32Type>(&values, 1024);
-            let info = vector_info::<i32>(&page, 0);
-            assert_eq!(
-                info.bit_width,
-                choose_frame_and_width(&values).bit_width,
-                "{name}"
-            );
-            let packed_bytes = (values.len() * info.bit_width as usize).div_ceil(8);
-            let exception_bytes = info.num_exceptions as usize * (POSITION_SIZE + 4);
+            let plan = choose_vector_plan(&values, &mut Vec::new(), true);
+            let mut encoder = PforEncoder::<Int32Type>::new();
+            encoder.put(&values).unwrap();
+            let page = encoder.flush_buffer().unwrap();
             let vector_bytes = page.len() - HEADER_SIZE - OFFSET_SIZE;
             assert_eq!(
-                vector_bytes,
-                <i32 as PforInt>::INFO_SIZE + packed_bytes + exception_bytes,
-                "{name}"
+                vector_bytes as i64,
+                (plan.cost_bits + 7) / 8,
+                "{name}: planned {} bits",
+                plan.cost_bits
             );
         }
     }
@@ -378,7 +428,7 @@ mod tests {
                     .collect(),
             ),
             ("sawtooth", (0..1000).map(|i| (i % 37) * 3).collect()),
-            // Steps: long runs of one value.
+            // Steps: long runs of one value, which differencing turns into runs of zero.
             ("steps", (0..1000).map(|i| (i / 50) * 1_000_000).collect()),
         ];
 
@@ -474,6 +524,7 @@ mod tests {
         assert_eq!(info.bit_width, 0);
         assert_eq!(info.num_exceptions, 0);
         assert_eq!(info.frame_of_reference, 777);
+        assert!(!info.is_delta);
         assert_eq!(
             page.len(),
             HEADER_SIZE + OFFSET_SIZE + <i32 as PforInt>::INFO_SIZE
@@ -487,7 +538,7 @@ mod tests {
         let mut values: Vec<i32> = (0..1024).map(|i| 1_000_000 + (i % 16)).collect();
         values[500] = -1_000_000;
 
-        let page = round_trip::<Int32Type>(&values, 1024);
+        let page = delta_off_round_trip(&values);
         let info = vector_info::<i32>(&page, 0);
         assert_eq!(info.frame_of_reference, -1_000_000);
         assert_eq!(info.num_exceptions, 0);
@@ -500,11 +551,136 @@ mod tests {
         values[100] = 2_000_000;
         values[900] = 2_000_000;
 
-        let page = round_trip::<Int32Type>(&values, 1024);
+        let page = delta_off_round_trip(&values);
         let info = vector_info::<i32>(&page, 0);
         assert_eq!(info.frame_of_reference, 500_000);
         assert_eq!(info.num_exceptions, 2);
         assert!(info.bit_width <= 3, "width {} is too wide", info.bit_width);
+    }
+
+    #[test]
+    fn test_delta_is_chosen_on_a_ramp() {
+        // A ramp spans its whole range, so packing it directly costs the span; differenced it is a
+        // run of one step.
+        let values: Vec<i64> = (0..1024).map(|i| i * 3).collect();
+        let page = round_trip::<Int64Type>(&values, 1024);
+        let info = vector_info::<i64>(&page, 0);
+        assert!(info.is_delta, "differencing was not chosen for a ramp");
+        assert!(info.bit_width <= 2, "width {} is too wide", info.bit_width);
+    }
+
+    #[test]
+    fn test_delta_is_costed_when_the_plain_vector_packs_at_width_zero() {
+        // Unchanged, each vector packs at width 0 over a frame of 0 and patches every large value
+        // as an exception. Differenced, it holds a single jump: one exception.
+        let values: Vec<i32> = (0..1024)
+            .map(|i| if i < 600 { 0 } else { 1 << 30 })
+            .collect();
+        let page = round_trip::<Int32Type>(&values, 1024);
+        let info = vector_info::<i32>(&page, 0);
+        assert!(info.is_delta);
+        assert_eq!((info.bit_width, info.num_exceptions), (0, 1));
+
+        let values: Vec<i64> = (0..1024)
+            .map(|i| if i < 400 { 0 } else { 1 << 60 })
+            .collect();
+        let page = round_trip::<Int64Type>(&values, 1024);
+        let info = vector_info::<i64>(&page, 0);
+        assert!(info.is_delta);
+        assert_eq!((info.bit_width, info.num_exceptions), (0, 1));
+    }
+
+    #[test]
+    fn test_delta_is_declined_on_unclustered_values() {
+        // Differencing roughly doubles the range of independent draws, so it has to lose here. This
+        // is the case the sampled prefilter exists to decline without paying for the mode.
+        let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
+        let values: Vec<i32> = (0..1024).map(|_| (rng.next() % 4096) as i32).collect();
+        let page = round_trip::<Int32Type>(&values, 1024);
+        assert!(
+            !vector_info::<i32>(&page, 0).is_delta,
+            "differencing was chosen for unclustered values"
+        );
+    }
+
+    #[test]
+    fn test_delta_is_declined_for_wide_periodic_resets() {
+        // Large steps within each period make differencing more expensive than direct packing.
+        let values: Vec<i32> = (0..1024).map(|i| (i % 64) * 1_000_000).collect();
+        let page = round_trip::<Int32Type>(&values, 1024);
+        let info = vector_info::<i32>(&page, 0);
+        assert!(
+            !info.is_delta,
+            "differencing was chosen despite its wider steps"
+        );
+    }
+
+    #[test]
+    fn test_delta_can_be_turned_off() {
+        let values: Vec<i32> = (0..1024).map(|i| i * 7).collect();
+
+        let mut encoder = PforEncoder::<Int32Type>::new();
+        encoder.put(&values).unwrap();
+        let with_delta = encoder.flush_buffer().unwrap();
+        assert!(vector_info::<i32>(&with_delta, 0).is_delta);
+
+        let mut encoder = PforEncoder::<Int32Type>::new()
+            .with_delta_enabled(false)
+            .unwrap();
+        encoder.put(&values).unwrap();
+        let without_delta = encoder.flush_buffer().unwrap();
+        assert!(!vector_info::<i32>(&without_delta, 0).is_delta);
+
+        // Turning the mode off narrows what the encoder will choose and changes nothing about how a
+        // page is read, because each vector says which mode it used.
+        assert_eq!(
+            decode_page::<Int32Type>(&without_delta, values.len()).unwrap(),
+            values
+        );
+    }
+
+    #[test]
+    fn test_delta_start_value_makes_each_vector_self_contained() {
+        // Two delta vectors, read starting from the second one, which decodes only because it
+        // carries its own start value. The stride is wide enough that differencing wins.
+        let values: Vec<i32> = (0..128).map(|i| 1000 + i * 100_000).collect();
+        let page = round_trip::<Int32Type>(&values, 64);
+        assert!(vector_info::<i32>(&page, 1).is_delta);
+
+        let mut decoder = PforDecoder::<Int32Type>::new();
+        decoder.set_data(page, values.len()).unwrap();
+        assert_eq!(decoder.skip(64).unwrap(), 64);
+        let mut out = vec![0i32; 64];
+        decoder.get(&mut out).unwrap();
+        assert_eq!(out, values[64..]);
+    }
+
+    #[test]
+    fn test_mode_is_decided_per_vector() {
+        // A ramp followed by unclustered draws. One page, and the two vectors have to disagree.
+        let mut rng = Rng(0x0123_4567_89AB_CDEF);
+        let mut values: Vec<i32> = (0..1024).map(|i| i * 1000).collect();
+        values.extend((0..1024).map(|_| (rng.next() % 1_000_000) as i32));
+
+        let page = round_trip::<Int32Type>(&values, 1024);
+        assert!(vector_info::<i32>(&page, 0).is_delta);
+        assert!(!vector_info::<i32>(&page, 1).is_delta);
+    }
+
+    #[test]
+    fn test_exception_values_in_a_delta_vector_are_differences() {
+        // A ramp with one jump in it. Differencing wins, and the jump has to travel as a difference
+        // rather than as a value, because the decoder patches before it sums.
+        let mut values: Vec<i32> = (0..1024).map(|i| i * 3).collect();
+        values[512] += 10_000_000;
+        for value in values.iter_mut().skip(513) {
+            *value += 10_000_000;
+        }
+
+        let page = round_trip::<Int32Type>(&values, 1024);
+        let info = vector_info::<i32>(&page, 0);
+        assert!(info.is_delta);
+        assert_eq!(info.num_exceptions, 1);
     }
 
     #[test]
@@ -551,10 +727,14 @@ mod tests {
     }
 
     #[test]
-    fn test_vector_size_is_fixed_once_values_are_buffered() {
-        let mut encoder = PforEncoder::<Int32Type>::new().with_vector_size(8).unwrap();
-        encoder.put(&[1, 2, 3]).unwrap();
-        assert!(encoder.with_vector_size(16).is_err());
+    fn test_settings_are_fixed_once_values_are_buffered() {
+        let buffered = || {
+            let mut encoder = PforEncoder::<Int32Type>::new().with_vector_size(8).unwrap();
+            encoder.put(&[1, 2, 3]).unwrap();
+            encoder
+        };
+        assert!(buffered().with_vector_size(16).is_err());
+        assert!(buffered().with_delta_enabled(false).is_err());
     }
 
     #[test]
@@ -679,12 +859,18 @@ mod tests {
         assert!(checked > 0, "no {suffix} pages in {}", dir.display());
     }
 
-    /// The golden pages this encoder writes, `.plain` for INT32 and INT64: each decodes to its
-    /// values, and the encoder reproduces it byte for byte.
+    /// The golden pages this encoder writes, `.plain` for INT32 and INT64, with the delta mode off:
+    /// each decodes to its values, and the encoder reproduces it byte for byte.
     #[test]
     fn test_golden_pages_round_trip_byte_for_byte() {
-        check_golden_pages::<Int32Type>(".plain.page", Some(PforEncoder::new));
-        check_golden_pages::<Int64Type>(".i64.plain.page", Some(PforEncoder::new));
+        check_golden_pages::<Int32Type>(
+            ".plain.page",
+            Some(|| PforEncoder::new().with_delta_enabled(false).unwrap()),
+        );
+        check_golden_pages::<Int64Type>(
+            ".i64.plain.page",
+            Some(|| PforEncoder::new().with_delta_enabled(false).unwrap()),
+        );
     }
 
     /// The `.raw` pages, whose frames of reference were searched rather than taken as the
