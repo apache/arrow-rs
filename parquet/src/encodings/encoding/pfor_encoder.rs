@@ -1211,9 +1211,11 @@ mod tests {
         assert!(checked > 0, "no {suffix} pages in {}", dir.display());
     }
 
-    /// The golden pages this encoder writes, for INT32 and INT64: `.raw` with the delta mode off,
-    /// `.auto` with the planner's choice and `.seq` with every vector differenced. Each decodes to
-    /// its values, and the encoder configured the same way reproduces it byte for byte.
+    /// The golden pages this encoder writes. For INT32 and INT64: `.raw` with the delta mode off,
+    /// `.auto` with the planner's choice and `.seq` with every vector differenced. For INT32 only:
+    /// `.fl` with every vector differenced in FastLanes delta and `.flauto` with the planner's
+    /// choice in FastLanes delta. Each decodes to its values, and the encoder configured the same
+    /// way reproduces it byte for byte.
     #[test]
     fn test_golden_pages_round_trip_byte_for_byte() {
         check_golden_pages::<Int32Type>(
@@ -1233,6 +1235,23 @@ mod tests {
         check_golden_pages::<Int64Type>(
             ".i64.seq.page",
             Some(|| PforEncoder::new().with_force_delta(true)),
+        );
+        check_golden_pages::<Int32Type>(
+            ".fl.page",
+            Some(|| {
+                PforEncoder::new()
+                    .with_force_delta(true)
+                    .with_fastlanes_delta_enabled(true)
+                    .unwrap()
+            }),
+        );
+        check_golden_pages::<Int32Type>(
+            ".flauto.page",
+            Some(|| {
+                PforEncoder::new()
+                    .with_fastlanes_delta_enabled(true)
+                    .unwrap()
+            }),
         );
     }
 
