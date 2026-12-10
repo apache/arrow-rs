@@ -337,6 +337,7 @@ pub(super) fn choose_vector_plan<T: PforInt>(
     values: &[T],
     delta_scratch: &mut Vec<T>,
     delta_enabled: bool,
+    force_delta: bool,
 ) -> PforVectorPlan<T> {
     let raw = choose_frame_and_width(values, min_max(values));
     // The info block is the same size for every candidate, but the cost is the vector's size.
@@ -352,7 +353,7 @@ pub(super) fn choose_vector_plan<T: PforInt>(
 
     // One element has no difference to take, and a vector that costs nothing beyond its info
     // block cannot be improved on.
-    if !delta_enabled || values.len() < 2 || raw.cost_bits == 0 {
+    if !delta_enabled || (!force_delta && (values.len() < 2 || raw.cost_bits == 0)) {
         return plan;
     }
 
@@ -362,7 +363,9 @@ pub(super) fn choose_vector_plan<T: PforInt>(
 
     // Skip delta materialization and its frame search when the sampled estimate cannot beat the
     // raw plan.
-    if estimate_delta_cost_bits(values) + start_value_bits + info_bits >= plan.cost_bits {
+    if !force_delta
+        && estimate_delta_cost_bits(values) + start_value_bits + info_bits >= plan.cost_bits
+    {
         return plan;
     }
 
@@ -370,7 +373,7 @@ pub(super) fn choose_vector_plan<T: PforInt>(
     let delta = choose_frame_and_width(delta_scratch, delta_bounds);
 
     let delta_cost = delta.cost_bits + start_value_bits + info_bits;
-    if delta_cost < plan.cost_bits {
+    if force_delta || delta_cost < plan.cost_bits {
         plan = PforVectorPlan {
             delta: true,
             frame_of_reference: delta.frame_of_reference,
