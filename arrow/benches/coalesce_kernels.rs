@@ -4,12 +4,13 @@
 
 //! Benchmarks for the `coalesce` kernels in Arrow.
 
+use arrow::buffer::Buffer;
 use arrow::util::bench_util::*;
 use arrow::util::data_gen::create_random_array;
 use std::sync::Arc;
 
 use arrow::array::*;
-use arrow_array::types::{Float64Type, Int32Type, TimestampNanosecondType};
+use arrow_array::types::{ByteViewType, Float64Type, Int32Type, TimestampNanosecondType};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::coalesce::BatchCoalescer;
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -719,6 +720,24 @@ fn add_all_gather_benchmarks(c: &mut Criterion, operation: GatherOperation) {
                 )
                 .build();
             }
+
+            if matches!(operation, GatherOperation::Take) {
+                GatherBenchmarkBuilder::from_scenario(
+                    c,
+                    operation,
+                    batch_size,
+                    null_density,
+                    selectivity,
+                    GatherBenchmarkScenario {
+                        name: "single_utf8view (max_string_len=8, data_buffer)",
+                        num_output_batches: 50,
+                        max_string_len: 8,
+                        schema: &single_schema,
+                    },
+                )
+                .with_unused_view_data_buffer()
+                .build();
+            }
         }
     }
 
@@ -834,6 +853,7 @@ struct GatherBenchmarkBuilder<'a> {
     biggest_coalesce_batch_size: Option<usize>,
     index_output_len: Option<usize>,
     drain_all_completed_batches: bool,
+    view_has_unused_data_buffer: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -873,6 +893,7 @@ impl<'a> GatherBenchmarkBuilder<'a> {
             biggest_coalesce_batch_size: None,
             index_output_len: None,
             drain_all_completed_batches: false,
+            view_has_unused_data_buffer: false,
         }
     }
 
@@ -891,6 +912,11 @@ impl<'a> GatherBenchmarkBuilder<'a> {
         self
     }
 
+    fn with_unused_view_data_buffer(mut self) -> Self {
+        self.view_has_unused_data_buffer = true;
+        self
+    }
+
     fn build(self) {
         let Self {
             c,
@@ -905,6 +931,7 @@ impl<'a> GatherBenchmarkBuilder<'a> {
             biggest_coalesce_batch_size,
             index_output_len,
             drain_all_completed_batches,
+            view_has_unused_data_buffer,
         } = self;
 
         let output_len = index_output_len
@@ -914,6 +941,7 @@ impl<'a> GatherBenchmarkBuilder<'a> {
             .with_batch_size(batch_size)
             .with_null_density(null_density)
             .with_max_string_len(max_string_len)
+            .with_unused_view_data_buffer(view_has_unused_data_buffer)
             .build();
 
         let operation_name = operation.name();
@@ -1350,6 +1378,17 @@ struct DataStreamBuilder {
     num_batches: usize,    // number of unique batches to create
     min_string_len: usize, // minimum length of strings in the data stream
     max_string_len: usize, // maximum length of strings in the data stream
+    view_has_unused_data_buffer: bool,
+}
+
+fn with_unused_data_buffer<T: ByteViewType>(
+    array: GenericByteViewArray<T>,
+) -> GenericByteViewArray<T> {
+    let (views, buffers, nulls) = array.into_parts();
+    let mut buffers = buffers.to_vec();
+    buffers.push(Buffer::from_slice_ref(b"unused"));
+    // SAFETY: the existing views and nulls are valid, and the additional buffer is unreferenced.
+    unsafe { GenericByteViewArray::new_unchecked(views, buffers.into(), nulls) }
 }
 
 impl DataStreamBuilder {
@@ -1361,6 +1400,7 @@ impl DataStreamBuilder {
             num_batches: 10,
             min_string_len: 0,
             max_string_len: 30,
+            view_has_unused_data_buffer: false,
         }
     }
 
@@ -1387,6 +1427,11 @@ impl DataStreamBuilder {
         self
     }
 
+    fn with_unused_view_data_buffer(mut self, enabled: bool) -> Self {
+        self.view_has_unused_data_buffer = enabled;
+        self
+    }
+
     /// build the data stream (not implemented yet)
     fn build(self) -> DataStream {
         let batches = (0..self.num_batches)
@@ -1408,6 +1453,7 @@ impl DataStreamBuilder {
             num_batches: _,
             min_string_len: _,
             max_string_len: _,
+            view_has_unused_data_buffer: _,
         } = self;
 
         DataStream {
@@ -1459,23 +1505,37 @@ impl DataStreamBuilder {
                 b"",
                 seed,
             )),
-            DataType::Utf8View => Arc::new(create_string_view_array_with_len_range_and_seed(
-                self.batch_size,
-                self.null_density,
-                self.min_string_len..self.max_string_len,
-                seed,
-            )),
-            DataType::BinaryView => Arc::new(BinaryViewArray::from_iter(
-                create_binary_array_with_len_range_and_prefix_and_seed::<i32>(
+            DataType::Utf8View => {
+                let array = create_string_view_array_with_len_range_and_seed(
                     self.batch_size,
                     self.null_density,
-                    self.min_string_len,
-                    self.max_string_len,
-                    b"",
+                    self.min_string_len..self.max_string_len,
                     seed,
-                )
-                .iter(),
-            )),
+                );
+                Arc::new(if self.view_has_unused_data_buffer {
+                    with_unused_data_buffer(array)
+                } else {
+                    array
+                })
+            }
+            DataType::BinaryView => {
+                let array = BinaryViewArray::from_iter(
+                    create_binary_array_with_len_range_and_prefix_and_seed::<i32>(
+                        self.batch_size,
+                        self.null_density,
+                        self.min_string_len,
+                        self.max_string_len,
+                        b"",
+                        seed,
+                    )
+                    .iter(),
+                );
+                Arc::new(if self.view_has_unused_data_buffer {
+                    with_unused_data_buffer(array)
+                } else {
+                    array
+                })
+            }
             DataType::Dictionary(key_type, value_type)
                 if key_type.as_ref() == &DataType::Int32
                     && value_type.as_ref() == &DataType::Utf8 =>
