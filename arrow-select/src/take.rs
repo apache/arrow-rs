@@ -13,8 +13,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{
-    ArrowNativeType, BooleanBuffer, Buffer, MutableBuffer, NullBuffer, NullBufferBuilder,
-    OffsetBuffer, RunEndBuffer, ScalarBuffer, bit_util,
+    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer,
+    NullBufferBuilder, OffsetBuffer, RunEndBuffer, ScalarBuffer, bit_util,
 };
 use arrow_cmp::make_comparator;
 use arrow_data::{ArrayData, transform::MutableArrayData};
@@ -666,18 +666,282 @@ unsafe fn pack_bit(src: *const u8, bit_idx: usize, out_pos: usize) -> u8 {
     ((byte >> (bit_idx & 7)) & 1) << out_pos // extract the bit, shift to output position
 }
 
+/// Packs 8 selected bits from `src_ptr` (offset by `src_offset` bits) into a byte at bits `0..8`.
+///
+/// # Safety
+/// For every `index` in `indices`, `index.as_usize() + src_offset` must not overflow `usize`, and
+/// `src_ptr` must be valid for reads up to byte `(index.as_usize() + src_offset) / 8`.
+#[inline(always)]
+unsafe fn pack_bits_8<I: ArrowPrimitiveType>(
+    src_ptr: *const u8,
+    src_offset: usize,
+    indices: &[I::Native; 8],
+) -> u8 {
+    let mut byte = 0u8;
+    for (bit, index) in indices.iter().enumerate() {
+        let index_val = index.as_usize();
+        // SAFETY: caller guarantees `src_ptr` is valid up to `(index_val + src_offset) / 8`.
+        byte |= unsafe { pack_bit(src_ptr, index_val + src_offset, bit) };
+    }
+    byte
+}
+
+/// Packs up to `8 - out_bit_offset` selected bits from `src_ptr` into a byte starting at `out_bit_offset`.
+///
+/// Callers must ensure `out_bit_offset + indices.len() <= 8`.
+///
+/// # Safety
+/// For every `index` in `indices`, `index.as_usize() + src_offset` must not overflow `usize`, and
+/// `src_ptr` must be valid for reads up to byte `(index.as_usize() + src_offset) / 8`.
+#[inline(always)]
+unsafe fn pack_bits_partial<I: ArrowPrimitiveType>(
+    src_ptr: *const u8,
+    src_offset: usize,
+    indices: &[I::Native],
+    out_bit_offset: usize,
+) -> u8 {
+    debug_assert!(out_bit_offset + indices.len() <= 8);
+    let mut byte = 0u8;
+    for (bit, index) in indices.iter().enumerate() {
+        let index_val = index.as_usize();
+        // SAFETY: caller guarantees `src_ptr` is valid up to `(index_val + src_offset) / 8`.
+        byte |= unsafe { pack_bit(src_ptr, index_val + src_offset, out_bit_offset + bit) };
+    }
+    byte
+}
+
+/// Gathers bits of `values` at `indices` into byte-aligned `out`, starting at bit 0 of `out[0]`.
+///
+/// Callers must ensure `out.len() >= indices.len().div_ceil(8)`.
+///
+/// # Safety
+/// Every `idx` in `indices` must satisfy `idx.as_usize() < values.len()`.
+#[inline(always)]
+unsafe fn gather_bits_aligned<I: ArrowPrimitiveType>(
+    out: &mut [u8],
+    values: &BooleanBuffer,
+    indices: &[I::Native],
+) {
+    debug_assert!(out.len() >= indices.len().div_ceil(8));
+    debug_assert!(
+        indices.iter().all(|idx| idx.as_usize() < values.len()),
+        "gather_bits_aligned requires in-bounds indices",
+    );
+    let src_offset = values.offset();
+    let src_ptr = values.values().as_ptr();
+    let (chunks, remainder) = indices.as_chunks::<8>();
+    for (out_byte, chunk) in out.iter_mut().zip(chunks) {
+        // SAFETY: every `idx` has `idx.as_usize() < values.len()`, so `idx.as_usize() + src_offset`
+        // cannot overflow and `src_ptr` is valid up to `(idx.as_usize() + src_offset) / 8`.
+        *out_byte = unsafe { pack_bits_8::<I>(src_ptr, src_offset, chunk) };
+    }
+    if !remainder.is_empty() {
+        // SAFETY: `remainder.len() < 8`, and every `idx` has `idx.as_usize() < values.len()`.
+        out[chunks.len()] = unsafe { pack_bits_partial::<I>(src_ptr, src_offset, remainder, 0) };
+    }
+}
+
+/// Appends bits of `values` at `index_values` into `out_slice` starting at bit `start_len`.
+///
+/// Preserves bits before `start_len`, clears any dirty padding bits in a partial trailing byte
+/// at `start_len` before writing, and requires `out_slice.len() >= (start_len + index_values.len()).div_ceil(8)`.
+///
+/// # Safety
+/// Every `idx` in `index_values` must satisfy `idx.as_usize() < values.len()`.
+#[inline(always)]
+unsafe fn append_taken_bits_into_slice<I: ArrowPrimitiveType>(
+    out_slice: &mut [u8],
+    start_len: usize,
+    values: &BooleanBuffer,
+    index_values: &[I::Native],
+) {
+    if index_values.is_empty() {
+        return;
+    }
+    debug_assert!(out_slice.len() >= (start_len + index_values.len()).div_ceil(8));
+
+    let bit_offset = start_len & 7;
+    let (rest_indices, aligned_byte) = if bit_offset != 0 {
+        let head = (8 - bit_offset).min(index_values.len());
+        let (head_indices, rest_indices) = index_values.split_at(head);
+        let src_offset = values.offset();
+        let src_ptr = values.values().as_ptr();
+        // SAFETY: every `idx` has `idx.as_usize() < values.len()`, so `idx.as_usize() + src_offset`
+        // cannot overflow and `src_ptr` is valid up to `(idx.as_usize() + src_offset) / 8`.
+        let byte = unsafe { pack_bits_partial::<I>(src_ptr, src_offset, head_indices, bit_offset) };
+        let start_byte = start_len >> 3;
+        let keep_mask = (1u8 << bit_offset) - 1;
+        out_slice[start_byte] = (out_slice[start_byte] & keep_mask) | byte;
+        if rest_indices.is_empty() {
+            return;
+        }
+        (rest_indices, start_byte + 1)
+    } else {
+        (index_values, start_len >> 3)
+    };
+
+    // SAFETY: caller guarantees every `idx` in `rest_indices` satisfies `idx.as_usize() < values.len()`.
+    unsafe {
+        gather_bits_aligned::<I>(&mut out_slice[aligned_byte..], values, rest_indices);
+    }
+}
+
+/// Gathers the bits of `values` at `indices` and appends them directly into `builder`.
+///
+/// Preserves existing bits in `builder` and clears any dirty padding bits in a partial
+/// trailing byte so zero-padding invariants hold.
+///
+/// # Safety
+/// `indices` must not contain nulls, and every `idx` in `indices.values()` must satisfy
+/// `idx.as_usize() < values.len()`.
 #[inline(never)]
-pub(crate) fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
+pub(crate) unsafe fn append_taken_bits<I: ArrowPrimitiveType>(
+    builder: &mut BooleanBufferBuilder,
+    values: &BooleanBuffer,
+    indices: &PrimitiveArray<I>,
+) {
+    if indices.is_empty() {
+        return;
+    }
+
+    let index_values = indices.values();
+    debug_assert!(
+        indices.null_count() == 0 && index_values.iter().all(|idx| idx.as_usize() < values.len()),
+        "append_taken_bits requires non-null, in-bounds indices",
+    );
+
+    let start_len = builder.len();
+    builder.advance(index_values.len());
+    // SAFETY: caller guarantees every `idx` in `index_values` satisfies `idx.as_usize() < values.len()`.
+    unsafe {
+        append_taken_bits_into_slice::<I>(builder.as_slice_mut(), start_len, values, index_values);
+    }
+}
+
+/// Packs up to 64 selected bits from `src_ptr` into an LSB-first `u64` word.
+///
+/// Callers must ensure `indices.len() <= 64`.
+///
+/// # Safety
+/// For every `index` in `indices`, `index.as_usize() + src_offset` must not overflow `usize`, and
+/// `src_ptr` must be valid for reads up to byte `(index.as_usize() + src_offset) / 8`.
+#[inline(always)]
+unsafe fn pack_bits_word<I: ArrowPrimitiveType>(
+    src_ptr: *const u8,
+    src_offset: usize,
+    indices: &[I::Native],
+) -> u64 {
+    debug_assert!(indices.len() <= 64);
+    let mut bytes = [0u8; 8];
+    let (byte_chunks, tail) = indices.as_chunks::<8>();
+    for (out_byte, chunk) in bytes.iter_mut().zip(byte_chunks) {
+        // SAFETY: caller guarantees `src_ptr` is valid up to `(index.as_usize() + src_offset) / 8`.
+        *out_byte = unsafe { pack_bits_8::<I>(src_ptr, src_offset, chunk) };
+    }
+    if !tail.is_empty() {
+        // SAFETY: caller guarantees `src_ptr` is valid up to `(index.as_usize() + src_offset) / 8`.
+        bytes[byte_chunks.len()] = unsafe { pack_bits_partial::<I>(src_ptr, src_offset, tail, 0) };
+    }
+    u64::from_le_bytes(bytes)
+}
+
+/// Appends gathered validity bits directly into an already-materialized [`NullBufferBuilder`].
+///
+/// Callers must ensure `builder.as_slice().is_some()`.
+///
+/// # Safety
+/// Every `idx` in `index_values` must satisfy `idx.as_usize() < values.len()`.
+#[inline(always)]
+unsafe fn append_taken_bits_to_materialized_nulls<I: ArrowPrimitiveType>(
+    builder: &mut NullBufferBuilder,
+    values: &BooleanBuffer,
+    index_values: &[I::Native],
+) {
+    debug_assert!(builder.as_slice().is_some());
+    let start_len = builder.len();
+    builder.append_n_nulls(index_values.len());
+    let out_slice = builder
+        .as_slice_mut()
+        .expect("materialized NullBufferBuilder has a bitmap slice");
+    // SAFETY: caller guarantees every `idx` in `index_values` satisfies `idx.as_usize() < values.len()`.
+    unsafe { append_taken_bits_into_slice::<I>(out_slice, start_len, values, index_values) };
+}
+
+/// Gathers validity bits from `values` at `indices` and appends them directly to `builder`.
+///
+/// # Safety
+///
+/// `indices` must not contain nulls, and every `idx` in `indices.values()` must satisfy
+/// `idx.as_usize() < values.len()`.
+#[inline(never)]
+pub(crate) unsafe fn append_taken_bits_to_nulls<I: ArrowPrimitiveType>(
+    builder: &mut NullBufferBuilder,
+    values: &BooleanBuffer,
+    indices: &PrimitiveArray<I>,
+) {
+    if indices.is_empty() {
+        return;
+    }
+
+    let index_values = indices.values();
+    debug_assert!(
+        indices.null_count() == 0 && index_values.iter().all(|idx| idx.as_usize() < values.len()),
+        "append_taken_bits_to_nulls requires non-null, in-bounds indices",
+    );
+
+    if builder.as_slice().is_some() {
+        // SAFETY: caller guarantees every `idx` in `index_values` satisfies `idx.as_usize() < values.len()`.
+        unsafe { append_taken_bits_to_materialized_nulls::<I>(builder, values, index_values) };
+        return;
+    }
+
+    let src_offset = values.offset();
+    let src_ptr = values.values().as_ptr();
+    let (word_chunks, remainder) = index_values.as_chunks::<64>();
+    let mut valid_prefix = 0usize;
+    for (chunk_idx, word_indices) in word_chunks.iter().enumerate() {
+        // SAFETY: every `idx` has `idx.as_usize() < values.len()`, so `idx.as_usize() + src_offset`
+        // cannot overflow and `src_ptr` is valid up to `(idx.as_usize() + src_offset) / 8`.
+        let word = unsafe { pack_bits_word::<I>(src_ptr, src_offset, word_indices) };
+        if word == u64::MAX {
+            valid_prefix += 64;
+        } else {
+            if valid_prefix > 0 {
+                builder.append_n_non_nulls(valid_prefix);
+            }
+            // `word != u64::MAX`, so this materializes `builder`.
+            builder.append_word(word, 64);
+            let rest = &index_values[(chunk_idx + 1) * 64..];
+            if !rest.is_empty() {
+                // SAFETY: caller guarantees every `idx` in `rest` satisfies `idx.as_usize() < values.len()`.
+                unsafe { append_taken_bits_to_materialized_nulls::<I>(builder, values, rest) };
+            }
+            return;
+        }
+    }
+    if valid_prefix > 0 {
+        builder.append_n_non_nulls(valid_prefix);
+    }
+    if !remainder.is_empty() {
+        // SAFETY: every `idx` has `idx.as_usize() < values.len()`, so `idx.as_usize() + src_offset`
+        // cannot overflow and `src_ptr` is valid up to `(idx.as_usize() + src_offset) / 8`.
+        let word = unsafe { pack_bits_word::<I>(src_ptr, src_offset, remainder) };
+        builder.append_word(word, remainder.len());
+    }
+}
+
+#[inline(never)]
+fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     values: &BooleanBuffer,
     indices: &PrimitiveArray<I>,
 ) -> BooleanBuffer {
     let len = indices.len();
-    let src_offset = values.offset();
-    let src_ptr = values.values().as_ptr();
     let out_bytes = len.div_ceil(8);
 
     match indices.nulls().filter(|nulls| nulls.null_count() > 0) {
         Some(index_nulls) => {
+            let src_offset = values.offset();
+            let src_ptr = values.values().as_ptr();
             let mut output = vec![0u8; out_bytes];
             let out_ptr = output.as_mut_ptr();
             index_nulls.valid_indices().for_each(|valid_idx| {
@@ -695,6 +959,12 @@ pub(crate) fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
             });
             BooleanBuffer::new(Buffer::from(output), 0, len)
         }
+        None if !VALIDATE_INDICES => {
+            let mut output = vec![0u8; out_bytes];
+            // SAFETY: when `VALIDATE_INDICES` is false, the caller guarantees every index is `< values.len()`.
+            unsafe { gather_bits_aligned::<I>(&mut output, values, indices.values()) };
+            BooleanBuffer::new(Buffer::from(output), 0, len)
+        }
         None => {
             // Build the output byte-by-byte with an 8-element inner loop so the
             // compiler can fully unroll it and issue the 8 source loads in parallel.
@@ -709,12 +979,7 @@ pub(crate) fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
                     // SAFETY: base + bit < full_bytes * 8 <= len, so base + bit is a valid
                     // position in the indices array.
                     let index_val = unsafe { indices.value_unchecked(base + bit) }.as_usize();
-                    if VALIDATE_INDICES {
-                        byte |= (values.value(index_val) as u8) << bit;
-                    } else {
-                        // SAFETY: caller guarantees index_val < values.len().
-                        byte |= unsafe { pack_bit(src_ptr, index_val + src_offset, bit) };
-                    }
+                    byte |= (values.value(index_val) as u8) << bit;
                 }
                 *out_byte = byte;
             }
@@ -726,12 +991,7 @@ pub(crate) fn take_bits<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
                     // SAFETY: base + bit < len (remainder loop bound), so base + bit is a
                     // valid position in the indices array.
                     let index_val = unsafe { indices.value_unchecked(base + bit) }.as_usize();
-                    if VALIDATE_INDICES {
-                        byte |= (values.value(index_val) as u8) << bit;
-                    } else {
-                        // SAFETY: caller guarantees index_val < values.len().
-                        byte |= unsafe { pack_bit(src_ptr, index_val + src_offset, bit) };
-                    }
+                    byte |= (values.value(index_val) as u8) << bit;
                 }
                 out_slice[full_bytes] = byte;
             }
@@ -2413,6 +2673,262 @@ mod tests {
         let array = BooleanArray::from(vec![true, false, true]);
         let indices = Int32Array::from(vec![0, 1, 10]);
         take(&array, &indices, None).unwrap();
+    }
+
+    #[test]
+    fn test_append_taken_bits_alignment_and_lengths() {
+        let raw_values: Vec<bool> = (0..80).map(|i| i % 5 == 0 || i % 7 == 1).collect();
+        let values = BooleanBuffer::from_iter(raw_values).slice(5, 67);
+        let lengths = [0usize, 1, 2, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65];
+
+        for prefix_len in 0..=8usize {
+            let prefix: Vec<bool> = (0..prefix_len).map(|i| i % 2 == 0).collect();
+            for &append_len in &lengths {
+                let raw_idx: Vec<u32> = (0..append_len + 3)
+                    .map(|i| ((i * 11 + prefix_len) % values.len()) as u32)
+                    .collect();
+                let indices = UInt32Array::from(raw_idx).slice(3, append_len);
+
+                let expected_bits: Vec<bool> = prefix
+                    .iter()
+                    .copied()
+                    .chain((0..append_len).map(|i| values.value(indices.value(i) as usize)))
+                    .collect();
+
+                let mut builder = BooleanBufferBuilder::new(prefix_len + append_len);
+                builder.append_slice(&prefix);
+                // SAFETY: all indices are non-null and `< values.len()`.
+                unsafe { append_taken_bits(&mut builder, &values, &indices) };
+                let actual = builder.build();
+                let actual_bits: Vec<bool> = actual.iter().collect();
+                assert_eq!(
+                    actual_bits, expected_bits,
+                    "mismatch for prefix_len={prefix_len}, append_len={append_len}",
+                );
+            }
+        }
+
+        // Empty values and empty indices should leave existing builder state untouched.
+        let empty_values = BooleanBuffer::new_unset(0);
+        let empty_indices = UInt32Array::from(Vec::<u32>::new());
+        let mut empty_builder = BooleanBufferBuilder::new(4);
+        empty_builder.append(true);
+        // SAFETY: `empty_indices` is empty.
+        unsafe { append_taken_bits(&mut empty_builder, &empty_values, &empty_indices) };
+        assert_eq!(empty_builder.build().iter().collect::<Vec<_>>(), vec![true]);
+
+        // Generic index types (e.g. Int32 and UInt64).
+        let int32_indices = Int32Array::from(vec![0, 5, 10, 15, 20, 25, 30, 35, 40]).slice(1, 7);
+        let uint64_indices = UInt64Array::from(vec![2, 4, 6, 8, 10, 12, 14, 16, 18]).slice(2, 6);
+        let mut i32_builder = BooleanBufferBuilder::new(16);
+        i32_builder.append(false);
+        // SAFETY: all indices are non-negative, non-null, and `< values.len()`.
+        unsafe { append_taken_bits(&mut i32_builder, &values, &int32_indices) };
+        let expected_i32: Vec<bool> = std::iter::once(false)
+            .chain((0..int32_indices.len()).map(|i| values.value(int32_indices.value(i) as usize)))
+            .collect();
+        assert_eq!(i32_builder.build().iter().collect::<Vec<_>>(), expected_i32);
+
+        let mut u64_builder = BooleanBufferBuilder::new(16);
+        u64_builder.append(true);
+        // SAFETY: all indices are non-null and `< values.len()`.
+        unsafe { append_taken_bits(&mut u64_builder, &values, &uint64_indices) };
+        let expected_u64: Vec<bool> = std::iter::once(true)
+            .chain(
+                (0..uint64_indices.len()).map(|i| values.value(uint64_indices.value(i) as usize)),
+            )
+            .collect();
+        assert_eq!(u64_builder.build().iter().collect::<Vec<_>>(), expected_u64);
+    }
+
+    #[test]
+    fn test_append_taken_bits_clears_dirty_padding() {
+        let values = BooleanBuffer::from(vec![false; 16]);
+        let short = UInt32Array::from(vec![0u32, 1, 2]);
+        let exact_byte = UInt32Array::from(vec![0u32; 5]);
+        let multi_byte = UInt32Array::from(vec![0u32; 11]);
+
+        for (case, indices, expected_bytes) in [
+            ("short", &short, &[0b0000_0101][..]),
+            ("exact_byte", &exact_byte, &[0b0000_0101][..]),
+            ("multi_byte", &multi_byte, &[0b0000_0101, 0b0000_0000][..]),
+        ] {
+            let mut builder = BooleanBufferBuilder::new(16);
+            builder.append(true);
+            builder.append(false);
+            builder.append(true);
+            // Corrupt unused padding bits in the trailing byte.
+            *builder.as_slice_mut().last_mut().unwrap() |= 0b1111_1000;
+
+            // SAFETY: all indices are non-null and `< values.len()`.
+            unsafe { append_taken_bits(&mut builder, &values, indices) };
+            assert_eq!(
+                builder.as_slice(),
+                expected_bytes,
+                "dirty padding bits were not cleared in {case}"
+            );
+            let actual: Vec<bool> = builder.build().iter().collect();
+            let mut expected = vec![true, false, true];
+            expected.extend(std::iter::repeat_n(false, indices.len()));
+            assert_eq!(actual, expected, "dirty padding leaked in {case}");
+        }
+    }
+
+    #[test]
+    fn test_append_taken_bits_to_nulls() {
+        let raw: Vec<bool> = (0..160).map(|i| i % 5 != 0).collect();
+        let values = BooleanBuffer::from_iter(raw).slice(3, 150);
+        let lengths = [0usize, 1, 7, 8, 9, 63, 64, 65, 128, 131];
+
+        for prefix_nulls in [false, true] {
+            for prefix_len in [0usize, 3, 7, 8] {
+                for &append_len in &lengths {
+                    let prefix: Vec<bool> = (0..prefix_len)
+                        .map(|i| if prefix_nulls { i % 2 == 0 } else { true })
+                        .collect();
+                    let mut builder = NullBufferBuilder::new(prefix_len + append_len);
+                    for &v in &prefix {
+                        builder.append(v);
+                    }
+
+                    let raw_idx: Vec<u32> = (0..append_len + 2)
+                        .map(|i| ((i * 7 + prefix_len) % values.len()) as u32)
+                        .collect();
+                    let indices = UInt32Array::from(raw_idx).slice(2, append_len);
+
+                    // SAFETY: all indices are non-null and `< values.len()`.
+                    unsafe { append_taken_bits_to_nulls(&mut builder, &values, &indices) };
+
+                    let mut expected: Vec<bool> = prefix;
+                    expected
+                        .extend((0..append_len).map(|i| values.value(indices.value(i) as usize)));
+                    let actual = builder.build();
+                    let has_false = expected.iter().any(|&v| !v);
+                    if has_false {
+                        let actual_bits: Vec<bool> = actual.unwrap().iter().collect();
+                        assert_eq!(actual_bits, expected);
+                    } else {
+                        assert!(actual.is_none());
+                    }
+                }
+            }
+        }
+
+        // Selecting only valid slots from a buffer that has nulls must preserve lazy validity.
+        assert!(values.count_set_bits() < values.len());
+        for len in [7usize, 70, 135] {
+            let mut builder = NullBufferBuilder::new(len);
+            let valid_only = UInt32Array::from(vec![1u32; len]);
+            // SAFETY: all indices are non-null and `1 < values.len()`.
+            unsafe { append_taken_bits_to_nulls(&mut builder, &values, &valid_only) };
+            assert_eq!(builder.allocated_size(), 0);
+            assert!(builder.build().is_none());
+        }
+
+        // Mid-call materialization: chunk 0 is all valid, chunk 1 introduces nulls, then chunk 2+
+        // continues directly on the materialized buffer.
+        for prefix_len in [0usize, 3, 7] {
+            let mut builder = NullBufferBuilder::new(prefix_len + 200);
+            builder.append_n_non_nulls(prefix_len);
+            let idx_vec: Vec<u32> = (0..200)
+                .map(|i| if i < 70 { 1 } else { (i % values.len()) as u32 })
+                .collect();
+            let indices = UInt32Array::from(idx_vec);
+            // SAFETY: all indices are non-null and `< values.len()`.
+            unsafe { append_taken_bits_to_nulls(&mut builder, &values, &indices) };
+            let mut expected = vec![true; prefix_len];
+            expected.extend((0..200).map(|i| values.value(indices.value(i) as usize)));
+            let actual: Vec<bool> = builder.build().unwrap().iter().collect();
+            assert_eq!(actual, expected);
+        }
+
+        // Remainder-only materialization: first 128 indices are valid, only the 7-element tail
+        // introduces a null.
+        for prefix_len in [0usize, 3, 7] {
+            let mut builder = NullBufferBuilder::new(prefix_len + 135);
+            builder.append_n_non_nulls(prefix_len);
+            let mut idx_vec = vec![1u32; 135];
+            idx_vec[131] = 2; // raw index 5 is divisible by 5 -> false in `values`
+            let indices = UInt32Array::from(idx_vec);
+            // SAFETY: all indices are non-null and `< values.len()`.
+            unsafe { append_taken_bits_to_nulls(&mut builder, &values, &indices) };
+            let mut expected = vec![true; prefix_len];
+            expected.extend((0..135).map(|i| values.value(indices.value(i) as usize)));
+            let actual: Vec<bool> = builder.build().unwrap().iter().collect();
+            assert_eq!(actual, expected);
+        }
+
+        // Already-materialized empty builder (e.g. after `truncate(0)`) and dirty trailing padding.
+        let mut materialized_empty = NullBufferBuilder::new(32);
+        materialized_empty.append_null();
+        materialized_empty.truncate(0);
+        let indices = UInt32Array::from(vec![1u32, 2, 1, 3, 2, 1]);
+        // SAFETY: all indices are non-null and `< values.len()`.
+        unsafe { append_taken_bits_to_nulls(&mut materialized_empty, &values, &indices) };
+        let expected_empty: Vec<bool> = (0..indices.len())
+            .map(|i| values.value(indices.value(i) as usize))
+            .collect();
+        let actual_empty: Vec<bool> = materialized_empty.build().unwrap().iter().collect();
+        assert_eq!(actual_empty, expected_empty);
+
+        let short_indices = UInt32Array::from(vec![0u32, 1, 2]);
+        let mut dirty_nulls = NullBufferBuilder::new(16);
+        dirty_nulls.append_non_null();
+        dirty_nulls.append_null();
+        dirty_nulls.append_non_null();
+        *dirty_nulls.as_slice_mut().unwrap().last_mut().unwrap() |= 0b1111_1000;
+        let zero_src = BooleanBuffer::from(vec![false; 16]);
+        // SAFETY: all indices are non-null and `< zero_src.len()`.
+        unsafe { append_taken_bits_to_nulls(&mut dirty_nulls, &zero_src, &short_indices) };
+        assert_eq!(dirty_nulls.as_slice(), Some(&[0b0000_0101][..]));
+        assert_eq!(
+            dirty_nulls.build().unwrap().iter().collect::<Vec<_>>(),
+            vec![true, false, true, false, false, false]
+        );
+
+        // Empty values and empty indices should leave existing builder state untouched.
+        let empty_values = BooleanBuffer::new_unset(0);
+        let empty_indices = UInt32Array::from(Vec::<u32>::new());
+        let mut empty_nulls = NullBufferBuilder::new(4);
+        empty_nulls.append_non_null();
+        // SAFETY: `empty_indices` is empty.
+        unsafe { append_taken_bits_to_nulls(&mut empty_nulls, &empty_values, &empty_indices) };
+        assert_eq!(empty_nulls.len(), 1);
+        assert!(empty_nulls.build().is_none());
+
+        // Generic index types (Int32 and UInt64).
+        let int32_indices = Int32Array::from(vec![0, 5, 10, 15, 20, 25]).slice(1, 4);
+        let mut i32_nulls = NullBufferBuilder::new(8);
+        i32_nulls.append_null();
+        // SAFETY: all indices are non-negative, non-null, and `< values.len()`.
+        unsafe { append_taken_bits_to_nulls(&mut i32_nulls, &values, &int32_indices) };
+        let expected_i32: Vec<bool> = std::iter::once(false)
+            .chain((0..int32_indices.len()).map(|i| values.value(int32_indices.value(i) as usize)))
+            .collect();
+        assert_eq!(
+            i32_nulls.build().unwrap().iter().collect::<Vec<_>>(),
+            expected_i32
+        );
+    }
+
+    #[test]
+    fn test_take_arrays_unchecked_boolean_and_nulls() {
+        let bool_col =
+            BooleanArray::from_iter((0..40).map(|i| Some(i % 3 == 0 || i % 5 == 1))).slice(5, 31);
+        let int_col =
+            Int32Array::from_iter((0..40).map(|i| (i % 4 != 0).then_some(i))).slice(3, 31);
+        let columns: Vec<ArrayRef> = vec![Arc::new(bool_col), Arc::new(int_col)];
+
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17] {
+            let raw_idx: Vec<u32> = (0..len + 2).map(|i| ((i * 7 + 3) % 31) as u32).collect();
+            let indices = UInt32Array::from(raw_idx).slice(2, len);
+            // SAFETY: all indices are non-null and `< 31` (`columns[i].len()`).
+            let unchecked = unsafe { take_arrays_unchecked(&columns, &indices).unwrap() };
+            for (col, actual) in columns.iter().zip(unchecked.iter()) {
+                let expected = take(col.as_ref(), &indices, None).unwrap();
+                assert_eq!(actual.as_ref(), expected.as_ref(), "mismatch for len={len}");
+            }
+        }
     }
 
     fn _test_take_string<'a, K>()
