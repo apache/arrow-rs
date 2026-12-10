@@ -23,11 +23,6 @@
 //! runs each lane's running sum from its base down the chain rows, over a block the container has
 //! already unpacked, and writes the result in file order.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the PFOR codec does not use the container yet")
-)]
-
 use crate::encodings::pfor::low_mask;
 
 pub(crate) const BLOCK_SIZE: usize = 1024;

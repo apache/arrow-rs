@@ -333,11 +333,15 @@ pub(super) struct PforVectorPlan<T> {
 ///
 /// Both transforms use the same cost model. When the returned plan has `delta == true`,
 /// `delta_scratch` contains the differences; otherwise its contents are unspecified.
+/// `extra_delta_bits` is side data a delta vector carries beyond its start value, charged against
+/// it: a vector in FL_ORDER stores
+/// [`STORED_LANE_BASES`](crate::encodings::pfor::STORED_LANE_BASES) more values.
 pub(super) fn choose_vector_plan<T: PforInt>(
     values: &[T],
     delta_scratch: &mut Vec<T>,
     delta_enabled: bool,
     force_delta: bool,
+    extra_delta_bits: i64,
 ) -> PforVectorPlan<T> {
     let raw = choose_frame_and_width(values, min_max(values));
     // The info block is the same size for every candidate, but the cost is the vector's size.
@@ -359,7 +363,7 @@ pub(super) fn choose_vector_plan<T: PforInt>(
 
     // A delta vector carries its own first value, so it starts one full-width value behind
     // whatever its differences pack to.
-    let start_value_bits = (T::BYTE_WIDTH * 8) as i64;
+    let start_value_bits = (T::BYTE_WIDTH * 8) as i64 + extra_delta_bits;
 
     // Skip delta materialization and its frame search when the sampled estimate cannot beat the
     // non-delta plan.
@@ -388,6 +392,7 @@ pub(super) fn choose_vector_plan<T: PforInt>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encodings::pfor::STORED_LANE_BASES;
 
     #[test]
     fn test_zigzag() {
@@ -465,5 +470,16 @@ mod tests {
         build_residual_histogram(&[10i64, 9], 10, &mut histogram);
         assert_eq!(histogram[0], 1);
         assert_eq!(histogram[64], 1);
+    }
+
+    /// A delta vector in FL_ORDER carries the lane bases, so the planner charges them
+    /// against the delta mode: a ramp that differences well on its own stays raw once they count.
+    #[test]
+    fn test_fastlanes_planner_charges_the_lane_bases() {
+        let values: Vec<i32> = (0..64).map(|i| i * 2).collect();
+        let mut deltas = Vec::new();
+        assert!(choose_vector_plan(&values, &mut deltas, true, false, 0).delta);
+        let lane_bases_bits = (STORED_LANE_BASES * 32) as i64;
+        assert!(!choose_vector_plan(&values, &mut deltas, true, false, lane_bases_bits).delta);
     }
 }
