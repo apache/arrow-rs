@@ -2353,6 +2353,7 @@ mod tests {
 
     use crate::basic::{Encoding, EncodingMask};
     use crate::data_type::AsBytes;
+    use crate::encodings::pfor::{HEADER_SIZE, PforVectorInfo, read_offset};
     use crate::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
     use crate::file::properties::{
         BloomFilterPosition, EnabledStatistics, ReaderProperties, WriterVersion,
@@ -4143,6 +4144,62 @@ mod tests {
                     .any(|encoding| encoding == Encoding::PFOR)
             );
         }
+    }
+
+    /// The PFOR page in the first data page of column `column` of the file's first row group. A
+    /// V1 page of an optional column starts with its definition levels, behind their 4-byte
+    /// length, so `nullable` says whether to skip them.
+    fn first_pfor_page(file: &[u8], column: usize, nullable: bool) -> Bytes {
+        let reader = SerializedFileReader::new(Bytes::copy_from_slice(file)).unwrap();
+        let row_group = reader.get_row_group(0).unwrap();
+        let mut pages = row_group.get_column_page_reader(column).unwrap();
+        while let Some(page) = pages.get_next_page().unwrap() {
+            if let Page::DataPage { buf, .. } = page {
+                let levels_bytes = if nullable {
+                    4 + u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize
+                } else {
+                    0
+                };
+                return buf.slice(levels_bytes..);
+            }
+        }
+        panic!("no data page");
+    }
+
+    /// Whether the first vector of an INT32 PFOR page is differenced.
+    fn first_vector_is_delta(page: &[u8]) -> bool {
+        let at = HEADER_SIZE + read_offset(&page[HEADER_SIZE..], 0);
+        PforVectorInfo::<i32>::read(&page[at..]).unwrap().is_delta
+    }
+
+    /// A batch of two identical INT32 columns, `ids` and `other`, that differencing suits.
+    fn two_identical_pfor_columns() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ids", DataType::Int32, false),
+            Field::new("other", DataType::Int32, false),
+        ]));
+        let ids: Vec<i32> = (0..5000).map(|i| 1_000_000 + 3 * i + (i % 5)).collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids.clone())),
+                Arc::new(Int32Array::from(ids)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn arrow_writer_turns_off_pfor_delta_on_request() {
+        let batch = two_identical_pfor_columns();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PFOR)
+            .set_column_pfor_delta_enabled(ColumnPath::from("ids"), false)
+            .build();
+        let file = write_and_read_back(&batch, props);
+        assert!(!first_vector_is_delta(&first_pfor_page(&file, 0, false)));
+        assert!(first_vector_is_delta(&first_pfor_page(&file, 1, false)));
     }
 
     #[test]
