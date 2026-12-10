@@ -1451,13 +1451,16 @@ fn take_fixed_size<IndexType: ArrowPrimitiveType, const N: usize>(
             .values()
             .iter()
             .enumerate()
-            .map(|(idx, &index)| match buffer.get(index.as_usize()) {
-                Some(v) => *v,
-                // SAFETY: idx<indices.len()
-                None => match unsafe { n.inner().value_unchecked(idx) } {
-                    false => [0u8; N],
-                    true => out_of_bounds_index(index),
-                },
+            .map(|(idx, &index)| {
+                // Select a reference, not a value: merging two `[u8; 16]` values goes
+                // through a stack slot for every element.
+                *buffer.get(index.as_usize()).unwrap_or_else(|| {
+                    // SAFETY: idx<indices.len()
+                    if unsafe { n.inner().value_unchecked(idx) } {
+                        out_of_bounds_index(index)
+                    }
+                    &[0u8; N]
+                })
             })
             .collect::<Vec<_>>(),
         None => indices
