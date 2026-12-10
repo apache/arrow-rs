@@ -97,7 +97,7 @@
 //! The output produced for each data type can be customized using
 //! [`WriterBuilder::with_encoder_factory`]. For example, you can override the
 //! default hex encoding of binary data to use `Base64` instead, or provide
-//! encoders for types with no built-in encoding, such as unions.
+//! encoders for types with no built-in encoding.
 //! See the example on [`EncoderFactory`].
 mod encoder;
 
@@ -2802,5 +2802,119 @@ mod tests {
         assert_eq!(values.value(0), "a");
         assert!(values.is_null(1));
         assert_eq!(values.value(2), "b");
+    }
+
+    #[test]
+    fn test_write_union() {
+        let fields = UnionFields::try_new(
+            [7, 2, 11],
+            [
+                Field::new("text", DataType::Utf8, true),
+                Field::new("number", DataType::Int32, true),
+                Field::new("empty", DataType::Null, true),
+            ],
+        )
+        .unwrap();
+        let dense: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["a\"b"])),
+            Arc::new(Int32Array::from(vec![Some(8), None, Some(13)])),
+            Arc::new(NullArray::new(1)),
+        ];
+        let sparse: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![
+                None,
+                Some("a\"b"),
+                None,
+                None,
+                None,
+            ])),
+            Arc::new(Int32Array::from(vec![Some(8), None, None, None, Some(13)])),
+            Arc::new(NullArray::new(5)),
+        ];
+        let expected = json!([
+            {"u": {"type_id": 7, "value": "a\"b"}},
+            {"u": {"type_id": 2, "value": null}},
+            {"u": {"type_id": 11, "value": null}},
+            {"u": {"type_id": 2, "value": 13}},
+        ]);
+        let dense_offsets = Some(vec![0, 0, 1, 0, 2].into());
+        for (children, offsets) in [(dense, dense_offsets), (sparse, None)] {
+            let union = UnionArray::try_new(
+                fields.clone(),
+                vec![2, 7, 2, 11, 2].into(),
+                offsets,
+                children,
+            )
+            .unwrap();
+            let batch =
+                RecordBatch::try_from_iter([("u", Arc::new(union.slice(1, 4)) as ArrayRef)])
+                    .unwrap();
+            for explicit_nulls in [false, true] {
+                let mut writer = WriterBuilder::new()
+                    .with_explicit_nulls(explicit_nulls)
+                    .build::<_, JsonArray>(Vec::new());
+                writer.write(&batch).unwrap();
+                writer.finish().unwrap();
+                let rows: Value = serde_json::from_slice(&writer.into_inner()).unwrap();
+                assert_eq!(
+                    rows,
+                    expected,
+                    "{} (explicit_nulls={explicit_nulls})",
+                    union.data_type()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_write_union_with_custom_child_encoder() {
+        #[derive(Debug)]
+        struct RedactPrivate;
+
+        impl Encoder for RedactPrivate {
+            fn encode(&mut self, _idx: usize, out: &mut Vec<u8>) {
+                out.extend_from_slice(br#""redacted""#);
+            }
+        }
+
+        impl EncoderFactory for RedactPrivate {
+            fn make_default_encoder<'a>(
+                &self,
+                field: &'a FieldRef,
+                array: &'a dyn Array,
+                _options: &'a EncoderOptions,
+            ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+                Ok((field.name() == "private")
+                    .then(|| NullableEncoder::new(Box::new(RedactPrivate), array.nulls().cloned())))
+            }
+        }
+
+        let mut map = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        map.keys().append_value(7);
+        map.values().append_value(42);
+        map.append(true).unwrap();
+        let map = map.finish();
+        let fields =
+            UnionFields::from_fields([Field::new("private", map.data_type().clone(), false)]);
+        let union = UnionArray::try_new(fields, vec![0].into(), None, vec![Arc::new(map)]).unwrap();
+        let batch = RecordBatch::try_from_iter([("u", Arc::new(union) as ArrayRef)]).unwrap();
+        let err = LineDelimitedWriter::new(Vec::new())
+            .write(&batch)
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrowError::JsonError(ref msg) if msg.contains("Only UTF8 keys supported")),
+            "{err}"
+        );
+
+        let mut writer = WriterBuilder::new()
+            .with_encoder_factory(Arc::new(RedactPrivate))
+            .build::<_, LineDelimited>(Vec::new());
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        assert_json_eq(
+            &writer.into_inner(),
+            r#"{"u":{"type_id":0,"value":"redacted"}}
+"#,
+        );
     }
 }

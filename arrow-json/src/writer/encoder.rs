@@ -448,6 +448,15 @@ pub fn make_encoder<'a>(
             let nulls = array.nulls().cloned();
             NullableEncoder::new(Box::new(encoder) as Box<dyn Encoder + 'a>, nulls)
         }
+        DataType::Union(fields, _) => {
+            let array = array.as_union();
+            let max_id = fields.iter().map(|(id, _)| id).max().unwrap_or_default();
+            let mut children: Vec<_> = (0..=max_id).map(|_| None).collect();
+            for (id, field) in fields.iter() {
+                children[id as usize] = Some(make_encoder(field, array.child(id), options)?);
+            }
+            NullableEncoder::new(Box::new(UnionEncoder { array, children }), nulls)
+        }
         DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
             let options = FormatOptions::new().with_display_error(true);
             let formatter = JsonArrayFormatter::new(ArrayFormatter::try_new(array, &options)?);
@@ -545,6 +554,26 @@ impl Encoder for StructArrayEncoder<'_> {
             StructMode::ObjectOnly => out.push(b'}'),
             StructMode::ListOnly => out.push(b']'),
         }
+    }
+}
+
+struct UnionEncoder<'a> {
+    array: &'a UnionArray,
+    children: Vec<Option<NullableEncoder<'a>>>,
+}
+
+impl Encoder for UnionEncoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        let id = self.array.type_id(idx);
+        let offset = self.array.value_offset(idx);
+        let child = self.children[id as usize].as_mut().unwrap();
+        write!(out, r#"{{"type_id":{id},"value":"#).unwrap();
+        if child.is_null(offset) {
+            out.extend_from_slice(b"null");
+        } else {
+            child.encode(offset, out);
+        }
+        out.push(b'}');
     }
 }
 
