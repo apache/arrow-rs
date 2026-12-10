@@ -2658,7 +2658,6 @@ dependencies = [
  "chrono",
  "criterion",
  "half",
- "indexmap",
  "num-traits",
  "parquet-variant",
  "parquet-variant-json",

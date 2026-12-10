@@ -16,7 +16,6 @@ use arrow::buffer::NullBuffer;
 use arrow::compute::CastOptions;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use arrow::error::{ArrowError, Result};
-use indexmap::IndexMap;
 use parquet_variant::{Variant, VariantBuilderExt, VariantPath, VariantPathElement};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -348,7 +347,8 @@ fn duplicate_field_name(field_name: &[u8]) -> ArrowError {
 
 pub(crate) struct VariantToShreddedObjectVariantRowBuilder<'a> {
     value_builder: VariantValueArrayBuilder,
-    typed_value_builders: IndexMap<&'a str, VariantToShreddedVariantRowBuilder<'a>>,
+    /// One builder per shredded field, in the order of the output fields.
+    typed_value_builders: Vec<(&'a str, VariantToShreddedVariantRowBuilder<'a>)>,
     /// The names of `typed_value_builders` as bytes, sorted, each with its builder's index.
     sorted_field_names: Vec<(&'a [u8], usize)>,
     typed_value_nulls: NullBufferBuilder,
@@ -377,13 +377,19 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
             )?;
             Ok((field.name().as_str(), builder))
         });
-        let typed_value_builders: IndexMap<_, _> = typed_value_builders.collect::<Result<_>>()?;
+        let typed_value_builders: Vec<_> = typed_value_builders.collect::<Result<_>>()?;
         let mut sorted_field_names: Vec<_> = typed_value_builders
-            .keys()
+            .iter()
             .enumerate()
-            .map(|(index, name)| (name.as_bytes(), index))
+            .map(|(index, (name, _))| (name.as_bytes(), index))
             .collect();
         sorted_field_names.sort_unstable();
+        if let Some(pair) = sorted_field_names
+            .windows(2)
+            .find(|pair| pair[0].0 == pair[1].0)
+        {
+            return Err(duplicate_field_name(pair[0].0));
+        }
         Ok(Self {
             value_builder: VariantValueArrayBuilder::new(capacity),
             sorted_field_names,
@@ -447,7 +453,9 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
                     if seen[index] {
                         return Err(duplicate_field_name(field_name));
                     }
-                    typed_value_builders[index].append_value(field.try_to_variant()?)?;
+                    typed_value_builders[index]
+                        .1
+                        .append_value(field.try_to_variant()?)?;
                     seen[index] = true;
                 }
                 Err(_) => {
@@ -2372,6 +2380,21 @@ mod tests {
         assert!(value_field3.is_null(0)); // fully shredded, no remaining fields
 
         Ok(())
+    }
+
+    #[test]
+    fn test_shredding_schema_with_duplicate_field_names_errors() {
+        let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"a": 1}"#]));
+        let input = crate::json_to_variant(&json).unwrap();
+        let as_type = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("a", DataType::Int64, true),
+        ]));
+        let err = shred_variant(&input, &as_type).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: Duplicate field name: a"
+        );
     }
 
     #[test]
