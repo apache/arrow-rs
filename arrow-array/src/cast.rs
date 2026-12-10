@@ -859,9 +859,11 @@ where
 /// # use std::sync::Arc;
 /// # use arrow_array::{Array, ArrayRef, Int32Array, StringArray};
 /// # use arrow_array::cast::downcast_arc;
+/// let array = Arc::new(Int32Array::from(vec![1, 2, 3]));
+/// let erased = Arc::clone(&array) as ArrayRef;
+///
 /// // An `Arc` of the concrete array is shared, not cloned
-/// let array: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-/// let shared: ArrayRef = downcast_arc::<Int32Array>(&array).unwrap();
+/// let shared: Arc<Int32Array> = downcast_arc(&erased).unwrap();
 /// assert!(Arc::ptr_eq(&shared, &array));
 ///
 /// // A plain reference has no `Arc` to share, so the array is shallow cloned into a new one
