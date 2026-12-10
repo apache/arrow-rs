@@ -596,4 +596,74 @@ mod tests {
         let header = PforHeader::read::<i32>(&page).unwrap();
         assert_eq!(header.num_vectors(), 1250);
     }
+
+    /// Check every `<name><suffix>` page in parquet-testing's `data/pfor` against its values,
+    /// `<name>.values` for INT32 and `<name>.i64.values` for INT64, both little-endian columns of
+    /// `T`. Each page has to decode to its values and, when `make_encoder` is given, an encoder it
+    /// makes has to reproduce the page byte for byte.
+    fn check_golden_pages<T: DataType>(suffix: &str, make_encoder: Option<fn() -> PforEncoder<T>>)
+    where
+        T::T: PforInt,
+    {
+        let dir = crate::util::test_common::file_util::get_test_path("pfor");
+        let values_suffix = if T::T::BYTE_WIDTH == 4 {
+            ".values"
+        } else {
+            ".i64.values"
+        };
+        let mut checked = 0;
+        let entries = std::fs::read_dir(&dir).unwrap_or_else(|err| {
+            panic!(
+                "no PFOR golden pages at {}, did you do `git submodule update`?: {err}",
+                dir.display()
+            )
+        });
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let Some(name) = path.to_str().and_then(|p| p.strip_suffix(values_suffix)) else {
+                continue;
+            };
+            if T::T::BYTE_WIDTH == 4 && name.rsplit('.').next() == Some("i64") {
+                continue;
+            }
+            let page_path = format!("{name}{suffix}");
+            let golden = std::fs::read(&page_path)
+                .unwrap_or_else(|err| panic!("golden page {page_path} could not be read: {err}"));
+            let values: Vec<T::T> = std::fs::read(&path)
+                .unwrap()
+                .chunks_exact(T::T::BYTE_WIDTH)
+                .map(T::T::read_le)
+                .collect();
+
+            assert_eq!(
+                decode_page::<T>(&golden, values.len()).unwrap(),
+                values,
+                "{page_path} decode"
+            );
+            if let Some(make_encoder) = make_encoder {
+                let mut encoder = make_encoder();
+                encoder.put(&values).unwrap();
+                let ours = encoder.flush_buffer().unwrap();
+                assert_eq!(ours[..], golden[..], "{page_path} encode");
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no {suffix} pages in {}", dir.display());
+    }
+
+    /// The golden pages this encoder writes, `.plain` for INT32 and INT64: each decodes to its
+    /// values, and the encoder reproduces it byte for byte.
+    #[test]
+    fn test_golden_pages_round_trip_byte_for_byte() {
+        check_golden_pages::<Int32Type>(".plain.page", Some(PforEncoder::new));
+        check_golden_pages::<Int64Type>(".i64.plain.page", Some(PforEncoder::new));
+    }
+
+    /// The `.raw` pages, whose frames of reference were searched rather than taken as the
+    /// minimum, so this encoder does not write them. They only have to decode.
+    #[test]
+    fn test_searched_frame_pages_decode() {
+        check_golden_pages::<Int32Type>(".raw.page", None);
+        check_golden_pages::<Int64Type>(".i64.raw.page", None);
+    }
 }
