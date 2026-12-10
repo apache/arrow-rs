@@ -303,20 +303,6 @@ mod tests {
         PforVectorInfo::<T>::read(&page[at..]).unwrap()
     }
 
-    /// Encode `values` with the delta mode off, in one vector of 1024, and decode them back.
-    fn delta_off_round_trip(values: &[i32]) -> Bytes {
-        let mut encoder = PforEncoder::<Int32Type>::new()
-            .with_delta_enabled(false)
-            .unwrap();
-        encoder.put(values).unwrap();
-        let page = encoder.flush_buffer().unwrap();
-        assert_eq!(
-            decode_page::<Int32Type>(&page, values.len()).unwrap(),
-            values
-        );
-        page
-    }
-
     /// The planner's cost for each plan kind is the size of the vector the encoder writes. The
     /// offset-table entry is not part of the vector and is left out.
     #[test]
@@ -359,7 +345,7 @@ mod tests {
             ("ramp", (0..1000).collect()),
             ("descending ramp", (0..1000).rev().collect()),
             ("negative ramp", (-1000..0).collect()),
-            // A cluster with outliers on both sides of it.
+            // A cluster with outliers on both sides of it, which is what a searched frame is for.
             (
                 "two sided outliers",
                 (0..1000)
@@ -497,30 +483,46 @@ mod tests {
     }
 
     #[test]
-    fn test_frame_is_the_minimum() {
-        // A tight cluster with one value far below it. The frame sits at the minimum, so the
-        // cluster packs at the width of the gap and nothing is an exception.
+    fn test_frame_is_searched_not_taken_as_the_minimum() {
+        // A tight cluster with one value far below it. With the frame pinned to the minimum every
+        // packed value would have to span the gap; with the frame searched, the outlier becomes an
+        // exception and the width collapses to what the cluster needs.
         let mut values: Vec<i32> = (0..1024).map(|i| 1_000_000 + (i % 16)).collect();
         values[500] = -1_000_000;
 
-        let page = delta_off_round_trip(&values);
+        let page = round_trip::<Int32Type>(&values, 1024);
         let info = vector_info::<i32>(&page, 0);
-        assert_eq!(info.frame_of_reference, -1_000_000);
-        assert_eq!(info.num_exceptions, 0);
-        assert_eq!(info.bit_width, 21);
+        assert!(
+            info.frame_of_reference > 0,
+            "frame {} was not lifted above the outlier",
+            info.frame_of_reference
+        );
+        assert!(
+            info.bit_width <= 5,
+            "width {} is wider than the cluster needs",
+            info.bit_width
+        );
+        assert_eq!(info.num_exceptions, 1);
+
+        // The page is smaller than with the minimum as the frame, which needs 21 bits for the gap.
+        assert!(
+            page.len() < 1024 * 21 / 8,
+            "page of {} bytes did not beat a minimum frame",
+            page.len()
+        );
     }
 
     #[test]
-    fn test_outliers_above_the_cluster_become_exceptions() {
+    fn test_frame_search_covers_outliers_on_both_sides() {
         let mut values: Vec<i32> = (0..1024).map(|i| 500_000 + (i % 8)).collect();
-        values[100] = 2_000_000;
+        values[100] = -2_000_000;
         values[900] = 2_000_000;
 
-        let page = delta_off_round_trip(&values);
+        let page = round_trip::<Int32Type>(&values, 1024);
         let info = vector_info::<i32>(&page, 0);
-        assert_eq!(info.frame_of_reference, 500_000);
+        // One frame and two exceptions, one of them below the frame, where the residual wraps.
         assert_eq!(info.num_exceptions, 2);
-        assert!(info.bit_width <= 3, "width {} is too wide", info.bit_width);
+        assert!(info.bit_width <= 4, "width {} is too wide", info.bit_width);
     }
 
     #[test]
@@ -824,25 +826,25 @@ mod tests {
         assert!(checked > 0, "no {suffix} pages in {}", dir.display());
     }
 
-    /// The golden pages this encoder writes, `.plain` for INT32 and INT64, with the delta mode off:
+    /// The golden pages this encoder writes, `.raw` for INT32 and INT64, with the delta mode off:
     /// each decodes to its values, and the encoder reproduces it byte for byte.
     #[test]
     fn test_golden_pages_round_trip_byte_for_byte() {
         check_golden_pages::<Int32Type>(
-            ".plain.page",
+            ".raw.page",
             Some(|| PforEncoder::new().with_delta_enabled(false).unwrap()),
         );
         check_golden_pages::<Int64Type>(
-            ".i64.plain.page",
+            ".i64.raw.page",
             Some(|| PforEncoder::new().with_delta_enabled(false).unwrap()),
         );
     }
 
-    /// The `.raw` pages, whose frames of reference were searched rather than taken as the
-    /// minimum, so this encoder does not write them. They only have to decode.
+    /// The `.plain` pages, framed at the minimum. The frame search can pick another frame for the
+    /// same values, so these pages only have to decode.
     #[test]
-    fn test_searched_frame_pages_decode() {
-        check_golden_pages::<Int32Type>(".raw.page", None);
-        check_golden_pages::<Int64Type>(".i64.raw.page", None);
+    fn test_minimum_frame_pages_decode() {
+        check_golden_pages::<Int32Type>(".plain.page", None);
+        check_golden_pages::<Int64Type>(".i64.plain.page", None);
     }
 }
