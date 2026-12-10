@@ -504,16 +504,73 @@ fn take_sparse_union_child<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES
         // Dummy index 0 is OOB on an empty child. Sparse children have the same
         // length as the union, so a non-null index is also OOB and already
         // panics in `take_native` via [`take_union_type_ids`].
-        return Ok(make_array(
-            new_null_array(values.data_type(), indices.len())
-                .to_data()
-                .into_builder()
-                .nulls(None)
-                .build()?,
-        ));
+        return Ok(make_array(new_placeholder_data(
+            values.data_type(),
+            indices.len(),
+        )?));
     }
 
     take_impl::<_, VALIDATE_INDICES>(values, &indices_without_nulls(indices))
+}
+
+/// Builds `len` unspecified values of `data_type` with no nulls at any level.
+fn new_placeholder_data(data_type: &DataType, len: usize) -> Result<ArrayData, ArrowError> {
+    let children = match data_type {
+        DataType::Dictionary(_, values) => vec![new_placeholder_data(values, len.min(1))?],
+        DataType::FixedSizeList(field, size) => {
+            vec![new_placeholder_data(
+                field.data_type(),
+                len * *size as usize,
+            )?]
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| new_placeholder_data(field.data_type(), len))
+            .collect::<Result<_, _>>()?,
+        DataType::Union(fields, _) if len > 0 && fields.is_empty() => {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Cannot build {len} values of a union with no fields"
+            )));
+        }
+        // Matches `ArrayData::new_null`, which puts every slot in the first child
+        DataType::Union(fields, mode) => fields
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, field))| match (idx, mode) {
+                (0, _) | (_, UnionMode::Sparse) => new_placeholder_data(field.data_type(), len),
+                _ => Ok(ArrayData::new_empty(field.data_type())),
+            })
+            .collect::<Result<_, _>>()?,
+        DataType::RunEndEncoded(run_ends, values) if len > 0 => {
+            let run_end = match run_ends.data_type() {
+                DataType::Int16 => i16::from_usize(len).map(|i| Buffer::from_slice_ref([i])),
+                DataType::Int32 => i32::from_usize(len).map(|i| Buffer::from_slice_ref([i])),
+                DataType::Int64 => i64::from_usize(len).map(|i| Buffer::from_slice_ref([i])),
+                dt => unreachable!("Invalid run ends data type {dt}"),
+            }
+            .ok_or_else(|| {
+                ArrowError::InvalidArgumentError(format!(
+                    "Run end type {} cannot hold length {len}",
+                    run_ends.data_type()
+                ))
+            })?;
+            let run_ends = ArrayData::builder(run_ends.data_type().clone())
+                .len(1)
+                .add_buffer(run_end)
+                .build()?;
+            vec![run_ends, new_placeholder_data(values.data_type(), 1)?]
+        }
+        _ => vec![],
+    };
+
+    let data = ArrayData::new_null(data_type, len)
+        .into_builder()
+        .nulls(None);
+    if children.is_empty() {
+        data.build()
+    } else {
+        data.child_data(children).build()
+    }
 }
 
 /// Takes a child of a struct or fixed-size list for `indices`.
@@ -4476,6 +4533,76 @@ mod tests {
         assert_eq!(taken.logical_null_count(), 1);
         assert!(!taken.child(0).is_null(0));
         assert!(taken.child(1).is_null(0));
+    }
+
+    fn empty_sparse_union_with_non_nullable(data_type: DataType) -> UnionArray {
+        let fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", data_type.clone(), false),
+            ],
+        )
+        .unwrap();
+        UnionArray::try_new(
+            fields,
+            ScalarBuffer::<i8>::from(vec![]),
+            None,
+            vec![
+                new_empty_array(&DataType::Int32),
+                new_empty_array(&data_type),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn run_end_encoded(run_ends: DataType, values: DataType) -> DataType {
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", run_ends, false)),
+            Arc::new(Field::new("values", values, false)),
+        )
+    }
+
+    fn assert_no_nulls(data: &ArrayData) {
+        assert_eq!(data.null_count(), 0, "{}", data.data_type());
+        data.child_data().iter().for_each(assert_no_nulls);
+    }
+
+    #[test]
+    fn test_take_empty_sparse_union_null_indices_non_nullable_nested_child() {
+        let data_types = [
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            run_end_encoded(DataType::Int32, DataType::Int32),
+            DataType::Struct(Fields::from(vec![Field::new("c", DataType::Int16, false)])),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int16, false)), 2),
+        ];
+        for data_type in data_types {
+            let union = empty_sparse_union_with_non_nullable(data_type.clone());
+            let taken = take(&union, &UInt32Array::from(vec![None, None]), None).unwrap();
+            let taken = taken.as_union();
+            assert_eq!(taken.len(), 2);
+            assert_eq!(taken.logical_null_count(), 2);
+            let child = taken.child(1).to_data();
+            child.validate_full().unwrap();
+            assert_eq!(child.len(), 2, "{data_type}");
+            assert_no_nulls(&child);
+        }
+    }
+
+    #[test]
+    fn test_take_empty_sparse_union_null_indices_placeholder_errors() {
+        let union =
+            empty_sparse_union_with_non_nullable(run_end_encoded(DataType::Int16, DataType::Int32));
+        let indices = UInt32Array::from(vec![None; i16::MAX as usize + 1]);
+        assert!(take(&union, &indices, None).is_err());
+
+        let no_fields = DataType::Union(
+            UnionFields::try_new(Vec::<i8>::new(), Vec::<Field>::new()).unwrap(),
+            UnionMode::Sparse,
+        );
+        let union =
+            empty_sparse_union_with_non_nullable(run_end_encoded(DataType::Int32, no_fields));
+        assert!(take(&union, &UInt32Array::from(vec![None]), None).is_err());
     }
 
     #[test]
