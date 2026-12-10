@@ -590,6 +590,17 @@ fn take_nulls<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     }
 }
 
+/// Panics for a valid index that is out of bounds.
+///
+/// A `panic!` that formats the index inside a loop keeps the index in memory, which costs a
+/// stack store for every element. Taking the index by value keeps that in the cold path.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn out_of_bounds_index<I: std::fmt::Debug>(index: I) -> ! {
+    panic!("Out-of-bounds index {index:?}")
+}
+
 #[inline(never)]
 fn take_native<T: ArrowNativeType, I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     values: &[T],
@@ -600,12 +611,12 @@ fn take_native<T: ArrowNativeType, I: ArrowPrimitiveType, const VALIDATE_INDICES
             .values()
             .iter()
             .enumerate()
-            .map(|(idx, index)| match values.get(index.as_usize()) {
+            .map(|(idx, &index)| match values.get(index.as_usize()) {
                 Some(v) => *v,
                 // SAFETY: idx<indices.len()
                 None => match unsafe { n.inner().value_unchecked(idx) } {
                     false => T::default(),
-                    true => panic!("Out-of-bounds index {index:?}"),
+                    true => out_of_bounds_index(index),
                 },
             })
             .collect(),
@@ -1700,13 +1711,16 @@ fn take_fixed_size<IndexType: ArrowPrimitiveType, const N: usize>(
             .values()
             .iter()
             .enumerate()
-            .map(|(idx, index)| match buffer.get(index.as_usize()) {
-                Some(v) => *v,
-                // SAFETY: idx<indices.len()
-                None => match unsafe { n.inner().value_unchecked(idx) } {
-                    false => [0u8; N],
-                    true => panic!("Out-of-bounds index {index:?}"),
-                },
+            .map(|(idx, &index)| {
+                // Select a reference, not a value: merging two `[u8; 16]` values goes
+                // through a stack slot for every element.
+                *buffer.get(index.as_usize()).unwrap_or_else(|| {
+                    // SAFETY: idx<indices.len()
+                    if unsafe { n.inner().value_unchecked(idx) } {
+                        out_of_bounds_index(index)
+                    }
+                    &[0u8; N]
+                })
             })
             .collect::<Vec<_>>(),
         None => indices
@@ -3623,6 +3637,23 @@ mod tests {
             vec![None],
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "Out-of-bounds index 10")]
+    fn test_take_null_indices_out_of_bounds_panic() {
+        let values = Int32Array::from(vec![1, 2, 3]);
+        let indices = UInt32Array::from(vec![Some(0), None, Some(10)]);
+        take(&values, &indices, None).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "Out-of-bounds index 10")]
+    fn test_take_fixed_size_null_indices_out_of_bounds_panic() {
+        let values =
+            FixedSizeBinaryArray::try_from_iter([[0u8; 16], [1u8; 16]].into_iter()).unwrap();
+        let indices = UInt32Array::from(vec![Some(0), None, Some(10)]);
+        take(&values, &indices, None).unwrap();
     }
 
     #[test]

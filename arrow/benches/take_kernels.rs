@@ -400,6 +400,13 @@ fn add_benchmark(c: &mut Criterion) {
         |b| b.iter(|| bench_take(&values, &indices)),
     );
 
+    let values = create_fsb_array(1024, 0.0, 16);
+    let indices = create_random_index(1024, 0.5, 1024);
+    c.bench_function(
+        "take fsb value optimized len: 16, null indices: 1024",
+        |b| b.iter(|| bench_take(&values, &indices)),
+    );
+
     let types = [
         DataType::Int32,
         DataType::Int64,
