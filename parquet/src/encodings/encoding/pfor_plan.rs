@@ -3,12 +3,17 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Planning for the PFOR encoder: whether to difference a vector, and the frame of reference and
-//! bit width of the values it packs. The frame is their minimum, so no value falls below it, and
-//! the width is the one that costs the fewest bits once the values too large for it are counted
-//! as exceptions.
+//! bit width of the values it packs. The frame is searched rather than taken as the minimum, so
+//! that a window can cover a dense cluster and leave outliers on both sides as exceptions, and the
+//! width is the one that costs the fewest bits once those exceptions are counted.
 
 use crate::encodings::pfor::{MAX_VECTOR_SIZE, PforInt, exception_bits, low_mask};
 use crate::util::bit_util::num_required_bits;
+
+/// `log2` of the number of buckets the approximate frame search uses.
+const FRAME_SEARCH_BITS: u32 = 8;
+
+const FRAME_SEARCH_BUCKETS: usize = 1 << FRAME_SEARCH_BITS;
 
 fn fold_histograms(h: &[[i32; 65]; 4]) -> [i32; 65] {
     std::array::from_fn(|b| h[0][b] + h[1][b] + h[2][b] + h[3][b])
@@ -58,6 +63,23 @@ fn best_width_from_histogram<T: PforInt>(histogram: &[i32; 65], num_elements: us
     (best_width, best_cost)
 }
 
+fn build_frame_search_histograms<T: PforInt>(
+    values: &[T],
+    frame: T,
+    shift: u32,
+    width_hist: &mut [i32; 65],
+    buckets: &mut [i32; FRAME_SEARCH_BUCKETS + 1],
+) {
+    let frame_bits = frame.to_bits();
+    let mut h = [[0i32; 65]; 4];
+    for (i, value) in values.iter().enumerate() {
+        let residual = value.residual_from(frame_bits);
+        h[i & 3][num_required_bits(residual) as usize] += 1;
+        buckets[(residual >> shift) as usize] += 1;
+    }
+    *width_hist = fold_histograms(&h);
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MinMax<T> {
     min: T,
@@ -71,19 +93,130 @@ struct FrameChoice<T> {
     cost_bits: i64,
 }
 
-/// Choose the frame of reference and the bit width of one vector, given its bounds.
+/// Choose a frame of reference and a bit width together.
 ///
-/// The frame is the minimum, so no value falls below it and every exception is a value too large
-/// for the width. The width is the one that costs the fewest bits once those are counted.
+/// A frame above the minimum can cover a dense cluster while patching outliers on both sides. The
+/// search slides candidate windows over a fixed-size histogram and counts only whole buckets, so
+/// its estimated exception count is an upper bound. The minimum frame is costed exactly and is the
+/// fallback; a candidate frame is chosen only when its exact cost is lower.
 fn choose_frame_and_width<T: PforInt>(values: &[T], bounds: MinMax<T>) -> FrameChoice<T> {
+    let num_elements = values.len();
+    let max_bits = T::MAX_BIT_WIDTH;
+    let exception_cost = exception_bits(T::BYTE_WIDTH);
+
+    let min_val = bounds.min;
+    let range = bounds.max.residual_from(min_val.to_bits());
+
+    // Avoid a histogram pass whose updates all target the same bin.
+    if range == 0 {
+        return FrameChoice {
+            frame_of_reference: min_val,
+            bit_width: 0,
+            cost_bits: 0,
+        };
+    }
+
+    let range_bits = num_required_bits(range) as u32;
+    let shift = range_bits.saturating_sub(FRAME_SEARCH_BITS);
+
+    // Cost the minimum exactly while collecting buckets for alternative frames.
     let mut histogram = [0i32; 65];
-    build_residual_histogram(values, bounds.min, &mut histogram);
-    let (bit_width, cost_bits) = best_width_from_histogram::<T>(&histogram, values.len());
-    FrameChoice {
-        frame_of_reference: bounds.min,
+    let mut counts = [0i32; FRAME_SEARCH_BUCKETS + 1];
+    build_frame_search_histograms(values, min_val, shift, &mut histogram, &mut counts);
+
+    // The exact minimum-frame cost is the bound the approximate search has to beat.
+    let (bit_width, cost_bits) = best_width_from_histogram::<T>(&histogram, num_elements);
+    let mut best = FrameChoice {
+        frame_of_reference: min_val,
         bit_width,
         cost_bits,
+    };
+
+    // A vector that costs nothing at its minimum cannot be improved on.
+    if best.cost_bits == 0 {
+        return best;
     }
+
+    let num_buckets = (range >> shift) as usize + 1;
+    let mut prefix = [0i32; FRAME_SEARCH_BUCKETS + 2];
+    for b in 0..num_buckets {
+        prefix[b + 1] = prefix[b] + counts[b];
+    }
+
+    // Slide a `2^w`-wide window over whole buckets. The estimated exception count is an upper
+    // bound, so the scan can reject a useful frame. It keeps a window only when the estimated
+    // cost is below the bound.
+    let mut best_start: Option<usize> = None;
+    let mut best_end = 0usize;
+    let mut scan_cost = best.cost_bits;
+    for w in shift..=max_bits as u32 {
+        let whole_buckets = 1u64 << (w - shift);
+        let k = std::cmp::min(whole_buckets as usize, num_buckets);
+        for s in 0..num_buckets {
+            let end = std::cmp::min(s + k, num_buckets);
+            let exceptions = num_elements as i64 - (prefix[end] - prefix[s]) as i64;
+            if exceptions > MAX_VECTOR_SIZE as i64 {
+                continue;
+            }
+            let cost = num_elements as i64 * w as i64 + exceptions * exception_cost;
+            if cost < scan_cost {
+                scan_cost = cost;
+                best_start = Some(s);
+                best_end = end;
+            }
+        }
+        if k >= num_buckets {
+            break; // one window already spans the data
+        }
+    }
+
+    let Some(best_start) = best_start else {
+        return best;
+    };
+
+    // Move the bucket boundary to the smallest covered value before costing the candidate exactly.
+    let window_lo = (best_start as u64) << shift;
+    // A window reaching the last bucket has no representable upper edge at full type width.
+    let bounded_above = best_end < num_buckets;
+    let window_hi = if bounded_above {
+        (best_end as u64) << shift
+    } else {
+        0
+    };
+
+    let min_bits = min_val.to_bits();
+    let mut frame_residual = 0u64;
+    let mut covers_anything = false;
+    for value in values {
+        let residual = value.residual_from(min_bits);
+        if residual < window_lo || (bounded_above && residual >= window_hi) {
+            continue;
+        }
+        if !covers_anything || residual < frame_residual {
+            frame_residual = residual;
+            covers_anything = true;
+        }
+    }
+    if !covers_anything {
+        return best;
+    }
+
+    let scan_frame = T::from_bits(min_bits.wrapping_add(frame_residual));
+    if scan_frame == min_val {
+        return best;
+    }
+
+    // The bucket scan chooses only a frame; this pass chooses its exact width and cost.
+    build_residual_histogram(values, scan_frame, &mut histogram);
+    let (bit_width, exact_cost) = best_width_from_histogram::<T>(&histogram, num_elements);
+    if exact_cost < best.cost_bits {
+        best = FrameChoice {
+            frame_of_reference: scan_frame,
+            bit_width,
+            cost_bits: exact_cost,
+        };
+    }
+    best
 }
 
 /// # Panics
@@ -152,7 +285,7 @@ fn compute_deltas<T: PforInt>(values: &[T], deltas: &mut Vec<T>) -> MinMax<T> {
 /// The planner calls this before computing every difference, so a column that does not
 /// difference well is declined cheaply. It costs a width histogram over a strided sample rather
 /// than the span of the differences, so the few large negative steps of a sawtooth count as
-/// exceptions instead of setting the width. Zigzagging approximates the width a frame
+/// exceptions instead of setting the width. Zigzagging approximates the width a frame search
 /// around zero would choose.
 fn estimate_delta_cost_bits<T: PforInt>(values: &[T]) -> i64 {
     // About this many differences, spread across the whole vector.
@@ -227,8 +360,8 @@ pub(super) fn choose_vector_plan<T: PforInt>(
     // whatever its differences pack to.
     let start_value_bits = (T::BYTE_WIDTH * 8) as i64;
 
-    // Skip delta materialization and its width choice when the conservative estimate cannot beat
-    // the raw plan.
+    // Skip delta materialization and its frame search when the sampled estimate cannot beat the
+    // raw plan.
     if estimate_delta_cost_bits(values) + start_value_bits + info_bits >= plan.cost_bits {
         return plan;
     }
