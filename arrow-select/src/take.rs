@@ -1302,27 +1302,20 @@ fn copy_row(dst: &mut [u8], src: &[u8]) {
 /// `out`. Rows start `src_offset` bytes into `src`. The rows of null indices are left as they
 /// are, because a null index can be out of bounds.
 ///
-/// `SHORT` copies with [`copy_row`] when there are no null indices. It is a constant, so each
-/// kind of copy gets its own loop.
+/// The width checks in [`copy_row`] are the same for every row, so LLVM moves them out of the
+/// loop, and each width class gets its own loop.
 #[inline(always)]
-fn copy_rows<I: ArrowPrimitiveType, const SHORT: bool>(
+fn copy_rows<I: ArrowPrimitiveType>(
     out: &mut [u8],
     src: &[u8],
     src_offset: usize,
     row_bytes: usize,
     indices: &PrimitiveArray<I>,
 ) {
-    let copy = |dst: &mut [u8], src: &[u8]| {
-        if SHORT {
-            copy_row(dst, src)
-        } else {
-            dst.copy_from_slice(src)
-        }
-    };
     if indices.null_count() == 0 {
         for (out_row, index) in indices.values().iter().enumerate() {
             let start = src_offset + index.as_usize() * row_bytes;
-            copy(
+            copy_row(
                 &mut out[out_row * row_bytes..(out_row + 1) * row_bytes],
                 &src[start..start + row_bytes],
             );
@@ -1368,11 +1361,7 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     let out_slice = out.as_slice_mut();
 
-    if row_bytes <= 32 {
-        copy_rows::<_, true>(out_slice, src, child_byte_offset, row_bytes, indices);
-    } else {
-        copy_rows::<_, false>(out_slice, src, child_byte_offset, row_bytes, indices);
-    }
+    copy_rows(out_slice, src, child_byte_offset, row_bytes, indices);
     // Expand the per-row null bitmap to per-element: each null row produces `list_size` null elements.
     let child_null_buf = taken_row_nulls
         .map(|n| {
@@ -1436,7 +1425,7 @@ fn take_fixed_size_binary<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES:
         let values_buffer = values.values().as_slice();
         if size_usize <= 32 {
             let mut output = vec![0; indices.len() * size_usize];
-            copy_rows::<_, true>(&mut output, values_buffer, 0, size_usize, indices);
+            copy_rows(&mut output, values_buffer, 0, size_usize, indices);
             return output.into();
         }
         let mut output = Vec::with_capacity(indices.len() * size_usize);
