@@ -13,9 +13,11 @@ use super::Encoder;
 use super::pfor_plan::choose_vector_plan;
 use crate::basic::Encoding;
 use crate::data_type::DataType;
+use crate::encodings::fastlanes::{BLOCK_SIZE, LANES, pack_block, run_start, transpose};
 use crate::encodings::pfor::{
-    DEFAULT_VECTOR_SIZE, HEADER_SIZE, OFFSET_SIZE, PACKING_MODE_FOR_BIT_PACK, POSITION_SIZE,
-    PforHeader, PforInt, PforVectorInfo, low_mask, validate_vector_size,
+    DEFAULT_VECTOR_SIZE, HEADER_SIZE, OFFSET_SIZE, PACKING_MODE_FASTLANES_DELTA,
+    PACKING_MODE_FOR_BIT_PACK, POSITION_SIZE, PforHeader, PforInt, PforVectorInfo,
+    STORED_LANE_BASES, fastlanes_applies, low_mask, page_can_use_fastlanes, validate_vector_size,
 };
 use crate::errors::{ParquetError, Result};
 use crate::util::bit_util::BitWriter;
@@ -24,6 +26,8 @@ use crate::util::bit_util::BitWriter;
 struct VectorScratch<V> {
     /// One vector's differences, when the planner takes them.
     deltas: Vec<V>,
+    /// The same differences in FL_ORDER, when the vector is stored in that order.
+    fastlanes_grid: Vec<V>,
     residuals: Vec<u64>,
     exception_positions: Vec<u16>,
     exception_values: Vec<V>,
@@ -43,6 +47,8 @@ pub(crate) struct PforEncoder<T: DataType> {
     encoded: Vec<u8>,
     /// Where each vector starts in [`Self::encoded`].
     vector_starts: Vec<usize>,
+    /// The packing mode the settings ask for, which every page this encoder writes declares.
+    packing_mode: u8,
     scratch: VectorScratch<T::T>,
     /// Elements per vector.
     vector_size: usize,
@@ -50,23 +56,33 @@ pub(crate) struct PforEncoder<T: DataType> {
     delta_enabled: bool,
     /// Whether every vector is differenced, whatever the cost model says.
     force_delta: bool,
+    /// Whether delta vectors of 1024 four-byte values are stored in FL_ORDER.
+    fastlanes_delta_enabled: bool,
     _phantom: PhantomData<T>,
 }
 
-impl<T: DataType> Default for PforEncoder<T> {
+impl<T: DataType> Default for PforEncoder<T>
+where
+    T::T: PforInt,
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: DataType> PforEncoder<T> {
+impl<T: DataType> PforEncoder<T>
+where
+    T::T: PforInt,
+{
     pub(crate) fn new() -> Self {
         Self {
             pending: Vec::new(),
             encoded: Vec::new(),
             vector_starts: Vec::new(),
+            packing_mode: PACKING_MODE_FOR_BIT_PACK,
             scratch: VectorScratch {
                 deltas: Vec::new(),
+                fastlanes_grid: Vec::new(),
                 residuals: Vec::new(),
                 exception_positions: Vec::new(),
                 exception_values: Vec::new(),
@@ -74,6 +90,7 @@ impl<T: DataType> PforEncoder<T> {
             vector_size: DEFAULT_VECTOR_SIZE,
             delta_enabled: true,
             force_delta: false,
+            fastlanes_delta_enabled: false,
             _phantom: PhantomData,
         }
     }
@@ -86,6 +103,7 @@ impl<T: DataType> PforEncoder<T> {
         validate_vector_size(vector_size)?;
         self.check_nothing_buffered("vector size")?;
         self.vector_size = vector_size;
+        self.packing_mode = self.requested_packing_mode();
         Ok(self)
     }
 
@@ -94,6 +112,19 @@ impl<T: DataType> PforEncoder<T> {
     pub(crate) fn with_delta_enabled(mut self, delta_enabled: bool) -> Result<Self> {
         self.check_nothing_buffered("delta setting")?;
         self.delta_enabled = delta_enabled;
+        self.packing_mode = self.requested_packing_mode();
+        Ok(self)
+    }
+
+    /// Asks for FastLanes delta: delta vectors in FL_ORDER, as described in the `pfor`
+    /// module documentation. Where it does not apply, the page is written
+    /// sequentially and says so in its header. The setting cannot change once values have been
+    /// put, so that every vector of a page agrees with its header.
+    #[cfg(test)]
+    pub(crate) fn with_fastlanes_delta_enabled(mut self, enabled: bool) -> Result<Self> {
+        self.check_nothing_buffered("FastLanes delta setting")?;
+        self.fastlanes_delta_enabled = enabled;
+        self.packing_mode = self.requested_packing_mode();
         Ok(self)
     }
 
@@ -122,12 +153,22 @@ impl<T: DataType> PforEncoder<T> {
         }
         Ok(())
     }
-}
 
-impl<T: DataType> PforEncoder<T>
-where
-    T::T: PforInt,
-{
+    /// The packing mode the settings ask for.
+    ///
+    /// FastLanes delta is declared only when a vector of the page could be stored in FL_ORDER.
+    /// Any other page is declared sequential, so a reader without FastLanes delta can read it.
+    fn requested_packing_mode(&self) -> u8 {
+        if self.fastlanes_delta_enabled
+            && self.delta_enabled
+            && page_can_use_fastlanes(T::T::BYTE_WIDTH, self.vector_size)
+        {
+            PACKING_MODE_FASTLANES_DELTA
+        } else {
+            PACKING_MODE_FOR_BIT_PACK
+        }
+    }
+
     fn encode_pending(&mut self) {
         self.vector_starts.push(self.encoded.len());
         let values = std::mem::take(&mut self.pending);
@@ -142,12 +183,46 @@ where
         debug_assert!(!values.is_empty());
         let VectorScratch {
             deltas,
+            fastlanes_grid,
             residuals,
             exception_positions,
             exception_values,
         } = &mut self.scratch;
-        let plan = choose_vector_plan(values, deltas, self.delta_enabled, self.force_delta);
-        let source: &[T::T] = if plan.delta { &deltas[..] } else { values };
+        // Whether a delta vector of this length would be stored in FL_ORDER, which decides
+        // what the delta mode is charged for before the plan is made.
+        let fl_order_possible =
+            fastlanes_applies(self.packing_mode, true, T::T::BYTE_WIDTH, values.len());
+        let extra_delta_bits = if fl_order_possible {
+            (STORED_LANE_BASES * T::T::BYTE_WIDTH * 8) as i64
+        } else {
+            0
+        };
+        let plan = choose_vector_plan(
+            values,
+            deltas,
+            self.delta_enabled,
+            self.force_delta,
+            extra_delta_bits,
+        );
+        let use_fl_order = fl_order_possible && plan.delta;
+
+        // A vector in FL_ORDER holds its differences permuted so that every lane carries a run of
+        // 32 consecutive values.
+        if use_fl_order {
+            let differences: [u32; BLOCK_SIZE] =
+                std::array::from_fn(|i| deltas[i].to_bits() as u32);
+            let mut grid = [0u32; BLOCK_SIZE];
+            transpose(&differences, &mut grid);
+            fastlanes_grid.clear();
+            fastlanes_grid.extend(grid.iter().map(|&d| T::T::from_bits(u64::from(d))));
+        }
+        let source: &[T::T] = if use_fl_order {
+            &fastlanes_grid[..]
+        } else if plan.delta {
+            &deltas[..]
+        } else {
+            values
+        };
 
         // Unsigned modular residuals put values on either side of the packed window in the same
         // exception path.
@@ -179,8 +254,17 @@ where
         if plan.delta {
             plan.start_value.write_le(out);
         }
+        if use_fl_order {
+            for lane in 1..LANES {
+                values[run_start(lane) - 1].write_le(out);
+            }
+        }
 
-        if plan.bit_width > 0 {
+        if plan.bit_width > 0 && use_fl_order {
+            // 32 lanes whatever the width, so always the 32-bit container.
+            let block = std::array::from_fn(|i| residuals[i] as u32);
+            pack_block(plan.bit_width, &block, out);
+        } else if plan.bit_width > 0 {
             // `consume` flushes to a byte boundary, which is where the packed section ends.
             let mut writer = BitWriter::new_from_buf(std::mem::take(out));
             for &residual in residuals.iter() {
@@ -235,6 +319,7 @@ where
             + self.encoded.capacity()
             + self.vector_starts.capacity() * std::mem::size_of::<usize>()
             + self.scratch.deltas.capacity() * std::mem::size_of::<T::T>()
+            + self.scratch.fastlanes_grid.capacity() * std::mem::size_of::<T::T>()
             + self.scratch.residuals.capacity() * std::mem::size_of::<u64>()
             + self.scratch.exception_positions.capacity() * POSITION_SIZE
             + self.scratch.exception_values.capacity() * std::mem::size_of::<T::T>()
@@ -255,7 +340,7 @@ where
 
         let log_vector_size = validate_vector_size(self.vector_size)?;
         let header = PforHeader {
-            packing_mode: PACKING_MODE_FOR_BIT_PACK,
+            packing_mode: self.packing_mode,
             log_vector_size,
             value_byte_width: T::T::BYTE_WIDTH as u8,
             num_elements: num_values as i32,
@@ -315,37 +400,6 @@ mod tests {
         let offsets = &page[HEADER_SIZE..];
         let at = HEADER_SIZE + read_offset(offsets, v);
         PforVectorInfo::<T>::read(&page[at..]).unwrap()
-    }
-
-    /// The planner's cost for each plan kind is the size of the vector the encoder writes. The
-    /// offset-table entry is not part of the vector and is left out.
-    #[test]
-    fn test_planned_size_matches_encoded_size() {
-        let uniform: Vec<i32> = (0..1024u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) & 0xFFF) as i32)
-            .collect();
-        let full_width: Vec<i32> = (0..1024)
-            .map(|i| if i % 2 == 0 { i32::MIN } else { i32::MAX })
-            .collect();
-        let ramp: Vec<i32> = (0..1024).map(|i| i * 3).collect();
-        for (name, values) in [
-            ("frame", uniform),
-            ("width 0", vec![42; 1024]),
-            ("width 32", full_width),
-            ("delta", ramp),
-        ] {
-            let plan = choose_vector_plan(&values, &mut Vec::new(), true, false);
-            let mut encoder = PforEncoder::<Int32Type>::new();
-            encoder.put(&values).unwrap();
-            let page = encoder.flush_buffer().unwrap();
-            let vector_bytes = page.len() - HEADER_SIZE - OFFSET_SIZE;
-            assert_eq!(
-                vector_bytes as i64,
-                (plan.cost_bits + 7) / 8,
-                "{name}: planned {} bits",
-                plan.cost_bits
-            );
-        }
     }
 
     #[test]
@@ -716,6 +770,7 @@ mod tests {
         };
         assert!(buffered().with_vector_size(16).is_err());
         assert!(buffered().with_delta_enabled(false).is_err());
+        assert!(buffered().with_fastlanes_delta_enabled(true).is_err());
     }
 
     #[test]
@@ -811,6 +866,296 @@ mod tests {
         encoder.put(&values).unwrap();
         let page = encoder.flush_buffer().unwrap();
         assert!(!vector_info::<i32>(&page, 0).is_delta);
+    }
+
+    fn forced_delta_page(values: &[i32], fastlanes_delta: bool) -> Bytes {
+        let mut encoder = PforEncoder::<Int32Type>::new()
+            .with_force_delta(true)
+            .with_fastlanes_delta_enabled(fastlanes_delta)
+            .unwrap();
+        encoder.put(values).unwrap();
+        encoder.flush_buffer().unwrap()
+    }
+
+    fn vector_bytes(page: &[u8], v: usize) -> &[u8] {
+        let header = PforHeader::read::<i32>(page).unwrap();
+        let offsets = &page[HEADER_SIZE..];
+        let start = HEADER_SIZE + read_offset(offsets, v);
+        let end = if v + 1 < header.num_vectors() {
+            HEADER_SIZE + read_offset(offsets, v + 1)
+        } else {
+            page.len()
+        };
+        &page[start..end]
+    }
+
+    fn smooth(len: usize, seed: u64) -> Vec<i32> {
+        let mut rng = Rng(seed);
+        let mut x = 1000i32;
+        (0..len)
+            .map(|_| {
+                x += (rng.next() % 7) as i32;
+                x
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_fastlanes_round_trips_and_adds_the_lane_bases() {
+        let mut rng = Rng(2_463_534_242);
+        let smooth = smooth(2348, 2_463_534_242);
+        let mut spikes = smooth.clone();
+        // Spikes at the last step of lane 0 (row 31 of its run), the first step of lane 16, and
+        // the last step of lane 31.
+        spikes[31] = -9_000_000;
+        spikes[32] = 77;
+        spikes[1023] = 1 << 30;
+        let random: Vec<i32> = (0..2048).map(|_| rng.next() as i32).collect();
+        let constant = vec![42i32; 1024];
+        let step: Vec<i32> = (0..1024).map(|i| 7 * i).collect();
+        let sawtooth: Vec<i32> = (0..1024).map(|i| (i * 37) % 1000).collect();
+        let descending: Vec<i32> = (0..1024).map(|i| 100_000 - 3 * i).collect();
+        // Constant, constant step and descending all pack their differences at width 0.
+        for values in [smooth, spikes, random, constant, step, sawtooth, descending] {
+            let sequential = forced_delta_page(&values, false);
+            let fastlanes = forced_delta_page(&values, true);
+            assert_eq!(fastlanes[0], PACKING_MODE_FASTLANES_DELTA);
+            assert_eq!(
+                decode_page::<Int32Type>(&fastlanes, values.len()).unwrap(),
+                values
+            );
+            assert_eq!(
+                decode_page::<Int32Type>(&sequential, values.len()).unwrap(),
+                values
+            );
+            // The same payload, rearranged, plus 31 bases per full vector.
+            let full_vectors = values.len() / BLOCK_SIZE;
+            assert_eq!(
+                fastlanes.len(),
+                sequential.len() + full_vectors * STORED_LANE_BASES * 4
+            );
+        }
+    }
+
+    /// The bytes of a vector in FL_ORDER against the layout's definition: the lane bases are the
+    /// values before each lane's run, and the payload is the container packing of the transposed
+    /// residuals.
+    #[test]
+    fn test_fastlanes_payload_matches_the_layout_definition() {
+        let values = smooth(BLOCK_SIZE, 17);
+        let page = forced_delta_page(&values, true);
+        let vector = vector_bytes(&page, 0);
+        let info = vector_info::<i32>(&page, 0);
+        assert!(info.is_delta);
+        assert_eq!(info.num_exceptions, 0);
+
+        let read_i32 = |at: usize| i32::from_le_bytes(vector[at..at + 4].try_into().unwrap());
+        let info_size = <i32 as PforInt>::INFO_SIZE;
+        assert_eq!(read_i32(info_size), values[0]);
+        for lane in 1..LANES {
+            let at = info_size + 4 * lane;
+            assert_eq!(read_i32(at), values[run_start(lane) - 1], "lane {lane}");
+        }
+
+        let frame = info.frame_of_reference;
+        let residuals: [u32; BLOCK_SIZE] = std::array::from_fn(|i| {
+            let difference = if i == 0 {
+                0
+            } else {
+                values[i].wrapping_sub(values[i - 1])
+            };
+            difference.wrapping_sub(frame) as u32
+        });
+        let mut grid = [0u32; BLOCK_SIZE];
+        transpose(&residuals, &mut grid);
+        let mut expected = Vec::new();
+        pack_block(info.bit_width, &grid, &mut expected);
+        let payload_at = info_size + 4 + STORED_LANE_BASES * 4;
+        assert_eq!(vector[payload_at..], expected[..]);
+    }
+
+    #[test]
+    fn test_fastlanes_exceptions_in_the_first_and_last_row_of_a_lane() {
+        let mut x = 1 << 20;
+        let mut values: Vec<i32> = (0..1024)
+            .map(|i| {
+                x += i % 5 - 2;
+                x
+            })
+            .collect();
+        values[31] = -9_000_000;
+        values[32] = 77;
+        values[1023] = 1 << 30;
+        let page = forced_delta_page(&values, true);
+        let at = HEADER_SIZE + read_offset(&page[HEADER_SIZE..], 0);
+        let info = vector_info::<i32>(&page, 0);
+        let positions_at = at + 7 + 4 + STORED_LANE_BASES * 4 + 128 * info.bit_width as usize;
+        let rows: Vec<usize> = (0..info.num_exceptions as usize)
+            .map(|e| {
+                let b = &page[positions_at + 2 * e..];
+                u16::from_le_bytes([b[0], b[1]]) as usize / LANES
+            })
+            .collect();
+        assert!(
+            rows.contains(&0) && rows.contains(&31),
+            "exception rows {rows:?}"
+        );
+        assert_eq!(
+            decode_page::<Int32Type>(&page, values.len()).unwrap(),
+            values
+        );
+    }
+
+    /// Asking for FastLanes delta leaves every vector sequential here, since random values are not
+    /// differenced. With differencing disabled no vector can be stored in FL_ORDER, so the page is
+    /// the sequential page byte for byte, header included. With differencing enabled the page
+    /// declares FastLanes delta and only the packing mode byte differs.
+    fn check_fastlanes_request_on_undifferenced_vectors(delta_enabled: bool) {
+        let values: Vec<i32> = (0..2100u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) & 0x1FF) as i32)
+            .collect();
+        let mut sequential = PforEncoder::<Int32Type>::new()
+            .with_delta_enabled(delta_enabled)
+            .unwrap();
+        sequential.put(&values).unwrap();
+        let sequential = sequential.flush_buffer().unwrap();
+        let mut fastlanes = PforEncoder::<Int32Type>::new()
+            .with_delta_enabled(delta_enabled)
+            .unwrap()
+            .with_fastlanes_delta_enabled(true)
+            .unwrap();
+        fastlanes.put(&values).unwrap();
+        let fastlanes = fastlanes.flush_buffer().unwrap();
+        if delta_enabled {
+            assert_eq!(fastlanes[0], PACKING_MODE_FASTLANES_DELTA);
+            assert_eq!(fastlanes[1..], sequential[1..]);
+        } else {
+            assert_eq!(fastlanes[0], PACKING_MODE_FOR_BIT_PACK);
+            assert_eq!(fastlanes, sequential);
+        }
+        assert_eq!(
+            decode_page::<Int32Type>(&fastlanes, values.len()).unwrap(),
+            values
+        );
+    }
+
+    #[test]
+    fn test_fastlanes_with_delta_off_the_page_is_sequential() {
+        check_fastlanes_request_on_undifferenced_vectors(false);
+    }
+
+    #[test]
+    fn test_fastlanes_with_delta_on_the_page_declares_the_mode() {
+        check_fastlanes_request_on_undifferenced_vectors(true);
+    }
+
+    #[test]
+    fn test_fastlanes_pages_without_a_full_int32_block_stay_sequential() {
+        fn check<T: DataType>(values: Vec<T::T>, vector_size: usize)
+        where
+            T::T: PforInt,
+        {
+            let mut encoder = PforEncoder::<T>::new()
+                .with_vector_size(vector_size)
+                .unwrap()
+                .with_fastlanes_delta_enabled(true)
+                .unwrap();
+            encoder.put(&values).unwrap();
+            let page = encoder.flush_buffer().unwrap();
+            assert_eq!(page[0], PACKING_MODE_FOR_BIT_PACK, "{vector_size}");
+            assert_eq!(decode_page::<T>(&page, values.len()).unwrap(), values);
+        }
+        check::<Int64Type>((0..2048).collect(), 1024);
+        for vector_size in [512, 2048] {
+            check::<Int32Type>((0..2048).collect(), vector_size);
+        }
+    }
+
+    /// In a page that declares FastLanes delta, a vector left plain and the short tail are the
+    /// same bytes as in a sequential page.
+    #[test]
+    fn test_fastlanes_plain_vectors_and_the_tail_stay_sequential() {
+        let mut rng = Rng(0x0123_4567_89AB_CDEF);
+        let mut values = smooth(BLOCK_SIZE, 5);
+        values.extend((0..BLOCK_SIZE).map(|_| (rng.next() % 1_000_000) as i32));
+        values.extend(smooth(300, 9));
+        let encode = |fastlanes_delta: bool| {
+            let mut encoder = PforEncoder::<Int32Type>::new()
+                .with_fastlanes_delta_enabled(fastlanes_delta)
+                .unwrap();
+            encoder.put(&values).unwrap();
+            encoder.flush_buffer().unwrap()
+        };
+        let sequential = encode(false);
+        let fastlanes = encode(true);
+        assert_eq!(fastlanes[0], PACKING_MODE_FASTLANES_DELTA);
+        assert!(vector_info::<i32>(&fastlanes, 0).is_delta);
+        assert!(!vector_info::<i32>(&fastlanes, 1).is_delta);
+        assert!(vector_info::<i32>(&fastlanes, 2).is_delta);
+        assert_ne!(vector_bytes(&fastlanes, 0), vector_bytes(&sequential, 0));
+        assert_eq!(vector_bytes(&fastlanes, 1), vector_bytes(&sequential, 1));
+        assert_eq!(vector_bytes(&fastlanes, 2), vector_bytes(&sequential, 2));
+        assert_eq!(
+            decode_page::<Int32Type>(&fastlanes, values.len()).unwrap(),
+            values
+        );
+    }
+
+    /// The planner's cost for each plan kind is the size of the vector the encoder writes: the
+    /// info block, the start value and lane bases when differenced, the packed residuals and the
+    /// exceptions. The offset-table entry is not part of the vector and is left out.
+    #[test]
+    fn test_planned_size_matches_encoded_size() {
+        let uniform: Vec<i32> = (0..BLOCK_SIZE as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) & 0xFFF) as i32)
+            .collect();
+        let ramp: Vec<i32> = (0..BLOCK_SIZE as i32).map(|i| i * 3).collect();
+        let smooth = smooth(BLOCK_SIZE, 9);
+        let mut spikes = smooth.clone();
+        // Spikes at the last step of lane 0, the first step of lane 16, and the last step of
+        // lane 31.
+        spikes[31] = -9_000_000;
+        spikes[32] = 77;
+        spikes[1023] = 1 << 30;
+        let full_width: Vec<i32> = (0..BLOCK_SIZE)
+            .map(|i| if i % 2 == 0 { i32::MIN } else { i32::MAX })
+            .collect();
+        // (name, values, delta mode forced, FastLanes delta)
+        let cases = [
+            ("frame", uniform, false, false),
+            ("width 0", vec![42; BLOCK_SIZE], false, false),
+            ("delta", ramp, false, false),
+            ("delta, FastLanes", smooth, true, true),
+            ("width 0, FastLanes", vec![42; BLOCK_SIZE], true, true),
+            ("exceptions at lane edges", spikes, true, true),
+            ("width 32", full_width, false, false),
+        ];
+        for (name, values, force_delta, fastlanes) in cases {
+            let mode = if fastlanes {
+                PACKING_MODE_FASTLANES_DELTA
+            } else {
+                PACKING_MODE_FOR_BIT_PACK
+            };
+            let lane_bits = if fastlanes_applies(mode, true, 4, values.len()) {
+                (STORED_LANE_BASES * 4 * 8) as i64
+            } else {
+                0
+            };
+            let plan = choose_vector_plan(&values, &mut Vec::new(), true, force_delta, lane_bits);
+            let mut encoder = PforEncoder::<Int32Type>::new()
+                .with_force_delta(force_delta)
+                .with_fastlanes_delta_enabled(fastlanes)
+                .unwrap();
+            encoder.put(&values).unwrap();
+            let page = encoder.flush_buffer().unwrap();
+            let vector_bytes = page.len() - HEADER_SIZE - OFFSET_SIZE;
+            assert_eq!(
+                vector_bytes as i64,
+                (plan.cost_bits + 7) / 8,
+                "{name}: planned {} bits",
+                plan.cost_bits
+            );
+        }
     }
 
     /// Check every `<name><suffix>` page in parquet-testing's `data/pfor` against its values,

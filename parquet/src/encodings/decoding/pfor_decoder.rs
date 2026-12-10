@@ -11,9 +11,11 @@ use bytes::Bytes;
 use super::Decoder;
 use crate::basic::Encoding;
 use crate::data_type::DataType;
+use crate::encodings::fastlanes::{BLOCK_SIZE, LANES, prefix_sum_and_untranspose, unpack_block};
 use crate::encodings::pfor::{
     DEFAULT_LOG_VECTOR_SIZE, HEADER_SIZE, OFFSET_SIZE, PACKING_MODE_FOR_BIT_PACK, POSITION_SIZE,
-    PforHeader, PforInt, PforVectorInfo, read_offset, validate_offsets,
+    PforHeader, PforInt, PforVectorInfo, STORED_LANE_BASES, fastlanes_applies, read_offset,
+    validate_offsets,
 };
 use crate::errors::{ParquetError, Result};
 use crate::util::bit_util::BitReader;
@@ -32,6 +34,8 @@ pub(crate) struct PforDecoder<T: DataType> {
     vector_pos: usize,
     next_vector: usize,
     values_left: usize,
+    /// Scratch for a vector in FL_ORDER, allocated at the first one and kept across vectors.
+    fastlanes_grid: Option<Box<[u32; BLOCK_SIZE]>>,
     _phantom: PhantomData<T>,
 }
 
@@ -55,6 +59,7 @@ impl<T: DataType> PforDecoder<T> {
             vector_pos: 0,
             next_vector: 0,
             values_left: 0,
+            fastlanes_grid: None,
             _phantom: PhantomData,
         }
     }
@@ -83,7 +88,7 @@ where
     }
 
     /// Decode vector `index` into `out`, which holds exactly its elements.
-    fn decode_vector_into(&self, index: usize, out: &mut [T::T]) -> Result<()> {
+    fn decode_vector_into(&mut self, index: usize, out: &mut [T::T]) -> Result<()> {
         let data = self
             .data
             .as_ref()
@@ -103,9 +108,16 @@ where
         };
         let src = &payload[vector_at..vector_end];
 
-        let layout = VectorLayout::read(src, num_elements)?;
+        let layout = VectorLayout::read(src, num_elements, self.header.packing_mode)?;
         let info = layout.info;
         let frame = info.frame_of_reference;
+
+        if layout.use_fl_order {
+            let grid = self
+                .fastlanes_grid
+                .get_or_insert_with(|| Box::new([0; BLOCK_SIZE]));
+            return decode_fastlanes(out, grid, &layout, src);
+        }
 
         if info.bit_width > 0 {
             // Slice out of the page rather than out of `src`: BitReader wants an owned `Bytes`.
@@ -281,6 +293,10 @@ struct VectorLayout<V> {
     info: PforVectorInfo<V>,
     /// First value of a delta vector, zero otherwise.
     start_value: V,
+    /// Whether the vector is stored in FL_ORDER, and so carries lane bases after the start value.
+    use_fl_order: bool,
+    /// Where the lane bases of an FL_ORDER vector start.
+    lane_bases_at: usize,
     packed_at: usize,
     packed_bytes: usize,
     positions_at: usize,
@@ -289,9 +305,16 @@ struct VectorLayout<V> {
 }
 
 impl<V: PforInt> VectorLayout<V> {
-    fn read(src: &[u8], num_elements: usize) -> Result<Self> {
+    fn read(src: &[u8], num_elements: usize, packing_mode: u8) -> Result<Self> {
         let info = PforVectorInfo::<V>::read(src)?;
-        let info_bytes = info.stored_bytes();
+        let use_fl_order =
+            fastlanes_applies(packing_mode, info.is_delta, V::BYTE_WIDTH, num_elements);
+        let info_bytes = info.stored_bytes()
+            + if use_fl_order {
+                STORED_LANE_BASES * V::BYTE_WIDTH
+            } else {
+                0
+            };
         if info_bytes > src.len() {
             return Err(general_err!(
                 "PFOR vector needs {} bytes of metadata but only {} remain",
@@ -331,6 +354,8 @@ impl<V: PforInt> VectorLayout<V> {
         Ok(Self {
             info,
             start_value,
+            use_fl_order,
+            lane_bases_at: info.stored_bytes(),
             packed_at: info_bytes,
             packed_bytes,
             positions_at,
@@ -367,12 +392,58 @@ fn unpack_residuals<V: PforInt>(
     Ok(())
 }
 
+/// Decode a delta vector stored in FL_ORDER: one full block of four-byte values, with the
+/// differences summed per lane from the bases stored with it.
+fn decode_fastlanes<V: PforInt>(
+    out: &mut [V],
+    grid: &mut [u32; BLOCK_SIZE],
+    layout: &VectorLayout<V>,
+    src: &[u8],
+) -> Result<()> {
+    let out = V::as_fastlanes_block(out)
+        .ok_or_else(|| general_err!("PFOR FastLanes vector is not one block of 4-byte values"))?;
+    let info = layout.info;
+    let frame = info.frame_of_reference.to_bits() as u32;
+    if info.bit_width > 0 {
+        let packed = &src[layout.packed_at..layout.packed_at + layout.packed_bytes];
+        unpack_block(info.bit_width, packed, grid, frame);
+    } else {
+        grid.fill(frame);
+    }
+    if info.num_exceptions > 0 {
+        let positions = &src[layout.positions_at..layout.values_at];
+        let values = &src[layout.values_at..layout.values_end];
+        patch_with(grid, positions, values, V::BYTE_WIDTH, |b| {
+            u32::from_le_bytes(b[..4].try_into().unwrap())
+        })?;
+    }
+    let mut bases = [0u32; LANES];
+    bases[0] = layout.start_value.to_bits() as u32;
+    let lane_bases = &src[layout.lane_bases_at..][..STORED_LANE_BASES * V::BYTE_WIDTH];
+    for (l, base) in bases[1..].iter_mut().enumerate() {
+        *base = u32::from_le_bytes(lane_bases[l * 4..][..4].try_into().unwrap());
+    }
+    prefix_sum_and_untranspose(grid, &bases, out);
+    Ok(())
+}
+
 /// Patch the exceptions over `out`, taking their positions and values from the two arrays that
 /// close the vector.
 ///
 /// An exception carries whatever the packed stream carries: a value in a plain vector, a difference
 /// in a differenced one.
 fn patch_exceptions<V: PforInt>(out: &mut [V], positions: &[u8], values: &[u8]) -> Result<()> {
+    patch_with(out, positions, values, V::BYTE_WIDTH, V::read_le)
+}
+
+/// [`patch_exceptions`] for any slot type, given the byte width and reader of one value.
+fn patch_with<S>(
+    out: &mut [S],
+    positions: &[u8],
+    values: &[u8],
+    byte_width: usize,
+    read: impl Fn(&[u8]) -> S,
+) -> Result<()> {
     let num_exceptions = positions.len() / POSITION_SIZE;
 
     // Check every position before patching, so a corrupt page returns an error instead of
@@ -394,7 +465,7 @@ fn patch_exceptions<V: PforInt>(out: &mut [V], positions: &[u8], values: &[u8]) 
     for i in 0..num_exceptions {
         let at = i * POSITION_SIZE;
         let position = u16::from_le_bytes([positions[at], positions[at + 1]]) as usize;
-        out[position] = V::read_le(&values[i * V::BYTE_WIDTH..]);
+        out[position] = read(&values[i * byte_width..]);
     }
     Ok(())
 }
@@ -415,6 +486,8 @@ mod tests {
     use super::*;
     use crate::data_type::{Int32Type, Int64Type};
 
+    use crate::encodings::fastlanes::run_start;
+    use crate::encodings::pfor::PACKING_MODE_FASTLANES_DELTA;
     use crate::encodings::pfor::test_util::{decode_page, encode_page};
 
     /// Assemble a page out of literal vector bodies, filling in the offset array.
@@ -435,6 +508,80 @@ mod tests {
             out.extend_from_slice(body);
         }
         out
+    }
+
+    const WIDTH_ZERO_START: i32 = 5;
+    const WIDTH_ZERO_FRAME: i32 = 3;
+
+    fn width_zero_value(i: usize) -> i32 {
+        WIDTH_ZERO_START + (i as i32 + 1) * WIDTH_ZERO_FRAME
+    }
+
+    /// A width-0 delta vector in FL_ORDER, with `num_lane_bases` of its 31 lane bases.
+    ///
+    /// Every difference is the frame, slot 0 included, so value `i` is `start + (i + 1) * frame`.
+    /// Lane `l` starts from its base, the value before its run, so the bases are values of that
+    /// sequence.
+    fn width_zero_fastlanes_page(num_lane_bases: usize) -> Vec<u8> {
+        let mut vector = Vec::new();
+        vector.extend_from_slice(&WIDTH_ZERO_FRAME.to_le_bytes());
+        vector.extend_from_slice(&[0x80, 0x00, 0x00]); // width 0 with the delta flag, no exceptions
+        vector.extend_from_slice(&WIDTH_ZERO_START.to_le_bytes());
+        for lane in 1..=num_lane_bases {
+            vector.extend_from_slice(&width_zero_value(run_start(lane) - 1).to_le_bytes());
+        }
+        let mut page = page(10, 4, 1024, &[vector]);
+        page[0] = PACKING_MODE_FASTLANES_DELTA;
+        page
+    }
+
+    #[test]
+    fn test_fastlanes_width_zero_with_a_nonzero_frame() {
+        let expected: Vec<i32> = (0..1024).map(width_zero_value).collect();
+        let page = width_zero_fastlanes_page(STORED_LANE_BASES);
+        assert_eq!(decode_page::<Int32Type>(&page, 1024).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_fastlanes_rejects_truncated_lane_bases() {
+        let page = width_zero_fastlanes_page(STORED_LANE_BASES - 1);
+        assert!(decode_page::<Int32Type>(&page, 1024).is_err());
+    }
+
+    /// An empty page header in packing mode `packing_mode`.
+    fn empty_page(packing_mode: u8, log_vector_size: u8, value_byte_width: u8) -> Bytes {
+        let mut page = page(log_vector_size, value_byte_width, 0, &[]);
+        page[0] = packing_mode;
+        Bytes::from(page)
+    }
+
+    #[test]
+    fn test_fastlanes_rejects_mode_one_with_eight_byte_values() {
+        let mut decoder = PforDecoder::<Int64Type>::new();
+        assert!(
+            decoder
+                .set_data(empty_page(PACKING_MODE_FOR_BIT_PACK, 10, 8), 0)
+                .is_ok()
+        );
+        assert!(
+            decoder
+                .set_data(empty_page(PACKING_MODE_FASTLANES_DELTA, 10, 8), 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_fastlanes_rejects_mode_one_with_another_vector_size() {
+        let mut decoder = PforDecoder::<Int32Type>::new();
+        assert!(
+            decoder
+                .set_data(empty_page(PACKING_MODE_FASTLANES_DELTA, 10, 4), 0)
+                .is_ok()
+        );
+        for log_vector_size in [9, 11] {
+            let page = empty_page(PACKING_MODE_FASTLANES_DELTA, log_vector_size, 4);
+            assert!(decoder.set_data(page, 0).is_err(), "{log_vector_size}");
+        }
     }
 
     #[test]

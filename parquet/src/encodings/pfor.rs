@@ -17,14 +17,21 @@
 //! and each vector as
 //!
 //! ```text
-//! [info block] [start value, only when differencing] [packed residuals]
-//! [exception positions] [exception values]
+//! [info block] [start value, only when differencing] [lane bases, only when FL_ORDER]
+//! [packed residuals] [exception positions] [exception values]
 //! ```
+//!
+//! In packing mode 1 (FastLanes delta), a delta vector of one full block of INT32 values
+//! stores its differences in FL_ORDER; see [`crate::encodings::fastlanes`]. Its 31 lane bases
+//! follow the start value, and exception positions index FL_ORDER. Every other vector is
+//! sequential. The encoder and decoder decide from the packing mode, the delta flag and the
+//! element count, so no vector carries a flag of its own.
 //!
 //! Every multi-byte field is little-endian. Fields are read with `from_le_bytes` over byte slices,
 //! so decoding gives the same result on any host byte order and for unaligned input, and the
 //! decoder reads only the bytes it is given.
 
+use crate::encodings::fastlanes::{BLOCK_SIZE, LANES};
 use crate::errors::{ParquetError, Result};
 use crate::util::bit_util::BitPacking;
 
@@ -46,8 +53,37 @@ pub(crate) const POSITION_SIZE: usize = std::mem::size_of::<u16>();
 /// each, then `num_elements` as a four-byte little-endian signed integer.
 pub(crate) const HEADER_SIZE: usize = 3 + std::mem::size_of::<i32>();
 
-/// Packing mode: frame of reference plus bit-packing, currently the only mode.
+/// Packing mode: frame of reference plus sequential bit-packing.
 pub(crate) const PACKING_MODE_FOR_BIT_PACK: u8 = 0;
+
+/// Packing mode, FastLanes delta: as [`PACKING_MODE_FOR_BIT_PACK`], except that the vectors
+/// [`fastlanes_applies`] admits are stored in FL_ORDER in the FastLanes container.
+pub(crate) const PACKING_MODE_FASTLANES_DELTA: u8 = 1;
+
+/// Bases a vector in FL_ORDER carries beyond its start value, one per lane after the first.
+pub(crate) const STORED_LANE_BASES: usize = LANES - 1;
+
+/// Whether a page of `byte_width`-byte values in vectors of `vector_size` can hold vectors in
+/// FL_ORDER, which the container defines for one block of 1024 four-byte values only.
+#[inline]
+pub(crate) fn page_can_use_fastlanes(byte_width: usize, vector_size: usize) -> bool {
+    byte_width == 4 && vector_size == BLOCK_SIZE
+}
+
+/// Whether a vector of `num_elements` values of `byte_width` bytes, differenced or not, in a page
+/// of packing mode `mode`, is stored in FL_ORDER; see the module documentation.
+#[inline]
+pub(crate) fn fastlanes_applies(
+    mode: u8,
+    is_delta: bool,
+    byte_width: usize,
+    num_elements: usize,
+) -> bool {
+    mode == PACKING_MODE_FASTLANES_DELTA
+        && is_delta
+        && byte_width == 4
+        && num_elements == BLOCK_SIZE
+}
 
 pub(crate) const BIT_WIDTH_MASK: u8 = 0x7F;
 
@@ -94,6 +130,10 @@ pub(crate) trait PforInt:
 
     fn write_le(self, out: &mut Vec<u8>);
 
+    /// `values` as the one block of INT32 values a vector in FL_ORDER decodes to, or `None` if
+    /// they are not 1024 INT32 values.
+    fn as_fastlanes_block(values: &mut [Self]) -> Option<&mut [i32; BLOCK_SIZE]>;
+
     /// `self - frame_bits`, in the type's own width.
     ///
     /// Subtraction wraps at the column width so a below-frame INT32 value produces a 32-bit, not
@@ -116,6 +156,10 @@ impl PforInt for i32 {
     #[inline]
     fn from_bits(bits: u64) -> Self {
         bits as u32 as i32
+    }
+
+    fn as_fastlanes_block(values: &mut [Self]) -> Option<&mut [i32; BLOCK_SIZE]> {
+        values.try_into().ok()
     }
 
     #[inline]
@@ -141,6 +185,10 @@ impl PforInt for i64 {
     #[inline]
     fn from_bits(bits: u64) -> Self {
         bits as i64
+    }
+
+    fn as_fastlanes_block(_values: &mut [Self]) -> Option<&mut [i32; BLOCK_SIZE]> {
+        None
     }
 
     #[inline]
@@ -185,7 +233,8 @@ pub(crate) fn validate_vector_size(vector_size: usize) -> Result<u8> {
 /// The per-page header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PforHeader {
-    /// How the residuals are laid out. Always [`PACKING_MODE_FOR_BIT_PACK`] today.
+    /// How the residuals are laid out: [`PACKING_MODE_FOR_BIT_PACK`] or
+    /// [`PACKING_MODE_FASTLANES_DELTA`].
     pub(crate) packing_mode: u8,
     /// `log2` of the number of elements per vector.
     pub(crate) log_vector_size: u8,
@@ -231,7 +280,9 @@ impl PforHeader {
             value_byte_width: src[2],
             num_elements: i32::from_le_bytes(src[3..7].try_into().unwrap()),
         };
-        if header.packing_mode != PACKING_MODE_FOR_BIT_PACK {
+        if header.packing_mode != PACKING_MODE_FOR_BIT_PACK
+            && header.packing_mode != PACKING_MODE_FASTLANES_DELTA
+        {
             return Err(general_err!(
                 "PFOR unsupported packing mode: {}",
                 header.packing_mode
@@ -256,6 +307,15 @@ impl PforHeader {
             return Err(general_err!(
                 "PFOR invalid num_elements: {}",
                 header.num_elements
+            ));
+        }
+        // Packing mode 1 is defined only for 4-byte values and a vector size of 1024.
+        if header.packing_mode == PACKING_MODE_FASTLANES_DELTA
+            && !page_can_use_fastlanes(header.value_byte_width as usize, header.vector_size())
+        {
+            return Err(general_err!(
+                "PFOR FastLanes delta packing mode needs 4-byte values in vectors of {}",
+                BLOCK_SIZE
             ));
         }
         Ok(header)
@@ -417,7 +477,7 @@ pub(crate) fn read_offset(offsets: &[u8], index: usize) -> usize {
 /// A vector's residuals and exceptions never outgrow its values unpacked, because the cost model
 /// never picks a width that scores worse than the full-width candidate. Packing rounds the
 /// section up to a whole byte, hence the trailing byte. A delta vector adds a full-width start
-/// value.
+/// value, and one in FL_ORDER also [`STORED_LANE_BASES`] lane bases, including when forced.
 #[cfg(test)]
 pub(crate) fn max_compressed_size<T: PforInt>(
     num_values: usize,
@@ -425,7 +485,13 @@ pub(crate) fn max_compressed_size<T: PforInt>(
 ) -> Result<usize> {
     validate_vector_size(vector_size)?;
     let num_vectors = num_values.div_ceil(vector_size);
-    let max_vector_size = T::INFO_SIZE + T::BYTE_WIDTH + vector_size * T::BYTE_WIDTH + 1;
+    let lane_bases = if T::BYTE_WIDTH == 4 {
+        STORED_LANE_BASES * T::BYTE_WIDTH
+    } else {
+        0
+    };
+    let max_vector_size =
+        T::INFO_SIZE + T::BYTE_WIDTH + lane_bases + vector_size * T::BYTE_WIDTH + 1;
     Ok(HEADER_SIZE + num_vectors * (OFFSET_SIZE + max_vector_size))
 }
 
@@ -566,7 +632,7 @@ mod tests {
 
         // A packing mode this implementation does not have.
         let mut buf = bytes(&good);
-        buf[0] = 1;
+        buf[0] = 2;
         assert!(PforHeader::read::<i32>(&buf).is_err());
 
         // An INT64 page read as INT32.
@@ -752,17 +818,27 @@ mod tests {
     }
 
     #[test]
+    fn test_fastlanes_applies_only_to_full_four_byte_delta_vectors() {
+        let mode = PACKING_MODE_FASTLANES_DELTA;
+        assert!(fastlanes_applies(mode, true, 4, 1024));
+        assert!(!fastlanes_applies(mode, false, 4, 1024));
+        assert!(!fastlanes_applies(mode, true, 8, 1024));
+        assert!(!fastlanes_applies(mode, true, 4, 1000));
+        assert!(!fastlanes_applies(PACKING_MODE_FOR_BIT_PACK, true, 4, 1024));
+    }
+
+    #[test]
     fn test_max_compressed_size() {
-        // A page of one 8-value INT32 vector: header, one offset, info, a start value, the values
-        // unpacked, and the byte the packed section can round up to.
+        // A page of one 8-value INT32 vector: header, one offset, info, a start value, 31 lane
+        // bases, the values unpacked, and the byte the packed section can round up to.
         assert_eq!(
             max_compressed_size::<i32>(8, 8).unwrap(),
-            HEADER_SIZE + 4 + 7 + 4 + 8 * 4 + 1
+            HEADER_SIZE + 4 + 7 + 4 + 31 * 4 + 8 * 4 + 1
         );
         // Two vectors' worth, the second of them partial.
         assert_eq!(
             max_compressed_size::<i32>(9, 8).unwrap(),
-            HEADER_SIZE + 2 * (4 + 7 + 4 + 8 * 4 + 1)
+            HEADER_SIZE + 2 * (4 + 7 + 4 + 31 * 4 + 8 * 4 + 1)
         );
         assert_eq!(
             max_compressed_size::<i64>(8, 8).unwrap(),
