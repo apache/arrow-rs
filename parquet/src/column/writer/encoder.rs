@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use bytes::Bytes;
-use hashbrown::hash_table::{Entry, HashTable};
+use hashbrown::hash_table::HashTable;
 use twox_hash::XxHash64;
 
 use crate::basic::{ConvertedType, Encoding, LogicalType, Type};
@@ -80,10 +80,9 @@ impl DistinctValues {
 
     fn flush(&mut self) {
         for hash in self.pending.drain(..) {
-            if let Entry::Vacant(entry) = self.seen.entry(hash, |&seen| seen == hash, |&seen| seen)
-            {
-                entry.insert(hash);
-            }
+            self.seen
+                .entry(hash, |&seen| seen == hash, |&seen| seen)
+                .or_insert(hash);
         }
     }
 
