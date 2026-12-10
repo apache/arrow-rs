@@ -6,11 +6,11 @@
 
 use arrow_schema::ArrowError;
 
-use crate::decoder::{VariantBasicType, VariantPrimitiveType, get_basic_type};
+use crate::decoder::{VariantBasicType, VariantPrimitiveType, decode_binary, get_basic_type};
 use crate::path::VariantPathElement;
 use crate::utils::{
-    array_from_slice, first_byte_from_slice, overflow_error, slice_from_slice,
-    slice_from_slice_at_offset, str_from_bytes, try_binary_search_range_by,
+    first_byte_from_slice, overflow_error, slice_from_slice, slice_from_slice_at_offset,
+    str_from_bytes, try_binary_search_range_by,
 };
 use crate::variant::list::VariantListHeader;
 use crate::variant::metadata::VariantMetadataHeader;
@@ -339,7 +339,7 @@ fn primitive_len(header: u8, value: &[u8]) -> Result<usize, ArrowError> {
         Decimal8 => 9,
         Uuid => 16,
         Decimal16 => 17,
-        Binary | String => 4 + u32::from_le_bytes(array_from_slice(value, 1)?) as usize,
+        Binary | String => 4 + decode_binary(slice_from_slice(value, 1..)?)?.len(),
     };
     Ok(1 + payload)
 }
@@ -875,6 +875,17 @@ mod tests {
             total += bytes.len();
         }
         assert_eq!(total, value.len() - list.first_value_byte as usize);
+    }
+
+    #[test]
+    fn test_bytes_rejects_an_oversized_length() {
+        let metadata = VariantMetadataView::try_new(crate::EMPTY_VARIANT_METADATA_BYTES).unwrap();
+        // A binary and a string that each declare u32::MAX bytes but hold two
+        for header in [15 << 2, 16 << 2] {
+            let value = [header, 0xFF, 0xFF, 0xFF, 0xFF, b'a', b'b'];
+            let view = VariantView::try_new(metadata, &value).unwrap();
+            assert!(view.bytes().is_err());
+        }
     }
 
     #[test]

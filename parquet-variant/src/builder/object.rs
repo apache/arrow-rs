@@ -160,11 +160,18 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
     pub fn insert_encoded(&mut self, field_id: u32, value: &[u8]) -> Result<(), ArrowError> {
         let state = &mut self.parent_state;
         let field_start = state.value_builder.offset() - state.saved_value_builder_offset;
-        if self.fields.insert(field_id, field_start).is_some() && self.validate_unique_fields {
-            return Err(ArrowError::InvalidArgumentError(format!(
-                "Duplicate field name: {}",
-                state.metadata_builder.field_name(field_id as _)
-            )));
+        // Check before writing, so that a rejected duplicate leaves the object unchanged
+        match self.fields.entry(field_id) {
+            Entry::Occupied(_) if self.validate_unique_fields => {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Duplicate field name: {}",
+                    state.metadata_builder.field_name(field_id as _)
+                )));
+            }
+            Entry::Occupied(mut entry) => *entry.get_mut() = field_start,
+            Entry::Vacant(entry) => {
+                entry.insert(field_start);
+            }
         }
         state.value_builder.append_slice(value);
         Ok(())
@@ -531,6 +538,41 @@ mod tests {
             vec![("name", Variant::from("Metta World Peace"))],
             obj.iter().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_insert_encoded_duplicate() {
+        // Int8 values 7 and 8, encoded
+        let (seven, eight) = ([3 << 2, 7], [3 << 2, 8]);
+        for validate_unique_fields in [true, false] {
+            let mut builder = VariantBuilder::new().with_field_names(["a"]);
+            let mut object = builder
+                .new_object()
+                .with_validate_unique_fields(validate_unique_fields);
+            object.insert_encoded(0, &seven).unwrap();
+            // A rejected duplicate leaves the first value, and an accepted one replaces it
+            let expected = match object.insert_encoded(0, &eight) {
+                Err(err) => {
+                    assert!(validate_unique_fields);
+                    assert_eq!(
+                        err.to_string(),
+                        "Invalid argument error: Duplicate field name: a"
+                    );
+                    7i8
+                }
+                Ok(()) => {
+                    assert!(!validate_unique_fields);
+                    8i8
+                }
+            };
+            object.finish();
+
+            let (metadata, value) = builder.finish();
+            let variant = Variant::try_new(&metadata, &value).unwrap();
+            let object = variant.as_object().unwrap();
+            assert_eq!(object.len(), 1);
+            assert_eq!(object.get("a"), Some(Variant::from(expected)));
+        }
     }
 
     #[test]
