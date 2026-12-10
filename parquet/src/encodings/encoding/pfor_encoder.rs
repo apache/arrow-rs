@@ -49,6 +49,10 @@ pub enum PforDeltaMode {
     /// Choose per vector between raw values and sequential differences (packing mode 0).
     #[default]
     Sequential,
+    /// Store full INT32 delta vectors in FastLanes FL_ORDER (packing mode 1).
+    ///
+    /// On INT64 columns or non-1024 vector sizes, falls back to sequential deltas (packing mode 0).
+    FastLanes,
 }
 
 /// Configuration options for [`PforEncoder`].
@@ -117,7 +121,7 @@ where
 
     /// Creates an encoder with the given [`PforEncoderOptions`].
     pub fn new_with_options(options: PforEncoderOptions) -> Self {
-        Self {
+        let mut encoder = Self {
             pending: Vec::new(),
             encoded: Vec::new(),
             vector_starts: Vec::new(),
@@ -132,9 +136,11 @@ where
             vector_size: DEFAULT_VECTOR_SIZE,
             delta_enabled: options.delta_mode() != PforDeltaMode::Disabled,
             force_delta: false,
-            fastlanes_delta_enabled: false,
+            fastlanes_delta_enabled: options.delta_mode() == PforDeltaMode::FastLanes,
             _phantom: PhantomData,
-        }
+        };
+        encoder.packing_mode = encoder.requested_packing_mode();
+        encoder
     }
 
     /// Sets the number of elements per vector, which must be a power of two the page header can
@@ -154,6 +160,7 @@ where
     pub fn with_delta_mode(mut self, delta_mode: PforDeltaMode) -> Result<Self> {
         self.check_nothing_buffered("delta mode")?;
         self.delta_enabled = delta_mode != PforDeltaMode::Disabled;
+        self.fastlanes_delta_enabled = delta_mode == PforDeltaMode::FastLanes;
         self.packing_mode = self.requested_packing_mode();
         Ok(self)
     }
@@ -162,7 +169,6 @@ where
     /// module documentation. Where it does not apply, the page is written
     /// sequentially and says so in its header. The setting cannot change once values have been
     /// put, so that every vector of a page agrees with its header.
-    #[cfg(test)]
     pub(crate) fn with_fastlanes_delta_enabled(mut self, enabled: bool) -> Result<Self> {
         self.check_nothing_buffered("FastLanes delta setting")?;
         self.fastlanes_delta_enabled = enabled;
