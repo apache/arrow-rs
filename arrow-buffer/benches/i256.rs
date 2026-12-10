@@ -49,7 +49,8 @@ fn criterion_benchmark(c: &mut Criterion) {
         c.bench_function(&format!("i256_to_i128 {name}"), |b| {
             b.iter(|| {
                 for v in values {
-                    // The inherent method: `ToPrimitive::to_i128` goes through `to_i64`
+                    // Call the inherent method: method syntax on `&i256` resolves to
+                    // `ToPrimitive::to_i128`
                     hint::black_box(i256::to_i128(*v));
                 }
             });
