@@ -22,6 +22,9 @@
 //! The decode kernel for one block of an FL_ORDER delta vector, [`prefix_sum_and_untranspose`],
 //! runs each lane's running sum from its base down the chain rows, over a block the container has
 //! already unpacked, and writes the result in file order.
+//! Where the target has one, an explicit SIMD form of that kernel replaces the plain loops.
+
+mod simd;
 
 use crate::encodings::pfor::low_mask;
 
@@ -204,6 +207,9 @@ pub(crate) fn prefix_sum_and_untranspose(
     bases: &[u32; LANES],
     out: &mut [i32; BLOCK_SIZE],
 ) {
+    if simd::prefix_sum_and_untranspose(grid, bases, out) {
+        return;
+    }
     prefix_sum_in_place(grid, bases);
     untranspose(grid, out);
 }
@@ -395,5 +401,22 @@ mod tests {
         let mut out = [0i32; BLOCK_SIZE];
         prefix_sum_and_untranspose(&mut grid, &bases, &mut out);
         assert_eq!(out.map(|v| v as u32), values);
+    }
+
+    /// The vector form this target compiles, or the plain form where it has none, against the
+    /// plain form.
+    #[test]
+    fn test_vector_form_matches_the_plain_form() {
+        let mut rng = Rng(13);
+        for _ in 0..8 {
+            let (_, grid, bases) = differenced_block(&mut rng);
+            let mut out = [0i32; BLOCK_SIZE];
+            prefix_sum_and_untranspose(&mut grid.clone(), &bases, &mut out);
+            let mut plain_grid = grid;
+            prefix_sum_in_place(&mut plain_grid, &bases);
+            let mut plain = [0i32; BLOCK_SIZE];
+            untranspose(&plain_grid, &mut plain);
+            assert_eq!(out, plain);
+        }
     }
 }
