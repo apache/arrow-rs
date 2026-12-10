@@ -867,8 +867,9 @@ mod tests {
         assert!(checked > 0, "no {suffix} pages in {}", dir.display());
     }
 
-    /// The golden pages this encoder writes, `.raw` for INT32 and INT64, with the delta mode off:
-    /// each decodes to its values, and the encoder reproduces it byte for byte.
+    /// The golden pages this encoder writes, for INT32 and INT64: `.raw` with the delta mode off,
+    /// `.auto` with the planner's choice and `.seq` with every vector differenced. Each decodes to
+    /// its values, and the encoder configured the same way reproduces it byte for byte.
     #[test]
     fn test_golden_pages_round_trip_byte_for_byte() {
         check_golden_pages::<Int32Type>(
@@ -878,6 +879,16 @@ mod tests {
         check_golden_pages::<Int64Type>(
             ".i64.raw.page",
             Some(|| PforEncoder::new().with_delta_enabled(false).unwrap()),
+        );
+        check_golden_pages::<Int32Type>(".auto.page", Some(PforEncoder::new));
+        check_golden_pages::<Int64Type>(".i64.auto.page", Some(PforEncoder::new));
+        check_golden_pages::<Int32Type>(
+            ".seq.page",
+            Some(|| PforEncoder::new().with_force_delta(true)),
+        );
+        check_golden_pages::<Int64Type>(
+            ".i64.seq.page",
+            Some(|| PforEncoder::new().with_force_delta(true)),
         );
     }
 
