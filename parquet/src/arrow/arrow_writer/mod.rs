@@ -2353,7 +2353,10 @@ mod tests {
 
     use crate::basic::{Encoding, EncodingMask};
     use crate::data_type::AsBytes;
-    use crate::encodings::pfor::{HEADER_SIZE, PforVectorInfo, read_offset};
+    use crate::encodings::pfor::{
+        HEADER_SIZE, PACKING_MODE_FASTLANES_DELTA, PACKING_MODE_FOR_BIT_PACK, PforVectorInfo,
+        read_offset,
+    };
     use crate::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
     use crate::file::properties::{
         BloomFilterPosition, EnabledStatistics, ReaderProperties, WriterVersion,
@@ -4200,6 +4203,58 @@ mod tests {
         let file = write_and_read_back(&batch, props);
         assert!(!first_vector_is_delta(&first_pfor_page(&file, 0, false)));
         assert!(first_vector_is_delta(&first_pfor_page(&file, 1, false)));
+    }
+
+    #[test]
+    fn arrow_writer_stores_pfor_delta_vectors_in_fl_order_on_request() {
+        let batch = two_identical_pfor_columns();
+        let pfor = || {
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_encoding(Encoding::PFOR)
+        };
+
+        // Off unless asked for.
+        let plain = write_and_read_back(&batch, pfor().build());
+        assert_eq!(
+            first_pfor_page(&plain, 0, false)[0],
+            PACKING_MODE_FOR_BIT_PACK
+        );
+
+        // On for one column, and the other column stays sequential.
+        let props = pfor()
+            .set_column_pfor_fastlanes_delta_enabled(ColumnPath::from("ids"), true)
+            .build();
+        let asked = write_and_read_back(&batch, props);
+        assert_eq!(
+            first_pfor_page(&asked, 0, false)[0],
+            PACKING_MODE_FASTLANES_DELTA
+        );
+        assert_eq!(
+            first_pfor_page(&asked, 1, false)[0],
+            PACKING_MODE_FOR_BIT_PACK
+        );
+    }
+
+    /// An optional INT32 column with nulls: the page's value count includes the nulls while the
+    /// PFOR header counts only the values, and the FL_ORDER vectors still round-trip.
+    #[test]
+    fn arrow_writer_round_trips_a_nullable_column_in_fl_order() {
+        let schema = Arc::new(Schema::new(vec![Field::new("ids", DataType::Int32, true)]));
+        let ids: Vec<Option<i32>> = (0..5000)
+            .map(|i| (i % 7 != 0).then_some(1_000_000 + 3 * i + (i % 5)))
+            .collect();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(ids))]).unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PFOR)
+            .set_pfor_fastlanes_delta_enabled(true)
+            .build();
+        let file = write_and_read_back(&batch, props);
+        assert_eq!(
+            first_pfor_page(&file, 0, true)[0],
+            PACKING_MODE_FASTLANES_DELTA
+        );
     }
 
     #[test]

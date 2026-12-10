@@ -120,7 +120,6 @@ where
     /// module documentation. Where it does not apply, the page is written
     /// sequentially and says so in its header. The setting cannot change once values have been
     /// put, so that every vector of a page agrees with its header.
-    #[cfg(test)]
     pub(crate) fn with_fastlanes_delta_enabled(mut self, enabled: bool) -> Result<Self> {
         self.check_nothing_buffered("FastLanes delta setting")?;
         self.fastlanes_delta_enabled = enabled;

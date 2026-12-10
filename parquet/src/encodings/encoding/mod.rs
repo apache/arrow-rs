@@ -92,12 +92,22 @@ pub(crate) fn get_encoder_with_properties<T: DataType>(
 
 pub(crate) mod private {
     use super::*;
-    use crate::file::properties::DEFAULT_PFOR_DELTA_ENABLED;
+    use crate::file::properties::{
+        DEFAULT_PFOR_DELTA_ENABLED, DEFAULT_PFOR_FASTLANES_DELTA_ENABLED,
+    };
 
     /// Whether a PFOR column may difference its vectors, from the column's properties if it has
     /// them.
     fn pfor_delta_enabled(options: Option<&ResolvedColumnProperties>) -> bool {
         options.map_or(DEFAULT_PFOR_DELTA_ENABLED, |props| props.pfor_delta_enabled)
+    }
+
+    /// Whether a PFOR column stores its differenced vectors in FL_ORDER, from the column's
+    /// properties if it has them.
+    fn pfor_fastlanes_delta_enabled(options: Option<&ResolvedColumnProperties>) -> bool {
+        options.map_or(DEFAULT_PFOR_FASTLANES_DELTA_ENABLED, |props| {
+            props.pfor_fastlanes_delta_enabled
+        })
     }
 
     /// A trait that allows getting an [`Encoder`] implementation for a [`DataType`]
@@ -206,7 +216,9 @@ pub(crate) mod private {
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
                 Encoding::PFOR => Ok(Box::new(
-                    PforEncoder::new().with_delta_enabled(pfor_delta_enabled(options))?,
+                    PforEncoder::new()
+                        .with_delta_enabled(pfor_delta_enabled(options))?
+                        .with_fastlanes_delta_enabled(pfor_fastlanes_delta_enabled(options))?,
                 )),
                 _ => get_encoder_default(descr, encoding, options),
             }
@@ -225,7 +237,9 @@ pub(crate) mod private {
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
                 Encoding::PFOR => Ok(Box::new(
-                    PforEncoder::new().with_delta_enabled(pfor_delta_enabled(options))?,
+                    PforEncoder::new()
+                        .with_delta_enabled(pfor_delta_enabled(options))?
+                        .with_fastlanes_delta_enabled(pfor_fastlanes_delta_enabled(options))?,
                 )),
                 _ => get_encoder_default(descr, encoding, options),
             }
