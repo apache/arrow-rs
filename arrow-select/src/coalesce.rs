@@ -13,6 +13,7 @@ use crate::take::{
     TakeOptions, append_taken_bits_to_nulls, check_bounds, take, take_arrays_unchecked,
     take_record_batch,
 };
+use arrow_array::cast::AsArray;
 use arrow_array::types::{BinaryViewType, GenericBinaryType, GenericStringType, StringViewType};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, downcast_primitive};
 use arrow_buffer::{NullBuffer, NullBufferBuilder};
@@ -105,15 +106,26 @@ fn should_use_byte_array_direct_copy(filter_len: usize, selected_count: usize) -
 // Dense selections are faster through `take`.
 const INDEXED_COPY_MAX_SELECTIVITY_DENOMINATOR: usize = 2;
 
-// Byte-view indexed copying is only faster for sparse selections.
-const BYTE_VIEW_INDEXED_COPY_MAX_SELECTIVITY_DENOMINATOR: usize = 16;
-
 fn should_use_indexed_copy(input_rows: usize, selected_rows: usize) -> bool {
     selected_rows <= input_rows / INDEXED_COPY_MAX_SELECTIVITY_DENOMINATOR
 }
 
-fn should_use_byte_view_indexed_copy(input_rows: usize, selected_rows: usize) -> bool {
-    selected_rows <= input_rows / BYTE_VIEW_INDEXED_COPY_MAX_SELECTIVITY_DENOMINATOR
+// Dense ByteView selections with backing data buffers are faster through `take`.
+const BUFFERED_VIEW_MATERIALIZE_SELECTIVITY_DENOMINATOR: usize = 16;
+
+fn should_materialize_buffered_views(batch: &RecordBatch, indices: &UInt32Array) -> bool {
+    if indices.len() <= batch.num_rows() / BUFFERED_VIEW_MATERIALIZE_SELECTIVITY_DENOMINATOR {
+        return false;
+    }
+
+    batch
+        .columns()
+        .iter()
+        .any(|column| match column.data_type() {
+            DataType::Utf8View => !column.as_string_view().data_buffers().is_empty(),
+            DataType::BinaryView => !column.as_binary_view().data_buffers().is_empty(),
+            _ => false,
+        })
 }
 
 /// Concatenate multiple [`RecordBatch`]es
@@ -223,8 +235,6 @@ pub struct BatchCoalescer {
     has_byte_array_columns: bool,
     /// True if every column supports efficient dense indexed copying.
     supports_dense_indexed_copy: bool,
-    /// True if some column uses the byte-view indexed-copy path.
-    has_byte_view_columns: bool,
     /// Buffered row count. Always less than `batch_size`
     buffered_rows: usize,
     /// Completed batches
@@ -252,10 +262,6 @@ impl BatchCoalescer {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
             )
         });
-        let has_byte_view_columns = schema
-            .fields()
-            .iter()
-            .any(|field| matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView));
         let in_progress_arrays = schema
             .fields()
             .iter()
@@ -272,7 +278,6 @@ impl BatchCoalescer {
             has_non_specialized_filter_columns,
             has_byte_array_columns,
             supports_dense_indexed_copy,
-            has_byte_view_columns,
             // We will for sure store at least one completed batch
             completed: VecDeque::with_capacity(1),
             buffered_rows: 0,
@@ -432,15 +437,16 @@ impl BatchCoalescer {
             check_bounds(batch.num_rows(), u32_arr)?;
         }
 
+        let materialize_buffered_views =
+            u32_indices.is_some_and(|indices| should_materialize_buffered_views(&batch, indices));
+
         // Direct indexed copying is a fast path for non-null UInt32 selections
-        // that are sparse or supported by every column (with a stricter ByteView
-        // threshold). It is only equivalent to `push_batch(take(...))` when the
-        // materialized batch would not trigger the configured large-batch bypass.
-        let exceeds_byte_view_threshold = self.has_byte_view_columns
-            && !should_use_byte_view_indexed_copy(batch.num_rows(), indices.len());
+        // that are sparse or supported by every column. It is only equivalent to
+        // `push_batch(take(...))` when the materialized batch would not trigger the
+        // configured large-batch bypass.
         let indexed_copy_allowed = (self.supports_dense_indexed_copy
             || should_use_indexed_copy(batch.num_rows(), indices.len()))
-            && !exceeds_byte_view_threshold;
+            && !materialize_buffered_views;
 
         let fast_path_allowed = self
             .biggest_coalesce_batch_size
@@ -1216,9 +1222,33 @@ mod tests {
     fn test_indexed_copy_thresholds() {
         assert!(should_use_indexed_copy(8192, 4096));
         assert!(!should_use_indexed_copy(8192, 4097));
-        assert!(should_use_byte_view_indexed_copy(8192, 512));
-        assert!(!should_use_byte_view_indexed_copy(8192, 513));
-        assert!(!should_use_byte_view_indexed_copy(8192, 819));
+
+        let inline = StringViewArray::from_iter_values(std::iter::repeat_n("tiny", 8192));
+        assert!(inline.data_buffers().is_empty());
+        let inline_batch =
+            RecordBatch::try_from_iter([("v", Arc::new(inline) as ArrayRef)]).unwrap();
+        let boundary = UInt32Array::from_iter_values(0..512);
+        let above_boundary = UInt32Array::from_iter_values(0..513);
+        assert!(!should_materialize_buffered_views(&inline_batch, &boundary));
+        assert!(!should_materialize_buffered_views(
+            &inline_batch,
+            &above_boundary
+        ));
+
+        let values =
+            std::iter::once("this value is out of line").chain(std::iter::repeat_n("tiny", 8191));
+        let with_data_buffer = StringViewArray::from_iter_values(values);
+        assert!(!with_data_buffer.data_buffers().is_empty());
+        let with_data_buffer_batch =
+            RecordBatch::try_from_iter([("v", Arc::new(with_data_buffer) as ArrayRef)]).unwrap();
+        assert!(!should_materialize_buffered_views(
+            &with_data_buffer_batch,
+            &boundary
+        ));
+        assert!(should_materialize_buffered_views(
+            &with_data_buffer_batch,
+            &above_boundary
+        ));
     }
 
     #[test]
@@ -3385,6 +3415,65 @@ mod tests {
 
         let actual = concat_batches(&schema, completed.iter()).unwrap();
         let expected = take_record_batch(&batch, &indices).unwrap();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn test_push_batch_with_indices_dense_byte_view_splits_matches_take() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::BinaryView,
+            false,
+        )]));
+        let values: Vec<Vec<u8>> = (0..300)
+            .map(|v| format!("value-{v:04}-padding-padding").into_bytes())
+            .collect();
+        let array = BinaryViewArray::from_iter(values.iter().map(|v| Some(v.as_slice())));
+        assert!(!array.data_buffers().is_empty());
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)]).unwrap();
+        let indices = UInt32Array::from_iter_values((0..240u32).rev());
+        let expected = take_record_batch(&batch, &indices).unwrap();
+
+        let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), 37);
+        coalescer.push_batch_with_indices(batch, &indices).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+
+        let mut completed = vec![];
+        while let Some(batch) = coalescer.next_completed_batch() {
+            completed.push(batch);
+        }
+        let actual = concat_batches(&schema, completed.iter()).unwrap();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn test_push_batch_with_indices_dense_inline_view_with_nulls_splits_matches_take() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Utf8View, true),
+            Field::new("i", DataType::Int32, false),
+        ]));
+        let views = StringViewArray::from_iter(
+            (0..300).map(|value| (value % 7 != 0).then(|| format!("v{value:03}"))),
+        );
+        assert!(views.data_buffers().is_empty());
+        let integers = Int32Array::from_iter_values(0..300);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(views), Arc::new(integers)],
+        )
+        .unwrap();
+        let indices = UInt32Array::from_iter_values((0..240u32).rev());
+        let expected = take_record_batch(&batch, &indices).unwrap();
+
+        let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), 37);
+        coalescer.push_batch_with_indices(batch, &indices).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+
+        let mut completed = vec![];
+        while let Some(batch) = coalescer.next_completed_batch() {
+            completed.push(batch);
+        }
+        let actual = concat_batches(&schema, completed.iter()).unwrap();
         assert_eq!(expected, actual);
     }
 
