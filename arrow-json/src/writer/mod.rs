@@ -62,6 +62,17 @@
 //! In order to explicitly write null values for keys, configure a custom [`Writer`] by
 //! using a [`WriterBuilder`] to construct a [`Writer`].
 //!
+//! ## Writing union values
+//!
+//! Both writers encode each union value as a JSON object, for example
+//! `{"type_id":3,"value":42}`. The type ID identifies the selected field in
+//! the Arrow union schema. Dense and sparse unions use the same JSON format.
+//! If the selected value is null, the object still contains both members,
+//! for example `{"type_id":3,"value":null}`, even when null fields are omitted.
+//! A dictionary key pointing to a null union value is treated as a null
+//! dictionary entry. A field containing that entry is omitted by default
+//! or written as `null` when explicit nulls are enabled.
+//!
 //! ## Writing to [serde_json] JSON Objects
 //!
 //! To serialize [`RecordBatch`]es into an array of
@@ -97,7 +108,7 @@
 //! The output produced for each data type can be customized using
 //! [`WriterBuilder::with_encoder_factory`]. For example, you can override the
 //! default hex encoding of binary data to use `Base64` instead, or provide
-//! encoders for types with no built-in encoding, such as unions.
+//! encoders for types with no built-in encoding, such as maps with integer keys.
 //! See the example on [`EncoderFactory`].
 mod encoder;
 
@@ -480,6 +491,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
+    use rstest::rstest;
     use serde_json::{Value, json};
 
     use super::LineDelimited;
@@ -2228,6 +2240,77 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::dense_list(
+        Some(vec![0, 2, 0].into()),
+        WriterBuilder::new().with_struct_mode(StructMode::ListOnly),
+        r#"[{"type_id":7,"value":[7]}]
+[{"type_id":3,"value":null}]
+"#
+    )]
+    #[case::sparse_explicit_nulls(
+        None,
+        WriterBuilder::new().with_explicit_nulls(true),
+        r#"{"u":{"type_id":7,"value":{"n":null}}}
+{"u":{"type_id":3,"value":null}}
+"#
+    )]
+    fn write_sliced_union(
+        #[case] offsets: Option<ScalarBuffer<i32>>,
+        #[case] builder: WriterBuilder,
+        #[case] expected: &str,
+    ) {
+        let samples =
+            StructArray::from(record_batch!(("n", Int32, [None, None, Some(7)])).unwrap());
+        let fields = UnionFields::try_new(
+            [7, 3],
+            [
+                Field::new("sample", samples.data_type().clone(), false),
+                Field::new("number", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+        let numbers = Int32Array::from(vec![None, Some(1), None]);
+        let children: Vec<ArrayRef> = vec![Arc::new(samples), Arc::new(numbers)];
+
+        // Row 1 selects sample 2 in the dense layout and sample 1 in the sparse layout.
+        let union = UnionArray::try_new(fields, vec![7, 7, 3].into(), offsets, children).unwrap();
+        let slice = union.slice(1, 2);
+        let batch = RecordBatch::try_from_iter([("u", Arc::new(slice) as ArrayRef)]).unwrap();
+        let mut writer = builder.build::<_, LineDelimited>(Vec::new());
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        assert_json_eq(&writer.into_inner(), expected);
+    }
+
+    #[rstest]
+    #[case::omit_nulls(false, json!({}))]
+    #[case::explicit_nulls(true, json!({"u": null}))]
+    fn write_dictionary_with_union_values(
+        #[case] explicit_nulls: bool,
+        #[case] expected_null_row: Value,
+    ) {
+        let mut values = UnionBuilder::new_dense();
+        values.append_null::<Int32Type>("int").unwrap();
+        values.append::<Int32Type>("int", 42).unwrap();
+        let dictionary = DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![1, 0]),
+            Arc::new(values.build().unwrap()),
+        );
+        let batch = RecordBatch::try_from_iter([("u", Arc::new(dictionary) as ArrayRef)]).unwrap();
+
+        let mut writer = WriterBuilder::new()
+            .with_explicit_nulls(explicit_nulls)
+            .build::<_, JsonArray>(Vec::new());
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let actual: Value = serde_json::from_slice(&writer.into_inner()).unwrap();
+        assert_eq!(
+            actual,
+            json!([{"u": {"type_id": 0, "value": 42}}, expected_null_row])
+        );
+    }
+
     #[test]
     fn write_structs_as_list() {
         let schema = Schema::new(vec![
@@ -2292,6 +2375,51 @@ mod tests {
             writer.write_batches(&[&batch]).unwrap();
         }
         assert_json_eq(&buf, expected);
+    }
+
+    #[test]
+    fn test_encoder_factory_for_unsupported_union_child() {
+        #[derive(Debug)]
+        struct Custom;
+
+        impl Encoder for Custom {
+            fn encode(&mut self, _idx: usize, out: &mut Vec<u8>) {
+                out.extend_from_slice(br#""custom""#);
+            }
+        }
+
+        impl EncoderFactory for Custom {
+            fn make_default_encoder<'a>(
+                &self,
+                field: &'a FieldRef,
+                array: &'a dyn Array,
+                _options: &'a EncoderOptions,
+            ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+                Ok((field.name() == "counts")
+                    .then(|| NullableEncoder::new(Box::new(Custom), array.nulls().cloned())))
+            }
+        }
+
+        let mut builder = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        builder.append(true).unwrap();
+        let map = builder.finish();
+        let field = Field::new("counts", map.data_type().clone(), false);
+        let fields = UnionFields::from_fields([field]);
+        let union = UnionArray::try_new(fields, vec![0].into(), None, vec![Arc::new(map)]).unwrap();
+        let batch = RecordBatch::try_from_iter([("u", Arc::new(union) as ArrayRef)]).unwrap();
+
+        let err = LineDelimitedWriter::new(Vec::new())
+            .write(&batch)
+            .unwrap_err();
+        assert!(matches!(err, ArrowError::JsonError(msg) if msg.contains("Only UTF8 keys")));
+
+        let mut writer = WriterBuilder::new()
+            .with_encoder_factory(Arc::new(Custom))
+            .build::<_, LineDelimited>(Vec::new());
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let row: Value = serde_json::from_slice(&writer.into_inner()).unwrap();
+        assert_eq!(row["u"]["value"], "custom");
     }
 
     fn make_fallback_encoder_test_data() -> (RecordBatch, Arc<dyn EncoderFactory>) {

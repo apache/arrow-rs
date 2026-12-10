@@ -409,6 +409,17 @@ pub fn make_encoder<'a>(
             NullableEncoder::new(Box::new(MapEncoder::try_new(field, array, options)?), array.nulls().cloned())
         }
 
+        DataType::Union(fields, _) => {
+            let array = array.as_union();
+            let max_id = fields.iter().map(|(id, _)| id).max().unwrap_or_default() as usize;
+            let mut encoders: Vec<_> = (0..=max_id).map(|_| None).collect();
+            for (id, field) in fields.iter() {
+                encoders[id as usize] = Some(make_encoder(field, array.child(id), options)?);
+            }
+            // The tag is present even when the selected child is null.
+            NullableEncoder::new(Box::new(UnionEncoder { array, encoders }), None)
+        }
+
         DataType::FixedSizeBinary(_) => {
             let array = array.as_fixed_size_binary();
             NullableEncoder::new(Box::new(BinaryEncoder::new(array)) as _, array.nulls().cloned())
@@ -714,6 +725,31 @@ impl<L: ListLikeArray> Encoder for ListLikeEncoder<'_, L> {
             }
         }
         out.push(b']');
+    }
+}
+
+struct UnionEncoder<'a> {
+    array: &'a UnionArray,
+    encoders: Vec<Option<NullableEncoder<'a>>>,
+}
+
+impl Encoder for UnionEncoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        let type_id = self.array.type_id(idx);
+        let offset = self.array.value_offset(idx);
+        let encoder = self.encoders[type_id as usize]
+            .as_mut()
+            .expect("each union type ID has a child encoder");
+
+        out.extend_from_slice(br#"{"type_id":"#);
+        out.extend_from_slice(type_id.encode(&mut i8::init_buffer()));
+        out.extend_from_slice(br#","value":"#);
+        if encoder.is_null(offset) {
+            out.extend_from_slice(b"null");
+        } else {
+            encoder.encode(offset, out);
+        }
+        out.push(b'}');
     }
 }
 
