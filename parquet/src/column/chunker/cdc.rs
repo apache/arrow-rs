@@ -385,18 +385,16 @@ impl ContentDefinedChunker {
 
                 // Check boundary before incrementing value_offset so that
                 // num_values reflects only entries in the completed chunk.
+                // At offset 0 the chunk is empty, it closes the previous call's page.
                 if rep_level == 0 && self.need_new_chunk() {
-                    let levels_to_write = offset - prev_offset;
-                    if levels_to_write > 0 {
-                        chunks.push(CdcChunk {
-                            level_offset: prev_offset,
-                            num_levels: levels_to_write,
-                            value_offset: prev_value_offset,
-                            num_values: value_offset - prev_value_offset,
-                        });
-                        prev_offset = offset;
-                        prev_value_offset = value_offset;
-                    }
+                    chunks.push(CdcChunk {
+                        level_offset: prev_offset,
+                        num_levels: offset - prev_offset,
+                        value_offset: prev_value_offset,
+                        num_values: value_offset - prev_value_offset,
+                    });
+                    prev_offset = offset;
+                    prev_value_offset = value_offset;
                 }
                 if def_level == self.max_def_level {
                     value_offset += 1;
@@ -803,6 +801,43 @@ mod tests {
         assert_eq!(seen_indices, non_null_indices);
         assert_eq!(chunks.iter().map(|c| c.num_levels).sum::<usize>(), 6);
         assert_eq!(chunks.iter().map(|c| c.num_values).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn test_nested_boundary_at_start_of_call() {
+        let options = CdcOptions {
+            min_chunk_size: 64,
+            max_chunk_size: 1024,
+            norm_level: 0,
+        };
+        // Records of two values: def=[1, 1], rep=[0, 1]
+        let n = 1024;
+        let def_levels = vec![1; n];
+        let rep_levels: Vec<i16> = (0..n).map(|i| (i % 2) as i16).collect();
+        let indices: Vec<usize> = (0..n).collect();
+        let lengths = |chunker: &mut ContentDefinedChunker, start: usize, end: usize| {
+            let chunks = chunker.calculate(
+                LevelDataRef::Materialized(&def_levels[start..end]),
+                LevelDataRef::Materialized(&rep_levels[start..end]),
+                end - start,
+                &indices[..end - start],
+                |c, i| c.roll_fixed::<4>(&((start + i) as i32).to_le_bytes()),
+            );
+            chunks.iter().map(|c| c.num_levels).collect::<Vec<_>>()
+        };
+
+        let mut chunker = ContentDefinedChunker::new(&make_desc(1, 1), &options).unwrap();
+        let whole = lengths(&mut chunker, 0, n);
+        assert!(whole.len() > 2, "expected multiple chunks, got {whole:?}");
+
+        // Splitting the calls at the first boundary moves it to the start of the
+        // second call, as an empty chunk closing the first call's page.
+        let mut chunker = ContentDefinedChunker::new(&make_desc(1, 1), &options).unwrap();
+        assert_eq!(lengths(&mut chunker, 0, whole[0]), [whole[0]]);
+        assert_eq!(
+            lengths(&mut chunker, whole[0], n),
+            [vec![0], whole[1..].to_vec()].concat()
+        );
     }
 }
 
