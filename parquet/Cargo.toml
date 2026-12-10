@@ -313,6 +313,11 @@ required-features = ["experimental", "default"]
 harness = false
 
 [[bench]]
+name = "pfor_fastlanes_delta"
+required-features = ["experimental", "default"]
+harness = false
+
+[[bench]]
 name = "bit_packing"
 required-features = ["experimental", "default"]
 harness = false
