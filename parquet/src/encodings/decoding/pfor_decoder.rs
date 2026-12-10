@@ -83,9 +83,6 @@ where
     }
 
     /// Decode vector `index` into `out`, which holds exactly its elements.
-    ///
-    /// The work runs in the order the format lays the vector out: locate and check it, then
-    /// residuals, then exceptions.
     fn decode_vector_into(&self, index: usize, out: &mut [T::T]) -> Result<()> {
         let data = self
             .data
@@ -126,6 +123,12 @@ where
                 &src[layout.positions_at..layout.values_at],
                 &src[layout.values_at..layout.values_end],
             )?;
+        }
+
+        // Patch before accumulating because exceptions in delta vectors are deltas. An
+        // unpatched zero would affect every following value.
+        if info.is_delta {
+            accumulate(out, layout.start_value);
         }
 
         Ok(())
@@ -276,6 +279,8 @@ where
 #[derive(Debug, Clone, Copy)]
 struct VectorLayout<V> {
     info: PforVectorInfo<V>,
+    /// First value of a delta vector, zero otherwise.
+    start_value: V,
     packed_at: usize,
     packed_bytes: usize,
     positions_at: usize,
@@ -286,7 +291,21 @@ struct VectorLayout<V> {
 impl<V: PforInt> VectorLayout<V> {
     fn read(src: &[u8], num_elements: usize) -> Result<Self> {
         let info = PforVectorInfo::<V>::read(src)?;
-        let info_bytes = V::INFO_SIZE;
+        let info_bytes = info.stored_bytes();
+        if info_bytes > src.len() {
+            return Err(general_err!(
+                "PFOR vector needs {} bytes of metadata but only {} remain",
+                info_bytes,
+                src.len()
+            ));
+        }
+
+        // Each delta vector carries its first value so it can decode independently.
+        let start_value = if info.is_delta {
+            V::read_le(&src[V::INFO_SIZE..])
+        } else {
+            V::default()
+        };
 
         if info.num_exceptions as usize > num_elements {
             return Err(general_err!(
@@ -311,6 +330,7 @@ impl<V: PforInt> VectorLayout<V> {
 
         Ok(Self {
             info,
+            start_value,
             packed_at: info_bytes,
             packed_bytes,
             positions_at,
@@ -349,6 +369,9 @@ fn unpack_residuals<V: PforInt>(
 
 /// Patch the exceptions over `out`, taking their positions and values from the two arrays that
 /// close the vector.
+///
+/// An exception carries whatever the packed stream carries: a value in a plain vector, a difference
+/// in a differenced one.
 fn patch_exceptions<V: PforInt>(out: &mut [V], positions: &[u8], values: &[u8]) -> Result<()> {
     let num_exceptions = positions.len() / POSITION_SIZE;
 
@@ -374,6 +397,17 @@ fn patch_exceptions<V: PforInt>(out: &mut [V], positions: &[u8], values: &[u8]) 
         out[position] = V::read_le(&values[i * V::BYTE_WIDTH..]);
     }
     Ok(())
+}
+
+/// Turn the differences in `out` into values, starting from `start`.
+///
+/// The sum runs in the unsigned domain for the same reason the frame add does.
+fn accumulate<V: PforInt>(out: &mut [V], start: V) {
+    let mut acc = start.to_bits();
+    for slot in out {
+        acc = acc.wrapping_add(slot.to_bits());
+        *slot = V::from_bits(acc);
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +460,18 @@ mod tests {
             err.to_string().contains("outside a vector of 4 elements"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_accumulate_sums_differences_and_wraps_at_the_type_width() {
+        let mut out = vec![0i32, 5, -2, 7];
+        accumulate(&mut out, 10);
+        assert_eq!(out, vec![10, 15, 13, 20]);
+
+        // A sum past the type's range wraps, matching what the encoder differenced.
+        let mut out = vec![0i32, 1];
+        accumulate(&mut out, i32::MAX);
+        assert_eq!(out, vec![i32::MAX, i32::MIN]);
     }
 
     #[test]
@@ -540,23 +586,72 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_rejects_a_flagged_width_byte() {
-        // A later revision of the format may flag a vector in bit 7 of the width byte. The flag
-        // takes the width past every value this decoder can honour, so the vector is rejected
-        // rather than read as plain.
+    fn test_decode_delta_vector() {
+        // The differencing flag in bit 7 of the width byte, a start value between the info and the
+        // residuals, and d[0] == 0.
         #[rustfmt::skip]
         let vector = vec![
-            0x00, 0x00, 0x00, 0x00, 0x82, 0x00, 0x00, // frame 0, width 2 with bit 7 set
-            0xE8, 0x03, 0x00, 0x00,                   // a field a plain vector does not have
-            0xA8, 0xAA,
+            0x00, 0x00, 0x00, 0x00, 0x82, 0x00, 0x00, // frame 0, width 2 with the delta flag
+            0xE8, 0x03, 0x00, 0x00,                   // start value 1000
+            0xA8, 0xAA,                               // 0 then seven twos, at 2 bits each
         ];
-        let err = decode_page::<Int32Type>(&page(3, 4, 8, &[vector]), 8).unwrap_err();
-        assert!(err.to_string().contains("bit_width out of range"), "{err}");
+        assert_eq!(
+            decode_page::<Int32Type>(&page(3, 4, 8, &[vector]), 8).unwrap(),
+            vec![1000, 1002, 1004, 1006, 1008, 1010, 1012, 1014]
+        );
+    }
+
+    #[test]
+    fn test_decode_delta_vector_patches_before_summing() {
+        // An exception in a delta vector holds a difference, and the sum has to run after the
+        // patch: summing first would carry the placeholder zero into every value after it.
+        #[rustfmt::skip]
+        let vector = vec![
+            0x00, 0x00, 0x00, 0x00, 0x81, 0x01, 0x00, // frame 0, width 1 with the delta flag
+            0x0A, 0x00, 0x00, 0x00,                   // start value 10
+            0x0A,                                     // differences 0, 1, 0 (a placeholder), 1
+            0x02, 0x00,                               // exception position 2
+            0xF4, 0x01, 0x00, 0x00,                   // exception difference 500
+        ];
+        assert_eq!(
+            decode_page::<Int32Type>(&page(3, 4, 4, &[vector]), 4).unwrap(),
+            vec![10, 11, 511, 512]
+        );
+    }
+
+    #[test]
+    fn test_decode_delta_vector_at_width_zero() {
+        // A width-0 delta vector stores no residuals: every difference is the frame, slot 0
+        // included, and the running sum starts from the start value, so value i is
+        // start + (i + 1) * frame. A writer never sets a nonzero frame on a width-0 vector
+        // with no exceptions, because slot 0 always holds a difference of zero, but a reader
+        // decodes it like any other vector.
+        #[rustfmt::skip]
+        let vector = vec![
+            0x03, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, // frame 3, width 0 with the delta flag
+            0x05, 0x00, 0x00, 0x00,                   // start value 5
+        ];
+        assert_eq!(
+            decode_page::<Int32Type>(&page(3, 4, 4, &[vector]), 4).unwrap(),
+            vec![8, 11, 14, 17]
+        );
+
+        // The frame a writer produces for a width-0 delta vector with no exceptions is zero,
+        // which gives a constant run of the start value.
+        #[rustfmt::skip]
+        let vector = vec![
+            0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, // frame 0, width 0 with the delta flag
+            0x05, 0x00, 0x00, 0x00,                   // start value 5
+        ];
+        assert_eq!(
+            decode_page::<Int32Type>(&page(3, 4, 4, &[vector]), 4).unwrap(),
+            vec![5, 5, 5, 5]
+        );
     }
 
     #[test]
     fn test_decode_int64_at_full_width() {
-        // Width 64 is the widest an INT64 vector holds. At that width the residuals are
+        // Width 64 needs all seven bits of the width field. At that width the residuals are
         // just little-endian words, which is what makes the page writable by hand.
         let frame = i64::MIN;
         let values = vec![i64::MIN, i64::MAX, -1, 0, 1, 2, 3, 4];

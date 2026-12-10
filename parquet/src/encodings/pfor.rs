@@ -17,7 +17,8 @@
 //! and each vector as
 //!
 //! ```text
-//! [info block] [packed residuals] [exception positions] [exception values]
+//! [info block] [start value, only when differencing] [packed residuals]
+//! [exception positions] [exception values]
 //! ```
 //!
 //! Every multi-byte field is little-endian. Fields are read with `from_le_bytes` over byte slices,
@@ -48,6 +49,11 @@ pub(crate) const HEADER_SIZE: usize = 3 + std::mem::size_of::<i32>();
 /// Packing mode: frame of reference plus bit-packing, currently the only mode.
 pub(crate) const PACKING_MODE_FOR_BIT_PACK: u8 = 0;
 
+pub(crate) const BIT_WIDTH_MASK: u8 = 0x7F;
+
+/// Bit 7 of the info block's width byte, set for a delta vector.
+pub(crate) const DELTA_FLAG: u8 = 0x80;
+
 /// Bits an exception costs on the wire: its position plus a full-width value.
 pub(crate) const fn exception_bits(byte_width: usize) -> i64 {
     ((POSITION_SIZE + byte_width) * 8) as i64
@@ -68,7 +74,7 @@ pub(crate) trait PforInt:
     /// Widest bit width the type can pack at, and the largest the width byte may hold.
     const MAX_BIT_WIDTH: u8;
 
-    /// Bytes the info block occupies: frame, width byte, exception count.
+    /// Bytes the info block occupies, start value excluded: frame, width byte, exception count.
     const INFO_SIZE: usize = Self::BYTE_WIDTH + 1 + std::mem::size_of::<u16>();
 
     const RESIDUAL_MASK: u64 = low_mask(Self::MAX_BIT_WIDTH);
@@ -264,9 +270,13 @@ impl PforHeader {
 /// [frame of reference: 4 or 8 bytes] [width byte] [exception count: 2 bytes]
 /// ```
 ///
-/// The width byte holds the bit width, which for INT64 ranges over `0..=64`. A byte with any
-/// higher value is rejected, so a vector flagged by a later revision of the format does not decode
-/// as if it were plain.
+/// The width byte holds the bit width in bits 0..6 and the differencing flag in bit 7. A vector
+/// with the flag set packs the backward differences of its values rather than the values, and
+/// carries one extra full-width field after this block, the vector's first value, so that it
+/// still decodes without reading the vector before it.
+///
+/// Seven bits are required because the inclusive range `0..=64` does not fit in six. Truncating
+/// width 64 to zero would make an INT64 vector decode as a constant vector.
 ///
 /// The exception count is unsigned: a vector holds up to [`MAX_VECTOR_SIZE`] elements and every
 /// one of them can be an exception, so a count of 32768 has to be representable.
@@ -278,9 +288,18 @@ pub(crate) struct PforVectorInfo<T> {
     pub(crate) bit_width: u8,
     /// Number of values that did not fit at `bit_width` and travel as exceptions.
     pub(crate) num_exceptions: u16,
+    /// Whether the packed residuals are backward differences rather than values.
+    pub(crate) is_delta: bool,
 }
 
 impl<T: PforInt> PforVectorInfo<T> {
+    /// Bytes this info occupies on the wire, start value included.
+    ///
+    /// The start value is present only for delta vectors.
+    pub(crate) fn stored_bytes(&self) -> usize {
+        T::INFO_SIZE + if self.is_delta { T::BYTE_WIDTH } else { 0 }
+    }
+
     /// Append this info to `out`.
     ///
     /// # Panics
@@ -295,7 +314,7 @@ impl<T: PforInt> PforVectorInfo<T> {
             T::MAX_BIT_WIDTH
         );
         self.frame_of_reference.write_le(out);
-        out.push(self.bit_width);
+        out.push((self.bit_width & BIT_WIDTH_MASK) | if self.is_delta { DELTA_FLAG } else { 0 });
         out.extend_from_slice(&self.num_exceptions.to_le_bytes());
     }
 
@@ -308,14 +327,16 @@ impl<T: PforInt> PforVectorInfo<T> {
             ));
         }
         let frame_of_reference = T::read_le(src);
+        let width_byte = src[T::BYTE_WIDTH];
         let info = PforVectorInfo {
             frame_of_reference,
-            bit_width: src[T::BYTE_WIDTH],
+            bit_width: width_byte & BIT_WIDTH_MASK,
             num_exceptions: u16::from_le_bytes(
                 src[T::BYTE_WIDTH + 1..T::BYTE_WIDTH + 3]
                     .try_into()
                     .unwrap(),
             ),
+            is_delta: width_byte & DELTA_FLAG != 0,
         };
         if info.bit_width > T::MAX_BIT_WIDTH {
             return Err(general_err!(
@@ -395,7 +416,8 @@ pub(crate) fn read_offset(offsets: &[u8], index: usize) -> usize {
 ///
 /// A vector's residuals and exceptions never outgrow its values unpacked, because the cost model
 /// never picks a width that scores worse than the full-width candidate. Packing rounds the
-/// section up to a whole byte, hence the trailing byte.
+/// section up to a whole byte, hence the trailing byte. A delta vector adds a full-width start
+/// value.
 #[cfg(test)]
 pub(crate) fn max_compressed_size<T: PforInt>(
     num_values: usize,
@@ -403,7 +425,7 @@ pub(crate) fn max_compressed_size<T: PforInt>(
 ) -> Result<usize> {
     validate_vector_size(vector_size)?;
     let num_vectors = num_values.div_ceil(vector_size);
-    let max_vector_size = T::INFO_SIZE + vector_size * T::BYTE_WIDTH + 1;
+    let max_vector_size = T::INFO_SIZE + T::BYTE_WIDTH + vector_size * T::BYTE_WIDTH + 1;
     Ok(HEADER_SIZE + num_vectors * (OFFSET_SIZE + max_vector_size))
 }
 
@@ -575,12 +597,14 @@ mod tests {
             frame_of_reference: -5,
             bit_width: 9,
             num_exceptions: 3,
+            is_delta: false,
         };
         let mut buf = Vec::new();
         info.write(&mut buf);
         assert_eq!(buf.len(), <i32 as PforInt>::INFO_SIZE);
         assert_eq!(buf, vec![0xFB, 0xFF, 0xFF, 0xFF, 9, 3, 0]);
         assert_eq!(PforVectorInfo::<i32>::read(&buf).unwrap(), info);
+        assert_eq!(info.stored_bytes(), 7);
     }
 
     #[test]
@@ -589,24 +613,31 @@ mod tests {
             frame_of_reference: 1,
             bit_width: 33,
             num_exceptions: 0,
+            is_delta: false,
         };
         let mut buf = Vec::new();
         info.write(&mut buf);
         assert_eq!(buf.len(), <i64 as PforInt>::INFO_SIZE);
         assert_eq!(buf, vec![1, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0]);
         assert_eq!(PforVectorInfo::<i64>::read(&buf).unwrap(), info);
+        assert_eq!(info.stored_bytes(), 11);
     }
 
     #[test]
-    fn test_vector_info_rejects_a_flagged_width_byte() {
-        // Bit 7 of the width byte is not part of a plain vector's width, so a byte that has it set
-        // exceeds every width the type can pack at and is rejected.
-        let mut buf = vec![0u8; <i32 as PforInt>::INFO_SIZE];
-        buf[4] = 0x80 | 7;
-        assert!(PforVectorInfo::<i32>::read(&buf).is_err());
-        let mut buf = vec![0u8; <i64 as PforInt>::INFO_SIZE];
-        buf[8] = 0x80 | 7;
-        assert!(PforVectorInfo::<i64>::read(&buf).is_err());
+    fn test_vector_info_delta_flag() {
+        let info = PforVectorInfo::<i32> {
+            frame_of_reference: 0,
+            bit_width: 7,
+            num_exceptions: 0,
+            is_delta: true,
+        };
+        let mut buf = Vec::new();
+        info.write(&mut buf);
+        // The flag rides in bit 7 of the width byte, leaving seven bits of width.
+        assert_eq!(buf[4], 7 | DELTA_FLAG);
+        let read = PforVectorInfo::<i32>::read(&buf).unwrap();
+        assert_eq!(read.bit_width, 7);
+        assert!(read.is_delta);
     }
 
     #[test]
@@ -616,11 +647,24 @@ mod tests {
             frame_of_reference: 0,
             bit_width: 64,
             num_exceptions: 0,
+            is_delta: false,
         };
         let mut buf = Vec::new();
         info.write(&mut buf);
         assert_eq!(buf[8], 64);
         assert_eq!(PforVectorInfo::<i64>::read(&buf).unwrap().bit_width, 64);
+
+        // The same width, with the delta flag beside it.
+        let info = PforVectorInfo::<i64> {
+            is_delta: true,
+            ..info
+        };
+        let mut buf = Vec::new();
+        info.write(&mut buf);
+        assert_eq!(buf[8], 64 | DELTA_FLAG);
+        let read = PforVectorInfo::<i64>::read(&buf).unwrap();
+        assert_eq!(read.bit_width, 64);
+        assert!(read.is_delta);
     }
 
     #[test]
@@ -641,6 +685,32 @@ mod tests {
         let mut buf = vec![0u8; <i32 as PforInt>::INFO_SIZE];
         buf[5..7].copy_from_slice(&((MAX_VECTOR_SIZE + 1) as u16).to_le_bytes());
         assert!(PforVectorInfo::<i32>::read(&buf).is_err());
+    }
+
+    #[test]
+    fn test_vector_info_stored_bytes_covers_the_start_value() {
+        let info = PforVectorInfo::<i32> {
+            frame_of_reference: 0,
+            bit_width: 3,
+            num_exceptions: 2,
+            is_delta: false,
+        };
+        assert_eq!(info.stored_bytes(), <i32 as PforInt>::INFO_SIZE);
+        // Differencing puts one full-width start value between the info and the packed residuals,
+        // so the offset the packed section starts at moves.
+        let info = PforVectorInfo::<i32> {
+            is_delta: true,
+            ..info
+        };
+        assert_eq!(info.stored_bytes(), <i32 as PforInt>::INFO_SIZE + 4);
+
+        let info = PforVectorInfo::<i64> {
+            frame_of_reference: 0,
+            bit_width: 3,
+            num_exceptions: 0,
+            is_delta: true,
+        };
+        assert_eq!(info.stored_bytes(), <i64 as PforInt>::INFO_SIZE + 8);
     }
 
     fn offset_bytes(offsets: &[u32]) -> Vec<u8> {
@@ -683,20 +753,20 @@ mod tests {
 
     #[test]
     fn test_max_compressed_size() {
-        // A page of one 8-value INT32 vector: header, one offset, info, the values unpacked, and
-        // the byte the packed section can round up to.
+        // A page of one 8-value INT32 vector: header, one offset, info, a start value, the values
+        // unpacked, and the byte the packed section can round up to.
         assert_eq!(
             max_compressed_size::<i32>(8, 8).unwrap(),
-            HEADER_SIZE + 4 + 7 + 8 * 4 + 1
+            HEADER_SIZE + 4 + 7 + 4 + 8 * 4 + 1
         );
         // Two vectors' worth, the second of them partial.
         assert_eq!(
             max_compressed_size::<i32>(9, 8).unwrap(),
-            HEADER_SIZE + 2 * (4 + 7 + 8 * 4 + 1)
+            HEADER_SIZE + 2 * (4 + 7 + 4 + 8 * 4 + 1)
         );
         assert_eq!(
             max_compressed_size::<i64>(8, 8).unwrap(),
-            HEADER_SIZE + 4 + 11 + 8 * 8 + 1
+            HEADER_SIZE + 4 + 11 + 8 + 8 * 8 + 1
         );
         // An empty page is a bare header.
         assert_eq!(max_compressed_size::<i32>(0, 8).unwrap(), HEADER_SIZE);

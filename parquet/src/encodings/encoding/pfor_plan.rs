@@ -2,12 +2,17 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Planning for the PFOR encoder: the frame of reference and bit width of one vector. The frame
-//! is the vector's minimum, so no value falls below it, and the width is the one that costs the
-//! fewest bits once the values too large for it are counted as exceptions.
+//! Planning for the PFOR encoder: whether to difference a vector, and the frame of reference and
+//! bit width of the values it packs. The frame is their minimum, so no value falls below it, and
+//! the width is the one that costs the fewest bits once the values too large for it are counted
+//! as exceptions.
 
-use crate::encodings::pfor::{MAX_VECTOR_SIZE, PforInt, exception_bits};
+use crate::encodings::pfor::{MAX_VECTOR_SIZE, PforInt, exception_bits, low_mask};
 use crate::util::bit_util::num_required_bits;
+
+fn fold_histograms(h: &[[i32; 65]; 4]) -> [i32; 65] {
+    std::array::from_fn(|b| h[0][b] + h[1][b] + h[2][b] + h[3][b])
+}
 
 /// Histogram of the bit widths needed by `values` reduced by `frame`.
 ///
@@ -20,9 +25,7 @@ fn build_residual_histogram<T: PforInt>(values: &[T], frame: T, out: &mut [i32; 
     for (i, value) in values.iter().enumerate() {
         h[i & 3][num_required_bits(value.residual_from(frame_bits)) as usize] += 1;
     }
-    for b in 0..=64 {
-        out[b] = h[0][b] + h[1][b] + h[2][b] + h[3][b];
-    }
+    *out = fold_histograms(&h);
 }
 
 /// Pick the width that minimises packed bits plus exception bits.
@@ -56,28 +59,194 @@ fn best_width_from_histogram<T: PforInt>(histogram: &[i32; 65], num_elements: us
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct FrameChoice<T> {
-    pub(super) frame_of_reference: T,
-    pub(super) bit_width: u8,
+struct MinMax<T> {
+    min: T,
+    max: T,
 }
 
-/// Choose the frame of reference and the bit width of one vector.
+#[derive(Debug, Clone, Copy)]
+struct FrameChoice<T> {
+    frame_of_reference: T,
+    bit_width: u8,
+    cost_bits: i64,
+}
+
+/// Choose the frame of reference and the bit width of one vector, given its bounds.
 ///
 /// The frame is the minimum, so no value falls below it and every exception is a value too large
 /// for the width. The width is the one that costs the fewest bits once those are counted.
-///
+fn choose_frame_and_width<T: PforInt>(values: &[T], bounds: MinMax<T>) -> FrameChoice<T> {
+    let mut histogram = [0i32; 65];
+    build_residual_histogram(values, bounds.min, &mut histogram);
+    let (bit_width, cost_bits) = best_width_from_histogram::<T>(&histogram, values.len());
+    FrameChoice {
+        frame_of_reference: bounds.min,
+        bit_width,
+        cost_bits,
+    }
+}
+
 /// # Panics
 ///
 /// Panics on an empty slice: an empty vector has no frame of reference.
-pub(super) fn choose_frame_and_width<T: PforInt>(values: &[T]) -> FrameChoice<T> {
-    let frame_of_reference = *values.iter().min().expect("vector is not empty");
-    let mut histogram = [0i32; 65];
-    build_residual_histogram(values, frame_of_reference, &mut histogram);
-    let (bit_width, _) = best_width_from_histogram::<T>(&histogram, values.len());
-    FrameChoice {
-        frame_of_reference,
-        bit_width,
+fn min_max<T: PforInt>(values: &[T]) -> MinMax<T> {
+    let mut bounds = MinMax {
+        min: values[0],
+        max: values[0],
+    };
+    for &value in &values[1..] {
+        if value < bounds.min {
+            bounds.min = value;
+        }
+        if value > bounds.max {
+            bounds.max = value;
+        }
     }
+    bounds
+}
+
+/// Map a signed value onto an unsigned one of the same magnitude.
+///
+/// Negative values alternate with positive ones instead of wrapping to the top of the range, so a
+/// small negative difference needs few bits rather than all of them. Used only by
+/// [`estimate_delta_cost_bits`]; nothing on the wire is zigzagged.
+#[inline]
+fn zigzag<T: PforInt>(value: T) -> u64 {
+    let bits = value.to_bits();
+    let sign_bits = T::BYTE_WIDTH * 8;
+    let sign_mask = 0u64.wrapping_sub(bits >> (sign_bits - 1));
+    let shifted = (bits << 1) & low_mask(sign_bits as u8);
+    (shifted ^ sign_mask) & low_mask(sign_bits as u8)
+}
+
+/// Fill `deltas` with the backward differences of `values`, and return their bounds.
+///
+/// `deltas[0]` is zero: the first value travels in the plan's start value, and giving slot 0 a real
+/// difference would mean either a shorter packed run or a value that is not a difference sitting in
+/// the width histogram. Zero costs `bit_width` bits and distorts nothing.
+///
+/// Subtraction is modular, because a column that spans the type's range will wrap and the decoder
+/// sums the same way.
+fn compute_deltas<T: PforInt>(values: &[T], deltas: &mut Vec<T>) -> MinMax<T> {
+    deltas.clear();
+    deltas.push(T::default());
+    let mut bounds = MinMax {
+        min: T::default(),
+        max: T::default(),
+    };
+    for i in 1..values.len() {
+        let d = T::from_bits(values[i].to_bits().wrapping_sub(values[i - 1].to_bits()));
+        deltas.push(d);
+        if d < bounds.min {
+            bounds.min = d;
+        }
+        if d > bounds.max {
+            bounds.max = d;
+        }
+    }
+    bounds
+}
+
+/// Estimate what packing the differences of `values` would cost, in bits.
+///
+/// The planner calls this before computing every difference, so a column that does not
+/// difference well is declined cheaply. It costs a width histogram over a strided sample rather
+/// than the span of the differences, so the few large negative steps of a sawtooth count as
+/// exceptions instead of setting the width. Zigzagging approximates the width a frame
+/// around zero would choose.
+fn estimate_delta_cost_bits<T: PforInt>(values: &[T]) -> i64 {
+    // About this many differences, spread across the whole vector.
+    const SAMPLE_TARGET: usize = 128;
+    let num_elements = values.len();
+    let stride = std::cmp::max(1, num_elements / SAMPLE_TARGET);
+
+    let mut h = [[0i32; 65]; 4];
+    let mut sampled = 0usize;
+    let mut i = stride;
+    while i < num_elements {
+        let d = T::from_bits(values[i].to_bits().wrapping_sub(values[i - 1].to_bits()));
+        h[sampled & 3][num_required_bits(zigzag(d)) as usize] += 1;
+        sampled += 1;
+        i += stride;
+    }
+    if sampled == 0 {
+        return 0;
+    }
+
+    let histogram = fold_histograms(&h);
+    let (_, sample_cost) = best_width_from_histogram::<T>(&histogram, sampled);
+
+    // Both packed-width and exception costs scale with the element count.
+    sample_cost * num_elements as i64 / sampled as i64
+}
+
+/// Everything the encoder decided about one vector.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PforVectorPlan<T> {
+    /// Difference the values before framing and packing them.
+    pub(super) delta: bool,
+    /// Subtracted from every element before packing; added back on decode.
+    pub(super) frame_of_reference: T,
+    /// First value of the vector, stored only when `delta` is set. It is what makes a differenced
+    /// vector decodable on its own, without the vector before it.
+    pub(super) start_value: T,
+    pub(super) bit_width: u8,
+    /// Bits the vector occupies in the page: the info block, the start value and lane bases when
+    /// differenced, the packed residuals and the exceptions. The offset-table entry is excluded.
+    pub(super) cost_bits: i64,
+}
+
+/// Decide how to encode one vector.
+///
+/// Both transforms use the same cost model. On return, `delta_scratch` contains the differences
+/// only when the plan selects them.
+pub(super) fn choose_vector_plan<T: PforInt>(
+    values: &[T],
+    delta_scratch: &mut Vec<T>,
+    delta_enabled: bool,
+) -> PforVectorPlan<T> {
+    let raw = choose_frame_and_width(values, min_max(values));
+    // The info block is the same size for every candidate, but the cost is the vector's size.
+    let info_bits = (T::INFO_SIZE * 8) as i64;
+
+    let mut plan = PforVectorPlan {
+        delta: false,
+        frame_of_reference: raw.frame_of_reference,
+        start_value: T::default(),
+        bit_width: raw.bit_width,
+        cost_bits: raw.cost_bits + info_bits,
+    };
+
+    // One element has no difference to take, and a vector that costs nothing beyond its info
+    // block cannot be improved on.
+    if !delta_enabled || values.len() < 2 || raw.cost_bits == 0 {
+        return plan;
+    }
+
+    // A delta vector carries its own first value, so it starts one full-width value behind
+    // whatever its differences pack to.
+    let start_value_bits = (T::BYTE_WIDTH * 8) as i64;
+
+    // Skip delta materialization and its width choice when the conservative estimate cannot beat
+    // the raw plan.
+    if estimate_delta_cost_bits(values) + start_value_bits + info_bits >= plan.cost_bits {
+        return plan;
+    }
+
+    let delta_bounds = compute_deltas(values, delta_scratch);
+    let delta = choose_frame_and_width(delta_scratch, delta_bounds);
+
+    let delta_cost = delta.cost_bits + start_value_bits + info_bits;
+    if delta_cost < plan.cost_bits {
+        plan = PforVectorPlan {
+            delta: true,
+            frame_of_reference: delta.frame_of_reference,
+            start_value: values[0],
+            bit_width: delta.bit_width,
+            cost_bits: delta_cost,
+        };
+    }
+    plan
 }
 
 #[cfg(test)]
@@ -85,13 +254,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_choose_frame_and_width() {
-        let choice = choose_frame_and_width(&[3i32, -1, 7, 7, 0]);
-        assert_eq!(choice.frame_of_reference, -1);
-        assert_eq!(choice.bit_width, 4);
-        let choice = choose_frame_and_width(&[5i64]);
-        assert_eq!(choice.frame_of_reference, 5);
-        assert_eq!(choice.bit_width, 0);
+    fn test_zigzag() {
+        assert_eq!(zigzag(0i32), 0);
+        assert_eq!(zigzag(-1i32), 1);
+        assert_eq!(zigzag(1i32), 2);
+        assert_eq!(zigzag(-2i32), 3);
+        assert_eq!(zigzag(i32::MAX), u32::MAX as u64 - 1);
+        assert_eq!(zigzag(i32::MIN), u32::MAX as u64);
+        assert_eq!(zigzag(-1i64), 1);
+        assert_eq!(zigzag(i64::MIN), u64::MAX);
+        assert_eq!(zigzag(i64::MAX), u64::MAX - 1);
+    }
+
+    #[test]
+    fn test_compute_deltas() {
+        let mut deltas = Vec::new();
+        let bounds = compute_deltas(&[10i32, 13, 11, 11], &mut deltas);
+        // The first slot is zero: the value it would hold travels in the start value instead.
+        assert_eq!(deltas, vec![0, 3, -2, 0]);
+        assert_eq!(bounds.min, -2);
+        assert_eq!(bounds.max, 3);
+
+        // Differencing across the range of the type wraps, and the decoder sums the same way.
+        let mut deltas = Vec::new();
+        compute_deltas(&[i32::MIN, i32::MAX], &mut deltas);
+        assert_eq!(deltas, vec![0, -1]);
+    }
+
+    #[test]
+    fn test_min_max() {
+        let bounds = min_max(&[3i32, -1, 7, 7, 0]);
+        assert_eq!(bounds.min, -1);
+        assert_eq!(bounds.max, 7);
+        let bounds = min_max(&[5i64]);
+        assert_eq!(bounds.min, 5);
+        assert_eq!(bounds.max, 5);
     }
 
     #[test]
