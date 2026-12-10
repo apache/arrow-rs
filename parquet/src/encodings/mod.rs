@@ -5,6 +5,7 @@
 mod alp;
 pub mod decoding;
 pub mod encoding;
+pub(crate) mod fastlanes;
 pub mod levels;
 pub(crate) mod pfor;
 
