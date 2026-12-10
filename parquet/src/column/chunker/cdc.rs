@@ -3,6 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #[cfg(feature = "arrow")]
+use crate::arrow::arrow_writer::ArrayLevels;
+#[cfg(feature = "arrow")]
 use crate::column::writer::LevelDataRef;
 use crate::errors::{ParquetError, Result};
 use crate::file::properties::CdcOptions;
@@ -420,21 +422,23 @@ impl ContentDefinedChunker {
         chunks
     }
 
-    /// Compute CDC chunk boundaries by dispatching on the Arrow array's data type
-    /// to feed value bytes into the rolling hash.
-    ///
-    /// `non_null_indices` gives the leaf array position of each non-null value
-    /// written for this column, in level order.
+    /// Compute CDC chunk boundaries for one leaf column by dispatching on the
+    /// Arrow array's data type to feed value bytes into the rolling hash.
     #[cfg(feature = "arrow")]
-    pub(crate) fn get_arrow_chunks(
-        &mut self,
-        def_levels: LevelDataRef<'_>,
-        rep_levels: LevelDataRef<'_>,
-        array: &dyn arrow_array::Array,
-        non_null_indices: &[usize],
-    ) -> Result<Vec<CdcChunk>> {
+    pub(crate) fn get_arrow_chunks(&mut self, levels: &ArrayLevels) -> Result<Vec<CdcChunk>> {
         use arrow_array::cast::AsArray;
         use arrow_schema::DataType;
+
+        let def_levels = levels.def_level_data().as_ref();
+        let rep_levels = levels.rep_level_data().as_ref();
+        let non_null_indices = levels.non_null_indices();
+        // Dictionary values are hashed through their keys, which have the
+        // same positions as the dictionary array.
+        let array = levels.array();
+        let array = match array.as_any_dictionary_opt() {
+            Some(dict) => dict.keys(),
+            None => array.as_ref(),
+        };
 
         // For nested (list) data, null list entries can own non-zero child
         // ranges in the leaf array, so `array.len()` may exceed the number of
@@ -528,10 +532,6 @@ impl ContentDefinedChunker {
             DataType::LargeUtf8 => binary_like!(array.as_string::<i64>()),
             DataType::BinaryView => binary_like!(array.as_binary_view()),
             DataType::Utf8View => binary_like!(array.as_string_view()),
-            DataType::Dictionary(_, _) => {
-                let dict = array.as_any_dictionary();
-                self.get_arrow_chunks(def_levels, rep_levels, dict.keys(), non_null_indices)?
-            }
             _ => {
                 return Err(ParquetError::General(format!(
                     "content-defined chunking is not supported for data type {dtype:?}",
@@ -823,7 +823,6 @@ mod arrow_tests {
 
     use crate::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::arrow::arrow_writer::ArrowWriter;
-    use crate::column::writer::LevelDataRef;
     use crate::file::properties::{
         CdcOptions, WriterProperties, WriterPropertiesBuilder, WriterVersion,
     };
@@ -2387,23 +2386,23 @@ mod arrow_tests {
         let n = CDC_PART_SIZE / bpr;
         let offset = 10usize;
 
+        let field = Field::new("col", DataType::Int32, false);
+        let levels = |array: ArrayRef| {
+            crate::arrow::arrow_writer::calculate_array_levels(&array, &field)
+                .unwrap()
+                .remove(0)
+        };
+
         let array: Int32Array = (0..n).map(|i| test_hash(0, i as u64) as i32).collect();
-        let indices: Vec<usize> = (0..array.len()).collect();
         let mut chunker = super::ContentDefinedChunker::new(&desc, &options).unwrap();
         let chunks = chunker
-            .get_arrow_chunks(LevelDataRef::Absent, LevelDataRef::Absent, &array, &indices)
+            .get_arrow_chunks(&levels(Arc::new(array.clone())))
             .unwrap();
 
         let sliced = array.slice(offset, n - offset);
-        let sliced_indices: Vec<usize> = (0..sliced.len()).collect();
         let mut chunker2 = super::ContentDefinedChunker::new(&desc, &options).unwrap();
         let chunks2 = chunker2
-            .get_arrow_chunks(
-                LevelDataRef::Absent,
-                LevelDataRef::Absent,
-                &sliced,
-                &sliced_indices,
-            )
+            .get_arrow_chunks(&levels(Arc::new(sliced)))
             .unwrap();
 
         let values: Vec<usize> = chunks.iter().map(|c| c.num_values).collect();
