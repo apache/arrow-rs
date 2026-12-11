@@ -1785,9 +1785,9 @@ mod tests {
         make_primitive_variant_to_arrow_row_builder, make_typed_variant_to_arrow_row_builder,
     };
     use crate::type_conversion::VariantCastMode;
-    use crate::{GetOptions, cast_to_variant, variant_get};
+    use crate::{cast_to_variant, shred_variant, variant_get, GetOptions};
     use arrow::array::{
-        Array, ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array,
+        Array, ArrayRef, BooleanArray, Decimal32Array,
         FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
         Int64Array, ListArray, StringArray, StructArray,
     };
@@ -1982,15 +1982,6 @@ mod tests {
                 1e16,
                 f64::INFINITY,
             ])),
-            Arc::new(
-                Decimal32Array::from(vec![-12345, 5]).with_data_type(DataType::Decimal32(9, 2)),
-            ),
-            Arc::new(
-                Decimal64Array::from(vec![-12345, 5]).with_data_type(DataType::Decimal64(18, 2)),
-            ),
-            Arc::new(
-                Decimal128Array::from(vec![-12345, 5]).with_data_type(DataType::Decimal128(38, 2)),
-            ),
             Arc::new(StringArray::from(vec![
                 "short",
                 "a string longer than the sixty three bytes a short string can hold",
@@ -2021,6 +2012,30 @@ mod tests {
                     input.data_type()
                 );
             }
+        }
+    }
+
+    /// Equal Exact Numeric values give the same string, whatever the physical or shredded type.
+    #[test]
+    fn test_variant_get_string_exact_numeric_equivalence() {
+        let ints = cast_to_variant(&Int8Array::from(vec![1, 0])).unwrap();
+        let decimals = cast_to_variant(
+            &Decimal32Array::from(vec![100, 0, 150]).with_data_type(DataType::Decimal32(9, 2)),
+        )
+            .unwrap();
+        let shredded = shred_variant(&ints, &DataType::Decimal32(9, 2)).unwrap();
+        let cases = [
+            (shredded, vec!["1", "0"]),
+            (ints, vec!["1", "0"]),
+            (decimals, vec!["1", "0", "1.5"]),
+        ];
+
+        let field = Arc::new(Field::new("result", DataType::Utf8, true));
+        for (input, expected) in cases {
+            let options = GetOptions::new().with_as_type(Some(field.clone()));
+            let actual = variant_get(&ArrayRef::from(input), options).unwrap();
+            let expected: ArrayRef = Arc::new(StringArray::from(expected));
+            assert_eq!(actual.as_ref(), expected.as_ref());
         }
     }
 

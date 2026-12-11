@@ -728,9 +728,15 @@ fn write_lexical_to_string<N: lexical_core::ToLexical>(out: &mut String, n: N) {
     out.push_str(unsafe { std::str::from_utf8_unchecked(written) });
 }
 
+/// Strips trailing fractional zeros and the dangling decimal point.
+/// The scale of a Variant decimal is physical, so equal Exact Number values(int8 1, decimal 1.00) should produce the same string.
 #[inline(never)]
 fn write_decimal_to_string<V: DecimalNativeType>(out: &mut String, value: V, scale: u8) {
     datatypes::write_decimal(out, value, scale as _).expect("writing to string shouldn't fail");
+    if scale > 0 {
+        let len = out.trim_end_matches('0').trim_end_matches('.').len();
+        out.truncate(len);
+    }
 }
 
 #[inline(always)]
