@@ -219,16 +219,9 @@ fn cast_decimal_to_f16<D, F>(
 ) -> Result<ArrayRef, ArrowError>
 where
     D: DecimalType + ArrowPrimitiveType,
-    D::Native: ToPrimitive,
     F: Fn(D::Native) -> f64,
 {
     let array = array.as_primitive::<D>();
-    // Exact below 2^53, like `as_float`, but without `__floattidf` for `i128`.
-    let small = |x: D::Native| {
-        x.to_i64()
-            .map(|x| x as f64)
-            .filter(|x| x.abs() < F64_EXACT_INT_LIMIT)
-    };
     let text = |x: D::Native, nearest: f64| {
         cmp_decimal_text_to_f16_midpoint(&D::format_decimal(x, u8::MAX, scale), nearest)
     };
@@ -244,11 +237,11 @@ where
         let pow = 10_f64.powi(scale.into());
         round_to_f16_via_f64(
             values,
-            |x| match small(x) {
+            |x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
                 Some(unscaled) => unscaled / pow,
                 None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
             },
-            |x, nearest| match small(x) {
+            |x, nearest| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
                 Some(unscaled) => {
                     let above = nearest.mul_add(pow, -unscaled);
                     0.0.partial_cmp(&above).unwrap_or(Ordering::Equal)
@@ -260,11 +253,11 @@ where
         let pow = 10_f64.powi(scale.unsigned_abs().into());
         round_to_f16_via_f64(
             values,
-            |x| match small(x) {
+            |x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
                 Some(unscaled) => unscaled * pow,
                 None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
             },
-            |x, nearest| match small(x) {
+            |x, nearest| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
                 // Exact for any product small enough to be a midpoint.
                 Some(_) => Ordering::Equal,
                 None => text(x, nearest),
