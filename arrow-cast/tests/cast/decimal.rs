@@ -4039,16 +4039,24 @@ fn test_cast_decimal_to_float_matches_parsing_its_own_text() {
         (9007199254740991i128, 38u8, 6i8), // last integer exact in an f64
         (9007199254740992, 38, 6),         // 2^53, the first that is not
         (9007199254740993, 38, 6),         // one past that
-        (16777215, 38, 3),                 // last integer exact in an f32
-        (16777216, 38, 3),                 // 2^24, the first that is not
-        (16777217, 38, 3),                 // one past that
-        (123456789, 38, 10),               // last exact power of ten for an f32
-        (123456789, 38, 11),               // one past it
-        (123456789, 38, 22),               // last exact power of ten for an f64
-        (123456789, 38, 23),               // one past it
-        (12345, 38, 0),                    // lowest scale the division handles
-        (12345, 38, -1),                   // one below it: negative scales
-        (12345, 38, -23),                  //   are all rescaled as text
+        (-9007199254740991, 38, 6),
+        (-9007199254740992, 38, 6),
+        (i64::MAX as i128, 38, 6), // values past `i64` convert as `i128`
+        (i64::MAX as i128 + 1, 38, 6),
+        (i64::MIN as i128, 38, 6),
+        (i64::MIN as i128 - 1, 38, 6),
+        ((1 << 64) + 1, 38, 6), // a truncating conversion would see 1
+        (-(1 << 64) - 1, 38, 6),
+        (16777215, 38, 3),   // last integer exact in an f32
+        (16777216, 38, 3),   // 2^24, the first that is not
+        (16777217, 38, 3),   // one past that
+        (123456789, 38, 10), // last exact power of ten for an f32
+        (123456789, 38, 11), // one past it
+        (123456789, 38, 22), // last exact power of ten for an f64
+        (123456789, 38, 23), // one past it
+        (12345, 38, 0),      // lowest scale the division handles
+        (12345, 38, -1),     // one below it: negative scales
+        (12345, 38, -23),    //   are all rescaled as text
         // only the upper bound of a scale is validated, so this is legal
         (i128::MAX, 38, i8::MIN),
         (999999999999999, 15, 3), // widest value precision 15 allows
@@ -4087,6 +4095,15 @@ fn test_cast_decimal256_to_float_is_correctly_rounded() {
         ("10000000000000000000000000000000000000", 37),
         ("13631072500000000514758830", 18),
         ("123456", 3),
+        ("-16777217", 3),
+        ("9007199254740991", 6),
+        ("-9007199254740992", 6),
+        ("9223372036854775807", 6),
+        ("9223372036854775808", 6),
+        ("-9223372036854775809", 6),
+        ("18446744073709551617", 6), // 2^64 + 1 and 2^128 + 1: a truncating
+        ("340282366920938463463374607431768211457", 6), // conversion would see 1
+        ("-340282366920938463463374607431768211457", 6),
     ] {
         let value = i256::from_string(unscaled).unwrap();
         let array = Decimal256Array::from(vec![value])

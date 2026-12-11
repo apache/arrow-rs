@@ -289,6 +289,10 @@ fn add_benchmark(c: &mut Criterion) {
     // Multiples of 10^4 and 10, the divisors of the two downscales below
     let decimal128_zero_remainder = decimal128(&small, 10_000);
     let decimal256_zero_remainder = decimal256(&small, 10);
+    // Unscaled values below 2^24, which cast to `Float32` by one division
+    let below_2_24 = create_primitive_array_range::<Int64Type>(8_000, 0.0, -16_777_215..16_777_216);
+    let decimal128_below_2_24 = decimal128(&below_2_24, 1);
+    let decimal256_below_2_24 = decimal256(&below_2_24, 1);
     let string_array = build_string_array(512);
     let wide_string_array = cast(&string_array, &DataType::LargeUtf8).unwrap();
 
@@ -648,6 +652,11 @@ fn add_benchmark(c: &mut Criterion) {
         decimal128_array,
         DataType::Float64
     );
+    benchmark_cast!(
+        "cast decimal128 below 2^24 to float32",
+        decimal128_below_2_24,
+        DataType::Float32
+    );
     benchmark_cast!("cast decimal128 to int8", decimal128_array, DataType::Int8);
     benchmark_cast!(
         "cast decimal128 to int64",
@@ -659,6 +668,11 @@ fn add_benchmark(c: &mut Criterion) {
         "cast decimal256 to float64",
         decimal256_array,
         DataType::Float64
+    );
+    benchmark_cast!(
+        "cast decimal256 below 2^24 to float32",
+        decimal256_below_2_24,
+        DataType::Float32
     );
     benchmark_cast!(
         "cast decimal256 to int64",
