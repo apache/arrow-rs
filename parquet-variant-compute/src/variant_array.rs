@@ -10,8 +10,8 @@ use crate::type_conversion::{
     primitive_conversion_single_value,
 };
 use arrow::array::{
-    Array, ArrayRef, AsArray, StructArray, StructArrayAssembler, downcast_dictionary_array,
-    downcast_run_array, new_null_array,
+    Array, ArrayRef, AsArray, BinaryViewArray, StructArray, StructArrayAssembler,
+    downcast_dictionary_array, downcast_run_array, new_null_array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::cast;
@@ -57,6 +57,29 @@ pub(crate) fn binary_array_value(array: &dyn Array, index: usize) -> Option<&[u8
             _ => unreachable!(),
         },
         _ => None,
+    }
+}
+
+/// A binary-like column that downcasts `BinaryView` once and resolves other types per row.
+pub(crate) enum BinaryColumn<'a> {
+    View(&'a BinaryViewArray),
+    Other(&'a dyn Array),
+}
+
+impl<'a> BinaryColumn<'a> {
+    pub(crate) fn new(array: &'a dyn Array) -> Self {
+        match array.as_binary_view_opt() {
+            Some(array) => Self::View(array),
+            None => Self::Other(array),
+        }
+    }
+
+    /// The bytes of row `index`, or `None` if the row is null or the column is not binary-like.
+    pub(crate) fn value(&self, index: usize) -> Option<&'a [u8]> {
+        match self {
+            Self::View(array) => array.is_valid(index).then(|| array.value(index)),
+            Self::Other(array) => binary_array_value(*array, index),
+        }
     }
 }
 
@@ -1378,7 +1401,7 @@ mod test {
             assert_eq!(variant.value(2), baseline.value(3));
 
             let input: ArrayRef = Arc::new(input);
-            let options = GetOptions::new_with_path("$.b".try_into().unwrap())
+            let options = GetOptions::new_with_path("b".try_into().unwrap())
                 .with_as_type(Some(Arc::new(Field::new("b", DataType::Int8, true))));
             let result = variant_get(&input, options).unwrap();
             assert_eq!(

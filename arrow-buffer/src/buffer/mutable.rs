@@ -421,7 +421,10 @@ impl MutableBuffer {
             if self.layout.size() != 0 {
                 // Safety: data was allocated with layout
                 unsafe { std::alloc::dealloc(self.as_mut_ptr(), self.layout) };
+                self.data = dangling_ptr();
                 self.layout = new_layout;
+                #[cfg(feature = "pool")]
+                self.reservation.resize(0);
             }
             return Ok(());
         }
@@ -450,8 +453,6 @@ impl MutableBuffer {
             return;
         }
         self.len = len;
-        #[cfg(feature = "pool")]
-        self.reservation.resize(self.len);
     }
 
     /// Fallible version of [`MutableBuffer::resize`].
@@ -466,8 +467,6 @@ impl MutableBuffer {
         }
         // this truncates the buffer when new_len < self.len
         self.len = new_len;
-        #[cfg(feature = "pool")]
-        self.reservation.resize(self.len);
         Ok(())
     }
     /// Resizes the buffer, either truncating its contents (with no change in capacity), or
@@ -551,8 +550,6 @@ impl MutableBuffer {
     /// Clear all existing data from this buffer.
     pub fn clear(&mut self) {
         self.len = 0;
-        #[cfg(feature = "pool")]
-        self.reservation.resize(self.len);
     }
 
     /// Returns the data stored in this buffer as a slice.
@@ -947,23 +944,24 @@ impl MutableBuffer {
     }
 }
 
-/// Creates a non-null pointer with alignment of [`ALIGNMENT`]
-///
-/// This is similar to [`NonNull::dangling`]
+#[repr(align(256))]
+struct ZeroSizeArea {
+    // One byte so that the static has storage of its own, see `ZERO_SIZE_AREA`
+    _data: [u8; 1],
+}
+
+/// The address of all buffers without an allocation. A dangling pointer such as
+/// [`NonNull::dangling`] is in the unmapped first page, and glibc's AVX-512 `memcmp`
+/// and `bcmp` are slow at an unmapped address also for length 0, which Rust uses to
+/// compare empty slices. Arrow C++ uses a static in the same way (`zero_size_area`).
+static ZERO_SIZE_AREA: ZeroSizeArea = ZeroSizeArea { _data: [0] };
+
+const _: () = assert!(mem::align_of::<ZeroSizeArea>() >= ALIGNMENT);
+
+/// Returns the pointer of buffers without an allocation, see `ZERO_SIZE_AREA`
 #[inline]
 pub(crate) fn dangling_ptr() -> NonNull<u8> {
-    // SAFETY: ALIGNMENT is a non-zero usize which is then cast
-    // to a *mut u8. Therefore, `ptr` is not null and the conditions for
-    // calling new_unchecked() are respected.
-    #[cfg(miri)]
-    {
-        // Since miri implies a nightly rust version we can use the unstable strict_provenance feature
-        unsafe { NonNull::new_unchecked(std::ptr::without_provenance_mut(ALIGNMENT)) }
-    }
-    #[cfg(not(miri))]
-    {
-        unsafe { NonNull::new_unchecked(ALIGNMENT as *mut u8) }
-    }
+    NonNull::from(&ZERO_SIZE_AREA).cast()
 }
 
 impl<A: ArrowNativeType> Extend<A> for MutableBuffer {
@@ -976,9 +974,13 @@ impl<A: ArrowNativeType> Extend<A> for MutableBuffer {
 
 impl<T: ArrowNativeType> From<Vec<T>> for MutableBuffer {
     fn from(mut value: Vec<T>) -> Self {
-        // Safety
-        // Vec::as_mut_ptr guaranteed to not be null and ArrowNativeType are trivially transmutable
-        let data = unsafe { NonNull::new_unchecked(value.as_mut_ptr().cast()) };
+        let data = match value.capacity() {
+            // A Vec without an allocation has a dangling pointer, see `ZERO_SIZE_AREA`
+            0 => dangling_ptr(),
+            // Safety
+            // Vec::as_mut_ptr guaranteed to not be null and ArrowNativeType are trivially transmutable
+            _ => unsafe { NonNull::new_unchecked(value.as_mut_ptr().cast()) },
+        };
         let len = value.len() * mem::size_of::<T>();
         // Safety
         // Vec guaranteed to have a valid layout matching that of `Layout::array`
@@ -1309,6 +1311,17 @@ impl<T: ArrowNativeType> std::iter::FromIterator<T> for MutableBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
+
+    #[test]
+    fn test_buffers_without_allocation_point_to_zero_size_area() {
+        let area = (&raw const ZERO_SIZE_AREA).cast::<u8>();
+        assert_eq!(MutableBuffer::new(0).as_ptr(), area);
+        assert_eq!(MutableBuffer::from(Vec::<u8>::new()).as_ptr(), area);
+        let mut shrunk = MutableBuffer::with_capacity(64);
+        shrunk.shrink_to_fit();
+        assert_eq!(shrunk.as_ptr(), area);
+    }
 
     #[test]
     fn test_mutable_new() {
@@ -1585,6 +1598,38 @@ mod tests {
             // The capacity is exactly the requested size, not rounded up
             assert_eq!(buffer.capacity(), 50);
             assert_eq!(pool.used(), 50);
+
+            // Reallocate to zero frees the allocation
+            buffer.try_reallocate(0).unwrap();
+            assert_eq!(buffer.capacity(), 0);
+            assert_eq!(pool.used(), 0);
+        }
+
+        #[test]
+        fn test_shrink_to_fit_with_pool() {
+            let pool = TrackingMemoryPool::default();
+
+            let mut nonzero = MutableBuffer::with_capacity(128);
+            nonzero.resize(10, 1);
+            nonzero.claim(&pool);
+            nonzero.shrink_to_fit();
+            assert_eq!(nonzero.capacity(), 64);
+            assert_eq!(pool.used(), 64);
+            drop(nonzero);
+            assert_eq!(pool.used(), 0);
+
+            let mut zero = MutableBuffer::with_capacity(128);
+            zero.claim(&pool);
+            zero.shrink_to_fit();
+            assert_eq!(zero.capacity(), 0);
+            assert_eq!(pool.used(), 0);
+
+            // A zero-capacity buffer can grow again and is still tracked
+            zero.resize(10, 1);
+            assert_eq!(zero.capacity(), 64);
+            assert_eq!(pool.used(), 64);
+            drop(zero);
+            assert_eq!(pool.used(), 0);
         }
 
         #[test]
@@ -1602,11 +1647,15 @@ mod tests {
             // Truncate buffer
             buffer.truncate(40);
             assert_eq!(buffer.len(), 40);
-            assert_eq!(pool.used(), 40);
+            assert_eq!(pool.used(), 128);
 
             // Truncate to zero
             buffer.clear();
             assert_eq!(buffer.len(), 0);
+            assert_eq!(pool.used(), 128);
+
+            buffer.shrink_to_fit();
+            assert_eq!(buffer.capacity(), 0);
             assert_eq!(pool.used(), 0);
         }
 
@@ -1623,18 +1672,18 @@ mod tests {
             // Resize to increase length
             buffer.resize(50, 1);
             assert_eq!(buffer.len(), 50);
-            assert_eq!(pool.used(), 50);
+            assert_eq!(pool.used(), 128);
 
             // Resize to increase length beyond capacity
             buffer.resize(150, 1);
             assert_eq!(buffer.len(), 150);
             assert_eq!(buffer.capacity(), 256);
-            assert_eq!(pool.used(), 150);
+            assert_eq!(pool.used(), 256);
 
             // Resize to decrease length
             buffer.resize(30, 1);
             assert_eq!(buffer.len(), 30);
-            assert_eq!(pool.used(), 30);
+            assert_eq!(pool.used(), 256);
         }
 
         #[test]
@@ -1727,49 +1776,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_different_size_of_i32_repeat_slice() {
-        let data: &[i32] = &[1, 2, 3];
-        let data_with_single_item: &[i32] = &[42];
-
-        for data in &[data, data_with_single_item] {
-            for item in 1..=9 {
-                let base_repeat_count = 2_usize.pow(item);
-                test_repeat_count(base_repeat_count - 1, data);
-                test_repeat_count(base_repeat_count, data);
-                test_repeat_count(base_repeat_count + 1, data);
-            }
-        }
-    }
-
-    #[test]
-    fn test_different_size_of_u8_repeat_slice() {
-        let data: &[u8] = &[1, 2, 3];
-        let data_with_single_item: &[u8] = &[10];
-
-        for data in &[data, data_with_single_item] {
-            for item in 1..=9 {
-                let base_repeat_count = 2_usize.pow(item);
-                test_repeat_count(base_repeat_count - 1, data);
-                test_repeat_count(base_repeat_count, data);
-                test_repeat_count(base_repeat_count + 1, data);
-            }
-        }
-    }
-
-    #[test]
-    fn test_different_size_of_u16_repeat_slice() {
-        let data: &[u16] = &[1, 2, 3];
-        let data_with_single_item: &[u16] = &[10];
-
-        for data in &[data, data_with_single_item] {
-            for item in 1..=9 {
-                let base_repeat_count = 2_usize.pow(item);
-                test_repeat_count(base_repeat_count - 1, data);
-                test_repeat_count(base_repeat_count, data);
-                test_repeat_count(base_repeat_count + 1, data);
-            }
-        }
+    #[rstest]
+    #[case::i32_multiple(&[1_i32, 2, 3])]
+    #[case::i32_single(&[42_i32])]
+    #[case::u8_multiple(&[1_u8, 2, 3])]
+    #[case::u8_single(&[10_u8])]
+    #[case::u16_multiple(&[1_u16, 2, 3])]
+    #[case::u16_single(&[10_u16])]
+    fn test_different_size_repeat_slice<T>(
+        #[case] data: &[T],
+        #[values(1, 2, 3, 4, 5, 6, 7, 8, 9)] exponent: u32,
+    ) where
+        T: ArrowNativeType + PartialEq + std::fmt::Debug,
+    {
+        let base_repeat_count = 2_usize.pow(exponent);
+        test_repeat_count(base_repeat_count - 1, data);
+        test_repeat_count(base_repeat_count, data);
+        test_repeat_count(base_repeat_count + 1, data);
     }
 
     #[test]

@@ -8,14 +8,14 @@ pub use self::metadata::{
     EMPTY_VARIANT_METADATA, EMPTY_VARIANT_METADATA_BYTES, VARIANT_SPEC_VERSION, VariantMetadata,
 };
 pub use self::object::VariantObject;
+pub use self::view::{VariantListView, VariantMetadataView, VariantObjectView, VariantView};
 
 // Publicly export types used in the API
+pub use crate::decoder::VariantBasicType;
 pub use half::f16;
 pub use uuid::Uuid;
 
-use crate::decoder::{
-    self, VariantBasicType, VariantPrimitiveType, get_basic_type, get_primitive_type,
-};
+use crate::decoder::{self, VariantPrimitiveType, get_basic_type, get_primitive_type};
 use crate::path::{VariantPath, VariantPathElement};
 use crate::utils::{first_byte_from_slice, slice_from_slice};
 use std::ops::Deref;
@@ -24,9 +24,11 @@ use arrow_schema::ArrowError;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 
 mod decimal;
+mod equivalence;
 mod list;
 mod metadata;
 mod object;
+mod view;
 
 const MAX_SHORT_STRING_BYTES: usize = 0x3F;
 
@@ -207,6 +209,9 @@ impl Deref for ShortString<'_> {
 /// knows the underlying bytes were already validated previously, or if the caller intends to
 /// perform a small number of (fallible) accesses to a large variant value.
 ///
+/// A [`VariantView`] reads only the bytes that each access uses, which makes it cheaper than an
+/// _unvalidated_ instance for reading a few values, such as one path per row of a column.
+///
 /// A _validated_ variant value guarantees that the associated [metadata] and all nested [object]
 /// and [array] values are _valid_. Primitive variant subtypes are always _valid_ by construction.
 ///
@@ -381,7 +386,7 @@ impl<'m, 'v> Variant<'m, 'v> {
     }
 
     // The actual constructor, which only performs shallow (constant-time) validation.
-    fn try_new_with_metadata_and_shallow_validation(
+    pub(crate) fn try_new_with_metadata_and_shallow_validation(
         metadata: VariantMetadata<'m>,
         value: &'v [u8],
     ) -> Result<Self, ArrowError> {
@@ -483,6 +488,17 @@ impl<'m, 'v> Variant<'m, 'v> {
             Object(obj) => obj.with_full_validation_at_depth(depth).map(Object),
             _ => Ok(self),
         }
+    }
+
+    // Validating an object or list also validates all of its children, so a child of a fully
+    // validated parent is marked validated instead of being validated again.
+    fn inherit_validation(mut self, parent_validated: bool) -> Self {
+        match &mut self {
+            Variant::List(list) => list.validated = parent_validated,
+            Variant::Object(obj) => obj.validated = parent_validated,
+            _ => {}
+        }
+        self
     }
 
     /// Converts this variant to `()` if it is null.
@@ -1522,9 +1538,7 @@ impl<'m, 'v> Variant<'m, 'v> {
 
     /// Return a new Variant with the path followed.
     ///
-    /// If the path is not found, `None` is returned. Field names are case-sensitive.
-    /// A field step on a value that is not an object, an index step on a value that
-    /// is not a list, and an index past the end of a list all return `None`.
+    /// If the path is not found, `None` is returned.
     ///
     /// # Example
     /// ```
@@ -1540,9 +1554,9 @@ impl<'m, 'v> Variant<'m, 'v> {
     /// // given a variant like `{"foo": ["bar", "baz"]}`
     /// let variant = Variant::new(&metadata, &value);
     /// // Accessing a non existent path returns None
-    /// assert_eq!(variant.get_path(&VariantPath::try_from("$.non_existent").unwrap()), None);
+    /// assert_eq!(variant.get_path(&VariantPath::try_from("non_existent").unwrap()), None);
     /// // Access obj["foo"]
-    /// let path = VariantPath::try_from("$.foo").unwrap();
+    /// let path = VariantPath::try_from("foo").unwrap();
     /// let foo = variant.get_path(&path).expect("field `foo` should exist");
     /// assert!(foo.as_list().is_some(), "field `foo` should be a list");
     /// // Access foo[0]
@@ -1551,7 +1565,7 @@ impl<'m, 'v> Variant<'m, 'v> {
     /// // bar is a string
     /// assert_eq!(bar.as_string(), Some("bar"));
     /// // You can also access nested paths
-    /// let path = VariantPath::try_from("$.foo").unwrap().join(0);
+    /// let path = VariantPath::try_from("foo").unwrap().join(0);
     /// assert_eq!(variant.get_path(&path).unwrap(), bar);
     /// ```
     pub fn get_path(&self, path: &VariantPath) -> Option<Variant<'_, '_>> {
@@ -1846,6 +1860,31 @@ impl std::fmt::Debug for Variant<'_, '_> {
 mod tests {
 
     use super::*;
+    use crate::VariantBuilder;
+
+    #[test]
+    fn test_children_inherit_full_validation() {
+        let mut builder = VariantBuilder::new();
+        let mut object = builder.new_object();
+        object.new_object("o").finish();
+        let mut list = object.new_list("l");
+        list.new_list().finish();
+        list.finish();
+        object.finish();
+        let (metadata, value) = builder.finish();
+
+        for (variant, validated) in [
+            (Variant::new(&metadata, &value), false),
+            (Variant::try_new(&metadata, &value).unwrap(), true),
+        ] {
+            let object = variant.as_object().unwrap();
+            let fields: Vec<_> = object.iter().map(|(_, v)| v.is_fully_validated()).collect();
+            assert_eq!(fields, [validated, validated]);
+            let list = object.get("l").unwrap();
+            let element = list.as_list().unwrap().get(0).unwrap();
+            assert_eq!(element.is_fully_validated(), validated);
+        }
+    }
 
     #[test]
     fn test_empty_variant_will_fail() {

@@ -13,10 +13,10 @@ use arrow::{
     error::Result,
 };
 use arrow_schema::{ArrowError, DataType, FieldRef};
-use parquet_variant::{VariantPath, VariantPathElement};
+use parquet_variant::{Variant, VariantMetadataView, VariantPath, VariantPathElement, VariantView};
 
 use crate::ShreddingState;
-use crate::variant_array::all_null_value_column;
+use crate::variant_array::{BinaryColumn, all_null_value_column};
 use crate::variant_to_arrow::make_variant_to_arrow_row_builder;
 use crate::{VariantArray, VariantType, unshred_variant};
 
@@ -162,10 +162,16 @@ pub(crate) fn follow_shredded_path_element(
             })?;
 
             let state = ShreddingState::try_from(struct_array)?;
-            Ok(ShreddedPathStep::Success {
-                state,
-                path_nulls: None,
-            })
+            // Encoded Variant nulls and valid typed structs (including empty objects) are present.
+            let path_nulls = state.value_column().nulls().and_then(|value_nulls| {
+                match state.typed_value_column() {
+                    Some(typed_value) => typed_value.logical_nulls().map(|typed_nulls| {
+                        NullBuffer::new(value_nulls.inner() | typed_nulls.inner())
+                    }),
+                    None => Some(value_nulls.clone()),
+                }
+            });
+            Ok(ShreddedPathStep::Success { state, path_nulls })
         }
         VariantPathElement::Index { index } => {
             let typed_value = typed_value.as_ref();
@@ -192,6 +198,61 @@ pub(crate) fn follow_shredded_path_element(
     }
 }
 
+/// Extracts `path` from an unshredded variant column, reading each row's encoded bytes directly.
+///
+/// A row reads only the headers and field names along `path`, and decodes only the value it finds.
+fn get_path_from_bytes(
+    target: &VariantArray,
+    path: &[VariantPathElement<'_>],
+    as_type: Option<&DataType>,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef> {
+    let mut builder = make_variant_to_arrow_row_builder(
+        target.metadata_column(),
+        as_type,
+        cast_options,
+        target.len(),
+    )?;
+    let metadata = BinaryColumn::new(target.metadata_column());
+    let value = BinaryColumn::new(target.value_column());
+
+    for i in 0..target.len() {
+        if target.is_null(i) {
+            builder.append_null()?;
+            continue;
+        }
+        // A row with neither `value` nor `typed_value` is `Variant::Null`, which has no fields.
+        let Some(value) = value.value(i) else {
+            if path.is_empty() {
+                builder.append_value(Variant::Null)?;
+            } else {
+                builder.append_null()?;
+            }
+            continue;
+        };
+        let found = row_value(metadata.value(i), value)
+            .and_then(|row| row.get_path(path))
+            .and_then(|found| found.map(|found| found.try_to_variant()).transpose());
+        match found {
+            Ok(Some(found)) => {
+                builder.append_value(found)?;
+            }
+            Ok(None) => builder.append_null()?,
+            Err(_) if cast_options.safe => builder.append_null()?,
+            Err(e) => return Err(e),
+        }
+    }
+    builder.finish()
+}
+
+/// Views a row of an unshredded variant column.
+fn row_value<'a>(metadata: Option<&'a [u8]>, value: &'a [u8]) -> Result<VariantView<'a, 'a>> {
+    let metadata = metadata.ok_or_else(|| {
+        ArrowError::InvalidArgumentError("Variant metadata is null in a non-null row".to_string())
+    })?;
+    VariantView::try_new(VariantMetadataView::try_new(metadata)?, value)
+}
+
 /// Follows the given path as far as possible through shredded variant fields. If the path ends on a
 /// shredded field, return it directly. Otherwise, use a row shredder to follow the rest of the path
 /// and extract the requested value on a per-row basis.
@@ -212,7 +273,7 @@ fn shredded_get_path(
     // Helper that extracts the value at `path` and casts it to the requested type, or returns it as
     // an unshredded binary variant when `Variant` output is requested.
     let shred_basic_variant =
-        |target: VariantArray, path: VariantPath<'_>, as_field: Option<&Field>| {
+        |target: VariantArray, path: &[VariantPathElement<'_>], as_field: Option<&Field>| {
             // A `VariantType` extension on `as_field` requests `Variant` output: return an
             // unshredded binary variant instead of casting to a concrete Arrow type.
             let requested_variant =
@@ -228,20 +289,8 @@ fn shredded_get_path(
                 ));
             }
 
-            // Collapse any shredding back to binary. Only the `NotShredded` step below passes a
-            // non-empty `path`, and there `target` is already a plain `value` column (no
-            // `typed_value`) -- so `unshred_variant` hits its clone fast-path, with nothing deeper
-            // to shred. The builder then walks any remaining path per-row, emitting variant output
-            // because `as_type` is `None`.
-            let target = if requested_variant {
-                unshred_variant(&target)?
-            } else {
-                target
-            };
-
-            // Path exhausted, variant requested: return the target directly.
             if requested_variant && path.is_empty() {
-                return Ok(ArrayRef::from(target));
+                return Ok(ArrayRef::from(unshred_variant(&target)?));
             }
 
             let as_type = if requested_variant {
@@ -249,9 +298,14 @@ fn shredded_get_path(
             } else {
                 as_field.map(|f| f.data_type())
             };
+            if target.typed_value_column().is_none() {
+                return get_path_from_bytes(&target, path, as_type, cast_options);
+            }
+            // Only the `NotShredded` step passes a non-empty `path`, and its target has no
+            // `typed_value`.
+            debug_assert!(path.is_empty() && !requested_variant);
             let mut builder = make_variant_to_arrow_row_builder(
                 target.metadata_column(),
-                path,
                 as_type,
                 cast_options,
                 target.len(),
@@ -277,6 +331,7 @@ fn shredded_get_path(
 
     // Peel away the prefix of path elements that traverses the shredded parts of this variant
     // column. Shredding will traverse the rest of the path on a per-row basis.
+    let variant_output = as_field.is_none_or(Field::has_valid_extension_type::<VariantType>);
     let mut shredding_state = input.shredding_state().clone();
     let mut accumulated_nulls = input.inner().nulls().cloned();
     let mut path_index = 0;
@@ -288,8 +343,12 @@ fn shredded_get_path(
                     accumulated_nulls =
                         NullBuffer::union(accumulated_nulls.as_ref(), typed_value.nulls());
                 }
-                accumulated_nulls =
-                    NullBuffer::union(accumulated_nulls.as_ref(), path_nulls.as_ref());
+                // Typed outputs skip this: a missing field's null `typed_value` already
+                // yields NULL we can zero-copy.
+                if variant_output || matches!(path_element, VariantPathElement::Index { .. }) {
+                    accumulated_nulls =
+                        NullBuffer::union(accumulated_nulls.as_ref(), path_nulls.as_ref());
+                }
                 shredding_state = state;
                 path_index += 1;
             }
@@ -317,7 +376,7 @@ fn shredded_get_path(
                     None,
                     accumulated_nulls,
                 );
-                return shred_basic_variant(target, path[path_index..].into(), as_field);
+                return shred_basic_variant(target, &path[path_index..], as_field);
             }
         }
     }
@@ -352,7 +411,7 @@ fn shredded_get_path(
         && let DataType::Struct(fields) = as_field.data_type()
     {
         if target.typed_value_column().is_none() {
-            return shred_basic_variant(target, VariantPath::default(), Some(as_field));
+            return shred_basic_variant(target, &[], Some(as_field));
         }
 
         let children = fields
@@ -371,7 +430,7 @@ fn shredded_get_path(
     }
 
     // Not a struct, so directly shred the variant as the requested type
-    shred_basic_variant(target, VariantPath::default(), Some(as_field))
+    shred_basic_variant(target, &[], Some(as_field))
 }
 
 /// Returns true if `as_field` requests *shredded* `Variant` output.
@@ -586,7 +645,7 @@ mod test {
     fn get_primitive_variant_field() {
         single_variant_get_test(
             r#"{"some_field": 1234}"#,
-            VariantPath::try_from("$.some_field").unwrap(),
+            VariantPath::try_from("some_field").unwrap(),
             "1234",
         );
     }
@@ -600,7 +659,7 @@ mod test {
     fn get_primitive_variant_inside_object_of_object() {
         single_variant_get_test(
             r#"{"top_level_field": {"inner_field": 1234}}"#,
-            VariantPath::try_from("$.top_level_field")
+            VariantPath::try_from("top_level_field")
                 .unwrap()
                 .join("inner_field"),
             "1234",
@@ -620,7 +679,7 @@ mod test {
     fn get_primitive_variant_inside_object_of_list() {
         single_variant_get_test(
             r#"{"some_field": [1234]}"#,
-            VariantPath::try_from("$.some_field[0]").unwrap(),
+            VariantPath::try_from("some_field[0]").unwrap(),
             "1234",
         );
     }
@@ -629,7 +688,7 @@ mod test {
     fn get_complex_variant() {
         single_variant_get_test(
             r#"{"top_level_field": {"inner_field": 1234}}"#,
-            VariantPath::try_from("$.top_level_field").unwrap(),
+            VariantPath::try_from("top_level_field").unwrap(),
             r#"{"inner_field": 1234}"#,
         );
     }
@@ -1921,7 +1980,7 @@ mod test {
         let array = shredded_object_with_x_field_variant_array();
 
         // Test: Extract the "x" field as VariantArray first
-        let options = GetOptions::new_with_path(VariantPath::try_from("$.x").unwrap());
+        let options = GetOptions::new_with_path(VariantPath::try_from("x").unwrap());
         let result = variant_get(&array, options).unwrap();
 
         let result_variant = VariantArray::try_new(&result).unwrap();
@@ -1931,6 +1990,58 @@ mod test {
         assert_eq!(result_variant.value(0), Variant::Int32(1));
         // Row 1: expect x=42
         assert_eq!(result_variant.value(1), Variant::Int32(42));
+    }
+
+    #[test]
+    fn test_missing_shredded_object_field_preserves_null_semantics() {
+        let b = DataType::Struct(vec![Field::new("b", DataType::Int64, true)].into());
+        let schema = DataType::Struct(vec![Field::new("a", b, true)].into());
+        let rows = [
+            Some(r#"{"a": {"b": 7}}"#),
+            Some(r#"{"a": {}}"#),
+            Some(r#"{"a": 7}"#),
+            Some(r#"{"a": null}"#),
+            Some("{}"),
+            None,
+        ];
+        let input =
+            json_to_variant(&(Arc::new(StringArray::from(rows.to_vec())) as ArrayRef)).unwrap();
+        let shredded = shred_variant(&input, &schema).unwrap();
+        let cases = [
+            (
+                "a",
+                [
+                    Some(r#"{"b":7}"#),
+                    Some("{}"),
+                    Some("7"),
+                    Some("null"),
+                    None,
+                    None,
+                ],
+            ),
+            ("a.b", [Some("7"), None, None, None, None, None]),
+        ];
+        for (path, expected) in cases {
+            let options = GetOptions::new_with_path(VariantPath::try_from(path).unwrap());
+            let expected = StringArray::from(expected.to_vec());
+            for array in [
+                ArrayRef::from(input.clone()),
+                ArrayRef::from(shredded.clone()),
+            ] {
+                for offset in [0, 1] {
+                    let array = array.slice(offset, array.len() - offset);
+                    let result = variant_get(&array, options.clone()).unwrap();
+                    let result =
+                        crate::unshred_variant(&VariantArray::try_new(&result).unwrap()).unwrap();
+                    let json = crate::variant_to_json(&ArrayRef::from(result)).unwrap();
+                    assert_eq!(
+                        json,
+                        expected.slice(offset, array.len()),
+                        "{path}, offset={offset}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1950,7 +2061,7 @@ mod test {
             None,
         ));
 
-        let options = GetOptions::new_with_path(VariantPath::try_from("$.x").unwrap());
+        let options = GetOptions::new_with_path(VariantPath::try_from("x").unwrap());
         let err = variant_get(&array, options).unwrap_err();
 
         assert_eq!(
@@ -1967,7 +2078,7 @@ mod test {
 
         // Test: Extract the "x" field as Int32Array (type conversion)
         let field = Field::new("x", DataType::Int32, false);
-        let options = GetOptions::new_with_path(VariantPath::try_from("$.x").unwrap())
+        let options = GetOptions::new_with_path(VariantPath::try_from("x").unwrap())
             .with_as_type(Some(FieldRef::from(field)));
         let result = variant_get(&array, options).unwrap();
 
@@ -2049,7 +2160,7 @@ mod test {
     #[test]
     fn test_shredded_list_in_struct_index_access() {
         let array = shredded_struct_with_list_variant_array();
-        let options = GetOptions::new_with_path(VariantPath::try_from("$.a[1]").unwrap());
+        let options = GetOptions::new_with_path(VariantPath::try_from("a[1]").unwrap());
         let result = variant_get(&array, options).unwrap();
         let result_variant = VariantArray::try_new(&result).unwrap();
 
@@ -2183,7 +2294,7 @@ mod test {
 
         let list_schema = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
         let shredding_schema = ShreddedSchemaBuilder::default()
-            .with_path("$.a", &list_schema)
+            .with_path("a", &list_schema)
             .unwrap()
             .build();
         let shredded = shred_variant(&input, &shredding_schema).unwrap();
@@ -2283,11 +2394,11 @@ mod test {
         // Check: How does VariantPath parse different strings?
         println!("Testing path parsing:");
 
-        let path_x = VariantPath::try_from("$.x").unwrap();
+        let path_x = VariantPath::try_from("x").unwrap();
         let elements_x: Vec<_> = path_x.iter().collect();
         println!("  'x' -> {} elements: {:?}", elements_x.len(), elements_x);
 
-        let path_ax = VariantPath::try_from("$.a.x").unwrap();
+        let path_ax = VariantPath::try_from("a.x").unwrap();
         let elements_ax: Vec<_> = path_ax.iter().collect();
         println!(
             "  'a.x' -> {} elements: {:?}",
@@ -2303,7 +2414,7 @@ mod test {
             elements_ax_alt
         );
 
-        let path_nested = VariantPath::try_from("$.a").unwrap().join("x");
+        let path_nested = VariantPath::try_from("a").unwrap().join("x");
         let elements_nested: Vec<_> = path_nested.iter().collect();
         println!(
             "  VariantPath::try_from('a').unwrap().join('x') -> {} elements: {:?}",
@@ -2315,7 +2426,7 @@ mod test {
         let array = shredded_object_with_x_field_variant_array();
 
         // Test if variant_get with REAL nested path throws not implemented error
-        let real_nested_path = VariantPath::try_from("$.a").unwrap().join("x");
+        let real_nested_path = VariantPath::try_from("a").unwrap().join("x");
         let options = GetOptions::new_with_path(real_nested_path);
         let result = variant_get(&array, options);
 
@@ -2348,7 +2459,7 @@ mod test {
         let unshredded_array = create_depth_0_test_data();
 
         let field = Field::new("result", DataType::Int32, true);
-        let path = VariantPath::try_from("$.x").unwrap();
+        let path = VariantPath::try_from("x").unwrap();
         let options = GetOptions::new_with_path(path).with_as_type(Some(FieldRef::from(field)));
         let result = variant_get(&unshredded_array, options).unwrap();
 
@@ -2364,7 +2475,7 @@ mod test {
         let shredded_array = create_depth_0_shredded_test_data_simple();
 
         let field = Field::new("result", DataType::Int32, true);
-        let path = VariantPath::try_from("$.x").unwrap();
+        let path = VariantPath::try_from("x").unwrap();
         let options = GetOptions::new_with_path(path).with_as_type(Some(FieldRef::from(field)));
         let result = variant_get(&shredded_array, options).unwrap();
 
@@ -2386,7 +2497,7 @@ mod test {
         let unshredded_array = create_nested_path_test_data();
 
         let field = Field::new("result", DataType::Int32, true);
-        let path = VariantPath::try_from("$.a.x").unwrap();
+        let path = VariantPath::try_from("a.x").unwrap(); // Dot notation!
         let options = GetOptions::new_with_path(path).with_as_type(Some(FieldRef::from(field)));
         let result = variant_get(&unshredded_array, options).unwrap();
 
@@ -2401,7 +2512,7 @@ mod test {
         let shredded_array = create_depth_1_shredded_test_data_working();
 
         let field = Field::new("result", DataType::Int32, true);
-        let path = VariantPath::try_from("$.a.x").unwrap();
+        let path = VariantPath::try_from("a.x").unwrap(); // Dot notation!
         let options = GetOptions::new_with_path(path).with_as_type(Some(FieldRef::from(field)));
         let result = variant_get(&shredded_array, options).unwrap();
 
@@ -2423,7 +2534,7 @@ mod test {
         let unshredded_array = create_depth_2_test_data();
 
         let field = Field::new("result", DataType::Int32, true);
-        let path = VariantPath::try_from("$.a.b.x").unwrap();
+        let path = VariantPath::try_from("a.b.x").unwrap(); // Double nested dot notation!
         let options = GetOptions::new_with_path(path).with_as_type(Some(FieldRef::from(field)));
         let result = variant_get(&unshredded_array, options).unwrap();
 
@@ -2439,7 +2550,7 @@ mod test {
         let shredded_array = create_depth_2_shredded_test_data_working();
 
         let field = Field::new("result", DataType::Int32, true);
-        let path = VariantPath::try_from("$.a.b.x").unwrap();
+        let path = VariantPath::try_from("a.b.x").unwrap(); // Double nested dot notation!
         let options = GetOptions::new_with_path(path).with_as_type(Some(FieldRef::from(field)));
         let result = variant_get(&shredded_array, options).unwrap();
 
@@ -2461,7 +2572,7 @@ mod test {
         let array = shredded_object_with_x_field_variant_array();
 
         // Test: Extract the "x" field (single level) - this works
-        let single_path = VariantPath::try_from("$.x").unwrap();
+        let single_path = VariantPath::try_from("x").unwrap();
         let field = Field::new("result", DataType::Int32, true);
         let options =
             GetOptions::new_with_path(single_path).with_as_type(Some(FieldRef::from(field)));
@@ -2470,7 +2581,7 @@ mod test {
         println!("Single path 'x' works - result: {result:?}");
 
         // Test: Try nested path "a.x" - this is what we need to implement
-        let nested_path = VariantPath::try_from("$.a").unwrap().join("x");
+        let nested_path = VariantPath::try_from("a").unwrap().join("x");
         let field = Field::new("result", DataType::Int32, true);
         let options =
             GetOptions::new_with_path(nested_path).with_as_type(Some(FieldRef::from(field)));
@@ -2503,7 +2614,7 @@ mod test {
         let shredded_field = VariantArray::try_new(&shredded).unwrap().field("result");
         assert!(requested_field_is_shredded(Some(&shredded_field)));
 
-        let options = GetOptions::new_with_path(VariantPath::try_from("$.field_name").unwrap())
+        let options = GetOptions::new_with_path(VariantPath::try_from("field_name").unwrap())
             .with_as_type(Some(FieldRef::from(shredded_field)));
         let err = variant_get(&shredded, options).unwrap_err();
         assert!(
@@ -2515,7 +2626,7 @@ mod test {
     #[test]
     fn test_variant_get_list_element_wildcard_is_invalid_argument() {
         let (unshredded, _) = create_variant_get_as_variant_test_data();
-        let options = GetOptions::new_with_path(VariantPath::try_from("$.field_name[*]").unwrap());
+        let options = GetOptions::new_with_path(VariantPath::try_from("field_name[*]").unwrap());
         let err = variant_get(&unshredded, options).unwrap_err();
         assert!(
             matches!(err, ArrowError::InvalidArgumentError(_)),
@@ -2531,7 +2642,7 @@ mod test {
         // indexing into a struct typed_value can never match: all-null variant output
         for as_type in [Some(FieldRef::from(variant_field)), None] {
             let options =
-                GetOptions::new_with_path(VariantPath::try_from("$.field_name[0]").unwrap())
+                GetOptions::new_with_path(VariantPath::try_from("field_name[0]").unwrap())
                     .with_as_type(as_type);
             let result = variant_get(&shredded, options).unwrap();
             let result_variant = VariantArray::try_new(&result).unwrap();
@@ -2565,7 +2676,7 @@ mod test {
         input: &ArrayRef,
         variant_field: &Field,
     ) {
-        let options = GetOptions::new_with_path(VariantPath::try_from("$.field_name").unwrap())
+        let options = GetOptions::new_with_path(VariantPath::try_from("field_name").unwrap())
             .with_as_type(Some(FieldRef::from(variant_field.clone())));
 
         let result = variant_get(input, options).unwrap();
@@ -3007,7 +3118,7 @@ mod test {
 
         for safe in [true, false] {
             let options = GetOptions {
-                path: VariantPath::try_from("$.nonexistent_field").unwrap(),
+                path: VariantPath::try_from("nonexistent_field").unwrap(),
                 as_type: Some(Arc::new(Field::new("result", DataType::Int32, true))),
                 cast_options: CastOptions {
                     safe,
@@ -3128,7 +3239,7 @@ mod test {
         // 2. The "a" field's typed_value nulls
         // 3. The "x" field's typed_value nulls
         let options = GetOptions {
-            path: VariantPath::try_from("$.a.x").unwrap(),
+            path: VariantPath::try_from("a.x").unwrap(),
             as_type: Some(Arc::new(Field::new("result", DataType::Int32, true))),
             cast_options: CastOptions::default(),
         };
@@ -3247,7 +3358,7 @@ mod test {
         // Test 1: nullable field (should allow nulls from cast failures)
         let nullable_field = Arc::new(Field::new("result", DataType::Int32, true));
         let options_nullable = GetOptions {
-            path: VariantPath::try_from("$.x").unwrap(),
+            path: VariantPath::try_from("x").unwrap(),
             as_type: Some(nullable_field.clone()),
             cast_options: CastOptions::default(),
         };
@@ -3300,7 +3411,7 @@ mod test {
         // Test 2: non-nullable field (behavior should be the same with safe casting)
         let non_nullable_field = Arc::new(Field::new("result", DataType::Int32, false));
         let options_non_nullable = GetOptions {
-            path: VariantPath::try_from("$.x").unwrap(),
+            path: VariantPath::try_from("x").unwrap(),
             as_type: Some(non_nullable_field.clone()),
             cast_options: CastOptions::default(), // safe=true by default
         };
@@ -3475,7 +3586,7 @@ mod test {
         let variant_array = create_comprehensive_nested_shredded_variant();
 
         // Extract "outer" field using path-based variant_get
-        let path = VariantPath::try_from("$.outer").unwrap();
+        let path = VariantPath::try_from("outer").unwrap();
         let inner_field = Field::new("inner", DataType::Int32, true);
         let result_type = DataType::Struct(Fields::from(vec![inner_field]));
 
@@ -3520,7 +3631,7 @@ mod test {
         let variant_array = create_comprehensive_nested_shredded_variant();
 
         // Extract "outer.inner" field using path-based variant_get
-        let path = VariantPath::try_from("$.outer").unwrap().join("inner");
+        let path = VariantPath::try_from("outer").unwrap().join("inner");
 
         let options = GetOptions {
             path,
@@ -4797,7 +4908,7 @@ mod test {
         let all_nulls_field_ref = FieldRef::from(Field::new("result", DataType::Int32, true));
         let all_nulls_result = variant_get(
             &variant_array,
-            GetOptions::new_with_path(VariantPath::try_from("$.all_nulls").unwrap())
+            GetOptions::new_with_path(VariantPath::try_from("all_nulls").unwrap())
                 .with_as_type(Some(all_nulls_field_ref)),
         )
         .unwrap();
@@ -4807,7 +4918,7 @@ mod test {
         let some_nulls_field_ref = FieldRef::from(Field::new("result", DataType::Int32, true));
         let some_nulls_result = variant_get(
             &variant_array,
-            GetOptions::new_with_path(VariantPath::try_from("$.some_nulls").unwrap())
+            GetOptions::new_with_path(VariantPath::try_from("some_nulls").unwrap())
                 .with_as_type(Some(some_nulls_field_ref)),
         )
         .unwrap();
@@ -4822,7 +4933,7 @@ mod test {
         ));
         let struct_result = variant_get(
             &variant_array,
-            GetOptions::new_with_path(VariantPath::try_from("$.struct_field").unwrap())
+            GetOptions::new_with_path(VariantPath::try_from("struct_field").unwrap())
                 .with_as_type(Some(struct_field_ref)),
         )
         .unwrap();
@@ -4914,7 +5025,7 @@ mod test {
 
         for (request_type, expected) in expectations {
             let options =
-                GetOptions::new_with_path(VariantPath::try_from("$.outer").unwrap().join("list"))
+                GetOptions::new_with_path(VariantPath::try_from("outer").unwrap().join("list"))
                     .with_as_type(Some(FieldRef::from(Field::new(
                         "result",
                         request_type.clone(),
@@ -4932,7 +5043,7 @@ mod test {
             (2, vec![Some(3), None]),
         ] {
             let index_options = GetOptions::new_with_path(
-                VariantPath::try_from("$.outer")
+                VariantPath::try_from("outer")
                     .unwrap()
                     .join("list")
                     .join(idx),

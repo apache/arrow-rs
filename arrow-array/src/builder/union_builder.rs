@@ -3,89 +3,81 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::builder::ArrayBuilder;
+use crate::builder::PrimitiveBuilder;
 use crate::builder::buffer_builder::{Int8BufferBuilder, Int32BufferBuilder};
-use crate::{ArrayRef, ArrowPrimitiveType, UnionArray, make_array};
-use arrow_buffer::NullBufferBuilder;
-use arrow_buffer::{ArrowNativeType, Buffer, ScalarBuffer};
-use arrow_data::ArrayDataBuilder;
+use crate::{ArrayRef, ArrowPrimitiveType, UnionArray};
+use arrow_buffer::ScalarBuffer;
 use arrow_schema::{ArrowError, DataType, Field};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// `FieldData` is a helper struct to track the state of the fields in the `UnionBuilder`.
-#[derive(Debug)]
-struct FieldData {
-    /// The type id for this field
-    type_id: i8,
-    /// The Arrow data type represented in the `values_buffer`, which is untyped
-    data_type: DataType,
-    /// A buffer containing the values for this field in raw bytes
-    values_buffer: Box<dyn FieldDataValues>,
-    ///  The number of array slots represented by the buffer
-    slots: usize,
-    /// A builder for the null bitmap
-    null_buffer_builder: NullBufferBuilder,
-}
+/// A type-erased [`PrimitiveBuilder`] used by [`FieldData`].
+///
+/// [`ArrayBuilder`] has no `append_null`, which a sparse union needs, and no
+/// data type accessor. `append_value` stays off this trait because it is
+/// generic over `T::Native`.
+trait FieldBuilder: ArrayBuilder {
+    fn data_type(&self) -> DataType;
 
-/// A type-erased growable value buffer used by [`FieldData`]
-trait FieldDataValues: std::fmt::Debug + Send + Sync {
-    fn as_mut_any(&mut self) -> &mut dyn Any;
+    fn is_type(&self, data_type: &DataType) -> bool;
 
     fn append_null(&mut self);
-
-    fn finish(&mut self) -> Buffer;
-
-    fn finish_cloned(&self) -> Buffer;
 }
 
-impl<T: ArrowNativeType> FieldDataValues for Vec<T> {
-    fn as_mut_any(&mut self) -> &mut dyn Any {
-        self
+impl<T: ArrowPrimitiveType> FieldBuilder for PrimitiveBuilder<T> {
+    fn data_type(&self) -> DataType {
+        T::DATA_TYPE.clone()
+    }
+
+    fn is_type(&self, data_type: &DataType) -> bool {
+        data_type == &T::DATA_TYPE
     }
 
     fn append_null(&mut self) {
-        self.push(T::default())
+        PrimitiveBuilder::<T>::append_null(self)
     }
+}
 
-    fn finish(&mut self) -> Buffer {
-        Buffer::from_vec(std::mem::take(self))
-    }
+/// `FieldData` is a helper struct to track the state of the fields in the `UnionBuilder`.
+struct FieldData {
+    /// The type id for this field
+    type_id: i8,
+    /// The builder for this field, which also carries its data type
+    builder: Box<dyn FieldBuilder>,
+}
 
-    fn finish_cloned(&self) -> Buffer {
-        Buffer::from_slice_ref(self.as_slice())
+impl std::fmt::Debug for FieldData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FieldData")
+            .field("type_id", &self.type_id)
+            .field("data_type", &self.builder.data_type())
+            .field("len", &self.builder.len())
+            .finish()
     }
 }
 
 impl FieldData {
     /// Creates a new `FieldData`.
-    fn new<T: ArrowPrimitiveType>(type_id: i8, data_type: DataType, capacity: usize) -> Self {
+    fn new<T: ArrowPrimitiveType>(type_id: i8, capacity: usize) -> Self {
         Self {
             type_id,
-            data_type,
-            slots: 0,
-            values_buffer: Box::new(Vec::<T::Native>::with_capacity(capacity)),
-            null_buffer_builder: NullBufferBuilder::new(capacity),
+            builder: Box::new(PrimitiveBuilder::<T>::with_capacity(capacity)),
         }
     }
 
-    /// Appends a single value to this `FieldData`'s `values_buffer`.
+    /// Appends a single value to this `FieldData`.
     fn append_value<T: ArrowPrimitiveType>(&mut self, v: T::Native) {
-        self.values_buffer
-            .as_mut_any()
-            .downcast_mut::<Vec<T::Native>>()
+        self.builder
+            .as_any_mut()
+            .downcast_mut::<PrimitiveBuilder<T>>()
             .expect("Tried to append unexpected type")
-            .push(v);
-
-        self.null_buffer_builder.append(true);
-        self.slots += 1;
+            .append_value(v);
     }
 
     /// Appends a null to this `FieldData`.
     fn append_null(&mut self) {
-        self.values_buffer.append_null();
-        self.null_buffer_builder.append(false);
-        self.slots += 1;
+        self.builder.append_null();
     }
 }
 
@@ -211,27 +203,22 @@ impl UnionBuilder {
 
         let mut field_data = match self.fields.remove(&type_name) {
             Some(data) => {
-                if data.data_type != T::DATA_TYPE {
+                if !data.builder.is_type(&T::DATA_TYPE) {
                     return Err(ArrowError::InvalidArgumentError(format!(
                         "Attempt to write col \"{}\" with type {} doesn't match existing type {}",
                         type_name,
                         T::DATA_TYPE,
-                        data.data_type
+                        data.builder.data_type()
                     )));
                 }
                 data
             }
             None => match self.value_offset_builder {
-                Some(_) => FieldData::new::<T>(
-                    self.fields.len() as i8,
-                    T::DATA_TYPE,
-                    self.initial_capacity,
-                ),
+                Some(_) => FieldData::new::<T>(self.fields.len() as i8, self.initial_capacity),
                 // In the case of a sparse union, we should pass the maximum of the currently length and the capacity.
                 None => {
                     let mut fd = FieldData::new::<T>(
                         self.fields.len() as i8,
-                        T::DATA_TYPE,
                         self.len.max(self.initial_capacity),
                     );
                     for _ in 0..self.len {
@@ -246,7 +233,7 @@ impl UnionBuilder {
         match &mut self.value_offset_builder {
             // Dense Union
             Some(offset_builder) => {
-                offset_builder.append(field_data.slots as i32);
+                offset_builder.append(field_data.builder.len() as i32);
             }
             // Sparse Union
             None => {
@@ -278,21 +265,11 @@ impl UnionBuilder {
                     name,
                     FieldData {
                         type_id,
-                        data_type,
-                        mut values_buffer,
-                        slots,
-                        mut null_buffer_builder,
+                        mut builder,
                     },
                 )| {
-                    // SAFETY: builder is constructed from valid value buffer, slot count, and null buffer maintained by the builder
-                    let array_ref = make_array(unsafe {
-                        ArrayDataBuilder::new(data_type.clone())
-                            .add_buffer(values_buffer.finish())
-                            .len(slots)
-                            .nulls(null_buffer_builder.finish())
-                            .build_unchecked()
-                    });
-                    children.push(array_ref);
+                    let data_type = builder.data_type();
+                    children.push(builder.finish());
                     (type_id, Arc::new(Field::new(name, data_type, false)))
                 },
             )
@@ -313,27 +290,12 @@ impl UnionBuilder {
         let union_fields: Vec<_> = self
             .fields
             .iter()
-            .map(|(name, field_data)| {
-                let FieldData {
-                    type_id,
-                    data_type,
-                    values_buffer,
-                    slots,
-                    null_buffer_builder,
-                } = field_data;
-
-                // SAFETY: builder is constructed from valid value buffer, slot count, and null buffer maintained by the builder
-                let array_ref = make_array(unsafe {
-                    ArrayDataBuilder::new(data_type.clone())
-                        .add_buffer(values_buffer.finish_cloned())
-                        .len(*slots)
-                        .nulls(null_buffer_builder.finish_cloned())
-                        .build_unchecked()
-                });
-                children.push(array_ref);
+            .map(|(name, FieldData { type_id, builder })| {
+                let data_type = builder.data_type();
+                children.push(builder.finish_cloned());
                 (
                     *type_id,
-                    Arc::new(Field::new(name.clone(), data_type.clone(), false)),
+                    Arc::new(Field::new(name.clone(), data_type, false)),
                 )
             })
             .collect();
@@ -356,8 +318,11 @@ impl ArrayBuilder for UnionBuilder {
 
     /// Builds the array
     fn finish(&mut self) -> ArrayRef {
-        // Even simpler - just move the builder using mem::take and replace with default
-        let builder = std::mem::take(self);
+        let empty = match self.value_offset_builder {
+            Some(_) => Self::with_capacity_dense(self.initial_capacity),
+            None => Self::with_capacity_sparse(self.initial_capacity),
+        };
+        let builder = std::mem::replace(self, empty);
 
         // Since UnionBuilder controls all invariants, this should never fail
         Arc::new(builder.build().unwrap())
@@ -441,6 +406,51 @@ mod tests {
         assert_eq!(int_array2.value(1), 4);
         assert_eq!(float_array2.value(0), 3.0);
         assert_eq!(float_array2.value(1), 5.0);
+    }
+
+    #[test]
+    fn test_union_builder_finish_preserves_mode() {
+        for mut builder in [UnionBuilder::new_dense(), UnionBuilder::new_sparse()] {
+            builder.append::<Int32Type>("a", 1).unwrap();
+            let first = builder.finish();
+            builder.append::<Int32Type>("a", 2).unwrap();
+            let second = builder.finish();
+            assert_eq!(first.data_type(), second.data_type());
+        }
+    }
+
+    #[test]
+    fn test_union_builder_child_data_types() {
+        use crate::types::{Decimal128Type, TimestampMicrosecondType};
+
+        let mut builder = UnionBuilder::new_dense();
+        builder.append::<Int32Type>("i", 1).unwrap();
+        builder
+            .append::<TimestampMicrosecondType>("ts", 1_000_000)
+            .unwrap();
+        builder.append_null::<Decimal128Type>("d").unwrap();
+        builder.append::<Decimal128Type>("d", 123).unwrap();
+        builder.append_null::<Int32Type>("i").unwrap();
+
+        let union = builder.build().unwrap();
+        assert_eq!(union.len(), 5);
+
+        let int_array = union.child(0).as_primitive::<Int32Type>();
+        assert_eq!(int_array.data_type(), &DataType::Int32);
+        assert_eq!(int_array.len(), 2);
+        assert!(int_array.is_null(1));
+
+        let ts_array = union.child(1).as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(
+            ts_array.data_type(),
+            &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None)
+        );
+        assert_eq!(ts_array.value(0), 1_000_000);
+
+        let decimal_array = union.child(2).as_primitive::<Decimal128Type>();
+        assert_eq!(decimal_array.data_type(), &DataType::Decimal128(38, 10));
+        assert!(decimal_array.is_null(0));
+        assert_eq!(decimal_array.value(1), 123);
     }
 
     #[test]

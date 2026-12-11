@@ -16,7 +16,6 @@ use arrow::buffer::NullBuffer;
 use arrow::compute::CastOptions;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use arrow::error::{ArrowError, Result};
-use indexmap::IndexMap;
 use parquet_variant::{Variant, VariantBuilderExt, VariantPath, VariantPathElement};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -339,9 +338,19 @@ impl<'a> VariantToShreddedArrayVariantRowBuilder<'a> {
     }
 }
 
+fn duplicate_field_name(field_name: &[u8]) -> ArrowError {
+    ArrowError::InvalidArgumentError(format!(
+        "Duplicate field name: {}",
+        String::from_utf8_lossy(field_name)
+    ))
+}
+
 pub(crate) struct VariantToShreddedObjectVariantRowBuilder<'a> {
     value_builder: VariantValueArrayBuilder,
-    typed_value_builders: IndexMap<&'a str, VariantToShreddedVariantRowBuilder<'a>>,
+    /// One builder per shredded field, in the order of the output fields.
+    typed_value_builders: Vec<(&'a str, VariantToShreddedVariantRowBuilder<'a>)>,
+    /// The names of `typed_value_builders` as bytes, sorted, each with its builder's index.
+    sorted_field_names: Vec<(&'a [u8], usize)>,
     typed_value_nulls: NullBufferBuilder,
     nulls: NullBufferBuilder,
     null_value: NullValue,
@@ -368,9 +377,22 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
             )?;
             Ok((field.name().as_str(), builder))
         });
-        let typed_value_builders: IndexMap<_, _> = typed_value_builders.collect::<Result<_>>()?;
+        let typed_value_builders: Vec<_> = typed_value_builders.collect::<Result<_>>()?;
+        let mut sorted_field_names: Vec<_> = typed_value_builders
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _))| (name.as_bytes(), index))
+            .collect();
+        sorted_field_names.sort_unstable();
+        if let Some(pair) = sorted_field_names
+            .windows(2)
+            .find(|pair| pair[0].0 == pair[1].0)
+        {
+            return Err(duplicate_field_name(pair[0].0));
+        }
         Ok(Self {
             value_builder: VariantValueArrayBuilder::new(capacity),
+            sorted_field_names,
             seen: vec![false; typed_value_builders.len()],
             typed_value_builders,
             typed_value_nulls: NullBufferBuilder::new(capacity),
@@ -390,7 +412,7 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
     }
 
     fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
-        let Variant::Object(ref obj) = value else {
+        let Variant::Object(ref object) = value else {
             // Not an object => fall back
             self.nulls.append_non_null();
             self.value_builder.append_value(value);
@@ -401,32 +423,46 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
             return Ok(false);
         };
 
-        // Route the object's fields by name as either shredded or unshredded
+        // Route the object's fields by name as either shredded or unshredded. An unshredded field
+        // keeps its field id and its encoded bytes, because the leftover `value` column uses the
+        // same metadata dictionary.
         let Self {
             value_builder,
             typed_value_builders,
+            sorted_field_names,
             seen,
             ..
         } = self;
         seen.fill(false);
+        let object = object.view();
         let mut builder = value_builder.builder_ext(value.metadata());
         // Error on a repeated unshredded field instead of overwriting it
         let mut object_builder = builder.try_new_object()?.with_validate_unique_fields(true);
         let mut partially_shredded = false;
-        for (field_name, value) in obj.iter() {
-            match typed_value_builders.get_full_mut(field_name) {
-                Some((index, _, typed_value_builder)) => {
+        // The object builder only catches a repeated field id. A sorted dictionary holds each name
+        // once, so that suffices; an unsorted one may repeat a name under distinct ids. The spec
+        // lists an object's fields in name order, so such a repeat follows its first occurrence.
+        let check_adjacent_names = !value.metadata().is_sorted();
+        for i in 0..object.len() {
+            let field_name = object.field_name(i)?;
+            let field = object.field(i)?;
+            match sorted_field_names.binary_search_by(|(name, _)| name.cmp(&field_name)) {
+                Ok(position) => {
+                    let index = sorted_field_names[position].1;
                     // A repeated field would append a second row to this builder
                     if seen[index] {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Duplicate field name: {field_name}"
-                        )));
+                        return Err(duplicate_field_name(field_name));
                     }
-                    typed_value_builder.append_value(value)?;
+                    typed_value_builders[index]
+                        .1
+                        .append_value(field.try_to_variant()?)?;
                     seen[index] = true;
                 }
-                None => {
-                    object_builder.try_insert_bytes(field_name, value)?;
+                Err(_) => {
+                    if check_adjacent_names && i > 0 && object.field_name(i - 1)? == field_name {
+                        return Err(duplicate_field_name(field_name));
+                    }
+                    object_builder.insert_encoded(object.field_id(i)?, field.bytes()?)?;
                     partially_shredded = true;
                 }
             }
@@ -533,8 +569,8 @@ impl IntoShreddingField for (DataType, bool) {
 /// should be shredded and with what types. Fields are nullable by default; pass
 /// a `(data_type, nullable)` pair or a `FieldRef` to control nullability.
 ///
-/// `[*]` represents the shared element schema of a list, so `$.items[*].id` and
-/// `$.items[*].name` describe fields on the same list element struct. Numeric
+/// `[*]` represents the shared element schema of a list, so `items[*].id` and
+/// `items[*].name` describe fields on the same list element struct. Numeric
 /// indexes refer to concrete list elements and are rejected by this builder.
 ///
 /// # Example
@@ -549,12 +585,12 @@ impl IntoShreddingField for (DataType, bool) {
 ///     // Define the shredding schema using the builder
 ///     let shredding_type = ShreddedSchemaBuilder::default()
 ///     // store the "time" field as a separate UTC timestamp
-///     .with_path("$.time", (&DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), true))?
+///     .with_path("time", (&DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), true))?
 ///     // store hostname as non-nullable Utf8
-///     .with_path("$.hostname", (&DataType::Utf8, false))?
+///     .with_path("hostname", (&DataType::Utf8, false))?
 ///     // pass a FieldRef directly
 ///     .with_path(
-///         "$.metadata.trace_id",
+///         "metadata.trace_id",
 ///         Arc::new(Field::new("trace_id", DataType::FixedSizeBinary(16), false)),
 ///     )?
 ///     // field name with a dot: use VariantPath to avoid splitting
@@ -563,7 +599,7 @@ impl IntoShreddingField for (DataType, bool) {
 ///         &DataType::Float64,
 ///     )?
 ///     // [*] describes the shared schema for every element of a list
-///     .with_path("$.items[*].id", &DataType::Int64)?
+///     .with_path("items[*].id", &DataType::Int64)?
 ///     .build();
 ///    Ok(())
 /// }
@@ -581,10 +617,11 @@ impl ShreddedSchemaBuilder {
         Self::default()
     }
 
-    /// Insert a typed path into the schema.
+    /// Insert a typed path into the schema using dot notation (or any
+    /// [`VariantPath`] convertible).
     ///
-    /// String paths use the [`VariantPath`] syntax, so `"$.a.b.c"` creates a
-    /// nested structure.
+    /// The path uses dot notation to specify nested fields.
+    /// For example, "a.b.c" will create a nested structure.
     ///
     /// # Arguments
     ///
@@ -1261,7 +1298,7 @@ mod tests {
             VariantValue::from(mock_uuid),
         )])]);
         let target = ShreddedSchemaBuilder::default()
-            .with_path("$.id", DataType::FixedSizeBinary(16))
+            .with_path("id", DataType::FixedSizeBinary(16))
             .unwrap()
             .build();
 
@@ -1805,9 +1842,9 @@ mod tests {
 
         // Target schema is List<Struct<id:int64,name:utf8>>
         let list_schema = ShreddedSchemaBuilder::default()
-            .with_path("$[*].id", &DataType::Int64)
+            .with_path("[*].id", &DataType::Int64)
             .unwrap()
-            .with_path("$[*].name", &DataType::Utf8)
+            .with_path("[*].name", &DataType::Utf8)
             .unwrap()
             .build();
         let result = shred_variant(&input, &list_schema).unwrap();
@@ -1919,8 +1956,8 @@ mod tests {
         // Create target schema: struct<score: float64, age: int64>
         // Both types are supported for shredding
         let target_schema = ShreddedSchemaBuilder::default()
-            .with_path("$.score", &DataType::Float64)?
-            .with_path("$.age", &DataType::Int64)?
+            .with_path("score", &DataType::Float64)?
+            .with_path("age", &DataType::Int64)?
             .build();
 
         let result = shred_variant(&input, &target_schema).unwrap();
@@ -2317,7 +2354,7 @@ mod tests {
 
         // Test with schema containing only id field
         let schema1 = ShreddedSchemaBuilder::default()
-            .with_path("$.id", &DataType::Int32)?
+            .with_path("id", &DataType::Int32)?
             .build();
         let result1 = shred_variant(&input, &schema1).unwrap();
         let value_field1 = result1.value_column();
@@ -2325,8 +2362,8 @@ mod tests {
 
         // Test with schema containing id and age fields
         let schema2 = ShreddedSchemaBuilder::default()
-            .with_path("$.id", &DataType::Int32)?
-            .with_path("$.age", &DataType::Int64)?
+            .with_path("id", &DataType::Int32)?
+            .with_path("age", &DataType::Int64)?
             .build();
         let result2 = shred_variant(&input, &schema2).unwrap();
         let value_field2 = result2.value_column();
@@ -2334,15 +2371,30 @@ mod tests {
 
         // Test with schema containing all fields
         let schema3 = ShreddedSchemaBuilder::default()
-            .with_path("$.id", &DataType::Int32)?
-            .with_path("$.age", &DataType::Int64)?
-            .with_path("$.score", &DataType::Float64)?
+            .with_path("id", &DataType::Int32)?
+            .with_path("age", &DataType::Int64)?
+            .with_path("score", &DataType::Float64)?
             .build();
         let result3 = shred_variant(&input, &schema3).unwrap();
         let value_field3 = result3.value_column();
         assert!(value_field3.is_null(0)); // fully shredded, no remaining fields
 
         Ok(())
+    }
+
+    #[test]
+    fn test_shredding_schema_with_duplicate_field_names_errors() {
+        let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"a": 1}"#]));
+        let input = crate::json_to_variant(&json).unwrap();
+        let as_type = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("a", DataType::Int64, true),
+        ]));
+        let err = shred_variant(&input, &as_type).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: Duplicate field name: a"
+        );
     }
 
     #[test]
@@ -2364,7 +2416,7 @@ mod tests {
                 None,
             );
             // The duplicate is either shredded ("a") or left unshredded ("b")
-            for path in ["$.a", "$.b"] {
+            for path in ["a", "b"] {
                 let as_type = ShreddedSchemaBuilder::default()
                     .with_path(path, &DataType::Int8)?
                     .build();
@@ -2413,8 +2465,8 @@ mod tests {
         ]);
 
         let target_schema = ShreddedSchemaBuilder::default()
-            .with_path("$.id", DataType::FixedSizeBinary(16))?
-            .with_path("$.session_id", DataType::FixedSizeBinary(16))?
+            .with_path("id", DataType::FixedSizeBinary(16))?
+            .with_path("session_id", DataType::FixedSizeBinary(16))?
             .build();
 
         let result = shred_variant(&input, &target_schema).unwrap();
@@ -2843,8 +2895,8 @@ mod tests {
     #[test]
     fn test_variant_schema_builder_simple() -> Result<()> {
         let shredding_type = ShreddedSchemaBuilder::default()
-            .with_path("$.a", &DataType::Int64)?
-            .with_path("$.b", &DataType::Float64)?
+            .with_path("a", &DataType::Int64)?
+            .with_path("b", &DataType::Float64)?
             .build();
 
         assert_eq!(
@@ -2861,9 +2913,9 @@ mod tests {
     #[test]
     fn test_variant_schema_builder_nested() -> Result<()> {
         let shredding_type = ShreddedSchemaBuilder::default()
-            .with_path("$.a", &DataType::Int64)?
-            .with_path("$.b.c", &DataType::Utf8)?
-            .with_path("$.b.d", &DataType::Float64)?
+            .with_path("a", &DataType::Int64)?
+            .with_path("b.c", &DataType::Utf8)?
+            .with_path("b.d", &DataType::Float64)?
             .build();
 
         assert_eq!(
@@ -2887,8 +2939,8 @@ mod tests {
     #[test]
     fn test_variant_schema_builder_list() -> Result<()> {
         let shredding_type = ShreddedSchemaBuilder::default()
-            .with_path("$.items[*].id", &DataType::Int64)?
-            .with_path("$.items[*].name", &DataType::Utf8)?
+            .with_path("items[*].id", &DataType::Int64)?
+            .with_path("items[*].name", &DataType::Utf8)?
             .build();
 
         assert_eq!(
@@ -2912,7 +2964,7 @@ mod tests {
     #[test]
     fn test_variant_schema_builder_nested_lists() -> Result<()> {
         let shredding_type = ShreddedSchemaBuilder::default()
-            .with_path("$.matrix[*][*]", (&DataType::Float64, false))?
+            .with_path("matrix[*][*]", (&DataType::Float64, false))?
             .build();
 
         assert_eq!(
@@ -2929,7 +2981,7 @@ mod tests {
 
     #[test]
     fn test_variant_schema_builder_rejects_list_indexes() {
-        for (path, index) in [("$.items[0].id", 0), ("$.items[42].name", 42)] {
+        for (path, index) in [("items[0].id", 0), ("items[42].name", 42)] {
             let error = ShreddedSchemaBuilder::default()
                 .with_path(path, &DataType::Int64)
                 .err()
@@ -2968,10 +3020,10 @@ mod tests {
     fn test_variant_schema_builder_custom_nullability() -> Result<()> {
         let shredding_type = ShreddedSchemaBuilder::default()
             .with_path(
-                "$.foo",
+                "foo",
                 Arc::new(Field::new("should_be_renamed", DataType::Utf8, false)),
             )?
-            .with_path("$.bar", (&DataType::Int64, false))?
+            .with_path("bar", (&DataType::Int64, false))?
             .build();
 
         let DataType::Struct(fields) = shredding_type else {
@@ -3005,8 +3057,8 @@ mod tests {
         ]);
 
         let shredding_type = ShreddedSchemaBuilder::default()
-            .with_path("$.time", &DataType::Int64)?
-            .with_path("$.hostname", &DataType::Utf8)?
+            .with_path("time", &DataType::Int64)?
+            .with_path("hostname", &DataType::Utf8)?
             .build();
 
         let result = shred_variant(&input, &shredding_type).unwrap();
@@ -3090,8 +3142,8 @@ mod tests {
     #[test]
     fn test_variant_schema_builder_conflicting_path() -> Result<()> {
         let shredding_type = ShreddedSchemaBuilder::default()
-            .with_path("$.a", &DataType::Int64)?
-            .with_path("$.a", &DataType::Float64)?
+            .with_path("a", &DataType::Int64)?
+            .with_path("a", &DataType::Float64)?
             .build();
 
         assert_eq!(
@@ -3119,7 +3171,7 @@ mod tests {
     #[test]
     fn test_variant_schema_builder_empty_path() -> Result<()> {
         let shredding_type = ShreddedSchemaBuilder::default()
-            .with_path("$", &DataType::Int64)?
+            .with_path("", &DataType::Int64)?
             .build();
 
         assert_eq!(shredding_type, DataType::Int64);
