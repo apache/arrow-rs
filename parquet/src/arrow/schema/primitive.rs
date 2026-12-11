@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::arrow::arrow_reader::ArrowTypeHintOptions;
 use crate::basic::{
     ConvertedType, IntType, LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
 };
@@ -16,17 +17,18 @@ use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, IntervalUnit, TimeUnit};
 pub fn convert_primitive(
     parquet_type: &Type,
     arrow_type_hint: Option<DataType>,
+    hint_options: &ArrowTypeHintOptions
 ) -> Result<DataType> {
     let physical_type = from_parquet(parquet_type)?;
     Ok(match arrow_type_hint {
-        Some(hint) => apply_hint(physical_type, hint),
+        Some(hint) => apply_hint(physical_type, hint, hint_options),
         None => physical_type,
     })
 }
 
 /// Uses an type hint from the embedded arrow schema to aid in faithfully
 /// reproducing the data as it was written into parquet
-fn apply_hint(parquet: DataType, hint: DataType) -> DataType {
+fn apply_hint(parquet: DataType, hint: DataType, hint_options: &ArrowTypeHintOptions) -> DataType {
     match (&parquet, &hint) {
         // Not all time units can be represented as LogicalType / ConvertedType
         (DataType::Int32 | DataType::Int64, DataType::Timestamp(_, _)) => hint,
@@ -59,17 +61,17 @@ fn apply_hint(parquet: DataType, hint: DataType) -> DataType {
         ) => hint,
 
         // Determine offset size
-        (DataType::Utf8, DataType::LargeUtf8) => hint,
-        (DataType::Binary, DataType::LargeBinary) => hint,
+        (DataType::Utf8, DataType::LargeUtf8) => hint_options.apply_string_hint(hint),
+        (DataType::Binary, DataType::LargeBinary) => hint_options.apply_binary_hint(hint),
 
         // Read as Utf8
-        (DataType::Binary, DataType::Utf8) => hint,
-        (DataType::Binary, DataType::LargeUtf8) => hint,
-        (DataType::Binary, DataType::Utf8View) => hint,
+        (DataType::Binary, DataType::Utf8) => hint_options.apply_binary_hint(hint),
+        (DataType::Binary, DataType::LargeUtf8) => hint_options.apply_binary_hint(hint),
+        (DataType::Binary, DataType::Utf8View) => hint_options.apply_binary_hint(hint),
 
         // Determine view type
-        (DataType::Utf8, DataType::Utf8View) => hint,
-        (DataType::Binary, DataType::BinaryView) => hint,
+        (DataType::Utf8, DataType::Utf8View) => hint_options.apply_string_hint(hint),
+        (DataType::Binary, DataType::BinaryView) =>  hint_options.apply_binary_hint(hint),
 
         // Determine interval time unit (#1666)
         (DataType::Interval(_), DataType::Interval(_)) => hint,
@@ -82,7 +84,7 @@ fn apply_hint(parquet: DataType, hint: DataType) -> DataType {
         // Potentially preserve dictionary encoding
         (_, DataType::Dictionary(_, value)) => {
             // Apply hint to inner type
-            let hinted = apply_hint(parquet, value.as_ref().clone());
+            let hinted = apply_hint(parquet, value.as_ref().clone(), hint_options);
 
             // If matches dictionary value - preserve dictionary
             // otherwise use hinted inner type
@@ -399,7 +401,7 @@ mod tests {
     }
 
     fn assert_err_contains(ty: &Type, needle: &str) {
-        let err = convert_primitive(ty, None).expect_err("expected an error");
+        let err = convert_primitive(ty, None, &ArrowTypeHintOptions::default()).expect_err("expected an error");
         let msg = err.to_string();
         assert!(msg.contains(needle), "expected {needle:?} in error: {msg}");
     }
@@ -421,11 +423,11 @@ mod tests {
     #[test]
     fn decimal_accepts_valid_lengths() {
         assert!(matches!(
-            convert_primitive(&flba_decimal_logical(16), None).unwrap(),
+            convert_primitive(&flba_decimal_logical(16), None, &ArrowTypeHintOptions::default()).unwrap(),
             DataType::Decimal128(_, _)
         ));
         assert!(matches!(
-            convert_primitive(&flba_decimal_logical(32), None).unwrap(),
+            convert_primitive(&flba_decimal_logical(32), None, &ArrowTypeHintOptions::default()).unwrap(),
             DataType::Decimal256(_, _)
         ));
     }
@@ -440,7 +442,7 @@ mod tests {
     #[test]
     fn interval_accepts_length_12() {
         assert_eq!(
-            convert_primitive(&flba_interval(12), None).unwrap(),
+            convert_primitive(&flba_interval(12), None, &ArrowTypeHintOptions::default()).unwrap(),
             DataType::Interval(IntervalUnit::DayTime)
         );
     }

@@ -176,7 +176,7 @@ pub fn parquet_to_arrow_field_levels_with_virtual(
     }
 
     // Convert the regular schema first
-    let mut parquet_field = match complex::convert_schema(schema, mask, hint)? {
+    let mut parquet_field = match complex::convert_schema(schema, mask, hint, arrow_type_hint_options)? {
         Some(field) => field,
         None if virtual_columns.is_empty() => {
             return Ok(FieldLevels {

@@ -564,6 +564,15 @@ pub enum ArrowStringType {
     Utf8View,
 }
 
+impl ArrowStringType {
+    pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
+        match &self {
+            ArrowStringType::Utf8 => arrow_schema::DataType::Utf8,
+            ArrowStringType::LargeUtf8 => arrow_schema::DataType::LargeUtf8,
+            ArrowStringType::Utf8View => arrow_schema::DataType::Utf8View
+        }
+    }
+}
 /// Arrow binary type as which to read Parquet BINARY columns
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrowBinaryType {
@@ -573,6 +582,16 @@ pub enum ArrowBinaryType {
     LargeBinary,
     /// Read Parquet STRING as Arrow BinaryViewArrays
     BinaryView
+}
+
+impl ArrowBinaryType {
+    pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
+        match &self {
+            ArrowBinaryType::Binary => arrow_schema::DataType::LargeBinary,
+            ArrowBinaryType::LargeBinary => arrow_schema::DataType::LargeBinary,
+            ArrowBinaryType::BinaryView => arrow_schema::DataType::BinaryView
+        }
+    }
 }
 
 /// Arrow list type as which to read Parquet LIST columns
@@ -591,7 +610,16 @@ pub enum ArrowListType {
 pub struct ArrowTypeHintOptions {
     string_hint: Option<ArrowStringType>,
     binary_hint: Option<ArrowBinaryType>,
-    list_hint: Option<ArrowListType>
+}
+
+impl ArrowTypeHintOptions {
+    pub(crate) fn apply_string_hint(&self, orig: arrow_schema::DataType) -> arrow_schema::DataType {
+        self.string_hint.as_ref().map_or(orig, ArrowStringType::apply_hint)
+    }
+
+    pub(crate) fn apply_binary_hint(&self, orig: arrow_schema::DataType) -> arrow_schema::DataType {
+        self.binary_hint.as_ref().map_or(orig, ArrowBinaryType::apply_hint)
+    }
 }
 
 /// Options that control how [`ParquetMetaData`] is read when constructing
@@ -1067,13 +1095,6 @@ impl ArrowReaderOptions {
         self.arrow_type_hint_options.binary_hint = Some(binary_hint);
         self
     }
-
-    /// Specifies arrow type in which to read Parquet LIST columns.
-    pub fn with_arrow_list_type(mut self, list_hint: ArrowListType) -> Self {
-        self.arrow_type_hint_options.list_hint = Some(list_hint);
-        self
-    }
-
 }
 
 impl ParquetMetaDataReader {

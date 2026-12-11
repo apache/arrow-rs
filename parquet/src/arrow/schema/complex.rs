@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::arrow::arrow_reader::ArrowTypeHintOptions;
 use crate::arrow::schema::extension::try_add_extension_type;
 use crate::arrow::schema::primitive::convert_primitive;
 use crate::arrow::schema::virtual_type::{RowGroupIndex, RowNumber};
@@ -148,7 +149,7 @@ pub enum ParquetFieldType {
 }
 
 /// Encodes the context of the parent of the field currently under consideration
-struct VisitorContext {
+struct VisitorContext<'a> {
     rep_level: i16,
     def_level: i16,
     /// An optional [`DataType`] sourced from the embedded arrow schema
@@ -164,9 +165,11 @@ struct VisitorContext {
     ///
     /// [1]: https://github.com/apache/parquet-format/blob/38818fa0e7efd54b535001a4448030a40619c2a3/LogicalTypes.md?plain=1#L718-L806
     treat_repeated_as_list_arrow_hint: bool,
+
+    arrow_type_hint_options: &'a ArrowTypeHintOptions
 }
 
-impl VisitorContext {
+impl<'a> VisitorContext<'a> {
     /// Compute the resulting definition level, repetition level and nullability
     /// for a child field with the given [`Repetition`]
     fn levels(&self, repetition: Repetition) -> (i16, i16, bool) {
@@ -227,7 +230,7 @@ impl Visitor {
             _ => context.data_type.clone(),
         };
 
-        let arrow_type = convert_primitive(primitive_type, primitive_arrow_data_type)?;
+        let arrow_type = convert_primitive(primitive_type, primitive_arrow_data_type, &context.arrow_type_hint_options)?;
 
         let primitive_field = ParquetField {
             rep_level,
@@ -334,6 +337,8 @@ impl Visitor {
                 // not its children. A repeated child's arrow hint will be List<...>
                 // and needs to be unwrapped accordingly.
                 treat_repeated_as_list_arrow_hint: true,
+
+                arrow_type_hint_options: context.arrow_type_hint_options
             };
 
             if let Some(child) = self.dispatch(parquet_field, child_ctx)? {
@@ -456,6 +461,8 @@ impl Visitor {
                 data_type: arrow_key.map(|x| x.data_type().clone()),
                 // Key is not repeated
                 treat_repeated_as_list_arrow_hint: false,
+
+                arrow_type_hint_options: context.arrow_type_hint_options
             };
 
             self.dispatch(map_key, context)?
@@ -468,6 +475,8 @@ impl Visitor {
                 data_type: arrow_value.map(|x| x.data_type().clone()),
                 // Value type can be repeated
                 treat_repeated_as_list_arrow_hint: true,
+
+                arrow_type_hint_options: context.arrow_type_hint_options
             };
 
             self.dispatch(map_value, context)?
@@ -566,6 +575,7 @@ impl Visitor {
                 def_level,
                 data_type: arrow_field.map(|f| f.data_type().clone()),
                 treat_repeated_as_list_arrow_hint: false,
+                arrow_type_hint_options: context.arrow_type_hint_options
             };
 
             return match self.visit_primitive(repeated_field, context) {
@@ -598,6 +608,7 @@ impl Visitor {
                 def_level,
                 data_type: arrow_field.map(|f| f.data_type().clone()),
                 treat_repeated_as_list_arrow_hint: false,
+                arrow_type_hint_options: context.arrow_type_hint_options
             };
 
             return match self.visit_struct(repeated_field, context) {
@@ -619,6 +630,7 @@ impl Visitor {
             rep_level,
             data_type: arrow_field.map(|f| f.data_type().clone()),
             treat_repeated_as_list_arrow_hint: true,
+            arrow_type_hint_options: context.arrow_type_hint_options
         };
 
         match self.dispatch(item_type, new_context) {
@@ -773,6 +785,7 @@ pub fn convert_schema(
     schema: &SchemaDescriptor,
     mask: ProjectionMask,
     embedded_arrow_schema: Option<&Fields>,
+    arrow_type_hint_options: &ArrowTypeHintOptions
 ) -> Result<Option<ParquetField>> {
     let mut visitor = Visitor {
         next_col_idx: 0,
@@ -784,6 +797,8 @@ pub fn convert_schema(
         def_level: 0,
         data_type: embedded_arrow_schema.map(|fields| DataType::Struct(fields.clone())),
         treat_repeated_as_list_arrow_hint: true,
+        arrow_type_hint_options: arrow_type_hint_options
+
     };
 
     visitor.dispatch(&schema.root_schema_ptr(), context)
@@ -802,6 +817,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
         data_type: None,
         // We might be inside list
         treat_repeated_as_list_arrow_hint: false,
+        arrow_type_hint_options: &ArrowTypeHintOptions::default()
     };
 
     Ok(visitor.dispatch(parquet_type, context)?.unwrap())
@@ -809,7 +825,8 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
 
 #[cfg(test)]
 mod tests {
-    use crate::arrow::schema::complex::convert_schema;
+    use crate::arrow::arrow_reader::ArrowTypeHintOptions;
+use crate::arrow::schema::complex::convert_schema;
     use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
     use crate::schema::parser::parse_message_type;
     use crate::schema::types::SchemaDescriptor;
@@ -830,8 +847,7 @@ mod tests {
     fn test_roundtrip(message_type: &str) -> crate::errors::Result<()> {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
-
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -839,7 +855,7 @@ mod tests {
 
         // Should be able to convert the same thing
         let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields))?.unwrap();
+            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields), &ArrowTypeHintOptions::default())?.unwrap();
 
         // Assert that we changed to Utf8
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
@@ -856,7 +872,7 @@ mod tests {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1131,7 +1147,7 @@ mod tests {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1169,7 +1185,7 @@ mod tests {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1210,6 +1226,7 @@ mod tests {
             &schema,
             ProjectionMask::all(),
             Some(&utf8_instead_of_binary),
+            &ArrowTypeHintOptions::default()
         )?
         .unwrap();
 
@@ -1234,7 +1251,7 @@ mod tests {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1276,6 +1293,7 @@ mod tests {
             &schema,
             ProjectionMask::all(),
             Some(&utf8_instead_of_binary),
+            &ArrowTypeHintOptions::default()
         )?
         .unwrap();
 
@@ -1325,7 +1343,7 @@ mod tests {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1335,7 +1353,7 @@ mod tests {
 
         // Should be able to convert the same thing
         let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields))?.unwrap();
+            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields), &ArrowTypeHintOptions::default())?.unwrap();
 
         // Assert that we changed to Utf8
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
@@ -1361,7 +1379,7 @@ message schema {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1442,7 +1460,7 @@ message schema {
 
         // Test conversion with inferred schema
         let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields))?.unwrap();
+            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields), &ArrowTypeHintOptions::default())?.unwrap();
 
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
 
@@ -1524,6 +1542,7 @@ message schema {
             &schema,
             ProjectionMask::all(),
             Some(&modified_schema_fields),
+            &ArrowTypeHintOptions::default()
         )?
         .unwrap();
 
