@@ -36,6 +36,11 @@
 //! * [`ArrowReaderOptions::with_schema`] to explicitly specify your own Arrow schema hint
 //!   to use when reading Parquet, overriding any metadata that may be present.
 //!
+//! Parquet `FINITE_VECTOR(n)` groups are inferred as Arrow `FixedSizeList` with
+//! `n` elements using ordinary LIST level and page processing. Explicit LIST-family
+//! hints are supported; a `FixedSizeList` hint must have the annotated length.
+//! Arrow writers continue to emit the ordinary LIST annotation for fixed-size lists.
+//!
 //! [`RecordBatch`]: arrow_array::RecordBatch
 //! [`Array`]: arrow_array::Array
 //! [`BYTE_ARRAY`]: crate::basic::Type::BYTE_ARRAY

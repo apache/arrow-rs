@@ -299,6 +299,11 @@ union LogicalType {
 
 impl LogicalType {
     /// Create a [`LogicalType::FiniteVector`] variant with the given element count.
+    ///
+    /// Schema builders validate that the count is positive and the layout is
+    /// canonical. This annotation does not validate values: low-level writers
+    /// must ensure each non-null vector has exactly this many non-null, finite
+    /// elements.
     pub fn finite_vector(num_elements: i32) -> Self {
         Self::FiniteVector(FiniteVectorType { num_elements })
     }
