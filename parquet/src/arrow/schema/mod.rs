@@ -12,6 +12,7 @@ use std::sync::Arc;
 use arrow_ipc::writer;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, TimeUnit};
 
+use crate::arrow::arrow_reader::ArrowTypeHintOptions;
 use crate::basic::{
     ConvertedType, LogicalType, Repetition, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
 };
@@ -51,7 +52,7 @@ pub fn parquet_to_arrow_schema_by_columns(
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
 ) -> Result<Schema> {
-    Ok(parquet_to_arrow_schema_and_fields(parquet_schema, mask, key_value_metadata, &[])?.0)
+    Ok(parquet_to_arrow_schema_and_fields(parquet_schema, mask, key_value_metadata, &[], &ArrowTypeHintOptions::default())?.0)
 }
 
 /// Determines the Arrow Schema from a Parquet schema
@@ -64,6 +65,7 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
     virtual_columns: &[FieldRef],
+    arrow_type_hint_options: &ArrowTypeHintOptions,
 ) -> Result<(Schema, Option<ParquetField>)> {
     let mut metadata = parse_key_value_metadata(key_value_metadata).unwrap_or_default();
     let maybe_schema = metadata
@@ -80,7 +82,7 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
 
     let hint = maybe_schema.as_ref().map(|s| s.fields());
     let field_levels =
-        parquet_to_arrow_field_levels_with_virtual(parquet_schema, mask, hint, virtual_columns)?;
+        parquet_to_arrow_field_levels_with_virtual(parquet_schema, mask, hint, virtual_columns, arrow_type_hint_options)?;
     let schema = Schema::new_with_metadata(field_levels.fields, metadata);
     Ok((schema, field_levels.levels))
 }
@@ -116,14 +118,15 @@ pub struct FieldLevels {
 /// and its embedded arrow schema. The parquet `schema` must be treated as authoritative in such
 /// an event. See [#1663](https://github.com/apache/arrow-rs/issues/1663) for more information
 ///
-/// Note: this is a low-level API, most users will want to make use of the higher-level
+
 /// [`parquet_to_arrow_schema`] for decoding metadata from a parquet file.
 pub fn parquet_to_arrow_field_levels(
     schema: &SchemaDescriptor,
     mask: ProjectionMask,
     hint: Option<&Fields>,
+    arrow_type_hint_options: &ArrowTypeHintOptions,
 ) -> Result<FieldLevels> {
-    parquet_to_arrow_field_levels_with_virtual(schema, mask, hint, &[])
+    parquet_to_arrow_field_levels_with_virtual(schema, mask, hint, &[], arrow_type_hint_options)
 }
 
 /// Convert a parquet [`SchemaDescriptor`] to [`FieldLevels`] with support for virtual columns
@@ -160,6 +163,7 @@ pub fn parquet_to_arrow_field_levels_with_virtual(
     mask: ProjectionMask,
     hint: Option<&Fields>,
     virtual_columns: &[FieldRef],
+    arrow_type_hint_options: &ArrowTypeHintOptions,
 ) -> Result<FieldLevels> {
     // Validate that all fields are virtual columns
     for field in virtual_columns {
@@ -2881,6 +2885,7 @@ mod tests {
             ProjectionMask::all(),
             None,
             &[regular_field],
+            &ArrowTypeHintOptions::default()
         );
 
         assert!(result.is_err());
