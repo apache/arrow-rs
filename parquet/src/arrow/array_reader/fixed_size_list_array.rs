@@ -114,6 +114,9 @@ impl ArrayReader for FixedSizeListArrayReader {
                 }
 
                 boundary_defs.push(d);
+                // At d == self.def_level - 1 the list is empty, not null: validate
+                // its zero length rather than silently padding it to fixed_size.
+                // Lower levels represent null lists or absent ancestors.
                 current_row_len =
                     (d + 1 >= self.def_level).then_some(usize::from(d >= self.def_level));
             } else if r == self.rep_level {
