@@ -11,6 +11,29 @@ pub fn count_set_bits(bytes: &[u8], range: Range<usize>) -> usize {
     unaligned.count_ones()
 }
 
+/// Returns the `len <= 64` bits of `mask` starting at bit `offset`, which must not
+/// cross a 64-bit boundary. Bits past the end of `mask` read as zero.
+#[inline]
+pub fn mask_bits(mask: &[u8], offset: usize, len: usize) -> u64 {
+    let aligned = offset & !63;
+    let byte = aligned / 8;
+    let word = match mask.get(byte..byte + 8) {
+        Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()),
+        None => {
+            let mut bytes = [0u8; 8];
+            let available = &mask[byte.min(mask.len())..];
+            bytes[..available.len()].copy_from_slice(available);
+            u64::from_le_bytes(bytes)
+        }
+    };
+    let word = word >> (offset - aligned);
+    if len == 64 {
+        word
+    } else {
+        word & ((1 << len) - 1)
+    }
+}
+
 /// Iterates through the set bit positions in `bytes` in reverse order
 pub fn iter_set_bits_rev(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let bit_length = bytes.len() * 8;
