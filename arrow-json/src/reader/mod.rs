@@ -138,10 +138,9 @@
 use std::io::BufRead;
 use std::sync::Arc;
 
-use arrow_array::cast::AsArray;
 use arrow_array::timezone::Tz;
 use arrow_array::types::*;
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchReader, downcast_integer};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchReader, StructArray, downcast_integer};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use chrono::Utc;
 use serde_core::Serialize;
@@ -759,7 +758,13 @@ impl Decoder {
         let batch = match self.is_field {
             true => RecordBatch::try_new(self.schema.clone(), vec![decoded])?,
             false => {
-                RecordBatch::from(decoded.as_struct().clone()).with_schema(self.schema.clone())?
+                let rows = decoded
+                    .into_any_arc()
+                    .downcast::<StructArray>()
+                    .map_err(|_| {
+                        ArrowError::JsonError("Expected decoded rows to be a StructArray".into())
+                    })?;
+                RecordBatch::from(Arc::unwrap_or_clone(rows)).with_schema(self.schema.clone())?
             }
         };
 

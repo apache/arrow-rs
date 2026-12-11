@@ -236,7 +236,7 @@ pub(crate) fn validate_binary_array(array: &dyn Array, field_name: &str) -> Resu
 #[derive(Debug, Clone)]
 pub struct VariantArray {
     /// Reference to the underlying StructArray
-    inner: StructArray,
+    inner: Arc<StructArray>,
 
     /// The metadata column of this variant (Binary, LargeBinary, or BinaryView), possibly encoded
     metadata: ArrayRef,
@@ -271,12 +271,11 @@ impl VariantArray {
 
         // Canonicalize shredded typed_value fields (e.g. decimal narrowing)
         let inner = canonicalize_shredded_types(inner)?;
-        let inner = inner.as_struct();
         let metadata_col = inner
             .column_by_name("metadata")
             .expect("checked by VariantType");
 
-        let shredding_state = ShreddingState::try_from(inner)?;
+        let shredding_state = ShreddingState::try_from(inner.as_ref())?;
 
         // `try_from` synthesizes an all-null `value` when the input omits it. Rebuild the inner
         // struct so `inner()` and write-back carry the column too.
@@ -289,10 +288,9 @@ impl VariantArray {
             ));
         }
 
-        // Note these clones are cheap, they just bump the ref count
         Ok(Self {
-            inner: inner.clone(),
             metadata: metadata_col.clone(),
+            inner,
             shredding_state,
         })
     }
@@ -341,7 +339,7 @@ impl VariantArray {
         }
 
         Self {
-            inner: builder.build().unwrap(),
+            inner: Arc::new(builder.build().unwrap()),
             metadata,
             shredding_state: ShreddingState::new(value, typed_value),
         }
@@ -354,7 +352,7 @@ impl VariantArray {
 
     /// Returns the inner [`StructArray`], consuming self
     pub fn into_inner(self) -> StructArray {
-        self.inner
+        Arc::unwrap_or_clone(self.inner)
     }
 
     /// Return the shredding state of this `VariantArray`
@@ -472,7 +470,7 @@ impl VariantArray {
     }
 
     pub fn slice(&self, offset: usize, length: usize) -> Self {
-        let inner = self.inner.slice(offset, length);
+        let inner = Arc::new(self.inner.as_ref().slice(offset, length));
         let metadata = self.metadata.slice(offset, length);
         let shredding_state = self.shredding_state.slice(offset, length);
         Self {
@@ -533,7 +531,7 @@ impl From<VariantArray> for StructArray {
 
 impl From<VariantArray> for ArrayRef {
     fn from(variant_array: VariantArray) -> Self {
-        Arc::new(variant_array.into_inner())
+        variant_array.inner
     }
 }
 
@@ -1096,14 +1094,15 @@ fn typed_value_to_variant(typed_value: &ArrayRef, index: usize) -> Result<Varian
 
 /// Canonicalize shredded typed_value fields (e.g. decimal narrowing) and
 /// verify that all data types in the struct are legal for a variant array.
-fn canonicalize_shredded_types(array: &dyn Array) -> Result<ArrayRef> {
+fn canonicalize_shredded_types(array: &dyn Array) -> Result<Arc<StructArray>> {
     let new_type = canonicalize_and_verify_data_type_impl(array.data_type(), true)?;
-    if let Cow::Borrowed(_) = new_type
-        && let Some(array) = array.as_struct_opt()
-    {
-        return Ok(Arc::new(array.clone())); // bypass the unnecessary cast
-    }
-    cast(array, new_type.as_ref())
+    let array = match new_type {
+        Cow::Borrowed(_) => array.to_arc(),
+        Cow::Owned(new_type) => cast(array, &new_type)?,
+    };
+    array.into_any_arc().downcast().map_err(|_| {
+        ArrowError::InvalidArgumentError("Expected variant storage to be a StructArray".into())
+    })
 }
 
 /// Recursively visits a data type, ensuring that it only contains data types that can legally
@@ -1287,6 +1286,13 @@ mod test {
     use arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::{Field, Fields};
     use parquet_variant::{EMPTY_VARIANT_METADATA_BYTES, ShortString};
+
+    #[test]
+    fn canonical_variant_reuses_storage() {
+        let storage: ArrayRef = VariantArray::from_iter([Some("value")]).into();
+        let variant = VariantArray::try_new(&storage).unwrap();
+        assert!(Arc::ptr_eq(&storage, &ArrayRef::from(variant)));
+    }
 
     #[test]
     fn invalid_storage_checked_before_canonicalizing() {
