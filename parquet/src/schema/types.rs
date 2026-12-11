@@ -214,7 +214,10 @@ impl Type {
         if self.is_group() {
             let basic_info = self.get_basic_info();
             if let Some(logical_type) = basic_info.logical_type_ref() {
-                return logical_type == &LogicalType::List;
+                return matches!(
+                    logical_type,
+                    LogicalType::List | LogicalType::FiniteVector(_)
+                );
             }
             return basic_info.converted_type() == ConvertedType::LIST;
         }
@@ -357,7 +360,13 @@ impl<'a> PrimitiveTypeBuilder<'a> {
             }
             // Check that logical type and physical type are compatible
             match (logical_type, self.physical_type) {
-                (LogicalType::Map | LogicalType::List | LogicalType::File, _) => {
+                (
+                    LogicalType::Map
+                    | LogicalType::List
+                    | LogicalType::File
+                    | LogicalType::FiniteVector(_),
+                    _,
+                ) => {
                     return Err(general_err!(
                         "{:?} cannot be applied to a primitive type for field '{}'",
                         logical_type,
@@ -653,6 +662,24 @@ impl<'a> GroupTypeBuilder<'a> {
 
     /// Creates a new `GroupType` instance from the gathered attributes.
     pub fn build(self) -> Result<Type> {
+        if let Some(LogicalType::FiniteVector(vector)) = &self.logical_type {
+            if !matches!(
+                self.converted_type,
+                ConvertedType::NONE | ConvertedType::LIST
+            ) {
+                return Err(general_err!(
+                    "FINITE_VECTOR is incompatible with converted type {} for field '{}'",
+                    self.converted_type,
+                    self.name
+                ));
+            }
+            validate_finite_vector_type(
+                self.name,
+                self.repetition,
+                &self.fields,
+                vector.num_elements,
+            )?;
+        }
         if matches!(&self.logical_type, Some(LogicalType::File)) {
             validate_file_type_fields(self.name, &self.fields)?;
         }
@@ -672,6 +699,107 @@ impl<'a> GroupTypeBuilder<'a> {
             basic_info,
             fields: self.fields,
         })
+    }
+}
+
+/// Validates the canonical schema and positive element count of a finite vector.
+pub(crate) fn validate_finite_vector_type(
+    name: &str,
+    repetition: Option<Repetition>,
+    fields: &[TypePtr],
+    num_elements: i32,
+) -> Result<()> {
+    if num_elements <= 0 {
+        return Err(general_err!(
+            "FINITE_VECTOR field '{}' must have positive num_elements",
+            name
+        ));
+    }
+    if !matches!(
+        repetition,
+        Some(Repetition::REQUIRED | Repetition::OPTIONAL)
+    ) {
+        return Err(general_err!(
+            "FINITE_VECTOR field '{}' must be REQUIRED or OPTIONAL",
+            name
+        ));
+    }
+    let [list] = fields else {
+        return Err(general_err!(
+            "FINITE_VECTOR field '{}' must contain exactly one repeated group list",
+            name
+        ));
+    };
+    let info = list.get_basic_info();
+    if !list.is_group()
+        || info.name() != "list"
+        || info.repetition != Some(Repetition::REPEATED)
+        || info.logical_type_ref().is_some()
+        || info.converted_type() != ConvertedType::NONE
+    {
+        return Err(general_err!(
+            "FINITE_VECTOR field '{}' must contain an unannotated repeated group list",
+            name
+        ));
+    }
+    let [element] = list.get_fields() else {
+        return Err(general_err!(
+            "FINITE_VECTOR list in field '{}' must contain exactly one element",
+            name
+        ));
+    };
+    let info = element.get_basic_info();
+    if !element.is_primitive()
+        || info.name() != "element"
+        || info.repetition != Some(Repetition::REQUIRED)
+    {
+        return Err(general_err!(
+            "FINITE_VECTOR field '{}' must have a required primitive element",
+            name
+        ));
+    }
+    if !is_supported_finite_vector_element(element) {
+        return Err(general_err!(
+            "Unsupported FINITE_VECTOR element type in field '{}': {:?}",
+            name,
+            element
+        ));
+    }
+    Ok(())
+}
+
+fn is_supported_finite_vector_element(element: &Type) -> bool {
+    let info = element.get_basic_info();
+    match (element.get_physical_type(), info.logical_type_ref()) {
+        (PhysicalType::BOOLEAN | PhysicalType::FLOAT | PhysicalType::DOUBLE, None) => {
+            info.converted_type() == ConvertedType::NONE
+        }
+        (
+            PhysicalType::INT32 | PhysicalType::INT64,
+            Some(LogicalType::Integer(_) | LogicalType::Decimal(_)),
+        )
+        | (
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            Some(LogicalType::Float16 | LogicalType::Decimal(_)),
+        ) => true,
+        // Legacy annotations are equivalent to their INTEGER and DECIMAL logical types.
+        (PhysicalType::INT32 | PhysicalType::INT64, None) => matches!(
+            info.converted_type(),
+            ConvertedType::NONE
+                | ConvertedType::DECIMAL
+                | ConvertedType::INT_8
+                | ConvertedType::INT_16
+                | ConvertedType::INT_32
+                | ConvertedType::INT_64
+                | ConvertedType::UINT_8
+                | ConvertedType::UINT_16
+                | ConvertedType::UINT_32
+                | ConvertedType::UINT_64
+        ),
+        (PhysicalType::FIXED_LEN_BYTE_ARRAY, None) => {
+            info.converted_type() == ConvertedType::DECIMAL
+        }
+        _ => false,
     }
 }
 
@@ -2866,5 +2994,83 @@ mod tests {
         }];
         let result = parquet_schema_from_array(elements);
         assert!(result.unwrap_err().to_string().contains("Integer overflow"));
+    }
+
+    #[test]
+    fn test_finite_vector_schema_thrift_roundtrip() {
+        let schema = Arc::new(parse_message_type(
+            "message root { optional group embedding (FINITE_VECTOR(768)) { repeated group list { required float element; } } }"
+        ).unwrap());
+        let mut buf = schema_to_buf(&schema).unwrap();
+        let elements = buf_to_schema_list(&mut buf).unwrap();
+        assert_eq!(elements[1].converted_type, Some(ConvertedType::LIST));
+        assert_eq!(
+            elements[1].logical_type,
+            Some(LogicalType::finite_vector(768))
+        );
+        assert_eq!(parquet_schema_from_array(elements).unwrap(), schema);
+    }
+
+    #[test]
+    fn test_finite_vector_builder_and_list_fallback() {
+        let element = Arc::new(
+            Type::primitive_type_builder("element", PhysicalType::FLOAT)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap(),
+        );
+        let list = Arc::new(
+            Type::group_type_builder("list")
+                .with_repetition(Repetition::REPEATED)
+                .with_fields(vec![element])
+                .build()
+                .unwrap(),
+        );
+        for converted in [ConvertedType::NONE, ConvertedType::LIST] {
+            let vector = Type::group_type_builder("v")
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(Some(LogicalType::finite_vector(3)))
+                .with_converted_type(converted)
+                .with_fields(vec![list.clone()])
+                .build()
+                .unwrap();
+            assert!(vector.is_list());
+            assert_eq!(
+                vector.get_basic_info().converted_type(),
+                ConvertedType::LIST
+            );
+        }
+        assert!(
+            Type::group_type_builder("v")
+                .with_repetition(Repetition::REQUIRED)
+                .with_logical_type(Some(LogicalType::finite_vector(3)))
+                .with_converted_type(ConvertedType::MAP)
+                .with_fields(vec![list.clone()])
+                .build()
+                .is_err()
+        );
+        assert!(
+            Type::group_type_builder("v")
+                .with_repetition(Repetition::REQUIRED)
+                .with_logical_type(Some(LogicalType::finite_vector(3)))
+                .with_fields(vec![list.clone(), list.clone()])
+                .build()
+                .is_err()
+        );
+        assert!(
+            Type::group_type_builder("v")
+                .with_logical_type(Some(LogicalType::finite_vector(3)))
+                .with_fields(vec![list.clone()])
+                .build()
+                .is_err()
+        );
+        let fallback = Type::group_type_builder("v")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_converted_type(ConvertedType::LIST)
+            .with_fields(vec![list])
+            .build()
+            .unwrap();
+        assert!(fallback.is_list());
+        assert_eq!(fallback.get_basic_info().logical_type_ref(), None);
     }
 }

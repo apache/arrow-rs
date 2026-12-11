@@ -240,6 +240,14 @@ impl GeographyType {
     }
 }
 
+thrift_struct!(
+/// A fixed-length vector of finite, non-null elements.
+pub struct FiniteVectorType {
+  /// The number of elements in each non-null vector, which must be positive.
+  1: required i32 num_elements
+}
+);
+
 thrift_union_with_unknown!(
 /// Logical types used by version 2.4.0+ of the Parquet format.
 ///
@@ -284,10 +292,17 @@ union LogicalType {
    18: (GeographyType) Geography
    /// A reference to a range of bytes, stored inline or in an external file.
    19: File
+   /// A fixed-length vector of finite, non-null elements.
+   20: (FiniteVectorType) FiniteVector
 }
 );
 
 impl LogicalType {
+    /// Create a [`LogicalType::FiniteVector`] variant with the given element count.
+    pub fn finite_vector(num_elements: i32) -> Self {
+        Self::FiniteVector(FiniteVectorType { num_elements })
+    }
+
     /// Create a [`LogicalType::Integer`] variant with the given `bit_width` and `is_signed`
     pub fn integer(bit_width: i8, is_signed: bool) -> Self {
         Self::Integer(IntType {
@@ -1092,7 +1107,9 @@ impl ColumnOrder {
                     true => SortOrder::SIGNED,
                     false => SortOrder::UNSIGNED,
                 },
-                LogicalType::Map | LogicalType::List => SortOrder::UNDEFINED,
+                LogicalType::Map | LogicalType::List | LogicalType::FiniteVector(_) => {
+                    SortOrder::UNDEFINED
+                }
                 LogicalType::Decimal(_) => SortOrder::SIGNED,
                 LogicalType::Date => SortOrder::SIGNED,
                 LogicalType::Time(_) => SortOrder::SIGNED,
@@ -1303,7 +1320,7 @@ impl From<Option<LogicalType>> for ConvertedType {
             Some(value) => match value {
                 LogicalType::String => ConvertedType::UTF8,
                 LogicalType::Map => ConvertedType::MAP,
-                LogicalType::List => ConvertedType::LIST,
+                LogicalType::List | LogicalType::FiniteVector(_) => ConvertedType::LIST,
                 LogicalType::Enum => ConvertedType::ENUM,
                 LogicalType::Decimal { .. } => ConvertedType::DECIMAL,
                 LogicalType::Date => ConvertedType::DATE,
@@ -1438,6 +1455,7 @@ impl str::FromStr for LogicalType {
             "FLOAT16" => Ok(LogicalType::Float16),
             "VARIANT" => Ok(LogicalType::variant(None)),
             "FILE" => Ok(LogicalType::File),
+            "FINITE_VECTOR" => Ok(LogicalType::finite_vector(-1)),
             "GEOMETRY" => Ok(LogicalType::geometry(None)),
             "GEOGRAPHY" => Ok(LogicalType::geography(
                 None,
@@ -2482,5 +2500,56 @@ mod tests {
         let mask =
             EncodingMask::new_from_encodings([Encoding::PLAIN, Encoding::PLAIN_DICTIONARY].iter());
         assert!(!mask.is_only(Encoding::PLAIN));
+    }
+
+    #[test]
+    fn test_finite_vector_thrift_and_mapping() {
+        let logical = LogicalType::finite_vector(768);
+        test_roundtrip(FiniteVectorType { num_elements: 768 });
+        test_roundtrip(logical.clone());
+        assert_eq!(
+            ConvertedType::from(Some(logical.clone())),
+            ConvertedType::LIST
+        );
+        assert_eq!(
+            ColumnOrder::get_sort_order_for_type(
+                Some(&logical),
+                ConvertedType::LIST,
+                Type::FLOAT,
+                true
+            ),
+            SortOrder::UNDEFINED
+        );
+        assert_eq!(
+            "FINITE_VECTOR".parse::<LogicalType>().unwrap(),
+            LogicalType::finite_vector(-1)
+        );
+
+        let mut buf = Vec::new();
+        logical
+            .write_thrift(&mut ThriftCompactOutputProtocol::new(&mut buf))
+            .unwrap();
+        let mut protocol = ThriftSliceInputProtocol::new(&buf);
+        let field = protocol.read_field_begin(0).unwrap();
+        assert_eq!(field.id, 20);
+        assert_eq!(field.field_type, FieldType::Struct);
+        let count = protocol.read_field_begin(0).unwrap();
+        assert_eq!(count.id, 1);
+        assert_eq!(count.field_type, FieldType::I32);
+
+        // A newer unknown logical type must still be skipped, not rejected.
+        let mut unknown_buf = Vec::new();
+        let mut writer = ThriftCompactOutputProtocol::new(&mut unknown_buf);
+        writer.write_field_begin(FieldType::Struct, 21, 0).unwrap();
+        writer.write_struct_end().unwrap();
+        writer.write_struct_end().unwrap();
+        let mut protocol = ThriftSliceInputProtocol::new(&unknown_buf);
+        assert_eq!(
+            LogicalType::read_thrift(&mut protocol).unwrap(),
+            LogicalType::_Unknown { field_id: 21 }
+        );
+
+        let mut protocol = ThriftSliceInputProtocol::new(&[0]);
+        assert!(FiniteVectorType::read_thrift(&mut protocol).is_err());
     }
 }

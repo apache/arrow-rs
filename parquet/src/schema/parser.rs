@@ -245,6 +245,12 @@ impl Parser<'_> {
                         Err(_) => Ok((None, upper.parse::<ConvertedType>()?)),
                     }
                 })?;
+            let type_ = if matches!(&type_.0, Some(LogicalType::FiniteVector(_))) {
+                let logical = self.parse_finite_vector()?;
+                (Some(logical), ConvertedType::LIST)
+            } else {
+                type_
+            };
             assert_token(self.tokenizer.next(), ")")?;
             type_
         } else {
@@ -269,6 +275,17 @@ impl Parser<'_> {
             builder = builder.with_repetition(rep);
         }
         builder.build()
+    }
+
+    fn parse_finite_vector(&mut self) -> Result<LogicalType> {
+        assert_token(self.tokenizer.next(), "(")?;
+        let num_elements = parse_i32(
+            self.tokenizer.next(),
+            "Expected num_elements, found None",
+            "Failed to parse num_elements for FINITE_VECTOR type",
+        )?;
+        assert_token(self.tokenizer.next(), ")")?;
+        Ok(LogicalType::finite_vector(num_elements))
     }
 
     fn add_primitive_type(
@@ -319,6 +336,9 @@ impl Parser<'_> {
             // Parse the concrete logical type
             if let Some(type_) = &logical {
                 match type_ {
+                    LogicalType::FiniteVector(_) => {
+                        logical = Some(self.parse_finite_vector()?);
+                    }
                     LogicalType::Decimal { .. } => {
                         if self.tokenizer.next() == Some("(") {
                             precision = parse_i32(
@@ -1070,5 +1090,101 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(message, expected);
+    }
+
+    #[test]
+    fn test_parse_finite_vector() {
+        for repetition in ["required", "optional"] {
+            for element in [
+                "boolean element",
+                "float element",
+                "double element",
+                "int32 element",
+                "int64 element",
+                "int32 element (INTEGER(8,false))",
+                "int64 element (INTEGER(64,true))",
+                "int32 element (DECIMAL(9,2))",
+                "int64 element (DECIMAL(18,2))",
+                "fixed_len_byte_array(2) element (FLOAT16)",
+                "fixed_len_byte_array(8) element (DECIMAL(18,2))",
+                "int32 element (INT_16)",
+                "int64 element (UINT_64)",
+            ] {
+                let schema = format!(
+                    "message root {{ {repetition} group v (FINITE_VECTOR(3)) {{ repeated group list {{ required {element}; }} }} }}"
+                );
+                let parsed = parse_message_type(&schema).unwrap();
+                let vector = &parsed.get_fields()[0];
+                assert_eq!(
+                    vector.get_basic_info().logical_type_ref(),
+                    Some(&LogicalType::finite_vector(3))
+                );
+                assert_eq!(
+                    vector.get_basic_info().converted_type(),
+                    ConvertedType::LIST
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_finite_vector_invalid() {
+        let canonical = "message root { optional group v (FINITE_VECTOR(3)) { repeated group list { required float element; } } }";
+        for (from, to) in [
+            ("FINITE_VECTOR(3)", "FINITE_VECTOR"),
+            ("FINITE_VECTOR(3)", "FINITE_VECTOR()"),
+            ("FINITE_VECTOR(3)", "FINITE_VECTOR(0)"),
+            ("FINITE_VECTOR(3)", "FINITE_VECTOR(-1)"),
+            ("FINITE_VECTOR(3)", "FINITE_VECTOR(2147483648)"),
+            ("FINITE_VECTOR(3)", "FINITE_VECTOR(3,4)"),
+            ("optional group v", "repeated group v"),
+            ("repeated group list", "optional group list"),
+            ("group list", "group items"),
+            ("group list", "group list (LIST)"),
+            ("required float element;", ""),
+            (
+                "required float element;",
+                "required float element; required float extra;",
+            ),
+            ("required float element", "optional float element"),
+            ("required float element", "repeated float element"),
+            ("required float element", "required float item"),
+            (
+                "required float element;",
+                "required group element { required float value; }",
+            ),
+            ("required float element", "required binary element"),
+            ("required float element", "required int96 element"),
+            (
+                "required float element",
+                "required fixed_len_byte_array(2) element",
+            ),
+            ("required float element", "required int32 element (DATE)"),
+            (
+                "required float element",
+                "required int64 element (TIMESTAMP(MILLIS,true))",
+            ),
+            (
+                "required float element",
+                "required fixed_len_byte_array(16) element (UUID)",
+            ),
+            ("required float element", "required float element (UNKNOWN)"),
+        ] {
+            let schema = canonical.replace(from, to);
+            assert!(parse_message_type(&schema).is_err(), "accepted: {schema}");
+        }
+        assert!(
+            parse_message_type("message root { required float v (FINITE_VECTOR(3)); }").is_err()
+        );
+        assert!(
+            parse_message_type("message root { optional group v (FINITE_VECTOR(3)) {} }").is_err()
+        );
+        assert!(parse_message_type("message root (FINITE_VECTOR(3)) { repeated group list { required float element; } }").is_err());
+        assert!(
+            parse_message_type(
+                "message root { optional group v (FINITE_VECTOR(3)) { repeated float element; } }"
+            )
+            .is_err()
+        );
     }
 }
