@@ -5,7 +5,7 @@
 //! Decodes BOOLEAN values directly into a packed Arrow bitmap.
 
 use crate::arrow::array_reader::primitive_array::IntoBuffer;
-use crate::arrow::arrow_reader::selection::and_then_dense_masks;
+use crate::arrow::buffer::bit_util::and_then_dense_masks;
 use crate::arrow::record_reader::buffer::ValuesBuffer;
 use crate::basic::Encoding;
 use crate::column::reader::decoder::{ColumnValueDecoder, ColumnValueDecoderImpl};
@@ -150,5 +150,85 @@ impl ColumnValueDecoder for BooleanValueDecoder {
             Some(plain) => Ok(plain.take(num_values).len()),
             None => self.fallback.skip_values(num_values),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pads `levels` levels after `read_offset` slots that were padded by
+    /// earlier reads, and checks every valid slot.
+    fn check_pad_nulls(read_offset: usize, levels: usize, is_valid: fn(usize) -> bool) {
+        let valid: Vec<bool> = (0..levels).map(is_valid).collect();
+        let earlier_valid: Vec<bool> = (0..read_offset).map(|i| i % 2 == 0).collect();
+        let earlier_values: Vec<bool> = (0..read_offset).map(|i| i % 3 == 0).collect();
+        let values_read = valid.iter().filter(|v| **v).count();
+        let values: Vec<bool> = (0..values_read).map(|i| i % 3 != 1).collect();
+
+        let mut mask = BooleanBufferBuilder::new(0);
+        mask.append_slice(&earlier_valid);
+        mask.append_slice(&valid);
+        let mut buffer = BooleanBufferBuilder::new(0);
+        buffer.append_slice(&earlier_values);
+        buffer.append_slice(&values);
+
+        buffer
+            .pad_nulls(read_offset, values_read, valid.len(), mask.as_slice())
+            .unwrap();
+
+        let padded = buffer.finish();
+        assert_eq!(padded.len(), read_offset + valid.len());
+        let mut values = values.iter();
+        let expected = earlier_values
+            .iter()
+            .map(Some)
+            .chain(valid.iter().map(|v| v.then(|| values.next().unwrap())));
+        for (i, expected) in expected.enumerate() {
+            if let Some(expected) = expected {
+                assert_eq!(padded.value(i), *expected, "slot {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_pad_nulls() {
+        // read_offset not a multiple of 8
+        check_pad_nulls(13, 10, |i| i % 3 != 0);
+        // levels cross 64-bit words
+        check_pad_nulls(5, 200, |i| i % 7 != 2);
+        check_pad_nulls(13, 70, |_| false);
+        check_pad_nulls(13, 70, |_| true);
+    }
+
+    #[test]
+    fn test_pad_nulls_inconsistent_input_returns_err() {
+        let valid_mask = Buffer::from_iter([true, false, true, true]);
+        let buffer_of = |len| {
+            let mut buffer = BooleanBufferBuilder::new(0);
+            buffer.append_n(len, true);
+            buffer
+        };
+
+        // values_read does not match the buffer length
+        let err = buffer_of(2)
+            .pad_nulls(0, 3, 4, valid_mask.as_slice())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("inconsistent buffer length"),
+            "{err}"
+        );
+
+        // the mask is shorter than read_offset + levels_read
+        let err = buffer_of(3)
+            .pad_nulls(0, 3, 9, valid_mask.as_slice())
+            .unwrap_err();
+        assert!(err.to_string().contains("corrupt level data"), "{err}");
+
+        // the mask has fewer valid levels than values_read
+        let err = buffer_of(4)
+            .pad_nulls(0, 4, 4, valid_mask.as_slice())
+            .unwrap_err();
+        assert!(err.to_string().contains("corrupt level data"), "{err}");
     }
 }

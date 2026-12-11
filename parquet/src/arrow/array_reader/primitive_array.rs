@@ -455,12 +455,14 @@ mod tests {
     use crate::data_type::{Int32Type, Int64Type};
     use crate::schema::parser::parse_message_type;
     use crate::schema::types::SchemaDescriptor;
-    use crate::util::InMemoryPageIterator;
     use crate::util::test_common::rand_gen::make_pages;
+    use crate::util::{DataPageBuilder, DataPageBuilderImpl, InMemoryPageIterator};
     use arrow::datatypes::ArrowPrimitiveType;
+    use arrow_array::cast::AsArray;
     use arrow_array::{Array, Date32Array, PrimitiveArray};
 
     use arrow::datatypes::DataType::{Date32, Decimal128};
+    use bytes::Bytes;
     use rand::distr::uniform::SampleUniform;
     use std::collections::VecDeque;
 
@@ -1018,5 +1020,61 @@ mod tests {
                 .collect::<Date32Array>();
             assert_eq!(array, &data_date_array);
         }
+    }
+
+    fn required_bool_column() -> ColumnDescPtr {
+        let schema = parse_message_type("message m { REQUIRED BOOLEAN leaf; }").unwrap();
+        SchemaDescriptor::new(Arc::new(schema)).column(0)
+    }
+
+    fn bool_reader(column_desc: ColumnDescPtr, pages: Vec<Page>) -> PrimitiveArrayReader<BoolType> {
+        let pages = InMemoryPageIterator::new(vec![pages]);
+        PrimitiveArrayReader::new(Box::new(pages), column_desc, None, DEFAULT_BATCH_SIZE, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_boolean_reader_mixed_plain_and_rle_pages() {
+        let column_desc = required_bool_column();
+        let page_values: [Vec<bool>; 3] = [
+            (0..37).map(|i| i % 3 == 0).collect(),
+            (0..50).map(|i| i % 5 != 0).collect(),
+            (0..29).map(|i| i % 4 == 1).collect(),
+        ];
+        let pages = page_values
+            .iter()
+            .zip([Encoding::PLAIN, Encoding::RLE, Encoding::PLAIN])
+            .map(|(values, encoding)| {
+                let mut page =
+                    DataPageBuilderImpl::new(column_desc.clone(), values.len() as u32, false);
+                page.add_values::<BoolType>(encoding, values);
+                page.consume()
+            })
+            .collect();
+
+        let mut reader = bool_reader(column_desc, pages);
+        let array = reader.next_batch(1024).unwrap();
+        let expected: BooleanArray = page_values.iter().flatten().map(|v| Some(*v)).collect();
+        assert_eq!(array.as_boolean(), &expected);
+    }
+
+    #[test]
+    fn test_boolean_reader_short_plain_page_returns_error() {
+        // 8 bits of data for 16 values
+        let page = Page::DataPage {
+            buf: Bytes::from_static(&[0b1010_1010]),
+            num_values: 16,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        let mut reader = bool_reader(required_bool_column(), vec![page]);
+        let err = reader.next_batch(1024).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insufficient values read from column - expected: 16, got: 8"),
+            "{err}"
+        );
     }
 }
