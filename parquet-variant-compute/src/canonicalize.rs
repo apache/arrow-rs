@@ -4,17 +4,20 @@
 
 //! Module for rewriting a batch of Variants into their canonical encoding.
 
+use crate::variant_array::BinaryColumn;
 use crate::{VariantArray, unshred_variant};
 use arrow::array::{ArrayRef, BinaryViewBuilder};
-use arrow::error::Result;
+use arrow::error::{ArrowError, Result};
+use parquet_variant::Variant;
 use std::sync::Arc;
 
 /// Rewrites every row of `input` in the canonical encoding of [`Variant::canonicalize`], so that
 /// logically equal values have identical `metadata` and `value` bytes and can be hashed or
 /// compared byte-wise, for example as `GROUP BY` or join keys.
 ///
-/// The result is always unshredded and keeps the nulls of `input`. Each row gets its own metadata
-/// holding only the field names it references.
+/// The result is always unshredded and keeps the nulls of `input`. Rows that are already
+/// canonical are copied, others are rebuilt with metadata holding only the field names they
+/// reference.
 ///
 /// # Errors
 ///
@@ -34,10 +37,11 @@ use std::sync::Arc;
 /// assert_eq!(canonical.value(0), canonicalize_variant(&narrow).unwrap().value(0));
 /// ```
 ///
-/// [`Variant::canonicalize`]: parquet_variant::Variant::canonicalize
 /// [full validation]: parquet_variant::Variant#Validation
 pub fn canonicalize_variant(input: &VariantArray) -> Result<VariantArray> {
     let input = unshred_variant(input)?;
+    let input_metadata = BinaryColumn::new(input.metadata_column());
+    let input_value = BinaryColumn::new(input.value_column());
     let mut metadata = BinaryViewBuilder::with_capacity(input.len());
     let mut value = BinaryViewBuilder::with_capacity(input.len());
     for i in 0..input.len() {
@@ -46,7 +50,15 @@ pub fn canonicalize_variant(input: &VariantArray) -> Result<VariantArray> {
             value.append_null();
             continue;
         }
-        let (m, v) = input.try_value(i)?.canonicalize()?;
+        let (Some(m), Some(v)) = (input_metadata.value(i), input_value.value(i)) else {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Unshredded VariantArray row {i} has no metadata or value"
+            )));
+        };
+        let canonical = Variant::canonicalize_encoded(m, v)?;
+        let (m, v) = canonical
+            .as_ref()
+            .map_or((m, v), |(m, v)| (m.as_slice(), v.as_slice()));
         metadata.append_value(m);
         value.append_value(v);
     }

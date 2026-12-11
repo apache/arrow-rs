@@ -15,7 +15,12 @@ use std::collections::BTreeSet;
 
 use arrow_schema::ArrowError;
 
-use crate::{ObjectFieldBuilder, Variant, VariantBuilder, VariantBuilderExt};
+use crate::builder::int_size;
+use crate::decoder::{OffsetSizeBytes, VariantBasicType};
+use crate::{
+    ObjectFieldBuilder, Variant, VariantBuilder, VariantBuilderExt, VariantMetadataView,
+    VariantView,
+};
 
 impl Variant<'_, '_> {
     /// Returns the canonical `(metadata, value)` encoding of this variant.
@@ -121,6 +126,180 @@ fn append_canonical<B: VariantBuilderExt>(
         primitive => builder.append_value(primitive.canonical_primitive()),
     }
     Ok(())
+}
+
+impl Variant<'_, '_> {
+    /// Returns the canonical encoding of the variant in `metadata` and `value`, or `None` if they
+    /// already are that encoding, so that a caller holding the encoded bytes can keep them.
+    ///
+    /// The result is the same as [`Variant::canonicalize`] of [`Variant::try_new`]`(metadata,
+    /// value)`, but an already canonical input is recognized in one pass over its bytes instead of
+    /// being rebuilt. Unlike [`Variant::canonicalize`], this also sees the metadata of a primitive
+    /// value, so unused dictionary entries make it non-canonical.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the variant does not pass [full validation].
+    ///
+    /// # Example
+    /// ```
+    /// # use parquet_variant::{Variant, VariantBuilder};
+    /// let (metadata, value) = VariantBuilder::new().with_value(1i64).finish();
+    /// let (canonical_metadata, canonical_value) =
+    ///     Variant::canonicalize_encoded(&metadata, &value).unwrap().unwrap();
+    /// assert_eq!(
+    ///     Variant::try_new(&canonical_metadata, &canonical_value).unwrap(),
+    ///     Variant::Int8(1)
+    /// );
+    /// assert!(Variant::canonicalize_encoded(&canonical_metadata, &canonical_value)
+    ///     .unwrap()
+    ///     .is_none());
+    /// ```
+    ///
+    /// [full validation]: Variant#Validation
+    #[expect(clippy::type_complexity)]
+    pub fn canonicalize_encoded(
+        metadata: &[u8],
+        value: &[u8],
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ArrowError> {
+        let variant = Variant::try_new(metadata, value)?;
+        if is_canonical(metadata, value)? {
+            return Ok(None);
+        }
+        variant.canonicalize().map(Some)
+    }
+}
+
+/// Whether `metadata` and `value` are byte for byte the encoding that [`Variant::canonicalize`]
+/// produces for them. Reads the encoding once without rebuilding it. Expects fully validated
+/// bytes: invalid ones return `false` or an error, and `true` does not establish validity.
+fn is_canonical(metadata: &[u8], value: &[u8]) -> Result<bool, ArrowError> {
+    let metadata = VariantMetadataView::try_new(metadata)?;
+    if !is_canonical_metadata(&metadata)? {
+        return Ok(false);
+    }
+    let mut referenced = vec![false; metadata.len()];
+    let view = VariantView::try_new(metadata, value)?;
+    // A gap after the last value of a container makes an enclosing size disagree, at the latest
+    // this one.
+    Ok(
+        canonical_byte_len(&view, &mut referenced)? == Some(value.len())
+            && referenced.iter().all(|&r| r),
+    )
+}
+
+/// Checks the dictionary layout that [`VariantBuilder::with_field_names`] writes for names in
+/// sorted order. Whether every name is used is checked while walking the value.
+fn is_canonical_metadata(metadata: &VariantMetadataView<'_>) -> Result<bool, ArrowError> {
+    let header = metadata.header;
+    let len = metadata.len();
+    // Validation checks the version, that the names start at offset 0 and, with the sorted bit,
+    // that they are unique and in order, but not that they end where the metadata does.
+    let names_len = metadata.offset(len)? as usize;
+    Ok(metadata.bytes[0] & 0x20 == 0
+        && header.is_sorted() == (len > 0)
+        && header.offset_size_bytes() == int_size(names_len.max(len))
+        && metadata.bytes.len() == metadata.first_value_byte as usize + names_len)
+}
+
+/// The encoded size of the value at the start of `view` if it is canonical, otherwise `None`.
+/// Marks every dictionary entry an object field uses in `referenced`.
+fn canonical_byte_len(
+    view: &VariantView<'_, '_>,
+    referenced: &mut [bool],
+) -> Result<Option<usize>, ArrowError> {
+    let header_byte = view.value[0];
+    match view.basic_type() {
+        VariantBasicType::Object => {
+            let object = view.as_object()?.expect("basic type is object");
+            // Validation keeps fields in name order, so with a canonical dictionary the ids
+            // increase and the last one is the largest.
+            let mut max_id = 0;
+            let mut data_len = 0;
+            for i in 0..object.len() {
+                if object.read_offset(i)? as usize != data_len {
+                    return Ok(None);
+                }
+                max_id = object.read_field_id(i)?;
+                let Some(seen) = referenced.get_mut(max_id as usize) else {
+                    return Ok(None);
+                };
+                *seen = true;
+                let Some(field_len) = canonical_byte_len(&object.read_field(i)?, referenced)?
+                else {
+                    return Ok(None);
+                };
+                data_len += field_len;
+            }
+            let header = object.header;
+            let canonical = header_byte & 0x80 == 0
+                && is_large(header.num_elements_size_bytes()) == (object.len() > 255)
+                && header.field_id_size_bytes() == int_size(max_id as usize)
+                && header.field_offset_size_bytes() == int_size(data_len);
+            Ok(canonical.then(|| object.first_value_byte as usize + data_len))
+        }
+        VariantBasicType::Array => {
+            let list = view.as_list()?.expect("basic type is array");
+            // Validation keeps element offsets increasing, and a gap between elements makes the
+            // root length check fail, as one after the last value does.
+            let mut data_len = 0;
+            for i in 0..list.len() {
+                let element = list.get(i)?.expect("index is in bounds");
+                let Some(element_len) = canonical_byte_len(&element, referenced)? else {
+                    return Ok(None);
+                };
+                data_len += element_len;
+            }
+            let header = list.header;
+            let canonical = header_byte & 0xE0 == 0
+                && is_large(header.num_elements_size_bytes()) == (list.len() > 255)
+                && header.offset_size_bytes() == int_size(data_len);
+            Ok(canonical.then(|| list.first_value_byte as usize + data_len))
+        }
+        VariantBasicType::Primitive | VariantBasicType::ShortString => {
+            let value = view.try_to_variant()?;
+            Ok(same_encoding(&value, &value.canonical_primitive())
+                .then(|| primitive_byte_len(&value)))
+        }
+    }
+}
+
+fn is_large(num_elements_size: OffsetSizeBytes) -> bool {
+    num_elements_size == OffsetSizeBytes::Four
+}
+
+/// Like `==`, but compares floats by their bits, so that only the canonical NaN matches itself.
+fn same_encoding(a: &Variant<'_, '_>, b: &Variant<'_, '_>) -> bool {
+    match (a, b) {
+        (Variant::Float(a), Variant::Float(b)) => a.to_bits() == b.to_bits(),
+        (Variant::Double(a), Variant::Double(b)) => a.to_bits() == b.to_bits(),
+        _ => a == b,
+    }
+}
+
+/// The encoded size of a primitive value, including its header byte.
+fn primitive_byte_len(value: &Variant<'_, '_>) -> usize {
+    1 + match value {
+        Variant::Null | Variant::BooleanTrue | Variant::BooleanFalse => 0,
+        Variant::Int8(_) => 1,
+        Variant::Int16(_) => 2,
+        Variant::Int32(_) | Variant::Float(_) | Variant::Date(_) => 4,
+        Variant::Int64(_)
+        | Variant::Double(_)
+        | Variant::Time(_)
+        | Variant::TimestampMicros(_)
+        | Variant::TimestampNanos(_)
+        | Variant::TimestampNtzMicros(_)
+        | Variant::TimestampNtzNanos(_) => 8,
+        Variant::Decimal4(_) => 5,
+        Variant::Decimal8(_) => 9,
+        Variant::Decimal16(_) => 17,
+        Variant::Uuid(_) => 16,
+        Variant::ShortString(s) => s.len(),
+        Variant::String(s) => 4 + s.len(),
+        Variant::Binary(b) => 4 + b.len(),
+        Variant::Object(_) | Variant::List(_) => unreachable!("not a primitive"),
+    }
 }
 
 #[cfg(test)]
@@ -465,5 +644,186 @@ mod tests {
             err.to_string().contains("field names not sorted"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Encodings of every primitive class, objects and lists, canonical or not.
+    fn encodings() -> Vec<(Vec<u8>, Vec<u8>)> {
+        let timestamp = DateTime::from_timestamp(1, 1_000).unwrap();
+        let sub_micros = DateTime::from_timestamp(1, 1).unwrap();
+        let long = "x".repeat(64);
+        let mut out: Vec<_> = [
+            Variant::Null,
+            Variant::BooleanTrue,
+            Variant::Int8(1),
+            Variant::Int64(1),
+            Variant::Int16(300),
+            Variant::Int64(i64::MIN),
+            VariantDecimal4::try_new(150, 2).unwrap().into(),
+            VariantDecimal16::try_new(15, 1).unwrap().into(),
+            VariantDecimal8::try_new(100, 2).unwrap().into(),
+            Variant::Float(-0.0),
+            Variant::Float(f32::from_bits(0x7fc0_0001)),
+            Variant::Double(f64::NAN),
+            Variant::Double(f64::from_bits(0x7ff8_0000_0000_0001)),
+            Variant::Double(-0.0),
+            Variant::Double(1.5),
+            Variant::from("short"),
+            Variant::String("short"),
+            Variant::String(&long),
+            Variant::Binary(b"bytes"),
+            Variant::Uuid(Uuid::nil()),
+            Variant::Date(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap()),
+            Variant::Time(NaiveTime::from_hms_opt(1, 2, 3).unwrap()),
+            Variant::TimestampNanos(timestamp),
+            Variant::TimestampNanos(sub_micros),
+            Variant::TimestampNtzMicros(timestamp.naive_utc()),
+        ]
+        .into_iter()
+        .map(encode)
+        .collect();
+
+        // Unused dictionary entry next to a primitive
+        out.push(
+            VariantBuilder::new()
+                .with_field_names(["x"])
+                .with_value(1i8)
+                .finish(),
+        );
+
+        let object = |names: &[&str], insert: &[(&str, Variant)]| {
+            let mut builder = VariantBuilder::new().with_field_names(names.iter().copied());
+            let mut object = builder.new_object();
+            for (name, value) in insert {
+                object.insert(name, value.clone());
+            }
+            object.finish();
+            builder.finish()
+        };
+        let one = Variant::Int8(1);
+        out.push(object(&[], &[("a", one.clone()), ("b", Variant::Int8(2))]));
+        // Values stored out of field order
+        out.push(object(&[], &[("b", Variant::Int8(2)), ("a", one.clone())]));
+        out.push(object(&["b", "a"], &[("a", one.clone())]));
+        out.push(object(&["unused"], &[("a", one.clone())]));
+        out.push(object(&[], &[]));
+        out.push(object(&[], &[("a", Variant::String(&long))]));
+
+        let mut builder = VariantBuilder::new();
+        let mut list = builder.new_list();
+        list.new_object().with_field("k", 1i64).finish();
+        list.append_value(Variant::from("v"));
+        list.new_list().with_value(2i8).finish();
+        list.finish();
+        out.push(builder.finish());
+
+        // Wide containers: `is_large` and 2-byte ids, offsets and dictionary offsets
+        let names: Vec<String> = (0..300).map(|i| format!("field_{i:03}")).collect();
+        let mut builder = VariantBuilder::new();
+        let mut wide = builder.new_object();
+        for name in &names {
+            wide.insert(name, 1i8);
+        }
+        wide.finish();
+        out.push(builder.finish());
+        let mut builder = VariantBuilder::new();
+        let mut list = builder.new_list();
+        for i in 0..300i64 {
+            list.append_value(i);
+        }
+        list.finish();
+        out.push(builder.finish());
+
+        // Values stored out of field order with a sorted dictionary
+        out.push(object(
+            &["a", "b"],
+            &[("b", Variant::Int8(2)), ("a", one.clone())],
+        ));
+
+        // Hand-written encodings wider than the builder writes. `{"a": 1}` and `[1]` are
+        // canonical as metadata [0x11, 1, 0, 1, 'a'] with value [0x02, 1, 0, 0, 2, 0x0C, 1], and
+        // metadata [0x01, 0, 0] with value [0x03, 1, 0, 2, 0x0C, 1].
+        let a = vec![0x11, 1, 0, 1, b'a'];
+        let empty = vec![0x01, 0, 0];
+        let a_one = vec![0x02, 1, 0, 0, 2, 0x0C, 1];
+        out.extend([
+            (a.clone(), a_one.clone()),
+            // 2-byte dictionary offsets
+            (vec![0x51, 1, 0, 0, 0, 1, 0, b'a'], a_one.clone()),
+            // Trailing dictionary byte
+            (vec![0x11, 1, 0, 1, b'a', b'z'], a_one),
+            // 2-byte field ids, is_large and 2-byte field offsets
+            (a.clone(), vec![0x12, 1, 0, 0, 0, 2, 0x0C, 1]),
+            (a.clone(), vec![0x42, 1, 0, 0, 0, 0, 0, 2, 0x0C, 1]),
+            (a, vec![0x06, 1, 0, 0, 0, 2, 0, 0x0C, 1]),
+            (empty.clone(), vec![0x03, 1, 0, 2, 0x0C, 1]),
+            // A gap between elements and after the last one
+            (
+                empty.clone(),
+                vec![0x03, 2, 0, 3, 5, 0x0C, 1, 0xFF, 0x0C, 2],
+            ),
+            (empty.clone(), vec![0x03, 1, 0, 3, 0x0C, 1, 0xFF]),
+            // 2-byte element offsets and is_large
+            (empty.clone(), vec![0x07, 1, 0, 0, 2, 0, 0x0C, 1]),
+            (empty, vec![0x13, 1, 0, 0, 0, 0, 2, 0x0C, 1]),
+        ]);
+
+        // Valid byte changes to canonical encodings
+        let canonical: Vec<_> = out.iter().map(|(m, v)| canonicalize_bytes(m, v)).collect();
+        for (metadata, value) in canonical {
+            let mut flip_sorted = metadata.clone();
+            flip_sorted[0] ^= 0x10;
+            let mut reserved_metadata = metadata.clone();
+            reserved_metadata[0] |= 0x20;
+            let mut reserved_value = value.clone();
+            reserved_value[0] |= if value[0] & 0x03 == 2 { 0x80 } else { 0xE0 };
+            let mut trailing = value.clone();
+            trailing.push(0);
+            out.push((flip_sorted, value.clone()));
+            out.push((reserved_metadata, value.clone()));
+            out.push((metadata.clone(), trailing));
+            if value[0] & 0x03 >= 2 {
+                out.push((metadata, reserved_value));
+            }
+        }
+        out.retain(|(m, v)| Variant::try_new(m, v).is_ok());
+        out
+    }
+
+    fn canonicalize_bytes(metadata: &[u8], value: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        Variant::try_new(metadata, value)
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+    }
+
+    /// The fast path keeps an input exactly when rebuilding it would change nothing.
+    #[test]
+    fn canonicalize_encoded_agrees_with_canonicalize() {
+        let (mut kept, mut rebuilt) = (0, 0);
+        for (metadata, value) in encodings() {
+            let canonical = canonicalize_bytes(&metadata, &value);
+            let unchanged = canonical.0 == metadata && canonical.1 == value;
+            let expected = (!unchanged).then(|| canonical.clone());
+            let variant = Variant::try_new(&metadata, &value).unwrap();
+            let actual = Variant::canonicalize_encoded(&metadata, &value).unwrap();
+            assert_eq!(actual, expected, "{variant:?} {metadata:?} {value:?}");
+            assert_eq!(
+                Variant::canonicalize_encoded(&canonical.0, &canonical.1).unwrap(),
+                None,
+                "{variant:?}"
+            );
+            if unchanged {
+                kept += 1;
+            } else {
+                rebuilt += 1;
+            }
+        }
+        assert!(kept > 10 && rebuilt > 10, "kept {kept}, rebuilt {rebuilt}");
+    }
+
+    #[test]
+    fn canonicalize_encoded_validates() {
+        let (metadata, value) = encode(Variant::from("short"));
+        assert!(Variant::canonicalize_encoded(&metadata, &value[..2]).is_err());
     }
 }
