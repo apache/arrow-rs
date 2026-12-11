@@ -725,11 +725,6 @@ impl Visitor {
     ) -> Result<Option<ParquetField>> {
         if cur_type.is_primitive() {
             self.visit_primitive(cur_type, context)
-        } else if matches!(
-            cur_type.get_basic_info().logical_type_ref(),
-            Some(LogicalType::FiniteVector(_))
-        ) {
-            self.visit_list(cur_type, context)
         } else {
             match cur_type.get_basic_info().converted_type() {
                 ConvertedType::LIST => self.visit_list(cur_type, context),
