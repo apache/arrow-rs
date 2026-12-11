@@ -8,16 +8,9 @@ version = { workspace = true }
 description = "Array abstractions for Apache Arrow"
 repository = { workspace = true }
 authors = { workspace = true }
-license = "Apache-2.0 AND MIT"
+license = { workspace = true }
 keywords = { workspace = true }
-include = [
-    "benches/*.rs",
-    "src/**/*.rs",
-    "Cargo.toml",
-    "LICENSE.txt",
-    "LICENSE-MIT",
-    "NOTICE.txt",
-]
+include = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 
@@ -69,6 +62,7 @@ pool = ["arrow-buffer/pool", "arrow-data/pool"]
 [dev-dependencies]
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 criterion = { workspace = true, default-features = false }
+rstest = { workspace = true }
 
 [[bench]]
 name = "occupancy"
@@ -104,6 +98,10 @@ harness = false
 
 [[bench]]
 name = "primitive_array"
+harness = false
+
+[[bench]]
+name = "run_array"
 harness = false
 
 [lints]
