@@ -9,6 +9,7 @@ members = [
     "arrow-arith",
     "arrow-array",
     "arrow-avro",
+    "arrow-bit-utils",
     "arrow-buffer",
     "arrow-cast",
     "arrow-csv",
@@ -71,6 +72,7 @@ rust-version = "1.88"
 arrow = { version = "60.2.0", path = "./arrow", default-features = false }
 arrow-arith = { version = "60.2.0", path = "./arrow-arith" }
 arrow-array = { version = "60.2.0", path = "./arrow-array" }
+arrow-bit-utils = { version = "60.2.0", path = "./arrow-bit-utils" }
 arrow-buffer = { version = "60.2.0", path = "./arrow-buffer" }
 arrow-cast = { version = "60.2.0", path = "./arrow-cast" }
 arrow-csv = { version = "60.2.0", path = "./arrow-csv" }
@@ -97,6 +99,8 @@ criterion = { version = "0.8.0", default-features = false }
 insta = { version = "1.46.3", default-features = false }
 
 object_store = { version = "0.14.1", default-features = false }
+
+rstest = { version = "0.29.0", default-features = false }
 
 simdutf8 = { version = "0.1.5", default-features = false }
 

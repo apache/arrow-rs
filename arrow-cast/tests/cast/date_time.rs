@@ -73,6 +73,86 @@ fn test_cast_date32_to_date64() {
 }
 
 #[test]
+fn test_cast_timestamp_to_coarser_unit_floors() {
+    // An instant before the epoch stays in the coarser interval containing it,
+    // as the `Timestamp` to `Date32` cast does, instead of truncating toward the epoch.
+    let array =
+        TimestampMillisecondArray::from(vec![-1, -999, -1_000, -1_500, 0, 999, 1_000, 1_500]);
+    let to_type = DataType::Timestamp(TimeUnit::Second, None);
+
+    let casted = cast(&array, &to_type).unwrap();
+    assert_eq!(
+        casted.as_primitive::<TimestampSecondType>().values(),
+        &[-1, -1, -1, -2, 0, 0, 1, 1]
+    );
+
+    // The same input cast to Date32 agrees on the day boundary.
+    let date = cast(&array, &DataType::Date32).unwrap();
+    assert_eq!(
+        date.as_primitive::<Date32Type>().values(),
+        &[-1, -1, -1, -1, 0, 0, 0, 0]
+    );
+
+    // Every unit pair must floor, not truncate toward zero.
+    let base = TimestampNanosecondArray::from(vec![-1, -1_500, 1_500]);
+    for unit in [
+        TimeUnit::Microsecond,
+        TimeUnit::Millisecond,
+        TimeUnit::Second,
+    ] {
+        let divisor = time_unit_multiple(&TimeUnit::Nanosecond) / time_unit_multiple(&unit);
+        let expected: Vec<i64> = [-1i64, -1_500, 1_500]
+            .iter()
+            .map(|v| v.div_euclid(divisor))
+            .collect();
+        let casted = cast(&base, &DataType::Timestamp(unit, None)).unwrap();
+        let values = match unit {
+            TimeUnit::Second => casted
+                .as_primitive::<TimestampSecondType>()
+                .values()
+                .clone(),
+            TimeUnit::Millisecond => casted
+                .as_primitive::<TimestampMillisecondType>()
+                .values()
+                .clone(),
+            TimeUnit::Microsecond => casted
+                .as_primitive::<TimestampMicrosecondType>()
+                .values()
+                .clone(),
+            TimeUnit::Nanosecond => unreachable!(),
+        };
+        assert_eq!(values.as_ref(), expected.as_slice(), "{unit}");
+    }
+}
+
+#[test]
+fn test_cast_date64_negative_floors() {
+    // `Date64` to `Timestamp(Second)` floors like `Date64` to `Date32`, so an
+    // instant before the epoch does not round up to the epoch.
+    let array = Date64Array::from(vec![-1, -1_000, -MILLISECONDS_IN_DAY, 0, 1]);
+
+    let date = cast(&array, &DataType::Date32).unwrap();
+    assert_eq!(
+        date.as_primitive::<Date32Type>().values(),
+        &[-1, -1, -1, 0, 0]
+    );
+
+    let ts = cast(&array, &DataType::Timestamp(TimeUnit::Second, None)).unwrap();
+    assert_eq!(
+        ts.as_primitive::<TimestampSecondType>().values(),
+        &[-1, -1, -86_400, 0, 0]
+    );
+
+    // Both paths agree with the `Timestamp` to `Date32` cast for the same instant.
+    let millis = TimestampMillisecondArray::from(vec![-1, -1_000, -86_400_000, 0, 1]);
+    let ts_date = cast(&millis, &DataType::Date32).unwrap();
+    assert_eq!(
+        ts_date.as_primitive::<Date32Type>().values(),
+        &[-1, -1, -1, 0, 0]
+    );
+}
+
+#[test]
 fn test_cast_date64_to_date32() {
     let a = Date64Array::from(vec![
         Some(864000000005),
@@ -2722,4 +2802,64 @@ fn test_cast_temporal_scaling_boundaries() {
     check::<Time64MicrosecondType, Time64NanosecondType>(NANOSECONDS / MICROSECONDS);
     check::<Date64Type, TimestampMicrosecondType>(MICROSECONDS / MILLISECONDS);
     check::<Date64Type, TimestampNanosecondType>(NANOSECONDS / MILLISECONDS);
+}
+
+#[test]
+fn test_cast_timestamp_and_duration_to_coarser_unit() {
+    // A timestamp floors before the epoch and a duration truncates toward zero,
+    // and both keep nulls.
+    let edges = [
+        i64::MIN,
+        i64::MIN + 1,
+        -1_000_000_001,
+        -1_000_000_000,
+        -999_999_999,
+        -1001,
+        -1000,
+        -999,
+        -1,
+        0,
+        1,
+        999,
+        1000,
+        1001,
+        999_999_999,
+        1_000_000_000,
+        1_000_000_001,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    let values: Int64Array = edges.into_iter().map(Some).chain([None]).collect();
+    let units = [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ];
+    for array in [values.clone(), values.slice(3, 15)] {
+        for (i, from) in units.into_iter().enumerate() {
+            for to in &units[..i] {
+                let ratio = time_unit_multiple(&from) / time_unit_multiple(to);
+                let floored: Int64Array = array
+                    .iter()
+                    .map(|v| v.map(|v| v.div_euclid(ratio)))
+                    .collect();
+                let truncated: Int64Array = array.iter().map(|v| v.map(|v| v / ratio)).collect();
+                for (from_type, to_type, expected) in [
+                    (Timestamp(from, None), Timestamp(*to, None), floored),
+                    (Duration(from), Duration(*to), truncated),
+                ] {
+                    let input = cast(&array, &from_type).unwrap();
+                    let output = cast(&input, &to_type).unwrap();
+                    assert_eq!(output.data_type(), &to_type);
+                    let output = cast(&output, &Int64).unwrap();
+                    assert_eq!(
+                        output.as_primitive::<Int64Type>(),
+                        &expected,
+                        "{from_type} to {to_type}"
+                    );
+                }
+            }
+        }
+    }
 }

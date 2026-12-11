@@ -6,14 +6,17 @@ use std::sync::Arc;
 
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int8Type, Int32Type};
+use arrow_array::types::{BinaryViewType, ByteViewType, Int8Type, Int32Type, StringViewType};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, FixedSizeBinaryArray,
-    GenericBinaryArray, GenericStringArray, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeBinaryArray, LargeStringArray, OffsetSizeTrait, StringArray, StringViewArray,
+    GenericBinaryArray, GenericByteViewArray, GenericStringArray, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, OffsetSizeTrait, StringArray,
+    StringViewArray,
 };
+use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
 use arrow_cast::display::FormatOptions;
 use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
+use arrow_data::ByteView;
 use arrow_schema::DataType;
 
 #[test]
@@ -440,6 +443,55 @@ where
     assert_eq!(binary_array.data_type(), expected_type);
 
     assert_eq!(binary_array.as_ref(), &expected_binary_array);
+}
+
+/// Builds a view array whose views all point at one shared 1 MiB buffer, so the
+/// logical byte length passes `i32::MAX` without allocating 2 GiB.
+fn oversized_view_array<T: ByteViewType>(nulls: Option<NullBuffer>) -> GenericByteViewArray<T> {
+    const VALUE_LEN: u32 = 1 << 20;
+    let buffer = Buffer::from_vec(vec![b'a'; VALUE_LEN as usize]);
+    let view = ByteView::new(VALUE_LEN, b"aaaa")
+        .with_buffer_index(0)
+        .with_offset(0);
+    let count = (i32::MAX as usize / VALUE_LEN as usize) + 1;
+    let views = ScalarBuffer::from(vec![view.as_u128(); count]);
+    GenericByteViewArray::<T>::try_new(views, vec![buffer], nulls).unwrap()
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Validating 2 GiB of UTF-8 is too slow under Miri.
+fn test_view_to_byte_offset_overflow_errors() {
+    let strings = oversized_view_array::<StringViewType>(None);
+    let binaries = oversized_view_array::<BinaryViewType>(None);
+    for (array, to_type) in [
+        (&strings as &dyn Array, DataType::Utf8),
+        (&strings, DataType::Binary),
+        (&binaries, DataType::Binary),
+        (&binaries, DataType::Utf8),
+    ] {
+        let err = cast(array, &to_type).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Compute error: Offset overflow"),
+            "{} to {to_type}: {err}",
+            array.data_type()
+        );
+    }
+}
+
+/// Null slots keep their oversized views, but only the one valid value counts
+/// toward the offset limit.
+#[test]
+#[cfg_attr(miri, ignore)] // Validating 2 GiB of UTF-8 is too slow under Miri.
+fn test_view_to_byte_ignores_null_lengths() {
+    let count = (i32::MAX as usize >> 20) + 1;
+    let nulls = NullBuffer::from_iter((0..count).map(|i| i == 0));
+    let strings = oversized_view_array::<StringViewType>(Some(nulls));
+    let out = cast(&strings, &DataType::Utf8).unwrap();
+    let out = out.as_string::<i32>();
+    assert_eq!(out.len(), count);
+    assert_eq!(out.null_count(), count - 1);
+    assert_eq!(out.value(0).len(), 1 << 20);
 }
 
 #[test]

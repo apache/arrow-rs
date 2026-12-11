@@ -34,7 +34,7 @@ jobs:
           cargo test -p arrow-flight --all-features
       - name: Test --examples
         run: |
-          cargo test -p arrow-flight  --features=flight-sql,tls-ring --examples
+          cargo test -p arrow-flight  --features=flight-sql,tls-ring,reflection --examples
 
   vendor:
     name: Verify Vendored Code

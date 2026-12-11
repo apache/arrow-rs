@@ -30,6 +30,7 @@ pool = []
 force_validate = []
 
 [dependencies]
+arrow-bit-utils = { workspace = true }
 bytes = { version = "1.4" }
 num-bigint = { version = "0.5.0", default-features = false, features = ["std"] }
 num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
@@ -38,6 +39,7 @@ half = { version = "2.1", default-features = false }
 [dev-dependencies]
 criterion = { workspace = true, default-features = false }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+rstest = { workspace = true }
 
 [[bench]]
 name = "bit_mask"
@@ -53,6 +55,10 @@ harness = false
 
 [[bench]]
 name = "offset"
+harness = false
+
+[[bench]]
+name = "set_bit_counter"
 harness = false
 
 [[bench]]
