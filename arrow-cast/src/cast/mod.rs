@@ -74,10 +74,10 @@ pub use decimal::{DecimalCast, float_to_decimal, float_to_decimal_opt, rescale_d
 pub use decimal::{parse_string_to_decimal_native, single_float_to_decimal};
 pub use string::cast_single_string_to_boolean_default;
 
-/// Integers at or below 2^53 convert to an `f64` exactly.
-const F64_EXACT_INT_LIMIT: i64 = 1 << 53;
-/// Integers at or below 2^24 convert to an `f32` exactly.
-const F32_EXACT_INT_LIMIT: i64 = 1 << 24;
+/// Integers below 2^53 convert to an `f64` exactly.
+const F64_EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
+/// Integers below 2^24 convert to an `f32` exactly.
+const F32_EXACT_INT_LIMIT: f64 = 16_777_216.0;
 
 /// The largest decimal native value has 78 characters, including its sign.
 /// The scale may append up to 128 zeroes for a valid Arrow decimal value.
@@ -131,10 +131,7 @@ where
     let unscaled = f(x);
     // Both operands are exact in this range, so this rounds once. A negative scale
     // multiplies, since `10^-scale` is the exact power of ten there.
-    if (-22..=22).contains(&scale)
-        && (unscaled.abs() < F64_EXACT_INT_LIMIT as f64
-            || decimal_value_fits_float_fast_path(x, F64_EXACT_INT_LIMIT))
-    {
+    if (-22..=22).contains(&scale) && unscaled.abs() < F64_EXACT_INT_LIMIT {
         return if scale >= 0 {
             unscaled / 10_f64.powi(scale)
         } else {
@@ -188,13 +185,6 @@ fn decimal_to_f32_rounded_once<D: DecimalType>(x: D::Native, scale: i8, unscaled
     }
 
     unscaled as f32 / 10_f32.powi(scale.into())
-}
-
-#[inline]
-fn decimal_value_fits_float_fast_path<N: ArrowNativeType>(value: N, limit: i64) -> bool {
-    value
-        .to_i64()
-        .is_some_and(|value| (-limit..=limit).contains(&value))
 }
 
 /// Casts a decimal array to `Float64`, rounding each value once.
