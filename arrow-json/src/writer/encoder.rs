@@ -71,6 +71,17 @@ impl EncoderOptions {
         self.encoder_factory.as_ref()
     }
 
+    fn custom_encoder<'a>(
+        &'a self,
+        field: &'a FieldRef,
+        array: &'a dyn Array,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        match self.encoder_factory() {
+            Some(factory) => factory.make_default_encoder(field, array, self),
+            None => Ok(None),
+        }
+    }
+
     /// Set the JSON file's date format
     pub fn with_date_format(mut self, format: String) -> Self {
         self.date_format = Some(format);
@@ -325,18 +336,23 @@ pub fn make_encoder<'a>(
     array: &'a dyn Array,
     options: &'a EncoderOptions,
 ) -> Result<NullableEncoder<'a>, ArrowError> {
+    match options.custom_encoder(field, array)? {
+        Some(encoder) => Ok(encoder),
+        None => make_builtin_encoder(field, array, options),
+    }
+}
+
+fn make_builtin_encoder<'a>(
+    field: &'a FieldRef,
+    array: &'a dyn Array,
+    options: &'a EncoderOptions,
+) -> Result<NullableEncoder<'a>, ArrowError> {
     macro_rules! primitive_helper {
         ($t:ty) => {{
             let array = array.as_primitive::<$t>();
             let nulls = array.nulls().cloned();
             NullableEncoder::new(Box::new(PrimitiveEncoder::new(array)), nulls)
         }};
-    }
-
-    if let Some(factory) = options.encoder_factory()
-        && let Some(encoder) = factory.make_default_encoder(field, array, options)?
-    {
-        return Ok(encoder);
     }
 
     let nulls = array.nulls().cloned();
@@ -388,9 +404,7 @@ pub fn make_encoder<'a>(
         }
 
         DataType::Dictionary(_, _) => downcast_dictionary_array! {
-            array => {
-                NullableEncoder::new(Box::new(DictionaryEncoder::try_new(field, array, options)?), array.logical_nulls())
-            },
+            array => make_dictionary_encoder(field, array, options)?,
             _ => unreachable!()
         }
 
@@ -758,19 +772,28 @@ struct DictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
     encoder: NullableEncoder<'a>,
 }
 
-impl<'a, K: ArrowDictionaryKeyType> DictionaryEncoder<'a, K> {
-    fn try_new(
-        field: &'a FieldRef,
-        array: &'a DictionaryArray<K>,
-        options: &'a EncoderOptions,
-    ) -> Result<Self, ArrowError> {
-        let encoder = make_encoder(field, array.values().as_ref(), options)?;
-
-        Ok(Self {
-            keys: array.keys().values().clone(),
-            encoder,
-        })
-    }
+fn make_dictionary_encoder<'a, K: ArrowDictionaryKeyType>(
+    field: &'a FieldRef,
+    array: &'a DictionaryArray<K>,
+    options: &'a EncoderOptions,
+) -> Result<NullableEncoder<'a>, ArrowError> {
+    let values = array.values().as_ref();
+    let custom = options.custom_encoder(field, values)?;
+    let nulls = if custom.is_none() && matches!(values.data_type(), DataType::Union(..)) {
+        // A valid key must reach the built-in union encoder so it can write the tag.
+        array.keys().nulls().cloned()
+    } else {
+        array.logical_nulls()
+    };
+    let encoder = match custom {
+        Some(encoder) => encoder,
+        None => make_builtin_encoder(field, values, options)?,
+    };
+    let dictionary = DictionaryEncoder::<K> {
+        keys: array.keys().values().clone(),
+        encoder,
+    };
+    Ok(NullableEncoder::new(Box::new(dictionary), nulls))
 }
 
 impl<K: ArrowDictionaryKeyType> Encoder for DictionaryEncoder<'_, K> {
