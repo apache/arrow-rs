@@ -337,7 +337,10 @@ impl Parser<'_> {
             if let Some(type_) = &logical {
                 match type_ {
                     LogicalType::FiniteVector(_) => {
-                        logical = Some(self.parse_finite_vector()?);
+                        return Err(general_err!(
+                            "FINITE_VECTOR cannot be applied to a primitive type for field '{}'",
+                            name
+                        ));
                     }
                     LogicalType::Decimal { .. } => {
                         if self.tokenizer.next() == Some("(") {
@@ -1128,6 +1131,24 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_finite_vector_on_primitive_rejected_before_parameters() {
+        for annotation in [
+            "FINITE_VECTOR(3)",
+            "FINITE_VECTOR",
+            "FINITE_VECTOR(invalid)",
+        ] {
+            let schema = format!("message root {{ required float v ({annotation}); }}");
+            let error = parse_message_type(&schema).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("FINITE_VECTOR cannot be applied to a primitive type for field 'v'"),
+                "{annotation}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_finite_vector_invalid() {
         let canonical = "message root { optional group v (FINITE_VECTOR(3)) { repeated group list { required float element; } } }";
         for (from, to) in [
@@ -1173,9 +1194,6 @@ mod tests {
             let schema = canonical.replace(from, to);
             assert!(parse_message_type(&schema).is_err(), "accepted: {schema}");
         }
-        assert!(
-            parse_message_type("message root { required float v (FINITE_VECTOR(3)); }").is_err()
-        );
         assert!(
             parse_message_type("message root { optional group v (FINITE_VECTOR(3)) {} }").is_err()
         );
