@@ -553,6 +553,47 @@ impl<T> ArrowReaderBuilder<T> {
     }
 }
 
+/// Arrow string type as which to read Parquet STRING columns
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrowStringType {
+    /// Read Parquet STRING as Arrow Utf8Arrays
+    Utf8,
+    /// Read Parquet STRING as Arrow LargeUtf8Arrays
+    LargeUtf8,
+    /// Read Parquet STRING as Arrow Utf8ViewArrays
+    Utf8View,
+}
+
+/// Arrow binary type as which to read Parquet BINARY columns
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrowBinaryType {
+    /// Read Parquet BINARY as Arrow BinaryArrays
+    Binary,
+    /// Read Parquet STRING as Arrow LargeBinaryArrays
+    LargeBinary,
+    /// Read Parquet STRING as Arrow BinaryViewArrays
+    BinaryView
+}
+
+/// Arrow list type as which to read Parquet LIST columns
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrowListType {
+    /// Read Parquet LIST columns as Arrow ListArrays
+    List,
+    /// Read Parquet LIST columns as Arrow LargeListArrays
+    LargeList,
+    /// Read Parquet LIST columns as Arrow ListViewArrays
+    ListView
+}
+
+/// TODO
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArrowTypeHintOptions {
+    string_hint: Option<ArrowStringType>,
+    binary_hint: Option<ArrowBinaryType>,
+    list_hint: Option<ArrowListType>
+}
+
 /// Options that control how [`ParquetMetaData`] is read when constructing
 /// an Arrow reader.
 ///
@@ -589,6 +630,32 @@ pub struct ArrowReaderOptions {
     pub(crate) file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
 
     virtual_columns: Vec<FieldRef>,
+
+    arrow_type_hint_options: ArrowTypeHintOptions
+    // /// If provided, species the Arrow type into which to read Parquet LIST
+    // /// columns.
+    // /// 
+    // /// Ignored if `ArrowReaderOptions::supplied_schema` is provided. 
+    // /// Takes precedence over the schema hint read from [ARROW_SCHEMA_META_KEY].
+    // /// If not supplied and an arrow schema hint is neither provided nor
+    // /// read from the metadata, parquet STRING columns are read as Arrow Utf8Arrays.
+    // supplied_string_type: Option<ArrowStringType>,
+    // /// If provided, species the Arrow type into which to read Parquet BINARY
+    // /// columns.
+    // /// 
+    // /// Ignored if `ArrowReaderOptions::supplied_schema` is provided. 
+    // /// Takes precedence over the schema hint read from [ARROW_SCHEMA_META_KEY].
+    // /// If not supplied and an arrow schema hint is neither provided nor
+    // /// read from the metadata, parquet binary columns are read as Arrow BinaryArrays.
+    // supplied_binary_type: Option<ArrowBinaryType>,
+    // /// If provided, species the Arrow type into which to read Parquet LIST
+    // /// columns.
+    // /// 
+    // /// Ignored if `ArrowReaderOptions::supplied_schema` is provided. 
+    // /// Takes precedence over the schema hint read from [ARROW_SCHEMA_META_KEY].
+    // /// If not supplied and an arrow schema hint is neither provided nor
+    // /// read from the metadata, parquet binary columns are read as Arrow ListArrays.
+    // supplied_list_type: Option<ArrowListType>,
 }
 
 impl ArrowReaderOptions {
@@ -988,6 +1055,25 @@ impl ArrowReaderOptions {
     pub fn file_decryption_properties(&self) -> Option<&Arc<FileDecryptionProperties>> {
         self.file_decryption_properties.as_ref()
     }
+
+    /// Specifies arrow type in which to read Parquet STRING columns.
+    pub fn with_arrow_string_type(mut self, string_hint: ArrowStringType) -> Self {
+        self.arrow_type_hint_options.string_hint = Some(string_hint);
+        self
+    }
+
+    /// Specifies arrow type in which to read Parquet BINARY columns.
+    pub fn with_arrow_binary_type(mut self, binary_hint: ArrowBinaryType) -> Self {
+        self.arrow_type_hint_options.binary_hint = Some(binary_hint);
+        self
+    }
+
+    /// Specifies arrow type in which to read Parquet LIST columns.
+    pub fn with_arrow_list_type(mut self, list_hint: ArrowListType) -> Self {
+        self.arrow_type_hint_options.list_hint = Some(list_hint);
+        self
+    }
+
 }
 
 impl ParquetMetaDataReader {
@@ -1118,6 +1204,7 @@ impl ArrowReaderMetadata {
                     ProjectionMask::all(),
                     kv_metadata,
                     &options.virtual_columns,
+                    &ArrowTypeHintOptions::default(),
                 )?;
 
                 Ok(Self {
@@ -1140,6 +1227,7 @@ impl ArrowReaderMetadata {
             ProjectionMask::all(),
             Some(supplied_schema.fields()),
             virtual_columns,
+            &ArrowTypeHintOptions::default(),
         )?;
         let fields = field_levels.fields;
         let inferred_len = fields.len();

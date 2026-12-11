@@ -4,7 +4,7 @@
 
 use arrow::util::pretty::print_batches;
 use bytes::{Buf, Bytes};
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, RowGroups, RowSelection};
+use parquet::arrow::arrow_reader::{ArrowTypeHintOptions, ParquetRecordBatchReader, RowGroups, RowSelection};
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_field_levels};
 use parquet::column::page::{PageIterator, PageReader};
@@ -158,6 +158,7 @@ impl InMemoryRowGroup {
             &self.row_group_metadata().schema_descr_ptr(),
             self.mask.clone(),
             None,
+            &ArrowTypeHintOptions::default()
         )?;
 
         ParquetRecordBatchReader::try_new_with_row_groups(&levels, self, batch_size, selection)

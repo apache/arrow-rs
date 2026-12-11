@@ -280,7 +280,7 @@ mod tests {
     use crate::arrow::array_reader::ArrayReaderBuilder;
     use crate::arrow::array_reader::list_array::ListArrayReader;
     use crate::arrow::array_reader::test_util::make_int32_page_reader;
-    use crate::arrow::arrow_reader::DEFAULT_BATCH_SIZE;
+    use crate::arrow::arrow_reader::{ArrowTypeHintOptions, DEFAULT_BATCH_SIZE};
     use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
     use crate::arrow::schema::parquet_to_arrow_schema_and_fields;
     use crate::arrow::{ArrowWriter, ProjectionMask, parquet_to_arrow_schema};
@@ -669,6 +669,7 @@ mod tests {
             ProjectionMask::all(),
             file_metadata.key_value_metadata(),
             &[],
+            &ArrowTypeHintOptions::default(),
         )
         .unwrap();
 

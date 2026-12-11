@@ -606,7 +606,8 @@ impl<'a> ArrayReaderBuilder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arrow::schema::parquet_to_arrow_schema_and_fields;
+    use crate::arrow::arrow_reader::ArrowTypeHintOptions;
+use crate::arrow::schema::parquet_to_arrow_schema_and_fields;
     use crate::arrow::schema::virtual_type::RowNumber;
     use crate::file::reader::{FileReader, SerializedFileReader};
     use crate::util::test_common::file_util::get_test_file;
@@ -625,6 +626,7 @@ mod tests {
             ProjectionMask::all(),
             file_metadata.key_value_metadata(),
             &[],
+            &ArrowTypeHintOptions::default(),
         )
         .unwrap();
 
@@ -659,6 +661,7 @@ mod tests {
             ProjectionMask::all(),
             file_metadata.key_value_metadata(),
             std::slice::from_ref(&row_number_field),
+            &ArrowTypeHintOptions::default(),
         )
         .unwrap();
 
