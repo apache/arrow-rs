@@ -4,8 +4,8 @@
 
 use arrow::{
     array::{
-        self, Array, ArrayRef, GenericListArray, GenericListViewArray, ListLikeArray, StructArray,
-        UInt64Array, make_array,
+        self, Array, ArrayRef, GenericListArray, GenericListViewArray, ListLikeArray,
+        OffsetSizeTrait, StructArray, UInt64Array, make_array,
     },
     buffer::NullBuffer,
     compute::{CastOptions, take},
@@ -451,36 +451,112 @@ fn try_perfect_shredding(variant_array: &VariantArray, as_field: &Field) -> Opti
     if matches!(as_field.data_type(), DataType::Struct(_)) {
         return None;
     }
-    let typed_value = variant_array.typed_value_column()?;
+    let typed_value = perfect_typed_value(
+        variant_array.value_column(),
+        variant_array.typed_value_column()?,
+        as_field.data_type(),
+    )?;
 
-    let value = variant_array.value_column();
-    if typed_value.data_type() == as_field.data_type() && value.null_count() == value.len() {
-        // Here we need to gate against the case where the `typed_value` is null
-        // but data is in the `value` column: only an all-null `value` column
-        // qualifies as perfect shredding.
+    // This is a perfect shredding, where the value is entirely shredded out,
+    // so we can just return the typed value after merging the accumulated nulls.
+    let parent_nulls = variant_array.nulls();
 
-        // This is a perfect shredding, where the value is entirely shredded out,
-        // so we can just return the typed value after merging the accumulated nulls.
-        let parent_nulls = variant_array.nulls();
+    // If we have no nulls OR the shredded array is `Null`, which doesn't support external nulls.
+    let target_array = if parent_nulls.is_none() || typed_value.data_type().is_null() {
+        typed_value
+    } else {
+        let merged_nulls = NullBuffer::union(parent_nulls, typed_value.nulls());
+        let data = typed_value
+            .to_data()
+            .into_builder()
+            .nulls(merged_nulls)
+            .build()
+            .ok()?;
+        make_array(data)
+    };
 
-        // If we have no nulls OR the shredded array is `Null`, which doesn't support external nulls.
-        let target_array = if parent_nulls.is_none() || typed_value.data_type().is_null() {
-            typed_value.clone()
-        } else {
-            let merged_nulls = NullBuffer::union(parent_nulls, typed_value.nulls());
-            let data = typed_value
-                .to_data()
-                .into_builder()
-                .nulls(merged_nulls)
-                .build()
-                .ok()?;
-            make_array(data)
-        };
+    Some(target_array)
+}
 
-        return Some(target_array);
+/// Returns `typed_value` as `as_type` when no row needs `value`, i.e. `value` holds at most Variant
+/// nulls, which read as NULL just like a null `typed_value`. A shredded list is rebuilt around its
+/// elements' `typed_value`, reusing its offsets and nulls.
+fn perfect_typed_value(
+    value: &ArrayRef,
+    typed_value: &ArrayRef,
+    as_type: &DataType,
+) -> Option<ArrayRef> {
+    if !value_is_only_variant_nulls(value, typed_value) {
+        return None;
     }
+    if typed_value.data_type() == as_type {
+        return Some(typed_value.clone());
+    }
+    let typed_value = typed_value.as_ref();
+    match (typed_value.data_type(), as_type) {
+        (DataType::List(_), DataType::List(item)) => perfect_list::<i32>(typed_value, item),
+        (DataType::LargeList(_), DataType::LargeList(item)) => {
+            perfect_list::<i64>(typed_value, item)
+        }
+        (DataType::ListView(_), DataType::ListView(item)) => {
+            perfect_list_view::<i32>(typed_value, item)
+        }
+        (DataType::LargeListView(_), DataType::LargeListView(item)) => {
+            perfect_list_view::<i64>(typed_value, item)
+        }
+        _ => None,
+    }
+}
 
-    None
+fn perfect_list<O: OffsetSizeTrait>(typed_value: &dyn Array, item: &FieldRef) -> Option<ArrayRef> {
+    let list = typed_value.as_list_opt::<O>()?;
+    let values = perfect_list_elements(list.values(), item)?;
+    let list = GenericListArray::try_new(
+        item.clone(),
+        list.offsets().clone(),
+        values,
+        list.nulls().cloned(),
+    );
+    Some(Arc::new(list.ok()?))
+}
+
+fn perfect_list_view<O: OffsetSizeTrait>(
+    typed_value: &dyn Array,
+    item: &FieldRef,
+) -> Option<ArrayRef> {
+    let list = typed_value.as_list_view_opt::<O>()?;
+    let values = perfect_list_elements(list.values(), item)?;
+    let list = GenericListViewArray::try_new(
+        item.clone(),
+        list.offsets().clone(),
+        list.sizes().clone(),
+        values,
+        list.nulls().cloned(),
+    );
+    Some(Arc::new(list.ok()?))
+}
+
+fn perfect_list_elements(elements: &ArrayRef, item: &Field) -> Option<ArrayRef> {
+    let elements = elements.as_struct_opt()?;
+    if elements.null_count() > 0 {
+        return None;
+    }
+    let elements = ShreddingState::try_from(elements).ok()?;
+    perfect_typed_value(
+        elements.value_column(),
+        elements.typed_value_column()?,
+        item.data_type(),
+    )
+}
+
+/// True if every non-null `value` is a Variant null (the single byte 0) with a null `typed_value`.
+fn value_is_only_variant_nulls(value: &ArrayRef, typed_value: &ArrayRef) -> bool {
+    if value.null_count() == value.len() {
+        return true;
+    }
+    let bytes = BinaryColumn::new(value.as_ref());
+    (0..value.len())
+        .all(|i| value.is_null(i) || (typed_value.is_null(i) && bytes.value(i) == Some(&[0][..])))
 }
 
 /// Returns an array with the specified path extracted from the variant values.
@@ -5139,41 +5215,52 @@ mod test {
                 ))))
                 .with_cast_options(cast_options.clone());
 
-            let err = variant_get(&variant_array, options).unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("Failed to extract primitive of type Int64")
-            );
+            let shredded = shred_variant(&json_to_variant(&string_array).unwrap(), &request_type);
+            for input in [variant_array.clone(), ArrayRef::from(shredded.unwrap())] {
+                let err = variant_get(&input, options.clone()).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("Failed to extract primitive of type Int64")
+                );
+            }
         }
     }
 
     #[test]
     fn test_variant_get_list_like_unsafe_cast_preserves_null_elements() {
-        let string_array: ArrayRef = Arc::new(StringArray::from(vec!["[1, null, 3]"]));
+        let string_array: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("[1, null, 3]"),
+            Some("null"),
+            None,
+        ]));
         let variant_array = json_to_variant(&string_array).unwrap();
-        let list = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
-        let shredded = shred_variant(&variant_array, &list).unwrap();
+        let item = Arc::new(Field::new("item", DataType::Int64, true));
+        let expected: ArrayRef = Arc::new(ListArray::new(
+            item.clone(),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 3, 3, 3])),
+            Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+            Some(NullBuffer::from(vec![true, false, false])),
+        ));
         let cast_options = CastOptions {
             safe: false,
             ..Default::default()
         };
-        let options = GetOptions::new()
-            .with_as_type(Some(FieldRef::from(Field::new("result", list, true))))
-            .with_cast_options(cast_options);
 
-        for input in [variant_array, shredded] {
-            let result = variant_get(&ArrayRef::from(input), options.clone()).unwrap();
-            let list_array = result.as_any().downcast_ref::<ListArray>().unwrap();
-            let values = list_array
-                .values()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-
-            assert_eq!(values.len(), 3);
-            assert_eq!(values.value(0), 1);
-            assert!(values.is_null(1));
-            assert_eq!(values.value(2), 3);
+        for list in [
+            DataType::List(item.clone()),
+            DataType::LargeList(item.clone()),
+            DataType::ListView(item.clone()),
+            DataType::LargeListView(item.clone()),
+        ] {
+            let shredded = shred_variant(&variant_array, &list).unwrap();
+            let expected = cast(&expected, &list).unwrap();
+            let options = GetOptions::new()
+                .with_as_type(Some(FieldRef::from(Field::new("result", list, true))))
+                .with_cast_options(cast_options.clone());
+            for input in [variant_array.clone(), shredded] {
+                let result = variant_get(&ArrayRef::from(input), options.clone()).unwrap();
+                assert_eq!(&result, &expected);
+            }
         }
     }
 
