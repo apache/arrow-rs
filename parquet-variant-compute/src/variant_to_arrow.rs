@@ -1785,11 +1785,11 @@ mod tests {
         make_primitive_variant_to_arrow_row_builder, make_typed_variant_to_arrow_row_builder,
     };
     use crate::type_conversion::VariantCastMode;
-    use crate::{cast_to_variant, shred_variant, variant_get, GetOptions};
+    use crate::{GetOptions, cast_to_variant, shred_variant, variant_get};
     use arrow::array::{
-        Array, ArrayRef, BooleanArray, Decimal32Array,
-        FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-        Int64Array, ListArray, StringArray, StructArray,
+        Array, ArrayRef, BooleanArray, Decimal32Array, FixedSizeBinaryArray, Float32Array,
+        Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, StringArray,
+        StructArray,
     };
     use arrow::compute::{CastOptions, cast_with_options};
     use arrow::datatypes::{DataType, Field, Fields, UnionFields, UnionMode};
@@ -2020,14 +2020,15 @@ mod tests {
     fn test_variant_get_string_exact_numeric_equivalence() {
         let ints = cast_to_variant(&Int8Array::from(vec![1, 0])).unwrap();
         let decimals = cast_to_variant(
-            &Decimal32Array::from(vec![100, 0, 150]).with_data_type(DataType::Decimal32(9, 2)),
+            &Decimal32Array::from(vec![100, 0, 150, -150, 5])
+                .with_data_type(DataType::Decimal32(9, 2)),
         )
-            .unwrap();
+        .unwrap();
         let shredded = shred_variant(&ints, &DataType::Decimal32(9, 2)).unwrap();
         let cases = [
             (shredded, vec!["1", "0"]),
             (ints, vec!["1", "0"]),
-            (decimals, vec!["1", "0", "1.5"]),
+            (decimals, vec!["1", "0", "1.5", "-1.5", "0.05"]),
         ];
 
         let field = Arc::new(Field::new("result", DataType::Utf8, true));
