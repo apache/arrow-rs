@@ -60,7 +60,7 @@ pub(crate) fn binary_array_value(array: &dyn Array, index: usize) -> Option<&[u8
     }
 }
 
-/// A binary-like column whose array type is resolved once, not on every row.
+/// A binary-like column that downcasts `BinaryView` once and resolves other types per row.
 pub(crate) enum BinaryColumn<'a> {
     View(&'a BinaryViewArray),
     Other(&'a dyn Array),

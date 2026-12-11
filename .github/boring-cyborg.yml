@@ -11,6 +11,7 @@ labelPRBasedOnFilePath:
   arrow-core:
     - "arrow/**/*"
     - "arrow-array/**/*"
+    - "arrow-bit-utils/**/*"
     - "arrow-buffer/**/*"
     - "arrow-data/**/*"
     - "arrow-integration-test/**/*"
