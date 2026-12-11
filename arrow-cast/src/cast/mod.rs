@@ -198,19 +198,12 @@ where
     F: Fn(D::Native) -> f64,
 {
     let array = array.as_primitive::<D>();
-
-    if scale == 0 {
-        let values = array.unary::<_, Float64Type>(as_float);
-        return Ok(Arc::new(values));
-    }
-
     // No power of ten outside this range is exactly representable.
     if !(-22..=22).contains(&scale) {
         let values = array
             .unary::<_, Float64Type>(|x| decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)));
         return Ok(Arc::new(values));
     }
-
     let pow = 10_f64.powi(scale.unsigned_abs().into());
     let values = if scale >= 0 {
         array.unary::<_, Float64Type>(|x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
@@ -239,10 +232,6 @@ where
     F: Fn(D::Native) -> f64,
 {
     let array = array.as_primitive::<D>();
-    if scale == 0 {
-        let values = array.unary::<_, Float32Type>(|x| as_float(x) as f32);
-        return Ok(Arc::new(values));
-    }
 
     // No power of ten outside this range is exactly representable.
     if !(-10..=10).contains(&scale) {
