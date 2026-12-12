@@ -1052,6 +1052,19 @@ impl BitReader {
         values_to_read
     }
 
+    /// Appends up to `num_values` one-bit values to `out` without unpacking them,
+    /// returning the number appended
+    pub(crate) fn append_bits(
+        &mut self,
+        out: &mut arrow_buffer::BooleanBufferBuilder,
+        num_values: usize,
+    ) -> usize {
+        let start = self.byte_offset * 8 + self.bit_offset;
+        let read = self.skip(num_values, 1);
+        out.append_packed_range(start..start + read, &self.buffer);
+        read
+    }
+
     /// Skips packed values, returning the number equal to `value` and the number
     /// skipped. As with `get_batch`, `num_bits` must fit in `T`.
     pub(crate) fn skip_and_count<T: BitPacking + Copy + PartialEq>(

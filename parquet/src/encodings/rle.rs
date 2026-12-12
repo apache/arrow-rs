@@ -527,6 +527,42 @@ impl RleDecoder {
         Ok(values_read)
     }
 
+    /// [`Self::get_batch`] for bit width 1, appending to a bitmap: RLE runs are
+    /// filled and bit-packed runs are copied without unpacking.
+    pub(crate) fn get_bitmap(
+        &mut self,
+        out: &mut arrow_buffer::BooleanBufferBuilder,
+        max_values: usize,
+    ) -> Result<usize> {
+        debug_assert_eq!(self.bit_width, 1);
+        let mut values_read = 0;
+        while values_read < max_values {
+            if self.rle_left > 0 {
+                let num_values = cmp::min(max_values - values_read, self.rle_left as usize);
+                out.append_n(num_values, self.current_value.unwrap() != 0);
+                self.rle_left -= num_values as u32;
+                values_read += num_values;
+            } else if self.bit_packed_left > 0 {
+                let num_values = cmp::min(max_values - values_read, self.bit_packed_left as usize);
+                let bit_reader = self
+                    .bit_reader
+                    .as_mut()
+                    .ok_or_else(|| general_err!("bit_reader should be set"))?;
+                let num_values = bit_reader.append_bits(out, num_values);
+                if num_values == 0 {
+                    // Handle writers which truncate the final block
+                    self.bit_packed_left = 0;
+                    continue;
+                }
+                self.bit_packed_left -= num_values as u32;
+                values_read += num_values;
+            } else if !self.reload()? {
+                break;
+            }
+        }
+        Ok(values_read)
+    }
+
     #[inline(never)]
     pub fn skip(&mut self, num_values: usize) -> Result<usize> {
         let mut values_skipped = 0;

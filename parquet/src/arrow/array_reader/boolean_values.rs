@@ -10,6 +10,7 @@ use crate::arrow::record_reader::buffer::ValuesBuffer;
 use crate::basic::Encoding;
 use crate::column::reader::decoder::{ColumnValueDecoder, ColumnValueDecoderImpl};
 use crate::data_type::BoolType;
+use crate::encodings::decoding::{Decoder, RleValueDecoder};
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer};
@@ -61,12 +62,18 @@ impl ValuesBuffer for BooleanBufferBuilder {
 }
 
 /// PLAIN BOOLEAN pages are bit-packed LSB-first, the same layout as an Arrow
-/// bitmap, so they are appended without unpacking. Other encodings go
-/// through the generic decoder.
+/// bitmap, so they are appended without unpacking. RLE pages fill repeated
+/// runs and copy bit-packed runs. Other encodings go through the generic decoder.
 pub struct BooleanValueDecoder {
-    plain: Option<PlainBits>,
+    mode: Mode,
     fallback: ColumnValueDecoderImpl<BoolType>,
     scratch: Vec<bool>,
+}
+
+enum Mode {
+    Plain(PlainBits),
+    Rle(RleValueDecoder<BoolType>),
+    Fallback,
 }
 
 struct PlainBits {
@@ -91,7 +98,7 @@ impl ColumnValueDecoder for BooleanValueDecoder {
 
     fn new(col: &ColumnDescPtr) -> Self {
         Self {
-            plain: None,
+            mode: Mode::Fallback,
             fallback: ColumnValueDecoderImpl::new(col),
             scratch: Vec::new(),
         }
@@ -114,29 +121,37 @@ impl ColumnValueDecoder for BooleanValueDecoder {
         num_levels: usize,
         num_values: Option<usize>,
     ) -> Result<()> {
-        if encoding == Encoding::PLAIN {
-            self.plain = Some(PlainBits {
+        let values = num_values.unwrap_or(num_levels);
+        self.mode = match encoding {
+            Encoding::PLAIN => Mode::Plain(PlainBits {
                 data,
                 bit_offset: 0,
-                values_left: num_values.unwrap_or(num_levels),
-            });
-            Ok(())
-        } else {
-            self.plain = None;
-            self.fallback
-                .set_data(encoding, data, num_levels, num_values)
-        }
+                values_left: values,
+            }),
+            Encoding::RLE => {
+                let mut decoder = RleValueDecoder::new();
+                decoder.set_data(data, values)?;
+                Mode::Rle(decoder)
+            }
+            _ => {
+                self.fallback
+                    .set_data(encoding, data, num_levels, num_values)?;
+                Mode::Fallback
+            }
+        };
+        Ok(())
     }
 
     fn read(&mut self, out: &mut Self::Buffer, num_values: usize) -> Result<usize> {
-        match &mut self.plain {
-            Some(plain) => {
+        match &mut self.mode {
+            Mode::Plain(plain) => {
                 let range = plain.take(num_values);
                 let read = range.len();
                 out.append_packed_range(range, &plain.data);
                 Ok(read)
             }
-            None => {
+            Mode::Rle(decoder) => decoder.get_bitmap(out, num_values),
+            Mode::Fallback => {
                 self.scratch.clear();
                 let read = self.fallback.read(&mut self.scratch, num_values)?;
                 out.append_slice(&self.scratch);
@@ -146,9 +161,10 @@ impl ColumnValueDecoder for BooleanValueDecoder {
     }
 
     fn skip_values(&mut self, num_values: usize) -> Result<usize> {
-        match &mut self.plain {
-            Some(plain) => Ok(plain.take(num_values).len()),
-            None => self.fallback.skip_values(num_values),
+        match &mut self.mode {
+            Mode::Plain(plain) => Ok(plain.take(num_values).len()),
+            Mode::Rle(decoder) => decoder.skip(num_values),
+            Mode::Fallback => self.fallback.skip_values(num_values),
         }
     }
 }
