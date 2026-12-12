@@ -51,7 +51,7 @@ pub fn parquet_to_arrow_schema_by_columns(
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
 ) -> Result<Schema> {
-    Ok(parquet_to_arrow_schema_and_fields(parquet_schema, mask, key_value_metadata, &[])?.0)
+    Ok(parquet_to_arrow_schema_and_fields(parquet_schema, mask, key_value_metadata, &[], None)?.0)
 }
 
 /// Determines the Arrow Schema from a Parquet schema
@@ -59,16 +59,20 @@ pub fn parquet_to_arrow_schema_by_columns(
 /// Looks for an Arrow schema metadata "hint" (see
 /// [`parquet_to_arrow_field_levels`]), and uses it if present to ensure
 /// lossless round trips.
+///
+/// `max_arrow_schema_fb_depth` overrides the flatbuffers verifier's default depth limit
+/// when decoding the embedded Arrow schema.
 pub(crate) fn parquet_to_arrow_schema_and_fields(
     parquet_schema: &SchemaDescriptor,
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
     virtual_columns: &[FieldRef],
+    max_arrow_schema_fb_depth: Option<usize>,
 ) -> Result<(Schema, Option<ParquetField>)> {
     let mut metadata = parse_key_value_metadata(key_value_metadata).unwrap_or_default();
     let maybe_schema = metadata
         .remove(super::ARROW_SCHEMA_META_KEY)
-        .map(|value| get_arrow_schema_from_metadata(&value))
+        .map(|value| get_arrow_schema_from_metadata(&value, max_arrow_schema_fb_depth))
         .transpose()?;
 
     // Add the Arrow metadata to the Parquet metadata skipping keys that collide
@@ -244,7 +248,10 @@ pub fn parquet_to_arrow_field_levels_with_virtual(
 }
 
 /// Try to convert Arrow schema metadata into a schema
-fn get_arrow_schema_from_metadata(encoded_meta: &str) -> Result<Schema> {
+fn get_arrow_schema_from_metadata(
+    encoded_meta: &str,
+    max_fb_depth: Option<usize>,
+) -> Result<Schema> {
     let decoded = BASE64_STANDARD.decode(encoded_meta);
     match decoded {
         Ok(bytes) => {
@@ -253,7 +260,11 @@ fn get_arrow_schema_from_metadata(encoded_meta: &str) -> Result<Schema> {
             } else {
                 bytes.as_slice()
             };
-            match arrow_ipc::root_as_message(slice) {
+            let mut verifier_options = flatbuffers::VerifierOptions::default();
+            if let Some(max_fb_depth) = max_fb_depth {
+                verifier_options.max_depth = max_fb_depth;
+            }
+            match arrow_ipc::root_as_message_with_opts(&verifier_options, slice) {
                 Ok(message) => {
                     let schema = message
                         .header_as_schema()
@@ -2325,7 +2336,7 @@ mod tests {
                 .value
                 .as_deref()
                 .unwrap();
-            let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+            let decoded = get_arrow_schema_from_metadata(encoded, None).unwrap();
             let DataType::Map(entries, _) = decoded.field(0).data_type() else {
                 unreachable!()
             };
@@ -2388,7 +2399,7 @@ mod tests {
             .value
             .as_deref()
             .unwrap();
-        let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+        let decoded = get_arrow_schema_from_metadata(encoded, None).unwrap();
         assert_eq!(decoded.field(0), &normalized);
     }
 
@@ -2435,7 +2446,7 @@ mod tests {
             .value
             .as_deref()
             .unwrap();
-        let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+        let decoded = get_arrow_schema_from_metadata(encoded, None).unwrap();
         let DataType::Struct(children) = decoded.field(0).data_type() else {
             panic!("nested dictionary not erased")
         };
@@ -2783,7 +2794,7 @@ mod tests {
 
     #[test]
     fn test_get_arrow_schema_from_metadata() {
-        assert!(get_arrow_schema_from_metadata("").is_err());
+        assert!(get_arrow_schema_from_metadata("", None).is_err());
     }
 
     #[test]

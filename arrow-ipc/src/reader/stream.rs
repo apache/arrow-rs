@@ -10,6 +10,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_buffer::{Buffer, MutableBuffer};
 use arrow_data::UnsafeFlag;
 use arrow_schema::{ArrowError, SchemaRef};
+use flatbuffers::VerifierOptions;
 
 use crate::convert::MessageBuffer;
 use crate::reader::{MAX_PREALLOC_BYTES, RecordBatchDecoder, read_dictionary_impl};
@@ -35,6 +36,8 @@ pub struct StreamDecoder {
     /// See [`StreamDecoder::with_skip_validation`] for details.
     ///
     skip_validation: UnsafeFlag,
+    /// Flatbuffers verifier options for each message, see [`StreamDecoder::with_max_fb_depth`]
+    verifier_options: VerifierOptions,
 }
 
 #[derive(Debug)]
@@ -92,6 +95,23 @@ impl StreamDecoder {
     /// [`arrow_data::ArrayData`].
     pub fn with_require_alignment(mut self, require_alignment: bool) -> Self {
         self.require_alignment = require_alignment;
+        self
+    }
+
+    /// Flatbuffers option for parsing each message. Controls the max depth for schemas with
+    /// nested fields.
+    ///
+    /// By default this is set to `64` which roughly translates to a schema with
+    /// a field nested 60 levels down through other struct fields.
+    ///
+    /// This default limit is enforced to protect against malicious streams with an extremely
+    /// deep flatbuffer structure which could cause a denial of service attack.
+    ///
+    /// If you need to ingest a trusted stream with a deeply nested field and are facing the
+    /// error `"Unable to get root as message: DepthLimitReached"` then increase this
+    /// parameter as necessary.
+    pub fn with_max_fb_depth(mut self, max_fb_depth: usize) -> Self {
+        self.verifier_options.max_depth = max_fb_depth;
         self
     }
 
@@ -179,7 +199,10 @@ impl StreamDecoder {
                 DecoderState::Message { size } => {
                     let len = *size as usize;
                     if self.buf.is_empty() && buffer.len() > len {
-                        let message = MessageBuffer::try_new(buffer.slice_with_length(0, len))?;
+                        let message = MessageBuffer::try_new_with_opts(
+                            buffer.slice_with_length(0, len),
+                            &self.verifier_options,
+                        )?;
                         self.state = DecoderState::Body { message };
                         buffer.advance(len);
                         continue;
@@ -192,7 +215,10 @@ impl StreamDecoder {
                         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
                     buffer.advance(to_read);
                     if self.buf.len() == len {
-                        let message = MessageBuffer::try_new(std::mem::take(&mut self.buf).into())?;
+                        let message = MessageBuffer::try_new_with_opts(
+                            std::mem::take(&mut self.buf).into(),
+                            &self.verifier_options,
+                        )?;
                         self.state = DecoderState::Body { message };
                     }
                 }
