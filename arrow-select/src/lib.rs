@@ -24,6 +24,7 @@ pub mod dictionary;
 pub mod filter;
 pub mod interleave;
 pub mod merge;
+mod nullability;
 pub mod nullif;
 pub mod take;
 pub mod union_extract;
