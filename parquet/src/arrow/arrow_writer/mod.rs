@@ -1968,8 +1968,22 @@ where
     }
 
     fn map<S: Copy>(self, values: &[S], convert: impl Fn(S) -> T) -> Result<usize> {
-        let values: Vec<T> = values.iter().map(|v| convert(*v)).collect();
-        write_primitive(self.writer, &values, self.levels)
+        let indices = self.levels.non_null_indices();
+        // Overlapping ListViews can repeat child indices; avoid a value per occurrence.
+        if indices.len() > values.len() {
+            let values: Vec<T> = values.iter().map(|&v| convert(v)).collect();
+            return write_primitive(self.writer, &values, self.levels);
+        }
+        let values: Vec<T> = indices.iter().map(|&i| convert(values[i])).collect();
+        self.writer.write_batch_internal(
+            &values,
+            None,
+            self.levels.def_level_data().as_ref(),
+            self.levels.rep_level_data().as_ref(),
+            None,
+            None,
+            None,
+        )
     }
 }
 
@@ -2363,6 +2377,56 @@ mod tests {
         reader::{FileReader, SerializedFileReader},
         statistics::Statistics,
     };
+
+    #[test]
+    fn test_primitive_map_conversion_count() {
+        use crate::arrow::ArrowSchemaConverter;
+        use std::cell::Cell;
+
+        let values = Arc::new(Int16Array::from(vec![Some(-7), None, Some(9), Some(12)]));
+        let item = Arc::new(Field::new_list_field(DataType::Int16, true));
+        for (offsets, sizes, expected_count) in [
+            (vec![2, 0], vec![2, 2], 3),
+            (vec![2, 0, 2, 0], vec![2; 4], 4),
+            (vec![1, 1], vec![1, 1], 0),
+        ] {
+            let array: ArrayRef = Arc::new(ListViewArray::new(
+                item.clone(),
+                offsets.into(),
+                sizes.into(),
+                values.clone(),
+                None,
+            ));
+            let field = Field::new("list", array.data_type().clone(), true);
+            let schema = Arc::new(Schema::new(vec![field.clone()]));
+            let parquet_schema = ArrowSchemaConverter::new().convert(&schema).unwrap();
+            let file = SerializedFileWriter::new(
+                Vec::new(),
+                parquet_schema.root_schema_ptr(),
+                Default::default(),
+            )
+            .unwrap();
+            let factory = ArrowRowGroupWriterFactory::try_new(&file, schema).unwrap();
+            let mut writers = factory.create_column_writers(0).unwrap();
+            let ArrowColumnWriterImpl::Column(ColumnWriter::Int32ColumnWriter(writer)) =
+                &mut writers[0].writer
+            else {
+                panic!("expected an INT32 column writer");
+            };
+            let levels = calculate_array_levels(&array, &field).unwrap().remove(0);
+            let count = Cell::new(0);
+            WritePrimitive {
+                writer,
+                levels: &levels,
+            }
+            .map(values.values(), |value| {
+                count.set(count.get() + 1);
+                i32::from(value)
+            })
+            .unwrap();
+            assert_eq!(count.get(), expected_count);
+        }
+    }
 
     /// A [`PageStore`] that allocates *sparse, non-contiguous* handles and keeps
     /// blobs in a `HashMap` — nothing like the default `Vec<Bytes>`. Used to
