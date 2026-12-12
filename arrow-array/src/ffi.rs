@@ -577,7 +577,7 @@ mod tests_to_then_from_ffi {
     use std::mem::ManuallyDrop;
 
     use arrow_buffer::{ArrowNativeType, NullBuffer};
-    use arrow_schema::Field;
+    use arrow_schema::{Field, UnionFields};
 
     use crate::builder::UnionBuilder;
     use crate::cast::AsArray;
@@ -1325,6 +1325,21 @@ mod tests_to_then_from_ffi {
             }
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_union_without_fields_round_trip() -> Result<()> {
+        for (mode, format) in [(UnionMode::Sparse, "+us:"), (UnionMode::Dense, "+ud:")] {
+            let data_type = DataType::Union(UnionFields::empty(), mode);
+            let union = new_empty_array(&data_type);
+            let (array, schema) = to_ffi(&union.to_data())?;
+            assert_eq!(schema.format(), format);
+
+            let data = unsafe { from_ffi(array, &schema) }?;
+            assert_eq!(data.data_type(), &data_type);
+            assert!(data.is_empty());
+        }
         Ok(())
     }
 

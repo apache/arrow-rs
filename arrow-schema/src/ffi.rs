@@ -620,6 +620,9 @@ impl TryFrom<&FFI_ArrowSchema> for DataType {
                         }
                     },
                     // DenseUnion
+                    ["+ud", ""] if c_schema.n_children == 0 => {
+                        DataType::Union(UnionFields::empty(), UnionMode::Dense)
+                    }
                     ["+ud", extra] => {
                         let type_ids = extra
                             .split(',')
@@ -648,6 +651,9 @@ impl TryFrom<&FFI_ArrowSchema> for DataType {
                         DataType::Union(UnionFields::try_new(type_ids, fields)?, UnionMode::Dense)
                     }
                     // SparseUnion
+                    ["+us", ""] if c_schema.n_children == 0 => {
+                        DataType::Union(UnionFields::empty(), UnionMode::Sparse)
+                    }
                     ["+us", extra] => {
                         let type_ids = extra
                             .split(',')
