@@ -2085,6 +2085,10 @@ mod tests {
             ("-0001-02-30T00:00:00", "error parsing date"),
             ("+10999-12-31H00:00:00", "invalid timestamp separator"),
             ("+10999-12-31T25:00:00", "error parsing time"),
+            ("+10999-+1-01T00:00:00", "error parsing date"),
+            ("+10999-01-+1T00:00:00", "error parsing date"),
+            ("++1999-01-01T00:00:00", "error parsing date"),
+            ("+-1999-01-01T00:00:00", "error parsing date"),
         ];
 
         for (s, ctx) in cases {
@@ -2230,6 +2234,16 @@ mod tests {
         assert_eq!(Date32Type::parse("+2739877-02-30"), None);
         assert_eq!(Date32Type::parse("+2739877-13-01"), None);
         assert_eq!(Date32Type::parse("-2739877-02-30"), None);
+        // Month, day and year must be ASCII digits: a sign inside a field is
+        // not the extended-year form.
+        for input in [
+            "+10999-+1-01",
+            "+10999-01-+1",
+            "++1999-01-01",
+            "+-1999-01-01",
+        ] {
+            assert_eq!(Date32Type::parse(input), None, "input: {input}");
+        }
     }
 
     #[test]
