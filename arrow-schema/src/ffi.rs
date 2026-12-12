@@ -369,17 +369,57 @@ impl FFI_ArrowSchema {
     ///
     /// # Panics
     ///
-    /// Panics if `index` is greater than or equal to the number of children.
+    /// Panics if the child count is negative, `index` is greater than or equal
+    /// to the number of children, or a required child pointer is null.
     ///
     /// This is to make sure that the unsafe access to raw pointer is sound.
     pub fn child(&self, index: usize) -> &Self {
-        assert!(index < self.n_children as usize);
-        unsafe { self.children.add(index).as_ref().unwrap().as_ref().unwrap() }
+        self.try_child(index).unwrap()
+    }
+
+    fn child_count(&self) -> Result<usize, ArrowError> {
+        usize::try_from(self.n_children).map_err(|_| {
+            ArrowError::CDataInterface(format!(
+                "Expected a non-negative child count, found {}",
+                self.n_children
+            ))
+        })
+    }
+
+    fn try_child(&self, index: usize) -> Result<&Self, ArrowError> {
+        let child_count = self.child_count()?;
+
+        if index >= child_count {
+            return Err(ArrowError::CDataInterface(format!(
+                "Expected child at index {index}, but schema has {child_count} children"
+            )));
+        }
+
+        if self.children.is_null() {
+            return Err(ArrowError::CDataInterface(
+                "Expected a non-null children pointer".to_string(),
+            ));
+        }
+
+        // Safety: the producer reports at least `index + 1` child pointers, and
+        // the children pointer was checked for null above.
+        unsafe { self.children.add(index).as_ref() }
+            .and_then(|child| unsafe { child.as_ref() })
+            .ok_or_else(|| {
+                ArrowError::CDataInterface(format!(
+                    "Expected a non-null child pointer at index {index}"
+                ))
+            })
+    }
+
+    fn try_children(&self) -> Result<impl Iterator<Item = Result<&Self, ArrowError>>, ArrowError> {
+        let child_count = self.child_count()?;
+        Ok((0..child_count).map(|index| self.try_child(index)))
     }
 
     /// Returns an iterator to the schema's children.
     pub fn children(&self) -> impl Iterator<Item = &Self> {
-        (0..self.n_children as usize).map(move |i| self.child(i))
+        (0..self.child_count().unwrap()).map(move |i| self.child(i))
     }
 
     /// Returns if the field is semantically nullable,
@@ -524,33 +564,35 @@ impl TryFrom<&FFI_ArrowSchema> for DataType {
             "tiD" => DataType::Interval(IntervalUnit::DayTime),
             "tin" => DataType::Interval(IntervalUnit::MonthDayNano),
             "+l" => {
-                let c_child = c_schema.child(0);
+                let c_child = c_schema.try_child(0)?;
                 DataType::List(Arc::new(Field::try_from(c_child)?))
             }
             "+L" => {
-                let c_child = c_schema.child(0);
+                let c_child = c_schema.try_child(0)?;
                 DataType::LargeList(Arc::new(Field::try_from(c_child)?))
             }
             "+vl" => {
-                let c_child = c_schema.child(0);
+                let c_child = c_schema.try_child(0)?;
                 DataType::ListView(Arc::new(Field::try_from(c_child)?))
             }
             "+vL" => {
-                let c_child = c_schema.child(0);
+                let c_child = c_schema.try_child(0)?;
                 DataType::LargeListView(Arc::new(Field::try_from(c_child)?))
             }
             "+s" => {
-                let fields = c_schema.children().map(Field::try_from);
+                let fields = c_schema
+                    .try_children()?
+                    .map(|child| child.and_then(Field::try_from));
                 DataType::Struct(fields.collect::<Result<_, ArrowError>>()?)
             }
             "+m" => {
-                let c_child = c_schema.child(0);
+                let c_child = c_schema.try_child(0)?;
                 let map_keys_sorted = c_schema.map_keys_sorted();
                 DataType::Map(Arc::new(Field::try_from(c_child)?), map_keys_sorted)
             }
             "+r" => {
-                let c_run_ends = c_schema.child(0);
-                let c_values = c_schema.child(1);
+                let c_run_ends = c_schema.try_child(0)?;
+                let c_values = c_schema.try_child(1)?;
                 DataType::RunEndEncoded(
                     Arc::new(Field::try_from(c_run_ends)?),
                     Arc::new(Field::try_from(c_values)?),
@@ -569,7 +611,7 @@ impl TryFrom<&FFI_ArrowSchema> for DataType {
                     }
                     // FixedSizeList type in format "+w:num_elems"
                     ["+w", num_elems] => {
-                        let c_child = c_schema.child(0);
+                        let c_child = c_schema.try_child(0)?;
                         let parsed_num_elems = num_elems.parse::<i32>().map_err(|_| {
                             ArrowError::CDataInterface(
                                 "The FixedSizeList type requires an integer parameter representing number of elements per list".to_string())
@@ -631,19 +673,16 @@ impl TryFrom<&FFI_ArrowSchema> for DataType {
                                 })
                             })
                             .collect::<Result<Vec<_>, ArrowError>>()?;
-                        let mut fields = Vec::with_capacity(type_ids.len());
-                        for idx in 0..c_schema.n_children {
-                            let c_child = c_schema.child(idx as usize);
-                            let field = Field::try_from(c_child)?;
-                            fields.push(field);
-                        }
-
-                        if fields.len() != type_ids.len() {
+                        if c_schema.child_count()? != type_ids.len() {
                             return Err(ArrowError::CDataInterface(
                                 "The Union type requires same number of fields and type ids"
                                     .to_string(),
                             ));
                         }
+                        let fields = c_schema
+                            .try_children()?
+                            .map(|child| child.and_then(Field::try_from))
+                            .collect::<Result<Vec<_>, _>>()?;
 
                         DataType::Union(UnionFields::try_new(type_ids, fields)?, UnionMode::Dense)
                     }
@@ -659,19 +698,16 @@ impl TryFrom<&FFI_ArrowSchema> for DataType {
                                 })
                             })
                             .collect::<Result<Vec<_>, ArrowError>>()?;
-                        let mut fields = Vec::with_capacity(type_ids.len());
-                        for idx in 0..c_schema.n_children {
-                            let c_child = c_schema.child(idx as usize);
-                            let field = Field::try_from(c_child)?;
-                            fields.push(field);
-                        }
-
-                        if fields.len() != type_ids.len() {
+                        if c_schema.child_count()? != type_ids.len() {
                             return Err(ArrowError::CDataInterface(
                                 "The Union type requires same number of fields and type ids"
                                     .to_string(),
                             ));
                         }
+                        let fields = c_schema
+                            .try_children()?
+                            .map(|child| child.and_then(Field::try_from))
+                            .collect::<Result<Vec<_>, _>>()?;
 
                         DataType::Union(UnionFields::try_new(type_ids, fields)?, UnionMode::Sparse)
                     }
@@ -954,6 +990,82 @@ mod tests {
             err.to_string(),
             "C Data interface error: Null byte at position 1 not allowed in format"
         );
+    }
+
+    #[test]
+    fn malformed_child_counts_return_errors() {
+        let mut schema = FFI_ArrowSchema::try_from(&DataType::Struct(Fields::empty())).unwrap();
+        schema.n_children = -1;
+        let error = DataType::try_from(&schema).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "C Data interface error: Expected a non-negative child count, found -1"
+        );
+
+        let schema = FFI_ArrowSchema::try_new("+l", vec![], None).unwrap();
+        let error = DataType::try_from(&schema).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "C Data interface error: Expected child at index 0, but schema has 0 children"
+        );
+    }
+
+    #[test]
+    fn null_children_pointer_returns_error() {
+        let mut schema = FFI_ArrowSchema::try_from(&DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Int32,
+            true,
+        ))))
+        .unwrap();
+        let children = std::mem::replace(&mut schema.children, std::ptr::null_mut());
+
+        let error = DataType::try_from(&schema).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "C Data interface error: Expected a non-null children pointer"
+        );
+
+        schema.children = children;
+    }
+
+    #[test]
+    fn null_child_pointer_returns_error() {
+        let schema = FFI_ArrowSchema::try_from(&DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Int32,
+            true,
+        ))))
+        .unwrap();
+        // The release callback frees the entries of this array, so restore it.
+        let child = unsafe { std::mem::replace(&mut *schema.children, std::ptr::null_mut()) };
+
+        let error = DataType::try_from(&schema);
+
+        unsafe { *schema.children = child };
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "C Data interface error: Expected a non-null child pointer at index 0"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Expected a non-negative child count, found -1")]
+    fn child_panics_on_negative_child_count() {
+        let mut schema = FFI_ArrowSchema::try_from(&DataType::Struct(Fields::empty())).unwrap();
+        schema.n_children = -1;
+
+        schema.child(0);
+    }
+
+    #[test]
+    fn union_child_count_is_validated_before_traversal() {
+        for format in ["+ud:0", "+us:0"] {
+            let mut schema = FFI_ArrowSchema::try_new(format, vec![], None).unwrap();
+            schema.n_children = i64::MAX;
+
+            assert!(DataType::try_from(&schema).is_err());
+        }
     }
 
     #[test]
