@@ -314,8 +314,7 @@ fn concat_maps(
     let array = MapArray::try_new(
         Arc::clone(field),
         value_offset_buffer,
-        // Safety: Map entries are always StructArrays, so this downcast is guaranteed to succeed
-        concatenated_entries.as_struct().clone(),
+        crate::into_map_entries(concatenated_entries),
         map_nulls,
         ordered,
     )?;

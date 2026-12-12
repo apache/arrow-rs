@@ -279,7 +279,7 @@ fn take_impl<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
             let list_arr = ListArray::from(values.as_map().clone());
             let list_data = take_list::<_, Int32Type, VALIDATE_INDICES>(&list_arr, indices)?;
             let (_, offsets, entries, nulls) = list_data.into_parts();
-            let entries = entries.as_struct().clone();
+            let entries = crate::into_map_entries(entries);
             Ok(Arc::new(MapArray::try_new(
                 field.clone(),
                 offsets,
