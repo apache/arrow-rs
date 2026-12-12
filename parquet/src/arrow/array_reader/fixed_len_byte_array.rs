@@ -17,9 +17,9 @@ use crate::schema::types::ColumnDescPtr;
 use arrow_array::types::{Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type};
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, FixedSizeBinaryArray, Float16Array, IntervalDayTimeArray,
-    IntervalYearMonthArray, OffsetSizeTrait, PrimitiveArray,
+    IntervalMonthDayNanoArray, IntervalYearMonthArray, OffsetSizeTrait, PrimitiveArray,
 };
-use arrow_buffer::{Buffer, IntervalDayTime, i256};
+use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, i256};
 use arrow_data::ArrayDataBuilder;
 use arrow_schema::{DataType as ArrowType, IntervalUnit};
 use bytes::Bytes;
@@ -266,7 +266,14 @@ impl ArrayReader for FixedLenByteArrayReader {
                         Arc::new(IntervalDayTimeArray::from_unary(&binary, f)) as ArrayRef
                     }
                     IntervalUnit::MonthDayNano => {
-                        return Err(nyi_err!("MonthDayNano intervals not supported"));
+                        let f = |b: &[u8]| {
+                            IntervalMonthDayNano::new(
+                                i32::from_le_bytes(b[0..4].try_into().unwrap()),
+                                i32::from_le_bytes(b[4..8].try_into().unwrap()),
+                                i32::from_le_bytes(b[8..12].try_into().unwrap()) as i64 * 1_000_000,
+                            )
+                        };
+                        Arc::new(IntervalMonthDayNanoArray::from_unary(&binary, f)) as ArrayRef
                     }
                 }
             }
@@ -824,5 +831,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_read_interval_month_day_nano() {
+        let schema = crate::schema::parser::parse_message_type(
+            "message test { REQUIRED FIXED_LEN_BYTE_ARRAY (12) iv (INTERVAL); }",
+        )
+        .unwrap();
+        let mut buffer = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut buffer, Arc::new(schema), Default::default()).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        let value = [1u32, 2, 3].map(u32::to_le_bytes).concat();
+        column
+            .typed::<FixedLenByteArrayType>()
+            .write_batch(&[FixedLenByteArray::from(value)], None, None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let data_type = ArrowType::Interval(IntervalUnit::MonthDayNano);
+        let schema = Arc::new(Schema::new(vec![Field::new("iv", data_type, false)]));
+        let options = ArrowReaderOptions::new().with_schema(schema);
+        let batch =
+            ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(buffer), options)
+                .unwrap()
+                .build()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+        let expected =
+            IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(1, 2, 3_000_000)]);
+        assert_eq!(batch.column(0).as_ref(), &expected as &dyn Array);
     }
 }
