@@ -78,6 +78,15 @@ const F64_EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
 /// Integers below 2^24 convert to an `f32` exactly.
 const F32_EXACT_INT_LIMIT: f64 = 16_777_216.0;
 
+/// The unscaled value as an `f64` when its magnitude is below `limit`, where it
+/// converts exactly. `as_float` gives the same value there, but calls
+/// `__floattidf` for `i128` and `i256::to_f64` for `i256`, which converting
+/// through `i64` avoids.
+#[inline]
+fn exact_unscaled<T: ArrowNativeType>(x: T, limit: f64) -> Option<f64> {
+    x.to_i64().map(|x| x as f64).filter(|x| x.abs() < limit)
+}
+
 /// Lossy conversion from decimal to float.
 ///
 /// Returns the `f64` nearest to the decimal's exact value, rounding once, for any
@@ -152,22 +161,14 @@ where
     }
     let pow = 10_f64.powi(scale.unsigned_abs().into());
     let values = if scale >= 0 {
-        array.unary::<_, Float64Type>(|x| {
-            let unscaled = as_float(x);
-            if unscaled.abs() < F64_EXACT_INT_LIMIT {
-                unscaled / pow
-            } else {
-                decimal_to_f64_rounded_once::<D>(x, scale, unscaled)
-            }
+        array.unary::<_, Float64Type>(|x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+            Some(unscaled) => unscaled / pow,
+            None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
         })
     } else {
-        array.unary::<_, Float64Type>(|x| {
-            let unscaled = as_float(x);
-            if unscaled.abs() < F64_EXACT_INT_LIMIT {
-                unscaled * pow
-            } else {
-                decimal_to_f64_rounded_once::<D>(x, scale, unscaled)
-            }
+        array.unary::<_, Float64Type>(|x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+            Some(unscaled) => unscaled * pow,
+            None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
         })
     };
     Ok(Arc::new(values))
@@ -194,22 +195,14 @@ where
     }
     let pow = 10_f32.powi(scale.unsigned_abs().into());
     let values = if scale >= 0 {
-        array.unary::<_, Float32Type>(|x| {
-            let unscaled = as_float(x);
-            if unscaled.abs() < F32_EXACT_INT_LIMIT {
-                unscaled as f32 / pow
-            } else {
-                decimal_to_f32_rounded_once::<D>(x, scale, unscaled)
-            }
+        array.unary::<_, Float32Type>(|x| match exact_unscaled(x, F32_EXACT_INT_LIMIT) {
+            Some(unscaled) => unscaled as f32 / pow,
+            None => decimal_to_f32_rounded_once::<D>(x, scale, as_float(x)),
         })
     } else {
-        array.unary::<_, Float32Type>(|x| {
-            let unscaled = as_float(x);
-            if unscaled.abs() < F32_EXACT_INT_LIMIT {
-                unscaled as f32 * pow
-            } else {
-                decimal_to_f32_rounded_once::<D>(x, scale, unscaled)
-            }
+        array.unary::<_, Float32Type>(|x| match exact_unscaled(x, F32_EXACT_INT_LIMIT) {
+            Some(unscaled) => unscaled as f32 * pow,
+            None => decimal_to_f32_rounded_once::<D>(x, scale, as_float(x)),
         })
     };
     Ok(Arc::new(values))

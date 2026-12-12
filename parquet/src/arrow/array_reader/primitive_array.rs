@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::arrow::array_reader::boolean_values::BooleanValueDecoder;
 use crate::arrow::array_reader::{ArrayReader, read_records, skip_records};
-use crate::arrow::record_reader::RecordReader;
+use crate::arrow::record_reader::GenericRecordReader;
+use crate::arrow::record_reader::buffer::ValuesBuffer;
 use crate::arrow::schema::parquet_to_arrow_field;
 use crate::basic::Type as PhysicalType;
 use crate::column::page::PageIterator;
-use crate::data_type::{DataType, Int96};
+use crate::column::reader::decoder::{ColumnValueDecoder, ColumnValueDecoderImpl};
+use crate::data_type::{BoolType, DataType, Int96};
 use crate::errors::Result;
 use crate::schema::types::ColumnDescPtr;
 use arrow_array::{
@@ -20,7 +23,7 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt32Array, UInt64Array,
 };
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer, i256};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType as ArrowType, TimeUnit};
 use std::any::Any;
 use std::sync::Arc;
@@ -40,12 +43,6 @@ macro_rules! native_buffer {
     };
 }
 native_buffer!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64);
-
-impl IntoBuffer for Vec<bool> {
-    fn into_buffer(self, _target_type: &ArrowType) -> Buffer {
-        BooleanBuffer::from(self.as_slice()).into_inner()
-    }
-}
 
 impl IntoBuffer for Vec<Int96> {
     fn into_buffer(self, target_type: &ArrowType) -> Buffer {
@@ -69,27 +66,46 @@ impl IntoBuffer for Vec<Int96> {
     }
 }
 
+/// The values buffer and decoder a [`PrimitiveArrayReader`] uses for a physical type
+pub trait PrimitiveValues: DataType {
+    /// Buffer the decoded values are collected in
+    type Buffer: ValuesBuffer + IntoBuffer + Send;
+    /// Decoder that appends values to [`Self::Buffer`]
+    type Decoder: ColumnValueDecoder<Buffer = Self::Buffer> + Send;
+}
+
+macro_rules! vec_values {
+    ($($t:ty),*) => {
+        $(impl PrimitiveValues for $t {
+            type Buffer = Vec<<$t as DataType>::T>;
+            type Decoder = ColumnValueDecoderImpl<$t>;
+        })*
+    };
+}
+vec_values!(
+    crate::data_type::Int32Type,
+    crate::data_type::Int64Type,
+    crate::data_type::Int96Type,
+    crate::data_type::FloatType,
+    crate::data_type::DoubleType
+);
+
+impl PrimitiveValues for BoolType {
+    type Buffer = BooleanBufferBuilder;
+    type Decoder = BooleanValueDecoder;
+}
+
 /// Primitive array readers are leaves of array reader tree. They accept page iterator
 /// and read them into primitive arrays.
-pub struct PrimitiveArrayReader<T>
-where
-    T: DataType,
-    T::T: Copy + Default,
-    Vec<T::T>: IntoBuffer,
-{
+pub struct PrimitiveArrayReader<T: PrimitiveValues> {
     data_type: ArrowType,
     pages: Box<dyn PageIterator>,
     def_levels_buffer: Option<Vec<i16>>,
     rep_levels_buffer: Option<Vec<i16>>,
-    record_reader: RecordReader<T>,
+    record_reader: GenericRecordReader<T::Buffer, T::Decoder>,
 }
 
-impl<T> PrimitiveArrayReader<T>
-where
-    T: DataType,
-    T::T: Copy + Default,
-    Vec<T::T>: IntoBuffer,
-{
+impl<T: PrimitiveValues> PrimitiveArrayReader<T> {
     /// Construct primitive array reader.
     ///
     /// `padding_threshold` controls how null padding is applied. When
@@ -111,7 +127,7 @@ where
                 .clone(),
         };
 
-        let mut record_reader = RecordReader::<T>::new(column_desc, batch_size);
+        let mut record_reader = GenericRecordReader::new(column_desc, batch_size);
         if let Some(threshold) = padding_threshold {
             record_reader.set_padding_threshold(threshold);
         }
@@ -127,12 +143,7 @@ where
 }
 
 /// Implementation of primitive array reader.
-impl<T> ArrayReader for PrimitiveArrayReader<T>
-where
-    T: DataType,
-    T::T: Copy + Default,
-    Vec<T::T>: IntoBuffer,
-{
+impl<T: PrimitiveValues> ArrayReader for PrimitiveArrayReader<T> {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -444,12 +455,14 @@ mod tests {
     use crate::data_type::{Int32Type, Int64Type};
     use crate::schema::parser::parse_message_type;
     use crate::schema::types::SchemaDescriptor;
-    use crate::util::InMemoryPageIterator;
     use crate::util::test_common::rand_gen::make_pages;
+    use crate::util::{DataPageBuilder, DataPageBuilderImpl, InMemoryPageIterator};
     use arrow::datatypes::ArrowPrimitiveType;
+    use arrow_array::cast::AsArray;
     use arrow_array::{Array, Date32Array, PrimitiveArray};
 
     use arrow::datatypes::DataType::{Date32, Decimal128};
+    use bytes::Bytes;
     use rand::distr::uniform::SampleUniform;
     use std::collections::VecDeque;
 
@@ -1007,5 +1020,84 @@ mod tests {
                 .collect::<Date32Array>();
             assert_eq!(array, &data_date_array);
         }
+    }
+
+    fn required_bool_column() -> ColumnDescPtr {
+        let schema = parse_message_type("message m { REQUIRED BOOLEAN leaf; }").unwrap();
+        SchemaDescriptor::new(Arc::new(schema)).column(0)
+    }
+
+    fn bool_reader(column_desc: ColumnDescPtr, pages: Vec<Page>) -> PrimitiveArrayReader<BoolType> {
+        let pages = InMemoryPageIterator::new(vec![pages]);
+        PrimitiveArrayReader::new(Box::new(pages), column_desc, None, DEFAULT_BATCH_SIZE, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_boolean_reader_mixed_plain_and_rle_pages() {
+        let column_desc = required_bool_column();
+        let page_values: [Vec<bool>; 3] = [
+            (0..37).map(|i| i % 3 == 0).collect(),
+            (0..50).map(|i| i % 5 != 0).collect(),
+            (0..29).map(|i| i % 4 == 1).collect(),
+        ];
+        let pages = page_values
+            .iter()
+            .zip([Encoding::PLAIN, Encoding::RLE, Encoding::PLAIN])
+            .map(|(values, encoding)| {
+                let mut page =
+                    DataPageBuilderImpl::new(column_desc.clone(), values.len() as u32, false);
+                page.add_values::<BoolType>(encoding, values);
+                page.consume()
+            })
+            .collect();
+
+        let mut reader = bool_reader(column_desc, pages);
+        let array = reader.next_batch(1024).unwrap();
+        let expected: BooleanArray = page_values.iter().flatten().map(|v| Some(*v)).collect();
+        assert_eq!(array.as_boolean(), &expected);
+    }
+
+    #[test]
+    fn test_boolean_reader_short_plain_page_returns_error() {
+        // 8 bits of data for 16 values
+        let page = Page::DataPage {
+            buf: Bytes::from_static(&[0b1010_1010]),
+            num_values: 16,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        let mut reader = bool_reader(required_bool_column(), vec![page]);
+        let err = reader.next_batch(1024).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insufficient values read from column - expected: 16, got: 8"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_boolean_reader_plain_page_with_fewer_values_than_levels_returns_error() {
+        let schema = parse_message_type("message m { OPTIONAL BOOLEAN leaf; }").unwrap();
+        let column_desc = SchemaDescriptor::new(Arc::new(schema)).column(0);
+        let mut page = DataPageBuilderImpl::new(column_desc.clone(), 4, true);
+        page.add_def_levels(1, &[1, 1, 1, 1]);
+        page.add_values::<BoolType>(Encoding::PLAIN, &[true, false, true, true]);
+        let mut page = page.consume();
+        // The header says one of the four levels is null, so the page has 3 values
+        let Page::DataPageV2 { num_nulls, .. } = &mut page else {
+            unreachable!()
+        };
+        *num_nulls = 1;
+
+        let mut reader = bool_reader(column_desc, vec![page]);
+        let err = reader.next_batch(1024).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insufficient values read from column - expected: 4, got: 3"),
+            "{err}"
+        );
     }
 }

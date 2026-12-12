@@ -590,6 +590,17 @@ fn take_nulls<I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     }
 }
 
+/// Panics for a valid index that is out of bounds.
+///
+/// A `panic!` that formats the index inside a loop keeps the index in memory, which costs a
+/// stack store for every element. Taking the index by value keeps that in the cold path.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn out_of_bounds_index<I: std::fmt::Debug>(index: I) -> ! {
+    panic!("Out-of-bounds index {index:?}")
+}
+
 #[inline(never)]
 fn take_native<T: ArrowNativeType, I: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     values: &[T],
@@ -600,12 +611,12 @@ fn take_native<T: ArrowNativeType, I: ArrowPrimitiveType, const VALIDATE_INDICES
             .values()
             .iter()
             .enumerate()
-            .map(|(idx, index)| match values.get(index.as_usize()) {
+            .map(|(idx, &index)| match values.get(index.as_usize()) {
                 Some(v) => *v,
                 // SAFETY: idx<indices.len()
                 None => match unsafe { n.inner().value_unchecked(idx) } {
                     false => T::default(),
-                    true => panic!("Out-of-bounds index {index:?}"),
+                    true => out_of_bounds_index(index),
                 },
             })
             .collect(),
@@ -1529,6 +1540,70 @@ fn take_fixed_size_list<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: b
     )
 }
 
+/// Copies `src` into `dst`, which has the same length.
+///
+/// `copy_from_slice` of a length known only at run time calls `memcpy`, which costs more
+/// than copying a short row. Rows of 4 to 32 bytes are copied as two integers, which may
+/// overlap. Unlike fixed-size `copy_from_slice` calls, LLVM does not merge integer copies
+/// across the branches back into one `memcpy` of the run-time length.
+#[inline(always)]
+fn copy_row(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    if (16..=32).contains(&n) {
+        let head = u128::from_ne_bytes(src[..16].try_into().unwrap());
+        let tail = u128::from_ne_bytes(src[n - 16..].try_into().unwrap());
+        dst[..16].copy_from_slice(&head.to_ne_bytes());
+        dst[n - 16..].copy_from_slice(&tail.to_ne_bytes());
+    } else if (8..16).contains(&n) {
+        let head = u64::from_ne_bytes(src[..8].try_into().unwrap());
+        let tail = u64::from_ne_bytes(src[n - 8..].try_into().unwrap());
+        dst[..8].copy_from_slice(&head.to_ne_bytes());
+        dst[n - 8..].copy_from_slice(&tail.to_ne_bytes());
+    } else if (4..8).contains(&n) {
+        let head = u32::from_ne_bytes(src[..4].try_into().unwrap());
+        let tail = u32::from_ne_bytes(src[n - 4..].try_into().unwrap());
+        dst[..4].copy_from_slice(&head.to_ne_bytes());
+        dst[n - 4..].copy_from_slice(&tail.to_ne_bytes());
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
+/// Copies the `row_bytes` long row of `src` at each valid index into the same position of
+/// `out`. Rows start `src_offset` bytes into `src`. The rows of null indices are left as they
+/// are, because a null index can be out of bounds.
+///
+/// The width checks in [`copy_row`] are the same for every row, so LLVM moves them out of the
+/// loop, and each width class gets its own loop.
+#[inline(always)]
+fn copy_rows<I: ArrowPrimitiveType>(
+    out: &mut [u8],
+    src: &[u8],
+    src_offset: usize,
+    row_bytes: usize,
+    indices: &PrimitiveArray<I>,
+) {
+    if indices.null_count() == 0 {
+        for (out_row, index) in indices.values().iter().enumerate() {
+            let start = src_offset + index.as_usize() * row_bytes;
+            copy_row(
+                &mut out[out_row * row_bytes..(out_row + 1) * row_bytes],
+                &src[start..start + row_bytes],
+            );
+        }
+    } else {
+        // Not `copy_row`: after the branch on validity, which is hard to predict, it measured
+        // slower than `copy_from_slice` on Linux aarch64
+        for (out_row, index) in indices.values().iter().enumerate() {
+            if indices.is_valid(out_row) {
+                let start = src_offset + index.as_usize() * row_bytes;
+                out[out_row * row_bytes..(out_row + 1) * row_bytes]
+                    .copy_from_slice(&src[start..start + row_bytes]);
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
     child: &ArrayRef,
@@ -1557,21 +1632,7 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     let out_slice = out.as_slice_mut();
 
-    if indices.null_count() == 0 {
-        for (out_row, index) in indices.values().iter().enumerate() {
-            let src_start = child_byte_offset + index.as_usize() * row_bytes;
-            out_slice[out_row * row_bytes..(out_row + 1) * row_bytes]
-                .copy_from_slice(&src[src_start..src_start + row_bytes]);
-        }
-    } else {
-        for (out_row, index) in indices.values().iter().enumerate() {
-            if indices.is_valid(out_row) {
-                let src_start = child_byte_offset + index.as_usize() * row_bytes;
-                out_slice[out_row * row_bytes..(out_row + 1) * row_bytes]
-                    .copy_from_slice(&src[src_start..src_start + row_bytes]);
-            }
-        }
-    }
+    copy_rows(out_slice, src, child_byte_offset, row_bytes, indices);
     // Expand the per-row null bitmap to per-element: each null row produces `list_size` null elements.
     let child_null_buf = taken_row_nulls
         .map(|n| {
@@ -1633,6 +1694,11 @@ fn take_fixed_size_binary<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES:
         size_usize: usize,
     ) -> Buffer {
         let values_buffer = values.values().as_slice();
+        if size_usize <= 32 {
+            let mut output = vec![0; indices.len() * size_usize];
+            copy_rows(&mut output, values_buffer, 0, size_usize, indices);
+            return output.into();
+        }
         let mut output = Vec::with_capacity(indices.len() * size_usize);
 
         if indices.null_count() == 0 {
@@ -1700,13 +1766,16 @@ fn take_fixed_size<IndexType: ArrowPrimitiveType, const N: usize>(
             .values()
             .iter()
             .enumerate()
-            .map(|(idx, index)| match buffer.get(index.as_usize()) {
-                Some(v) => *v,
-                // SAFETY: idx<indices.len()
-                None => match unsafe { n.inner().value_unchecked(idx) } {
-                    false => [0u8; N],
-                    true => panic!("Out-of-bounds index {index:?}"),
-                },
+            .map(|(idx, &index)| {
+                // Select a reference, not a value: merging two `[u8; 16]` values goes
+                // through a stack slot for every element.
+                *buffer.get(index.as_usize()).unwrap_or_else(|| {
+                    // SAFETY: idx<indices.len()
+                    if unsafe { n.inner().value_unchecked(idx) } {
+                        out_of_bounds_index(index)
+                    }
+                    &[0u8; N]
+                })
             })
             .collect::<Vec<_>>(),
         None => indices
@@ -3507,6 +3576,56 @@ mod tests {
     }
 
     #[test]
+    fn test_take_fixed_size_widths() {
+        // Widths up to 40 reach each copy of `copy_row` and the `copy_from_slice` fallback.
+        // The null indices hold values out of bounds, which must not be read.
+        let null_indices = UInt32Array::new(
+            vec![6, u32::MAX, 0, 3, 100, 6].into(),
+            Some(NullBuffer::from(vec![true, false, true, true, false, true])),
+        );
+        let valid_indices = UInt32Array::from(vec![6, 2, 0, 3, 5, 6]);
+        let rows = 7;
+        for width in 0..=40 {
+            let bytes: Vec<u8> = (0..rows * width).map(|i| i as u8).collect();
+            let fsb = FixedSizeBinaryArray::try_new_with_len(
+                width as i32,
+                bytes.clone().into(),
+                None,
+                rows,
+            )
+            .unwrap();
+            let field = Arc::new(Field::new_list_field(DataType::UInt8, false));
+            let child = Arc::new(UInt8Array::from(bytes));
+            let fsl =
+                FixedSizeListArray::try_new_with_length(field, width as i32, child, None, rows)
+                    .unwrap();
+            for indices in [&null_indices, &valid_indices] {
+                let taken_fsb = take(&fsb, indices, None).unwrap();
+                let taken_fsb = taken_fsb.as_fixed_size_binary();
+                let taken_fsl = take(&fsl, indices, None).unwrap();
+                let taken_fsl = taken_fsl.as_fixed_size_list();
+                for (i, index) in indices.iter().enumerate() {
+                    match index {
+                        Some(index) => {
+                            let index = index as usize;
+                            assert_eq!(taken_fsb.value(i), fsb.value(index), "width {width}");
+                            assert_eq!(
+                                taken_fsl.value(i).to_data(),
+                                fsl.value(index).to_data(),
+                                "width {width}"
+                            );
+                        }
+                        None => {
+                            assert!(taken_fsb.is_null(i), "width {width}");
+                            assert!(taken_fsl.is_null(i), "width {width}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "index out of bounds: the len is 4 but the index is 1000")]
     fn test_take_list_out_of_bounds() {
         // Construct a value array, [[0,0,0], [-1,-2,-1], [2,3]]
@@ -3623,6 +3742,23 @@ mod tests {
             vec![None],
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "Out-of-bounds index 10")]
+    fn test_take_null_indices_out_of_bounds_panic() {
+        let values = Int32Array::from(vec![1, 2, 3]);
+        let indices = UInt32Array::from(vec![Some(0), None, Some(10)]);
+        take(&values, &indices, None).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "Out-of-bounds index 10")]
+    fn test_take_fixed_size_null_indices_out_of_bounds_panic() {
+        let values =
+            FixedSizeBinaryArray::try_from_iter([[0u8; 16], [1u8; 16]].into_iter()).unwrap();
+        let indices = UInt32Array::from(vec![Some(0), None, Some(10)]);
+        take(&values, &indices, None).unwrap();
     }
 
     #[test]
