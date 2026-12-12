@@ -713,9 +713,10 @@ const ERR_NANOSECONDS_NOT_SUPPORTED: &str = "The dates that can be represented a
 /// the year must have at least 4 digits. Returns `None` if the shape is
 /// malformed or any component is not made of ASCII digits only.
 fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
-    // `str::parse` accepts a leading `+`, so check the digits first
+    // Month or day: one or two ASCII digits, like the unsigned `parse_date` forms.
+    // `str::parse` alone would accept a leading `+` or any number of digits.
     fn parse_digits(field: &str) -> Option<u32> {
-        if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+        if !(1..=2).contains(&field.len()) || !field.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         field.parse().ok()
