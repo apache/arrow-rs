@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MutableBufferError"],"fn":["dangling_ptr"],"static":["ZERO_SIZE_AREA"],"struct":["MutableBuffer","SetLenOnDrop","ZeroSizeArea"]};
