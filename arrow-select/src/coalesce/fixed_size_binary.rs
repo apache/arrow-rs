@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::InProgressArray;
+use super::{InProgressArray, should_shrink};
 use crate::filter::FilterPredicate;
 use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray};
+use arrow_buffer::Buffer;
 use arrow_schema::ArrowError;
 use std::sync::Arc;
 
@@ -66,11 +67,25 @@ impl InProgressArray for InProgressFixedSizeBinaryArray {
     }
 
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
-        let mut b = self
-            .builder
-            .take()
-            .unwrap_or_else(|| FixedSizeBinaryBuilder::new(self.value_length));
-        Ok(Arc::new(b.finish()))
+        let Some(mut b) = self.builder.take() else {
+            return Ok(Arc::new(
+                FixedSizeBinaryBuilder::new(self.value_length).finish(),
+            ));
+        };
+        let array = b.finish();
+        if !should_shrink(array.len(), self.batch_size) {
+            return Ok(Arc::new(array));
+        }
+        // `value_length == 0` leaves the values buffer empty, so the length
+        // cannot be derived from the data and has to be passed explicitly.
+        let values = Buffer::from_slice_ref(array.value_data());
+        let compacted = FixedSizeBinaryArray::try_new_with_len(
+            self.value_length,
+            values,
+            array.nulls().cloned(),
+            array.len(),
+        )?;
+        Ok(Arc::new(compacted))
     }
 
     fn size(&self) -> usize {
@@ -86,7 +101,7 @@ impl InProgressArray for InProgressFixedSizeBinaryArray {
 mod tests {
     use super::*;
     use crate::filter::FilterBuilder;
-    use arrow_array::{BooleanArray, FixedSizeBinaryArray};
+    use arrow_array::BooleanArray;
 
     fn make_fsb(value_length: i32, data: &[Option<&[u8]>]) -> FixedSizeBinaryArray {
         let mut b = FixedSizeBinaryBuilder::with_capacity(data.len(), value_length);
@@ -135,6 +150,16 @@ mod tests {
         let output = output.as_fixed_size_binary();
         assert_eq!(output.len(), 0);
         assert_eq!(output.value_length(), 16);
+    }
+
+    #[test]
+    fn test_finish_compacts_zero_value_length() {
+        let source = Arc::new(make_fsb(0, &[Some(b""), Some(b""), Some(b"")])) as ArrayRef;
+        let mut coalescer = InProgressFixedSizeBinaryArray::new(0, 8);
+        coalescer.set_source(Some(Arc::clone(&source)));
+        coalescer.copy_rows(0, 3).unwrap();
+        let output = coalescer.finish().unwrap();
+        assert_eq!(output.as_ref(), source.as_ref());
     }
 
     #[test]

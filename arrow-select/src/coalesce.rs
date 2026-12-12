@@ -116,6 +116,12 @@ fn should_use_byte_view_indexed_copy(input_rows: usize, selected_rows: usize) ->
     selected_rows <= input_rows / BYTE_VIEW_INDEXED_COPY_MAX_SELECTIVITY_DENOMINATOR
 }
 
+// Compacting a buffer reallocates and copies its values, so a finished batch
+// keeps its `target_batch_size` preallocation unless it is less than half full.
+fn should_shrink(len: usize, capacity: usize) -> bool {
+    len < capacity / 2
+}
+
 /// Concatenate multiple [`RecordBatch`]es
 ///
 /// Implements the common pattern of incrementally creating output
@@ -1113,7 +1119,7 @@ mod tests {
     use crate::take::take_record_batch;
     use arrow_array::builder::StringViewBuilder;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Int32Type, UInt8Type};
+    use arrow_array::types::{Int32Type, Int64Type, UInt8Type};
     use arrow_array::{
         BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
         RecordBatchOptions, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array,
@@ -3650,5 +3656,116 @@ mod tests {
         let output = coalescer.next_completed_batch().expect("one batch");
         assert_eq!(output.num_rows(), 500);
         assert!(coalescer.next_completed_batch().is_none());
+    }
+
+    /// Returns the byte capacity of the buffers holding `rows` rows of coalesced
+    /// `FixedSizeBinary(16)`, `Int64` and `Utf8View` values, in that order.
+    ///
+    /// The `FixedSizeBinary` values are copied into a new buffer, whose size is
+    /// rounded up to a multiple of 64 bytes.
+    fn coalesced_buffer_capacities(rows: usize) -> [usize; 3] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::FixedSizeBinary(16), false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("sv", DataType::Utf8View, false),
+        ]));
+        let id: ArrayRef =
+            Arc::new(FixedSizeBinaryArray::try_from_iter((0..rows).map(|_| [7u8; 16])).unwrap());
+        let v: ArrayRef = Arc::new(Int64Array::from(vec![1i64; rows]));
+        let sv: ArrayRef = Arc::new(StringViewArray::from(vec!["hello"; rows]));
+        let input = RecordBatch::try_new(Arc::clone(&schema), vec![id, v, sv]).unwrap();
+
+        let mut coalescer = BatchCoalescer::new(schema, 8192);
+        coalescer.push_batch(input.clone()).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+        let out = coalescer.next_completed_batch().unwrap();
+        assert_eq!(out, input);
+
+        [
+            out.column(0).as_fixed_size_binary().values().capacity(),
+            out.column(1)
+                .as_primitive::<Int64Type>()
+                .values()
+                .inner()
+                .capacity(),
+            out.column(2).as_string_view().views().inner().capacity(),
+        ]
+    }
+
+    #[test]
+    fn test_short_output_batch_shrinks_capacity() {
+        assert_eq!(coalesced_buffer_capacities(1), [64, 8, 16]);
+    }
+
+    #[test]
+    fn test_output_batch_keeps_capacity_from_half_target_batch_size() {
+        assert_eq!(coalesced_buffer_capacities(4095), [65536, 32760, 65520]);
+        // Half full: the buffers sized for 8192 rows are kept
+        assert_eq!(coalesced_buffer_capacities(4096), [131072, 65536, 131072]);
+    }
+
+    #[test]
+    fn test_short_output_batch_with_nulls_preserves_values() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::FixedSizeBinary(4), true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let id: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                vec![Some([1u8, 2, 3, 4]), None, Some([5u8, 6, 7, 8])].into_iter(),
+                4,
+            )
+            .unwrap(),
+        );
+        let v: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), None, Some(30)]));
+        let input = RecordBatch::try_new(Arc::clone(&schema), vec![id, v]).unwrap();
+
+        let mut coalescer = BatchCoalescer::new(schema, 8192);
+        coalescer.push_batch(input.clone()).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+        let out = coalescer.next_completed_batch().unwrap();
+
+        assert_eq!(out, input);
+        assert_eq!(out.column(0).as_fixed_size_binary().values().capacity(), 64);
+        assert_eq!(
+            out.column(1)
+                .as_primitive::<Int64Type>()
+                .values()
+                .inner()
+                .capacity(),
+            24
+        );
+    }
+
+    #[test]
+    fn test_short_output_batch_zero_sized_fixed_size_binary() {
+        // `FixedSizeBinary(0)` has no values data, so the length of a compacted
+        // column cannot be derived from its buffer.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::FixedSizeBinary(0), false),
+            Field::new("b", DataType::FixedSizeBinary(0), true),
+        ]));
+        let a: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                vec![Some(Vec::<u8>::new()), Some(Vec::new()), Some(Vec::new())].into_iter(),
+                0,
+            )
+            .unwrap(),
+        );
+        let b: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                vec![Some(Vec::<u8>::new()), None, Some(Vec::new())].into_iter(),
+                0,
+            )
+            .unwrap(),
+        );
+        let input = RecordBatch::try_new(Arc::clone(&schema), vec![a, b]).unwrap();
+
+        let mut coalescer = BatchCoalescer::new(schema, 8192);
+        coalescer.push_batch(input.clone()).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+        let out = coalescer.next_completed_batch().unwrap();
+
+        assert_eq!(out, input);
     }
 }
