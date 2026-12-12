@@ -25,6 +25,7 @@ use super::schema::{
 };
 
 use crate::arrow::ArrowSchemaConverter;
+use crate::arrow::arrow_writer::boolean::BooleanEncoder;
 use crate::arrow::arrow_writer::byte_array::ByteArrayEncoder;
 use crate::basic::PageType;
 use crate::column::page::{CompressedPage, PageWriteSpec, PageWriter};
@@ -46,6 +47,7 @@ use crate::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
 use crate::schema::types::{ColumnDescPtr, SchemaDescriptor};
 use levels::{ArrayLevels, calculate_array_levels};
 
+mod boolean;
 mod byte_array;
 mod levels;
 
@@ -1097,6 +1099,7 @@ impl std::fmt::Debug for ArrowColumnWriter {
 }
 
 enum ArrowColumnWriterImpl {
+    Boolean(GenericColumnWriter<'static, BooleanEncoder>),
     ByteArray(GenericColumnWriter<'static, ByteArrayEncoder>),
     Column(ColumnWriter<'static>),
 }
@@ -1132,6 +1135,7 @@ impl ArrowColumnWriter {
             if i + 1 < num_chunks {
                 match &mut self.writer {
                     ArrowColumnWriterImpl::Column(c) => c.add_data_page()?,
+                    ArrowColumnWriterImpl::Boolean(c) => c.add_data_page()?,
                     ArrowColumnWriterImpl::ByteArray(c) => c.add_data_page()?,
                 }
             }
@@ -1173,6 +1177,17 @@ impl ArrowColumnWriter {
                     None => write_leaf(c, leaf, levels)?,
                 };
             }
+            ArrowColumnWriterImpl::Boolean(c) => {
+                let leaf = levels.array();
+                match leaf.as_any_dictionary_opt() {
+                    Some(dictionary) => {
+                        let materialized =
+                            arrow_select::take::take(dictionary.values(), dictionary.keys(), None)?;
+                        write_primitive(c, materialized.as_ref(), levels)?
+                    }
+                    None => write_primitive(c, leaf.as_ref(), levels)?,
+                };
+            }
             ArrowColumnWriterImpl::ByteArray(c) => {
                 write_primitive(c, levels.array().as_ref(), levels)?;
             }
@@ -1193,6 +1208,12 @@ impl ArrowColumnWriter {
             .filter(|s| !s.is_empty())
             .map(|s| s.len() as u64);
         let close = match self.writer {
+            ArrowColumnWriterImpl::Boolean(mut c) => {
+                if let Some(count) = distinct_count {
+                    c.set_distinct_count_override(count);
+                }
+                c.close()?
+            }
             ArrowColumnWriterImpl::ByteArray(mut c) => {
                 if let Some(count) = distinct_count {
                     c.set_distinct_count_override(count);
@@ -1227,6 +1248,7 @@ impl ArrowColumnWriter {
     /// This value should be greater than or equal to [`Self::get_estimated_total_bytes`]
     pub fn memory_size(&self) -> usize {
         match &self.writer {
+            ArrowColumnWriterImpl::Boolean(c) => c.memory_size(),
             ArrowColumnWriterImpl::ByteArray(c) => c.memory_size(),
             ArrowColumnWriterImpl::Column(c) => c.memory_size(),
         }
@@ -1241,6 +1263,7 @@ impl ArrowColumnWriter {
     /// This value should be less than or equal to [`Self::memory_size`]
     pub fn get_estimated_total_bytes(&self) -> usize {
         match &self.writer {
+            ArrowColumnWriterImpl::Boolean(c) => c.get_estimated_total_bytes() as _,
             ArrowColumnWriterImpl::ByteArray(c) => c.get_estimated_total_bytes() as _,
             ArrowColumnWriterImpl::Column(c) => c.get_estimated_total_bytes() as _,
         }
@@ -1668,6 +1691,17 @@ impl ArrowColumnWriterFactory {
             })
         };
 
+        let boolean = |desc: &ColumnDescPtr| -> Result<ArrowColumnWriter> {
+            let page_writer = self.create_page_writer(desc, out.len())?;
+            let chunk = page_writer.buffer.clone();
+            let writer = GenericColumnWriter::new(desc.clone(), props.clone(), page_writer);
+            Ok(ArrowColumnWriter {
+                chunk,
+                writer: ArrowColumnWriterImpl::Boolean(writer),
+                distinct_values_seen: write_distinct_values.then(HashSet::new),
+            })
+        };
+
         // Instantiate writers for byte arrays (e.g. Utf8,  Binary, etc)
         let bytes = |desc: &ColumnDescPtr| -> Result<ArrowColumnWriter> {
             let page_writer = self.create_page_writer(desc, out.len())?;
@@ -1682,7 +1716,8 @@ impl ArrowColumnWriterFactory {
 
         match data_type {
             _ if data_type.is_primitive() => out.push(col(leaves.next().unwrap())?),
-            ArrowDataType::FixedSizeBinary(_) | ArrowDataType::Boolean | ArrowDataType::Null => {
+            ArrowDataType::Boolean => out.push(boolean(leaves.next().unwrap())?),
+            ArrowDataType::FixedSizeBinary(_) | ArrowDataType::Null => {
                 out.push(col(leaves.next().unwrap())?)
             }
             ArrowDataType::LargeBinary
@@ -1738,8 +1773,6 @@ fn write_leaf(
     column: &dyn arrow_array::Array,
     levels: &ArrayLevels,
 ) -> Result<usize> {
-    let indices = levels.non_null_indices();
-
     match writer {
         // Note: this should match the contents of arrow_to_parquet_type
         ColumnWriter::Int32ColumnWriter(typed) => visit_i32(
@@ -1749,18 +1782,8 @@ fn write_leaf(
                 levels,
             },
         ),
-        ColumnWriter::BoolColumnWriter(typed) => {
-            let array = column.as_boolean();
-            let values = get_bool_array_slice(array, indices.iter().copied());
-            typed.write_batch_internal(
-                values.as_slice(),
-                None,
-                levels.def_level_data().as_ref(),
-                levels.rep_level_data().as_ref(),
-                None,
-                None,
-                None,
-            )
+        ColumnWriter::BoolColumnWriter(_) => {
+            unreachable!("Boolean columns are written by BooleanEncoder")
         }
         ColumnWriter::Int64ColumnWriter(typed) => visit_i64(
             column,
@@ -2138,17 +2161,6 @@ fn write_primitive<E: ColumnValueEncoder>(
         None,
         None,
     )
-}
-
-fn get_bool_array_slice(
-    array: &arrow_array::BooleanArray,
-    indices: impl ExactSizeIterator<Item = usize>,
-) -> Vec<bool> {
-    let mut values = Vec::with_capacity(indices.len());
-    for i in indices {
-        values.push(array.value(i))
-    }
-    values
 }
 
 trait NativeDecimalType: DecimalType {
