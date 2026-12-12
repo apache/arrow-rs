@@ -37,6 +37,12 @@ pub(crate) use complex::{ParquetField, ParquetFieldType, VirtualColumnType};
 ///
 /// Attempts to decode any existing Arrow schema metadata, falling back
 /// to converting the Parquet schema column-wise
+///
+/// Without Arrow schema metadata, a Parquet `INTERVAL` is read as
+/// [`DataType::Interval`] with [`IntervalUnit::MonthDayNano`], the only unit
+/// that holds its months, days and milliseconds.
+///
+/// [`IntervalUnit::MonthDayNano`]: arrow_schema::IntervalUnit::MonthDayNano
 pub fn parquet_to_arrow_schema(
     parquet_schema: &SchemaDescriptor,
     key_value_metadata: Option<&Vec<KeyValue>>,
