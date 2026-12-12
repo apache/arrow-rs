@@ -44,7 +44,7 @@ use crate::file::properties::{WriterProperties, WriterPropertiesPtr};
 use crate::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use crate::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
 use crate::schema::types::{ColumnDescPtr, SchemaDescriptor};
-use levels::{ArrayLevels, calculate_array_levels};
+pub(crate) use levels::{ArrayLevels, calculate_array_levels};
 
 mod byte_array;
 mod levels;
@@ -1116,11 +1116,7 @@ impl ArrowColumnWriter {
     ) -> Result<()> {
         let levels = &col.0;
         levels.validate()?;
-        let chunks = chunker.get_arrow_chunks(
-            levels.def_level_data().as_ref(),
-            levels.rep_level_data().as_ref(),
-            levels.array(),
-        )?;
+        let chunks = chunker.get_arrow_chunks(levels)?;
 
         let num_chunks = chunks.len();
         for (i, chunk) in chunks.iter().enumerate() {
