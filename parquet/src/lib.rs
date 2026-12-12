@@ -166,7 +166,7 @@ pub mod data_type;
 use std::fmt::Debug;
 use std::ops::Range;
 // Exported for external use, such as benchmarks
-#[cfg(feature = "experimental")]
+#[cfg(feature = "encodings_experimental")]
 #[doc(hidden)]
 pub use self::encodings::{decoding, encoding};
 
@@ -191,10 +191,10 @@ pub mod column;
 pub mod compression;
 #[cfg(not(feature = "experimental"))]
 mod compression;
-#[cfg(feature = "experimental")]
+#[cfg(feature = "encodings_experimental")]
 #[doc(hidden)]
 pub mod encodings;
-#[cfg(not(feature = "experimental"))]
+#[cfg(not(feature = "encodings_experimental"))]
 mod encodings;
 
 #[cfg(feature = "encryption")]
