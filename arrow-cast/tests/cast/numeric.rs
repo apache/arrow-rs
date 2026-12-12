@@ -203,6 +203,69 @@ fn test_cast_f64_to_f16_rounds_once() {
     assert_eq!(out.value(2), f16::ONE);
 }
 
+// Each value with the bits of the f16 nearest it, ties to even.
+const F64_TO_F16: [(f64, u16); 18] = [
+    (f64::MAX, 0x7c00),
+    (f64::MIN, 0xfc00),
+    (3.5e38, 0x7c00), // past f32::MAX
+    (65519.99999999999, 0x7bff),
+    (65520.0, 0x7c00), // the midpoint of f16::MAX and 2^16 rounds to infinity
+    (-65520.0, 0xfc00),
+    (2.9802322387695312e-8, 0x0000), // 2^-25, the midpoint of 0 and the smallest subnormal
+    (f64::from_bits(0x3e60000000000001), 0x0001), // the next f64 up
+    (f64::from_bits(0xbe60000000000001), 0x8001),
+    (1.4901161193847656e-7, 0x0002), // 2.5 * 2^-24, the midpoint of two subnormals
+    (f64::from_bits(0x3e84000000000020), 0x0003),
+    (1.0014648437499716, 0x3c01), // just below the midpoint of 0x3c01 and 0x3c02
+    (-1e-300, 0x8000),
+    (-0.0, 0x8000),
+    (0.0, 0x0000),
+    (f64::INFINITY, 0x7c00),
+    (f64::NEG_INFINITY, 0xfc00),
+    (1.0, 0x3c00),
+];
+
+#[test]
+fn test_cast_f64_to_f16_edge_cases() {
+    let input = Float64Array::from_iter_values(F64_TO_F16.iter().map(|(v, _)| *v));
+    let out = cast(&input, &Float16).unwrap();
+    let out = out.as_primitive::<Float16Type>();
+    for (i, (v, bits)) in F64_TO_F16.iter().enumerate() {
+        assert_eq!(out.value(i).to_bits(), *bits, "{v:e}");
+    }
+    let nan = cast(&Float64Array::from(vec![f64::NAN, -f64::NAN]), &Float16).unwrap();
+    assert!(
+        nan.as_primitive::<Float16Type>()
+            .values()
+            .iter()
+            .all(|v| v.is_nan())
+    );
+}
+
+// Longer than one chunk and not a multiple of it, sliced, and with nulls.
+#[test]
+fn test_cast_f64_to_f16_long_sliced_array_with_nulls() {
+    let n = 1001;
+    let values = (0..n).map(|i| (i % 7 != 0).then_some(F64_TO_F16[i % F64_TO_F16.len()].0));
+    let input = Float64Array::from_iter(values);
+    let sliced = input.slice(3, n - 5);
+    let out = cast(&sliced, &Float16).unwrap();
+    let out = out.as_primitive::<Float16Type>();
+    assert_eq!(out.len(), sliced.len());
+    assert_eq!(out.nulls(), sliced.nulls());
+    for i in (0..out.len()).filter(|&i| out.is_valid(i)) {
+        assert_eq!(
+            out.value(i).to_bits(),
+            F64_TO_F16[(i + 3) % F64_TO_F16.len()].1
+        );
+    }
+    assert!(
+        cast(&Float64Array::from(Vec::<f64>::new()), &Float16)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn test_cast_with_options_utf8_to_i32() {
     let array = StringArray::from(vec!["5", "6", "seven", "8", "9.1"]);

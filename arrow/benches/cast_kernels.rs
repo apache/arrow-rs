@@ -98,6 +98,20 @@ fn build_float64_array_for_cast_to_decimal(size: usize, null_density: f32) -> Ar
     ))
 }
 
+// Float64 values in the Float16 range, of which `exact_share` are exact in Float32
+fn build_float64_array_for_cast_to_float16(size: usize, exact_share: f64) -> ArrayRef {
+    let mut rng = seedable_rng();
+    let values = (0..size).map(|_| {
+        let v = rng.random_range(-60_000f64..60_000f64);
+        if rng.random::<f64>() < exact_share {
+            v as f32 as f64
+        } else {
+            v
+        }
+    });
+    Arc::new(Float64Array::from_iter_values(values))
+}
+
 macro_rules! build_array_with_samples {
     ($builder: ident, $size: ident, $null_density: expr, $samples: ident) => {{
         let mut rng = seedable_rng();
@@ -228,6 +242,9 @@ fn add_benchmark(c: &mut Criterion) {
     .unwrap();
 
     let f64_array: ArrayRef = Arc::new(create_primitive_array::<Float64Type>(512, 0.1));
+    let f64_exact_in_f32 = build_float64_array_for_cast_to_float16(8192, 1.0);
+    let f64_inexact_in_f32 = build_float64_array_for_cast_to_float16(8192, 0.0);
+    let f64_half_exact_in_f32 = build_float64_array_for_cast_to_float16(8192, 0.5);
     let date64_array: ArrayRef = Arc::new(create_primitive_array::<Date64Type>(512, 0.1));
     let date32_array: ArrayRef = Arc::new(create_primitive_array::<Date32Type>(512, 0.1));
     let time32s_array: ArrayRef = Arc::new(create_primitive_array::<Time32SecondType>(512, 0.1));
@@ -241,6 +258,18 @@ fn add_benchmark(c: &mut Criterion) {
     let utf8_date_time_array = build_utf8_date_time_array(512, true);
 
     let decimal128_array: ArrayRef = Arc::new(create_decimal128_array(8_000, 10, 3));
+    // Values below 10^4, inside the Float16 range
+    let decimal128_for_f16: ArrayRef = Arc::new(create_decimal128_array(8192, 10, 5));
+    // Integers in [2048, 4096), where Float16 values are 2 apart, so the odd half are
+    // Float16 midpoints
+    let i64_f16_midpoints = create_primitive_array_range::<Int64Type>(8192, 0.0, 2048..4096);
+    let decimal128_f16_midpoints = cast(&i64_f16_midpoints, &DataType::Decimal128(10, 0)).unwrap();
+    let utf8_f16_midpoints = cast(&i64_f16_midpoints, &DataType::Utf8).unwrap();
+    // Integers below 2048, which Float16 holds exactly: none is a midpoint, but
+    // all have as few significant bits as one
+    let i64_f16_exact = create_primitive_array_range::<Int64Type>(8192, 0.0, 0..2048);
+    let decimal128_f16_exact = cast(&i64_f16_exact, &DataType::Decimal128(10, 0)).unwrap();
+    let utf8_f16_exact = cast(&i64_f16_exact, &DataType::Utf8).unwrap();
     let decimal256_array: ArrayRef = Arc::new(create_decimal256_array(8_000, 50, 3));
     // Downscaling rounds on the sign of each value and on its remainder. These inputs
     // have random signs, or remainders that are always zero.
@@ -331,6 +360,15 @@ fn add_benchmark(c: &mut Criterion) {
     c.bench_function("cast float64 to float32 512", |b| {
         b.iter(|| cast_array(&f64_array, DataType::Float32))
     });
+    c.bench_function("cast float64 exact in float32 to float16 8192", |b| {
+        b.iter(|| cast_array(&f64_exact_in_f32, DataType::Float16))
+    });
+    c.bench_function("cast float64 inexact in float32 to float16 8192", |b| {
+        b.iter(|| cast_array(&f64_inexact_in_f32, DataType::Float16))
+    });
+    c.bench_function("cast float64 half exact in float32 to float16 8192", |b| {
+        b.iter(|| cast_array(&f64_half_exact_in_f32, DataType::Float16))
+    });
     c.bench_function("cast float64 to uint64 512", |b| {
         b.iter(|| cast_array(&f64_array, DataType::UInt64))
     });
@@ -387,6 +425,15 @@ fn add_benchmark(c: &mut Criterion) {
     c.bench_function("cast utf8 to f32", |b| {
         b.iter(|| cast_array(&f32_utf8_array, DataType::Float32))
     });
+    c.bench_function("cast utf8 to f16", |b| {
+        b.iter(|| cast_array(&f32_utf8_array, DataType::Float16))
+    });
+    c.bench_function("cast utf8 integers in 2048..4096 to f16 8192", |b| {
+        b.iter(|| cast_array(&utf8_f16_midpoints, DataType::Float16))
+    });
+    c.bench_function("cast utf8 integers in 0..2048 to f16 8192", |b| {
+        b.iter(|| cast_array(&utf8_f16_exact, DataType::Float16))
+    });
     c.bench_function("cast utf8 to i32", |b| {
         b.iter(|| cast_array(&i32_utf8_array, DataType::Int32))
     });
@@ -415,6 +462,16 @@ fn add_benchmark(c: &mut Criterion) {
         b.iter(|| cast_array(&utf8_date_time_array, DataType::Date64))
     });
 
+    c.bench_function("cast decimal128(10, 5) to float16 8192", |b| {
+        b.iter(|| cast_array(&decimal128_for_f16, DataType::Float16))
+    });
+    c.bench_function(
+        "cast decimal128(10, 0) in 2048..4096 to float16 8192",
+        |b| b.iter(|| cast_array(&decimal128_f16_midpoints, DataType::Float16)),
+    );
+    c.bench_function("cast decimal128(10, 0) in 0..2048 to float16 8192", |b| {
+        b.iter(|| cast_array(&decimal128_f16_exact, DataType::Float16))
+    });
     c.bench_function("cast decimal128 to decimal128 512", |b| {
         b.iter(|| cast_array(&decimal128_array, DataType::Decimal128(30, 5)))
     });
