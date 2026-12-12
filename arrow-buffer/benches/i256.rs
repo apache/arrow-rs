@@ -37,6 +37,26 @@ fn criterion_benchmark(c: &mut Criterion) {
         });
     }
 
+    // 8192 values (DataFusion's default batch size) that fit in i128, once with random
+    // signs and once non-negative. Their own generator keeps the division inputs below
+    // unchanged.
+    let mut sign_rng = StdRng::seed_from_u64(7);
+    let mixed_sign: Vec<_> = (0..8192)
+        .map(|_| i256::from_i128(sign_rng.random_range(-1_000_000_000..1_000_000_000)))
+        .collect();
+    let non_negative: Vec<_> = mixed_sign.iter().map(|v| v.wrapping_abs()).collect();
+    for (name, values) in [("mixed sign", &mixed_sign), ("non-negative", &non_negative)] {
+        c.bench_function(&format!("i256_to_i128 {name}"), |b| {
+            b.iter(|| {
+                for v in values {
+                    // Call the inherent method: method syntax on `&i256` resolves to
+                    // `ToPrimitive::to_i128`
+                    hint::black_box(i256::to_i128(*v));
+                }
+            });
+        });
+    }
+
     let mut rng = StdRng::seed_from_u64(42);
 
     let numerators: Vec<_> = (0..SIZE)
