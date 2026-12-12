@@ -576,7 +576,7 @@ mod tests_to_then_from_ffi {
     use std::collections::HashMap;
     use std::mem::ManuallyDrop;
 
-    use arrow_buffer::{ArrowNativeType, NullBuffer, ScalarBuffer};
+    use arrow_buffer::{ArrowNativeType, NullBuffer};
     use arrow_schema::{Field, UnionFields};
 
     use crate::builder::UnionBuilder;
