@@ -193,6 +193,55 @@ pub type ParquetPushDecoderBuilder = ArrowReaderBuilder<PushDecoderInput>;
 pub struct PushDecoderInput {
     /// Bytes pushed into the decoder, awaiting decode.
     buffers: PushBuffers,
+    /// How [`ParquetPushDecoder::try_decode`] fetches and decodes row groups.
+    request_granularity: RequestGranularity,
+}
+
+/// How [`ParquetPushDecoder::try_decode`] requests data and decodes row
+/// groups.
+///
+/// Set with [`ParquetPushDecoderBuilder::with_request_granularity`]. Both
+/// values give the same batches in the same order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestGranularity {
+    /// Request and decode a full row group at a time. This is the default.
+    ///
+    /// [`DecodeResult::NeedsData`] asks for all bytes that the row group
+    /// reads, and the first batch is ready after all of them are pushed.
+    /// This gives good decode speed, but the decoder buffers all pages of
+    /// the row group that the scan reads. For large row groups (for example
+    /// with many strings) this can require substantial memory.
+    #[default]
+    RowGroup,
+    /// Request and decode one batch at a time.
+    ///
+    /// [`DecodeResult::NeedsData`] asks only for the pages that the next
+    /// output batch reads. This gives the first batch sooner and needs no
+    /// more bytes than [`Self::RowGroup`]. See [`ParquetPushDecoder`] for
+    /// how this changes I/O and memory.
+    ///
+    /// * The [`ParquetMetaData`] must have an offset index for all requested
+    ///   columns to find the pages of a batch (see
+    ///   [`ArrowReaderOptions::with_page_index_policy`]). The decoder
+    ///   requests the full column chunk for all columns without an offset
+    ///   index.
+    /// * The decoder splits the selected rows of a row group into windows of
+    ///   `batch_size` rows. For each window, it evaluates the [`RowFilter`]
+    ///   predicates in order, then decodes the output. Each of these steps
+    ///   requests only the pages that hold rows of the window. A predicate
+    ///   can remove rows, so a batch can contain the rows of more than one
+    ///   window.
+    /// * The decoder releases the pages that the decoded windows passed. See
+    ///   [`ParquetPushDecoder::buffered_bytes`].
+    /// * In one row group, use only the method that started the row group
+    ///   ([`ParquetPushDecoder::try_decode`] or
+    ///   [`ParquetPushDecoder::try_next_reader`]). The other method returns an
+    ///   error.
+    ///
+    /// [`RowFilter`]: crate::arrow::arrow_reader::RowFilter
+    /// [`ArrowReaderOptions::with_page_index_policy`]: crate::arrow::arrow_reader::ArrowReaderOptions::with_page_index_policy
+    Batch,
 }
 
 /// Methods for building a ParquetDecoder. See the base [`ArrowReaderBuilder`] for
@@ -239,7 +288,22 @@ impl ParquetPushDecoderBuilder {
     /// decoder reads.
     pub fn with_buffers(self, buffers: PushBuffers) -> Self {
         Self {
-            input: PushDecoderInput { buffers },
+            input: PushDecoderInput {
+                buffers,
+                ..self.input
+            },
+            ..self
+        }
+    }
+
+    /// Set how [`ParquetPushDecoder::try_decode`] requests data and decodes
+    /// row groups. See [`RequestGranularity`].
+    pub fn with_request_granularity(self, request_granularity: RequestGranularity) -> Self {
+        Self {
+            input: PushDecoderInput {
+                request_granularity,
+                ..self.input
+            },
             ..self
         }
     }
@@ -299,7 +363,11 @@ impl ParquetPushDecoderBuilder {
     /// Create a [`ParquetPushDecoder`] with the configured options
     pub fn build(self) -> Result<ParquetPushDecoder, ParquetError> {
         let Self {
-            input: PushDecoderInput { buffers },
+            input:
+                PushDecoderInput {
+                    buffers,
+                    request_granularity,
+                },
             metadata: parquet_metadata,
             schema,
             fields,
@@ -318,6 +386,21 @@ impl ParquetPushDecoderBuilder {
         let filter = filter.map(|filter| {
             filter.fuse_same_projection(parquet_metadata.file_metadata().schema_descr())
         });
+        // `with_batch_size` clamps the batch size to the number of rows in
+        // the file. Thus, a file without rows has a batch size of 0, which is
+        // valid. Check the row groups, because the row count of the file can
+        // be wrong.
+        if request_granularity == RequestGranularity::Batch
+            && batch_size == 0
+            && parquet_metadata
+                .row_groups()
+                .iter()
+                .any(|row_group| row_group.num_rows() > 0)
+        {
+            return Err(general_err!(
+                "batch_size must be greater than 0 with RequestGranularity::Batch"
+            ));
+        }
 
         let has_predicates = filter
             .as_ref()
@@ -336,6 +419,7 @@ impl ParquetPushDecoderBuilder {
             max_predicate_cache_size,
             buffers,
             row_selection_policy,
+            request_granularity,
         );
 
         // Initialize the decoder with the configured options
@@ -382,6 +466,7 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
         metrics,
         row_selection_policy,
         buffers,
+        request_granularity,
     } = reader_builder;
 
     ArrowReaderBuilder {
@@ -402,6 +487,7 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
     // Carry the decoder's already-fetched bytes across the rebuild so the new
     // decoder does not re-request them.
     .with_buffers(buffers)
+    .with_request_granularity(request_granularity)
 }
 
 /// A push based Parquet Decoder
@@ -420,6 +506,22 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
 ///
 /// The decoder's internal state tracks what has been already decoded and what
 /// is needed next.
+///
+/// # I/O and memory
+///
+/// The decoder does no I/O. The caller decides how much to fetch: it can push
+/// only the ranges of each [`DecodeResult::NeedsData`], or push more ranges
+/// before the decoder asks for them to make fewer and larger requests.
+///
+/// With [`RequestGranularity::RowGroup`] (the default), the decoder requests
+/// all bytes that a row group reads before it returns the first batch of the
+/// row group, and it holds these bytes until the row group ends.
+///
+/// With [`RequestGranularity::Batch`], the decoder requests only the pages of
+/// the next window of `batch_size` rows. If the caller pushes only the
+/// requested ranges, a window needs up to one round trip for each predicate
+/// and one for the output. The decoder releases the pages that the decoded
+/// windows passed. See [`Self::buffered_bytes`].
 #[derive(Debug)]
 pub struct ParquetPushDecoder {
     /// The inner state.
@@ -434,6 +536,12 @@ impl ParquetPushDecoder {
     /// Attempt to decode the next batch of data, or return what data is needed
     ///
     /// The the decoder communicates the next state with a [`DecodeResult`]
+    ///
+    /// You can use this method and [`Self::try_next_reader`] on one decoder.
+    /// With [`RequestGranularity::Batch`], switch only at a row-group
+    /// boundary (see [`Self::is_at_row_group_boundary`]): this method returns
+    /// an error while [`Self::try_next_reader`] fetches a row group. The
+    /// error does not change the decoder.
     ///
     /// See full example in [`ParquetPushDecoderBuilder`]
     ///
@@ -462,6 +570,19 @@ impl ParquetPushDecoder {
     /// }
     ///```
     pub fn try_decode(&mut self) -> Result<DecodeResult<RecordBatch>, ParquetError> {
+        if let ParquetDecoderState::ReadingRowGroup {
+            remaining_row_groups,
+        } = &self.state
+            && remaining_row_groups.request_granularity() == RequestGranularity::Batch
+            && remaining_row_groups.is_building_reader()
+        {
+            // Do not consume the decoder. The caller can continue with
+            // `try_next_reader`.
+            return Err(general_err!(
+                "try_decode called while try_next_reader is reading a row group; \
+                 call try_next_reader until it returns the reader",
+            ));
+        }
         let current_state = std::mem::replace(&mut self.state, ParquetDecoderState::Finished);
         let (new_state, decode_result) = current_state.try_next_batch()?;
         self.state = new_state;
@@ -474,6 +595,13 @@ impl ParquetPushDecoder {
     /// This API can be used to get a reader for decoding the next set of
     /// RecordBatches while proceeding to begin fetching data for the set (e.g
     /// row group)
+    ///
+    /// A reader always holds a full row group, also with
+    /// [`RequestGranularity::Batch`]. That option changes only
+    /// [`Self::try_decode`]. With it, this method returns an error while
+    /// [`Self::try_decode`] decodes a row group. The error does not change
+    /// the decoder. Switch between the two methods only at a row-group
+    /// boundary (see [`Self::is_at_row_group_boundary`]).
     ///
     /// Example
     /// ```no_run
@@ -509,6 +637,18 @@ impl ParquetPushDecoder {
     pub fn try_next_reader(
         &mut self,
     ) -> Result<DecodeResult<ParquetRecordBatchReader>, ParquetError> {
+        if let ParquetDecoderState::ReadingRowGroup {
+            remaining_row_groups,
+        } = &self.state
+            && remaining_row_groups.is_incremental()
+        {
+            // Do not consume the decoder. The caller can continue with
+            // `try_decode`.
+            return Err(general_err!(
+                "try_next_reader called while try_decode is decoding a row group a batch \
+                 at a time; call try_decode until the row group is done",
+            ));
+        }
         let current_state = std::mem::replace(&mut self.state, ParquetDecoderState::Finished);
         let (new_state, decode_result) = current_state.try_next_reader()?;
         self.state = new_state;
@@ -518,19 +658,8 @@ impl ParquetPushDecoder {
     /// Push data into the decoder for processing
     ///
     /// This is a convenience wrapper around [`Self::push_ranges`] for pushing a
-    /// single range of data.
-    ///
-    /// Note this can be the entire file or just a part of it. If it is part of the file,
-    /// the ranges should correspond to the data ranges requested by the decoder.
-    ///
-    /// # Memory Usage
-    ///
-    /// The decoder releases the pushed bytes that it will not read again (for
-    /// example, the bytes of a row group when it is done with that row group).
-    /// However, it does not release *all* pushed bytes: it keeps the bytes of
-    /// row groups that it does not read (for example, row groups without
-    /// selected rows, or after the limit). Call [`Self::clear_all_ranges`] to
-    /// release them.
+    /// single range of data. The range can be the entire file or a part of
+    /// it. See [`Self::push_ranges`] for the rules.
     ///
     /// See example in [`ParquetPushDecoderBuilder`]
     pub fn push_range(&mut self, range: Range<u64>, data: Bytes) -> Result<(), ParquetError> {
@@ -539,16 +668,25 @@ impl ParquetPushDecoder {
 
     /// Push data into the decoder for processing
     ///
-    /// This should correspond to the data ranges requested by the decoder.
+    /// `data[i]` holds the bytes of `ranges[i]`.
     ///
-    /// If you fetch data before the decoder requests it, for example with
-    /// [`Self::scan_plan`], keep it in your own cache and push exactly the
-    /// ranges in each [`DecodeResult::NeedsData`]:
+    /// | Rule | Detail |
+    /// |---|---|
+    /// | Early pushes | You can push ranges before the decoder requests them, for example from [`Self::scan_plan`]. A pushed buffer can be larger than a request, for example a whole column chunk or the whole file. |
+    /// | One buffer per request | Each range of a [`DecodeResult::NeedsData`] must lie inside one pushed buffer. The decoder does not join adjacent buffers. If the bytes of a request are split over two buffers, the decoder requests the range again. |
+    /// | Release | The decoder releases bytes by range, not by buffer. It trims or splits a pushed buffer and keeps the parts that it can still read. See below. |
     ///
-    /// * The decoder does not use a requested range that is split over two
-    ///   pushed buffers.
-    /// * The decoder releases a pushed buffer only if its range is equal to a
-    ///   requested range. Other pushed data stays buffered.
+    /// The decoder releases these bytes:
+    ///
+    /// * The bytes of the column chunks of a row group when the row group is
+    ///   done, also the bytes that the decoder did not request. A row group
+    ///   that the queue reads again keeps its bytes.
+    /// * With [`RequestGranularity::Batch`], the pages that the decoded
+    ///   windows of the active row group passed. See [`Self::buffered_bytes`].
+    ///
+    /// Other bytes stay buffered, for example the bytes of row groups that
+    /// the decoder does not read (row groups without selected rows, or after
+    /// the limit). Call [`Self::clear_all_ranges`] to release them.
     pub fn push_ranges(
         &mut self,
         ranges: Vec<Range<u64>>,
@@ -559,16 +697,25 @@ impl ParquetPushDecoder {
         Ok(())
     }
 
-    /// Returns the total number of buffered bytes in the decoder
+    /// Returns the number of pushed bytes that the decoder still holds.
     ///
-    /// This is the sum of the size of all [`Bytes`] that has been pushed to the
-    /// decoder but not yet consumed.
+    /// This counts logical bytes, not allocated memory. When the decoder
+    /// releases a part of a pushed [`Bytes`], it keeps the other parts as
+    /// slices of the same allocation. The allocation is freed only after
+    /// all of its parts are released. A caller that pushes large buffers can
+    /// thus keep more memory alive than this method reports. The count also
+    /// does not include the overhead of the internal data structures.
     ///
-    /// Note that this does not include any overhead of the internal data
-    /// structures and that since [`Bytes`] are ref counted memory, this may not
-    /// reflect additional memory usage.
+    /// With [`RequestGranularity::Batch`], the count includes the pages that
+    /// later windows of the active row group read. The decoder releases the
+    /// pages that the decoded windows passed, except:
     ///
-    /// This can be used to monitor memory usage of the decoder.
+    /// * the pages from the last multiple of `batch_size` rows before the
+    ///   next window on. A later window or a predicate cache miss reads them,
+    /// * dictionary pages,
+    /// * column chunks without an offset index, which stay until the row
+    ///   group is done,
+    /// * the pages of a row group that the queue reads again.
     pub fn buffered_bytes(&self) -> u64 {
         self.state.buffered_bytes()
     }
@@ -578,6 +725,13 @@ impl ParquetPushDecoder {
     /// This clears byte ranges still owned by the decoder's internal
     /// `PushBuffers`. It does not affect any data that has already been handed
     /// off to an active [`ParquetRecordBatchReader`].
+    ///
+    /// The decoder releases most bytes by itself (see [`Self::push_ranges`]).
+    /// Use this method for the bytes that it keeps, for example the bytes of
+    /// row groups that it does not read. If the decoder still reads a cleared
+    /// range, it requests the range again with [`DecodeResult::NeedsData`].
+    /// With [`RequestGranularity::Batch`], this includes the pages of the
+    /// active row group that later windows read.
     pub fn clear_all_ranges(&mut self) {
         self.state.clear_all_ranges();
     }
@@ -592,6 +746,11 @@ impl ParquetPushDecoder {
     /// [`Self::try_decode`] is iterating an active row group's reader this
     /// returns `false`; with [`Self::try_next_reader`] there is a clean
     /// window between two consecutive returns where this is `true`.
+    ///
+    /// With [`RequestGranularity::Batch`], [`Self::try_decode`] holds no
+    /// reader. This method then returns `true` after the last batch of a row
+    /// group, until the next [`Self::try_decode`] call starts the next row
+    /// group.
     pub fn is_at_row_group_boundary(&self) -> bool {
         self.state.is_at_row_group_boundary()
     }
@@ -688,7 +847,7 @@ impl ParquetPushDecoder {
     /// already fetched for row groups the new configuration still reads are
     /// not re-requested. [`build`](ParquetPushDecoderBuilder::build) releases
     /// the bytes that the new configuration does not read. See
-    /// [`push_range`](Self::push_range) for more details.
+    /// [`push_ranges`](Self::push_ranges) for more details.
     pub fn into_builder(self) -> Result<ParquetPushDecoderBuilder, ParquetError> {
         self.state.into_builder()
     }
@@ -756,6 +915,9 @@ impl ParquetDecoderState {
     /// This structure is used to reduce the indentation level of the main loop
     /// in try_build
     fn try_next_batch(self) -> Result<(Self, DecodeResult<RecordBatch>), ParquetError> {
+        if self.request_granularity() == RequestGranularity::Batch {
+            return self.try_next_batch_incremental();
+        }
         let mut current_state = self;
         loop {
             let (new_state, decode_result) = current_state.transition()?;
@@ -802,6 +964,43 @@ impl ParquetDecoderState {
                     return Ok((Self::Finished, DecodeResult::Finished));
                 }
             }
+        }
+    }
+
+    /// How this decoder fetches and decodes row groups.
+    fn request_granularity(&self) -> RequestGranularity {
+        match self {
+            Self::ReadingRowGroup {
+                remaining_row_groups,
+            }
+            | Self::DecodingRowGroup {
+                remaining_row_groups,
+                ..
+            } => remaining_row_groups.request_granularity(),
+            Self::Finished => RequestGranularity::default(),
+        }
+    }
+
+    /// [`Self::try_next_batch`] for [`RequestGranularity::Batch`].
+    fn try_next_batch_incremental(self) -> Result<(Self, DecodeResult<RecordBatch>), ParquetError> {
+        match self {
+            Self::ReadingRowGroup {
+                mut remaining_row_groups,
+            } => {
+                let result = remaining_row_groups.try_next_batch_incremental()?;
+                let state = match result {
+                    DecodeResult::Finished => Self::Finished,
+                    _ => Self::ReadingRowGroup {
+                        remaining_row_groups,
+                    },
+                };
+                Ok((state, result))
+            }
+            // `try_decode` does not create this state with `RequestGranularity::Batch`.
+            Self::DecodingRowGroup { .. } => Err(general_err!(
+                "Internal Error: row group reader with RequestGranularity::Batch",
+            )),
+            Self::Finished => Ok((Self::Finished, DecodeResult::Finished)),
         }
     }
 
@@ -1401,6 +1600,107 @@ mod test {
         let batches = decode_with_coalesced_pushes(decoder);
         let all_output = concat_batches(&TEST_BATCH.schema(), &batches).unwrap();
         assert_eq!(all_output, TEST_BATCH.slice(251, 149));
+    }
+
+    /// The same scenario as [`test_decoder_first_pages_only`]
+    /// with [`RequestGranularity::Batch`]: the decoder asks only for the pages
+    /// of the first batch, and returns the batch as soon as they are pushed.
+    #[test]
+    fn test_decoder_first_pages_only_batch_granularity() {
+        let metadata = test_file_parquet_metadata_with_offset_index();
+        let mut decoder = ParquetPushDecoderBuilder::try_new_decoder(Arc::clone(&metadata))
+            .unwrap()
+            .with_batch_size(100)
+            .with_request_granularity(RequestGranularity::Batch)
+            .build()
+            .unwrap();
+
+        let (first_page_ranges, second_page_ranges) = first_and_second_page_ranges(&metadata);
+
+        // Row group 0: the decoder asks for the dictionary page and the first
+        // data page of each column: the bytes of the first batch.
+        let ranges = expect_needs_data(decoder.try_decode());
+        let dictionary_and_first_pages: Vec<_> = first_page_ranges
+            .iter()
+            .zip(metadata.row_group(0).columns())
+            .enumerate()
+            .flat_map(|(idx, (range, column))| {
+                let first_page = metadata
+                    .page_index_for_row_group(0)
+                    .page_locations(idx)
+                    .unwrap()[0]
+                    .offset as u64;
+                let (start, _) = column.byte_range();
+                [start..first_page, first_page..range.end]
+            })
+            .filter(|range| !range.is_empty())
+            .collect();
+        assert_eq!(ranges, dictionary_and_first_pages);
+
+        // Push only the first page of each column (with the dictionary page,
+        // as one range). This is all the data needed for the first batch, and
+        // the decoder returns it.
+        push_ranges_to_decoder(&mut decoder, first_page_ranges);
+        let batch = expect_data(decoder.try_decode());
+        assert_eq!(batch, TEST_BATCH.slice(0, 100));
+
+        // The decoder releases each first data page that ends at or before
+        // row 100. It holds the dictionary pages, and each first data page
+        // that also has rows of the second batch.
+        let page_index = metadata.page_index_for_row_group(0);
+        let held_bytes: u64 = metadata
+            .row_group(0)
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(idx, column)| {
+                let pages = page_index.page_locations(idx).unwrap();
+                let dictionary = pages[0].offset as u64 - column.byte_range().0;
+                match pages[1].first_row_index <= 100 {
+                    true => dictionary,
+                    false => dictionary + pages[0].compressed_page_size as u64,
+                }
+            })
+            .sum();
+        assert_eq!(decoder.buffered_bytes(), held_bytes);
+
+        // The second batch needs the second page of each column.
+        let ranges = expect_needs_data(decoder.try_decode());
+        assert_eq!(ranges, second_page_ranges);
+        push_ranges_to_decoder(&mut decoder, ranges);
+        let batch = expect_data(decoder.try_decode());
+        assert_eq!(batch, TEST_BATCH.slice(100, 100));
+
+        // The row group is done, and its bytes are released.
+        assert!(decoder.is_at_row_group_boundary());
+        assert_eq!(decoder.buffered_bytes(), 0);
+    }
+
+    /// For each column of row group 0 of the test file: the range from the
+    /// column chunk start to the second data page (the dictionary page and
+    /// the first data page), and the range of the second data page.
+    fn first_and_second_page_ranges(
+        metadata: &ParquetMetaData,
+    ) -> (Vec<Range<u64>>, Vec<Range<u64>>) {
+        let page_index = metadata.page_index_for_row_group(0);
+        let row_group = metadata.row_group(0);
+        let mut first_page_ranges = vec![];
+        let mut second_page_ranges = vec![];
+        for (idx, column) in row_group.columns().iter().enumerate() {
+            let (start, len) = column.byte_range();
+            let locations = page_index.page_locations(idx).unwrap();
+            assert_eq!(locations.len(), 2, "expected 2 data pages per column chunk");
+            let second_page_start = locations[1].offset as u64;
+            first_page_ranges.push(start..second_page_start);
+            second_page_ranges.push(second_page_start..start + len);
+        }
+        // Note the first range for each column includes the dictionary page
+        assert_eq!(first_page_ranges, vec![4..1734, 1860..3590, 3716..10936]);
+        assert_eq!(
+            second_page_ranges,
+            vec![1734..1860, 3590..3716, 10936..11062]
+        );
+        (first_page_ranges, second_page_ranges)
     }
 
     /// Decode multiple columns "a" and "b", expect that the decoder requests
@@ -3191,7 +3491,7 @@ mod test {
     }
 
     /// return the metadata for the test file, including the offset index
-    fn test_file_parquet_metadata_with_offset_index() -> Arc<ParquetMetaData> {
+    pub fn test_file_parquet_metadata_with_offset_index() -> Arc<ParquetMetaData> {
         let mut metadata_decoder = ParquetMetaDataPushDecoder::try_new(test_file_len())
             .unwrap()
             .with_offset_index_policy(PageIndexPolicy::Required);
