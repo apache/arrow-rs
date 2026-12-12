@@ -672,6 +672,11 @@ mod tests {
             Some(NullBuffer::from(vec![true, false, false]))
         );
         let read_list = read.column(0).as_fixed_size_list();
+        // The list is null where the struct is, which masks its null items
+        assert_eq!(
+            read_list.nulls(),
+            Some(&NullBuffer::from(vec![true, false, false]))
+        );
         assert_eq!(read_list.values().as_primitive::<UInt32Type>().value(0), 1);
         assert_eq!(read_list.values().as_primitive::<UInt32Type>().value(1), 2);
         FixedSizeListArray::try_new(
