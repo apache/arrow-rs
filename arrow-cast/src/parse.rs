@@ -711,8 +711,16 @@ const ERR_NANOSECONDS_NOT_SUPPORTED: &str = "The dates that can be represented a
 ///
 /// The caller must have already verified that `string` begins with `+` or `-`;
 /// the year must have at least 4 digits. Returns `None` if the shape is
-/// malformed or any component fails to parse numerically.
+/// malformed or any component is not made of ASCII digits only.
 fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
+    // `str::parse` accepts a leading `+`, so check the digits first
+    fn parse_digits(field: &str) -> Option<u32> {
+        if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    }
+
     debug_assert!(string.starts_with('+') || string.starts_with('-'));
     // Skip the sign and look for the hyphen that terminates the year digits.
     // Per ISO 8601 the unsigned year part must be at least 4 digits.
@@ -723,12 +731,15 @@ fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
     }
     // The year substring is the sign and the digits (but not the separator),
     // e.g. for "+10999-12-31", hyphen is 5 and s[..6] is "+10999".
+    if !rest[..hyphen].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let year: i32 = string[..hyphen + 1].parse().ok()?;
     // The remainder should begin with a '-' which we strip off, leaving the month-day part.
     let remainder = string[hyphen + 1..].strip_prefix('-')?;
     let mut parts = remainder.splitn(2, '-');
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = parse_digits(parts.next()?)?;
+    let day: u32 = parse_digits(parts.next()?)?;
     Some((year, month, day))
 }
 
