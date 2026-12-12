@@ -152,6 +152,10 @@ impl<R: RunEndIndexType> RunArray<R> {
 
     /// Attempts to create a [`RunArray`] using the given `run_ends` and `values`.
     ///
+    /// Uses default field names (`"run_ends"` non-nullable, `"values"` nullable).
+    /// To customize the child fields (such as field names, metadata, or value
+    /// nullability), use [`Self::try_new_with_fields`].
+    ///
     /// The resulting array is unsliced: its logical offset is `0` and its logical
     /// length is the last value of `run_ends` (or `0` if `run_ends` is empty).
     ///
@@ -162,10 +166,10 @@ impl<R: RunEndIndexType> RunArray<R> {
     /// - If `run_ends` and `values` have different lengths
     /// - If `run_ends` has any null values
     /// - If `run_ends` doesn't consist of strictly increasing positive integers
+    /// - If the last value of `run_ends` cannot be represented as `usize`
     ///
     /// [`RunArray` invariants]: RunArray#offset-and-len
     pub fn try_new(run_ends: &PrimitiveArray<R>, values: &dyn Array) -> Result<Self, ArrowError> {
-        // 1. run_ends and values must have the same (physical) length.
         if run_ends.len() != values.len() {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "The run_ends array length should be the same as values array length. Run_ends array length is {}, values array length is {}",
@@ -174,7 +178,6 @@ impl<R: RunEndIndexType> RunArray<R> {
             )));
         }
 
-        // 2. run_ends must not contain null values.
         if run_ends.null_count() != 0 {
             return Err(ArrowError::InvalidArgumentError(
                 "Found null values in run_ends array. The run_ends array should not have null values."
@@ -182,24 +185,7 @@ impl<R: RunEndIndexType> RunArray<R> {
             ));
         }
 
-        // 3. run_ends must be strictly increasing, strictly positive integers.
-        if let Some(first) = run_ends.values().first() {
-            let mut prev_value = *first;
-            if prev_value <= R::Native::usize_as(0) {
-                return Err(ArrowError::InvalidArgumentError(format!(
-                    "The values in run_ends array should be strictly positive. Found value {prev_value:?} at index 0 that does not match the criteria."
-                )));
-            }
-
-            for (ix, &run_end) in run_ends.values().iter().enumerate().skip(1) {
-                if run_end <= prev_value {
-                    return Err(ArrowError::InvalidArgumentError(format!(
-                        "The values in run_ends array should be strictly increasing. Found value {run_end:?} at index {ix} with previous value {prev_value:?} that does not match the criteria."
-                    )));
-                }
-                prev_value = run_end;
-            }
-        }
+        let logical_len = Self::validate_run_ends(run_ends.values())?;
 
         let data_type = DataType::RunEndEncoded(
             Arc::new(Field::new(
@@ -214,7 +200,6 @@ impl<R: RunEndIndexType> RunArray<R> {
             )),
         );
 
-        let logical_len = RunArray::logical_len(run_ends);
         // Safety: validated above that the run ends are strictly increasing, strictly
         // positive integers, so the last value equals the logical length.
         let run_ends_buffer =
@@ -227,12 +212,152 @@ impl<R: RunEndIndexType> RunArray<R> {
         })
     }
 
+    /// Attempts to create a [`RunArray`] using the provided `run_ends_field`, `values_field`,
+    /// `run_ends`, and `values`.
+    ///
+    /// Unlike [`Self::try_new`], this constructor allows specifying custom field names,
+    /// metadata, and nullability for the run-ends and values child fields.
+    ///
+    /// The resulting array is unsliced: its logical offset is `0` and its logical
+    /// length is the last value of `run_ends` (or `0` if `run_ends` is empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fields or [`RunArray` invariants] are not satisfied:
+    ///
+    /// - `run_ends_field` is nullable
+    /// - `run_ends_field.data_type()` does not equal `R::DATA_TYPE`
+    /// - `values_field.data_type()` does not equal `values.data_type()`
+    /// - `values_field` is non-nullable and `values` contains logical nulls
+    /// - `run_ends` and `values` have different lengths
+    /// - `run_ends` does not consist of strictly increasing positive integers
+    /// - the last value of `run_ends` cannot be represented as `usize`
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, ArrayRef, RunArray, StringArray};
+    /// # use arrow_array::types::Int32Type;
+    /// # use arrow_buffer::ScalarBuffer;
+    /// # use arrow_schema::{DataType, Field};
+    /// let run_ends_field = Arc::new(Field::new("ends", DataType::Int32, false));
+    /// let values_field = Arc::new(
+    ///     Field::new("vals", DataType::Utf8, false).with_metadata([("k", "v")]),
+    /// );
+    /// let run_ends = ScalarBuffer::from(vec![2, 3, 5]);
+    /// let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+    ///
+    /// let array = RunArray::<Int32Type>::try_new_with_fields(
+    ///     Arc::clone(&run_ends_field),
+    ///     Arc::clone(&values_field),
+    ///     run_ends,
+    ///     values,
+    /// )
+    /// .unwrap();
+    ///
+    /// assert_eq!(array.len(), 5);
+    /// assert_eq!(array.run_ends_field(), &run_ends_field);
+    /// assert_eq!(array.values_field(), &values_field);
+    /// ```
+    ///
+    /// [`RunArray` invariants]: RunArray#offset-and-len
+    pub fn try_new_with_fields(
+        run_ends_field: FieldRef,
+        values_field: FieldRef,
+        run_ends: ScalarBuffer<R::Native>,
+        values: ArrayRef,
+    ) -> Result<Self, ArrowError> {
+        if run_ends_field.is_nullable() {
+            return Err(ArrowError::InvalidArgumentError(
+                "The nullable should be set to false for the field defining run_ends array."
+                    .to_string(),
+            ));
+        }
+
+        if run_ends_field.data_type() != &R::DATA_TYPE {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "RunArray expected run_ends data type {} got {} for {:?}",
+                R::DATA_TYPE,
+                run_ends_field.data_type(),
+                run_ends_field.name()
+            )));
+        }
+
+        if values_field.data_type() != values.data_type() {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "RunArray expected values data type {} got {} for {:?}",
+                values_field.data_type(),
+                values.data_type(),
+                values_field.name()
+            )));
+        }
+
+        if run_ends.len() != values.len() {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "The run_ends array length should be the same as values array length. Run_ends array length is {}, values array length is {}",
+                run_ends.len(),
+                values.len()
+            )));
+        }
+
+        if !values_field.is_nullable() && values.logical_null_count() != 0 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Non-nullable values field of RunArray {:?} cannot contain nulls",
+                values_field.name()
+            )));
+        }
+
+        let logical_len = Self::validate_run_ends(&run_ends)?;
+        let data_type = DataType::RunEndEncoded(run_ends_field, values_field);
+
+        // Safety: validated above that the run ends are strictly increasing, strictly
+        // positive integers, so the last value equals the logical length.
+        let run_ends_buffer = unsafe { RunEndBuffer::new_unchecked(run_ends, 0, logical_len) };
+
+        Ok(Self {
+            data_type,
+            run_ends: run_ends_buffer,
+            values,
+        })
+    }
+
+    fn validate_run_ends(run_ends: &[R::Native]) -> Result<usize, ArrowError> {
+        let Some(&first) = run_ends.first() else {
+            return Ok(0);
+        };
+
+        let mut prev_value = first;
+        if prev_value <= R::Native::usize_as(0) {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "The values in run_ends array should be strictly positive. Found value {prev_value:?} at index 0 that does not match the criteria."
+            )));
+        }
+
+        for (ix, &run_end) in run_ends.iter().enumerate().skip(1) {
+            if run_end <= prev_value {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "The values in run_ends array should be strictly increasing. Found value {run_end:?} at index {ix} with previous value {prev_value:?} that does not match the criteria."
+                )));
+            }
+            prev_value = run_end;
+        }
+
+        prev_value.to_usize().ok_or_else(|| {
+            ArrowError::InvalidArgumentError(format!(
+                "Run end value {prev_value:?} exceeds usize::MAX"
+            ))
+        })
+    }
+
     /// Create a new [`RunArray`] from the provided parts, without validation
     ///
     /// # Safety
     ///
-    /// Safe if [`Self::try_new`] would not error, that is if `run_ends` and
-    /// `values` satisfy the [`RunArray` invariants]
+    /// `data_type` must be [`DataType::RunEndEncoded`], its fields and `values`
+    /// must satisfy the field and nullability constraints checked by
+    /// [`Self::try_new_with_fields`], and `run_ends` and `values` must satisfy
+    /// the [`RunArray` invariants].
     ///
     /// [`RunArray` invariants]: RunArray#offset-and-len
     pub unsafe fn new_unchecked(
@@ -1722,5 +1847,280 @@ mod tests {
         assert_eq!(array.value(0), 1.5);
         assert_eq!(array.value(1), 2.5);
         assert_eq!(array.value(2), 2.5);
+    }
+
+    #[test]
+    fn test_run_array_try_new_with_fields() {
+        let run_ends_field =
+            Arc::new(Field::new("ends", DataType::Int32, false).with_metadata([("role", "index")]));
+        let values_field =
+            Arc::new(Field::new("vals", DataType::Utf8, false).with_metadata([("unit", "name")]));
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+
+        let array = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&run_ends_field),
+            Arc::clone(&values_field),
+            ScalarBuffer::from(vec![2, 3, 5]),
+            Arc::clone(&values),
+        )
+        .unwrap();
+
+        assert_eq!(array.len(), 5);
+        assert_eq!(array.offset(), 0);
+        assert_eq!(array.run_ends_field(), &run_ends_field);
+        assert_eq!(array.values_field(), &values_field);
+        assert_eq!(
+            array.data_type(),
+            &DataType::RunEndEncoded(run_ends_field, values_field)
+        );
+        assert_eq!(array.run_ends().values(), &[2, 3, 5]);
+        assert_eq!(array.values(), &values);
+        array.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_run_array_try_new_with_fields_index_types() {
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![10, 20]));
+        let values_field = Arc::new(Field::new("vals", DataType::Int32, false));
+
+        let i16_field = Arc::new(Field::new("ends_i16", DataType::Int16, false));
+        let i16_arr = RunArray::<Int16Type>::try_new_with_fields(
+            Arc::clone(&i16_field),
+            Arc::clone(&values_field),
+            ScalarBuffer::from(vec![1_i16, 4]),
+            Arc::clone(&values),
+        )
+        .unwrap();
+        assert_eq!(i16_arr.len(), 4);
+        assert_eq!(i16_arr.run_ends_field(), &i16_field);
+        i16_arr.to_data().validate_full().unwrap();
+
+        let i64_field = Arc::new(Field::new("ends_i64", DataType::Int64, false));
+        let i64_arr = RunArray::<Int64Type>::try_new_with_fields(
+            Arc::clone(&i64_field),
+            values_field,
+            ScalarBuffer::from(vec![2_i64, 5]),
+            values,
+        )
+        .unwrap();
+        assert_eq!(i64_arr.len(), 5);
+        assert_eq!(i64_arr.run_ends_field(), &i64_field);
+        i64_arr.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_run_array_try_new_with_fields_empty() {
+        let run_ends_field =
+            Arc::new(Field::new("ends", DataType::Int16, false).with_metadata([("k", "run")]));
+        let values_field =
+            Arc::new(Field::new("vals", DataType::Int64, false).with_metadata([("k", "val")]));
+        let values = new_empty_array(&DataType::Int64);
+
+        let array = RunArray::<Int16Type>::try_new_with_fields(
+            Arc::clone(&run_ends_field),
+            Arc::clone(&values_field),
+            ScalarBuffer::from(Vec::<i16>::new()),
+            values,
+        )
+        .unwrap();
+
+        assert!(array.is_empty());
+        assert_eq!(array.len(), 0);
+        assert_eq!(array.run_ends_field(), &run_ends_field);
+        assert_eq!(array.values_field(), &values_field);
+        array.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_run_array_try_new_with_fields_nullability() {
+        let run_ends_field = Arc::new(Field::new("run_ends", DataType::Int32, false));
+        let nullable_values_field = Arc::new(Field::new("values", DataType::Utf8, true));
+        let non_nullable_values_field = Arc::new(Field::new("values", DataType::Utf8, false));
+
+        // Nullable values field accepts nulls in values.
+        let values_with_null: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let array = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&run_ends_field),
+            nullable_values_field,
+            ScalarBuffer::from(vec![1, 3]),
+            Arc::clone(&values_with_null),
+        )
+        .unwrap();
+        assert_eq!(array.logical_null_count(), 2);
+        array.to_data().validate_full().unwrap();
+
+        // Non-nullable values field accepts a zero-null validity buffer.
+        let valid_with_null_buf: ArrayRef = Arc::new(Int32Array::new(
+            vec![7, 8].into(),
+            Some(NullBuffer::new_valid(2)),
+        ));
+        let array = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&run_ends_field),
+            Arc::new(Field::new("values", DataType::Int32, false)),
+            ScalarBuffer::from(vec![2, 3]),
+            valid_with_null_buf,
+        )
+        .unwrap();
+        assert_eq!(array.len(), 3);
+        array.to_data().validate_full().unwrap();
+
+        // Non-nullable values field rejects direct nulls (matching ListArray/StructArray).
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&run_ends_field),
+            non_nullable_values_field,
+            ScalarBuffer::from(vec![1, 3]),
+            values_with_null,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: Non-nullable values field of RunArray \"values\" cannot contain nulls"
+        );
+
+        // Non-nullable values field rejects logical nulls (e.g. dictionary pointing to null value).
+        let dict_keys = crate::Int8Array::from(vec![0, 1]);
+        let dict_values: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), None]));
+        let dict_array: ArrayRef =
+            Arc::new(crate::DictionaryArray::<Int8Type>::try_new(dict_keys, dict_values).unwrap());
+        let dict_field = Arc::new(Field::new(
+            "dict_vals",
+            dict_array.data_type().clone(),
+            false,
+        ));
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&run_ends_field),
+            dict_field,
+            ScalarBuffer::from(vec![1, 2]),
+            dict_array,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: Non-nullable values field of RunArray \"dict_vals\" cannot contain nulls"
+        );
+
+        // Non-nullable values field rejects non-empty NullArray.
+        let null_array: ArrayRef = Arc::new(crate::NullArray::new(1));
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            run_ends_field,
+            Arc::new(Field::new("null_vals", DataType::Null, false)),
+            ScalarBuffer::from(vec![2]),
+            null_array,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: Non-nullable values field of RunArray \"null_vals\" cannot contain nulls"
+        );
+    }
+
+    #[test]
+    fn test_run_array_try_new_with_fields_validation_errors() {
+        let valid_run_ends_field = Arc::new(Field::new("run_ends", DataType::Int32, false));
+        let valid_values_field = Arc::new(Field::new("values", DataType::Utf8, true));
+        let valid_values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+
+        // Arrow REE spec requires the run_ends field to be non-nullable.
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::new(Field::new("run_ends", DataType::Int32, true)),
+            Arc::clone(&valid_values_field),
+            ScalarBuffer::from(vec![1, 2]),
+            Arc::clone(&valid_values),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: The nullable should be set to false for the field defining run_ends array."
+        );
+
+        // run_ends_field data type must match the RunEndIndexType R.
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::new(Field::new("ends", DataType::Int64, false)),
+            Arc::clone(&valid_values_field),
+            ScalarBuffer::from(vec![1, 2]),
+            Arc::clone(&valid_values),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: RunArray expected run_ends data type Int32 got Int64 for \"ends\""
+        );
+
+        // values_field data type must match values.data_type().
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&valid_run_ends_field),
+            Arc::new(Field::new("vals", DataType::Int32, true)),
+            ScalarBuffer::from(vec![1, 2]),
+            Arc::clone(&valid_values),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: RunArray expected values data type Int32 got Utf8 for \"vals\""
+        );
+
+        // Physical lengths of run_ends and values must match.
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&valid_run_ends_field),
+            Arc::clone(&valid_values_field),
+            ScalarBuffer::from(vec![1, 2, 3]),
+            Arc::clone(&valid_values),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: The run_ends array length should be the same as values array length. Run_ends array length is 3, values array length is 2"
+        );
+
+        // Run ends must be strictly positive.
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&valid_run_ends_field),
+            Arc::clone(&valid_values_field),
+            ScalarBuffer::from(vec![0, 2]),
+            Arc::clone(&valid_values),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: The values in run_ends array should be strictly positive. Found value 0 at index 0 that does not match the criteria."
+        );
+
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&valid_run_ends_field),
+            Arc::clone(&valid_values_field),
+            ScalarBuffer::from(vec![-1, 2]),
+            Arc::clone(&valid_values),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: The values in run_ends array should be strictly positive. Found value -1 at index 0 that does not match the criteria."
+        );
+
+        // Run ends must be strictly increasing.
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            Arc::clone(&valid_run_ends_field),
+            Arc::clone(&valid_values_field),
+            ScalarBuffer::from(vec![2, 2]),
+            valid_values,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: The values in run_ends array should be strictly increasing. Found value 2 at index 1 with previous value 2 that does not match the criteria."
+        );
+
+        let three_values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let err = RunArray::<Int32Type>::try_new_with_fields(
+            valid_run_ends_field,
+            valid_values_field,
+            ScalarBuffer::from(vec![1, 3, 2]),
+            three_values,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: The values in run_ends array should be strictly increasing. Found value 2 at index 2 with previous value 3 that does not match the criteria."
+        );
     }
 }
