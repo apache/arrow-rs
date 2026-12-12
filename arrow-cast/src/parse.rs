@@ -748,7 +748,12 @@ fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
 fn parse_extended_date(string: &str) -> Option<(NaiveDate, usize)> {
     // The sign, the year digits, then "-MM-DD"
     let len = string[1..].find('-')? + 7;
-    let (year, month, day) = parse_extended_ymd(string.get(..len)?)?;
+    let date = string.get(..len)?;
+    // The fixed length only holds for exactly two month and two day digits
+    if date.as_bytes()[len - 3] != b'-' {
+        return None;
+    }
+    let (year, month, day) = parse_extended_ymd(date)?;
     Some((NaiveDate::from_ymd_opt(year, month, day)?, len))
 }
 
