@@ -3,8 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{
-    Array, ArrayRef, BinaryViewArray, BinaryViewBuilder, Int32Array, StringArray, StructArray,
-    StructArrayAssembler,
+    Array, ArrayRef, BinaryViewArray, BinaryViewBuilder, Int32Array, Int64Array, StringArray,
+    StructArray, StructArrayAssembler,
 };
 use arrow::buffer::Buffer;
 use arrow::compute::{CastOptions, cast};
@@ -16,8 +16,8 @@ use parquet_variant::{
     VariantPath, VariantPathElement,
 };
 use parquet_variant_compute::{
-    GetOptions, VariantArray, VariantArrayBuilder, VariantType, json_to_variant, shred_variant,
-    unshred_variant, variant_get, variant_to_json,
+    GetOptions, VariantArray, VariantArrayBuilder, VariantType, canonicalize_variant,
+    cast_to_variant, json_to_variant, shred_variant, unshred_variant, variant_get, variant_to_json,
 };
 use parquet_variant_json::append_json;
 use rand::RngExt;
@@ -569,6 +569,52 @@ fn bench_unshred_variant(
     c.bench_function(name, |b| b.iter(|| unshred_variant(&input).unwrap()));
 }
 
+pub fn canonicalize_variant_bench(c: &mut Criterion) {
+    // Already canonical with little work per row, so per-row allocation dominates.
+    bench_canonicalize_variant(
+        c,
+        "canonicalize_variant_primitive",
+        create_primitive_variant_array(VARIANT_BATCH_ROWS),
+        true,
+    );
+
+    // Cast from Arrow, ages stay Int64 and names keep column order, so every row is rebuilt.
+    let objects = create_person_struct_variant_array(VARIANT_BATCH_ROWS);
+    let canonical_objects = canonicalize_variant(&objects).unwrap();
+    bench_canonicalize_variant(c, "canonicalize_variant_object", objects, false);
+
+    // The same documents already in canonical form: only an already-canonical check could skip
+    // the rebuild.
+    bench_canonicalize_variant(
+        c,
+        "canonicalize_variant_object_canonical",
+        canonical_objects,
+        true,
+    );
+
+    // Large already-canonical values, where a rebuild copies every element.
+    bench_canonicalize_variant(
+        c,
+        "canonicalize_variant_list",
+        create_variant_array_from_json(json_repeated_list(VARIANT_BATCH_ROWS)),
+        true,
+    );
+}
+
+fn bench_canonicalize_variant(
+    c: &mut Criterion,
+    name: &str,
+    input: VariantArray,
+    already_canonical: bool,
+) {
+    let output = canonicalize_variant(&input).unwrap();
+    assert_eq!(output.len(), input.len());
+    let unchanged = output.metadata_column().to_data() == input.metadata_column().to_data()
+        && output.value_column().to_data() == input.value_column().to_data();
+    assert_eq!(unchanged, already_canonical, "{name}");
+    c.bench_function(name, |b| b.iter(|| canonicalize_variant(&input).unwrap()));
+}
+
 pub fn variant_get_utf8_from_int_bench(c: &mut Criterion) {
     bench_variant_get_utf8(c, "variant_get_utf8_from_int", |rng, array_size| {
         let mut vab = VariantArrayBuilder::new(array_size);
@@ -977,6 +1023,7 @@ criterion_group!(
     shred_variant_partial_object_bench,
     shred_variant_unmatched_object_bench,
     unshred_variant_bench,
+    canonicalize_variant_bench,
     variant_array_builder_build_bench,
     benchmark_batch_json_string_to_variant,
     variant_to_json_bench,
@@ -1014,6 +1061,34 @@ fn create_primitive_variant_array(size: usize) -> VariantArray {
     }
 
     variant_builder.build()
+}
+
+/// People like [`json_repeated_struct`], cast from an Arrow struct with an `Int64` age column.
+fn create_person_struct_variant_array(size: usize) -> VariantArray {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut name = || -> String {
+        (0..rng.random_range(1..=20))
+            .map(|_| rng.sample(Alphanumeric) as char)
+            .collect()
+    };
+    let first = StringArray::from_iter_values((0..size).map(|_| name()));
+    let last = StringArray::from_iter_values((0..size).map(|_| name()));
+    let age = Int64Array::from_iter_values((0..size).map(|_| rng.random_range(20..=80)));
+    let people = StructArray::from(vec![
+        (
+            Arc::new(Field::new("first", DataType::Utf8, false)),
+            Arc::new(first) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("last", DataType::Utf8, false)),
+            Arc::new(last) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("age", DataType::Int64, false)),
+            Arc::new(age) as ArrayRef,
+        ),
+    ]);
+    cast_to_variant(&people).unwrap()
 }
 
 /// Reuses the person generator, alternating schemas in runs of 64 rows for metadata encoding.
