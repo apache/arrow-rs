@@ -6,9 +6,10 @@ use arrow_array::types::{Int8Type, Int32Type};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
     Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array, DictionaryArray,
-    FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
-    StringViewArray, StructArray, Time32MillisecondArray, Time32SecondArray,
+    DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
+    DurationSecondArray, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray, StructArray, Time32MillisecondArray, Time32SecondArray,
     Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
     UInt16Array, UInt32Array, UInt64Array,
@@ -84,6 +85,8 @@ enum Scenario {
     Time32Millisecond,
     Time64Nanosecond,
     Time64Microsecond,
+    /// Duration columns, one per time unit, with negative and positive values
+    Duration,
     /// 7 Rows, for each i8, i16, i32, i64, u8, u16, u32, u64, f32, f64
     /// -MIN, -100, -1, 0, 1, 100, MAX
     NumericLimits,
@@ -320,6 +323,36 @@ fn make_time64_batches(scenario: Scenario, v: Vec<i64>) -> RecordBatch {
         }
         _ => panic!("Unsupported scenario for Time64"),
     }
+}
+
+/// Return a record batch with one Duration column per time unit, all holding `v`
+///
+/// Columns are named "second", "millisecond", "microsecond" and "nanosecond".
+fn make_duration_batches(v: Vec<i64>) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("second", DataType::Duration(TimeUnit::Second), true),
+        Field::new(
+            "millisecond",
+            DataType::Duration(TimeUnit::Millisecond),
+            true,
+        ),
+        Field::new(
+            "microsecond",
+            DataType::Duration(TimeUnit::Microsecond),
+            true,
+        ),
+        Field::new("nanosecond", DataType::Duration(TimeUnit::Nanosecond), true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(DurationSecondArray::from(v.clone())) as ArrayRef,
+            Arc::new(DurationMillisecondArray::from(v.clone())) as ArrayRef,
+            Arc::new(DurationMicrosecondArray::from(v.clone())) as ArrayRef,
+            Arc::new(DurationNanosecondArray::from(v)) as ArrayRef,
+        ],
+    )
+    .unwrap()
 }
 /// Return record batch with u8, u16, u32, and u64 sequences
 ///
@@ -1012,6 +1045,14 @@ fn create_data_batch(scenario: Scenario) -> Vec<RecordBatch> {
                     Scenario::Time64Microsecond,
                     vec![1234567890135, 1234567890136, 1234567890137, 1234567890138],
                 ),
+            ]
+        }
+        Scenario::Duration => {
+            vec![
+                make_duration_batches(vec![-10, -9, -8, -7]),
+                make_duration_batches(vec![-1, 0, 1, 2]),
+                make_duration_batches(vec![10, 11, 12, 13]),
+                make_duration_batches(vec![100, 101, 102, 103]),
             ]
         }
         Scenario::Time64Nanosecond => {
