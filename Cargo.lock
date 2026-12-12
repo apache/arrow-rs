@@ -211,6 +211,7 @@ dependencies = [
  "arrow-schema",
  "chrono",
  "criterion",
+ "num-bigint 0.5.1",
  "num-traits",
  "rand",
 ]
