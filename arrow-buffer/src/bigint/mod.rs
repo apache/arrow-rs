@@ -1434,6 +1434,35 @@ impl FromBytes for i256 {
     }
 }
 
+impl FromPrimitive for i256 {
+    // Use default implementations, based on 64-bit cast, for
+    // from_isize, from_i8, from_i16, from_i32 and their unsigned counterparts
+
+    fn from_i64(n: i64) -> Option<Self> {
+        Some(i256::from(n))
+    }
+
+    fn from_i128(n: i128) -> Option<Self> {
+        Some(i256::from(n))
+    }
+
+    fn from_u64(n: u64) -> Option<Self> {
+        Some(i256::from_parts(n as u128, 0))
+    }
+
+    fn from_u128(n: u128) -> Option<Self> {
+        Some(i256::from_parts(n, 0))
+    }
+
+    fn from_f32(n: f32) -> Option<Self> {
+        i256::from_f64(f64::from(n))
+    }
+
+    fn from_f64(n: f64) -> Option<Self> {
+        i256::from_f64(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2285,6 +2314,51 @@ mod tests {
         assert_eq!(!i256::ZERO, i256::MINUS_ONE);
         assert_eq!(!i256::MINUS_ONE, i256::ZERO);
         assert_eq!(!i256::ONE, i256::from_parts(u128::MAX - 1, -1));
+    }
+
+    #[test]
+    fn test_from_primitive() {
+        let actual: [Option<i256>; 14] = [
+            FromPrimitive::from_i8(10),
+            FromPrimitive::from_i16(10),
+            FromPrimitive::from_i32(10),
+            FromPrimitive::from_i64(10),
+            FromPrimitive::from_i128(10),
+            FromPrimitive::from_isize(10),
+            FromPrimitive::from_u8(10),
+            FromPrimitive::from_u16(10),
+            FromPrimitive::from_u32(10),
+            FromPrimitive::from_u64(10),
+            FromPrimitive::from_u128(10),
+            FromPrimitive::from_usize(10),
+            FromPrimitive::from_f32(10.0),
+            FromPrimitive::from_f64(10.0),
+        ];
+        assert_eq!(actual, [Some(i256::from_i128(10)); 14]);
+    }
+
+    #[test]
+    fn test_from_primitive_larger_64bit() {
+        // Test that a default num_traits 64-bit implementation doesn't take over
+        // `i256` custom 256-bit implementation
+        let actual: [Option<i256>; 6] = [
+            FromPrimitive::from_i128(i128::MIN),
+            FromPrimitive::from_i128(i128::MAX),
+            FromPrimitive::from_u128(u128::MAX),
+            FromPrimitive::from_f32(1e30),
+            FromPrimitive::from_f64(1e30),
+            FromPrimitive::from_f64(-1e30),
+        ];
+        let expected = [
+            i256::from_i128(i128::MIN),
+            i256::from_i128(i128::MAX),
+            i256::from_parts(u128::MAX, 0),
+            i256::from_i128(1e30_f32 as i128),
+            i256::from_i128(1e30_f64 as i128),
+            i256::from_i128(-1e30_f64 as i128),
+        ]
+        .map(Some);
+        assert_eq!(actual, expected);
     }
 
     #[should_panic(expected = "rhs overflow for shift")]
