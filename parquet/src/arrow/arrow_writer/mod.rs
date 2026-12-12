@@ -31,7 +31,8 @@ use crate::column::page::{CompressedPage, PageWriteSpec, PageWriter};
 use crate::column::page_encryption::PageEncryptor;
 use crate::column::writer::encoder::ColumnValueEncoder;
 use crate::column::writer::{
-    ColumnCloseResult, ColumnWriter, ColumnWriterImpl, GenericColumnWriter, get_column_writer,
+    ColumnCloseResult, ColumnWriter, ColumnWriterImpl, GenericColumnWriter,
+    get_column_writer_with_props,
 };
 use crate::data_type::{ByteArray, FixedLenByteArray, FixedLenByteArrayType};
 use std::collections::HashSet;
@@ -40,7 +41,7 @@ type DistinctValuesSet = HashSet<u64>;
 use crate::encryption::encrypt::FileEncryptor;
 use crate::errors::{ParquetError, Result};
 use crate::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
-use crate::file::properties::{WriterProperties, WriterPropertiesPtr};
+use crate::file::properties::{ResolvedColumnProperties, WriterProperties, WriterPropertiesPtr};
 use crate::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use crate::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
 use crate::schema::types::{ColumnDescPtr, SchemaDescriptor};
@@ -1452,6 +1453,8 @@ pub struct ArrowRowGroupWriterFactory {
     // from_schema_plan to accept the plan without a Result.
     schema_plan: std::result::Result<Arc<ArrowWriteSchemaPlan>, ArrowWriteSchemaPlanError>,
     props: WriterPropertiesPtr,
+    /// Per-column settings, indexed by leaf column and shared by every row group.
+    column_props: Arc<[ResolvedColumnProperties]>,
     page_store_factory: Arc<dyn PageStoreFactory>,
     #[cfg(feature = "encryption")]
     file_encryptor: Option<Arc<FileEncryptor>>,
@@ -1502,9 +1505,16 @@ impl ArrowRowGroupWriterFactory {
         schema_plan: std::result::Result<Arc<ArrowWriteSchemaPlan>, ArrowWriteSchemaPlanError>,
     ) -> Self {
         let props = Arc::clone(file_writer.properties());
+        let column_props = file_writer
+            .schema_descr()
+            .columns()
+            .iter()
+            .map(|column| props.resolve_column_properties(column.path()))
+            .collect();
         Self {
             schema_plan,
             props,
+            column_props,
             page_store_factory: Arc::new(InMemoryPageStoreFactory),
             #[cfg(feature = "encryption")]
             file_encryptor: file_writer.file_encryptor(),
@@ -1561,14 +1571,15 @@ impl ArrowRowGroupWriterFactory {
 
     #[cfg(feature = "encryption")]
     fn column_writer_factory(&self, row_group_idx: usize) -> ArrowColumnWriterFactory {
-        ArrowColumnWriterFactory::new()
+        ArrowColumnWriterFactory::new(Arc::clone(&self.column_props))
             .with_page_store_factory(self.page_store_factory.clone())
             .with_file_encryptor(row_group_idx, self.file_encryptor.clone())
     }
 
     #[cfg(not(feature = "encryption"))]
     fn column_writer_factory(&self, _row_group_idx: usize) -> ArrowColumnWriterFactory {
-        ArrowColumnWriterFactory::new().with_page_store_factory(self.page_store_factory.clone())
+        ArrowColumnWriterFactory::new(Arc::clone(&self.column_props))
+            .with_page_store_factory(self.page_store_factory.clone())
     }
 }
 
@@ -1576,6 +1587,7 @@ impl ArrowRowGroupWriterFactory {
 struct ArrowColumnWriterFactory {
     /// Allocates the per-column-chunk [`PageStore`] backing each page writer.
     page_store_factory: Arc<dyn PageStoreFactory>,
+    column_props: Arc<[ResolvedColumnProperties]>,
     #[cfg(feature = "encryption")]
     row_group_index: usize,
     #[cfg(feature = "encryption")]
@@ -1583,9 +1595,10 @@ struct ArrowColumnWriterFactory {
 }
 
 impl ArrowColumnWriterFactory {
-    pub fn new() -> Self {
+    pub fn new(column_props: Arc<[ResolvedColumnProperties]>) -> Self {
         Self {
             page_store_factory: Arc::new(InMemoryPageStoreFactory),
+            column_props,
             #[cfg(feature = "encryption")]
             row_group_index: 0,
             #[cfg(feature = "encryption")]
@@ -1657,9 +1670,15 @@ impl ArrowColumnWriterFactory {
 
         // Instantiate writers for normal columns
         let col = |desc: &ColumnDescPtr| -> Result<ArrowColumnWriter> {
+            let column_props = self.column_props[out.len()].clone();
             let page_writer = self.create_page_writer(desc, out.len())?;
             let chunk = page_writer.buffer.clone();
-            let writer = get_column_writer(desc.clone(), props.clone(), page_writer);
+            let writer = get_column_writer_with_props(
+                desc.clone(),
+                props.clone(),
+                column_props,
+                page_writer,
+            );
             Ok(ArrowColumnWriter {
                 chunk,
                 writer: ArrowColumnWriterImpl::Column(writer),
@@ -1669,9 +1688,15 @@ impl ArrowColumnWriterFactory {
 
         // Instantiate writers for byte arrays (e.g. Utf8,  Binary, etc)
         let bytes = |desc: &ColumnDescPtr| -> Result<ArrowColumnWriter> {
+            let column_props = self.column_props[out.len()].clone();
             let page_writer = self.create_page_writer(desc, out.len())?;
             let chunk = page_writer.buffer.clone();
-            let writer = GenericColumnWriter::new(desc.clone(), props.clone(), page_writer);
+            let writer = GenericColumnWriter::new_with_props(
+                desc.clone(),
+                props.clone(),
+                column_props,
+                page_writer,
+            );
             Ok(ArrowColumnWriter {
                 chunk,
                 writer: ArrowColumnWriterImpl::ByteArray(writer),
@@ -6050,6 +6075,63 @@ mod tests {
             &[300, 300, 300, 100],
             "Row groups should be split by row count"
         );
+    }
+
+    #[test]
+    fn test_per_column_props_apply_to_every_row_group() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new(
+                "s",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Utf8, false),
+                    Field::new("y", DataType::Int64, false),
+                ])),
+                false,
+            ),
+            Field::new("b", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StructArray::from(vec![
+                    (
+                        Arc::new(Field::new("x", DataType::Utf8, false)),
+                        Arc::new(StringArray::from(vec!["x1", "x2"])) as ArrayRef,
+                    ),
+                    (
+                        Arc::new(Field::new("y", DataType::Int64, false)),
+                        Arc::new(Int64Array::from(vec![3, 4])) as ArrayRef,
+                    ),
+                ])),
+                Arc::new(StringArray::from(vec!["b1", "b2"])),
+            ],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_column_dictionary_enabled(ColumnPath::from(vec!["s".into(), "x".into()]), true)
+            .set_column_dictionary_enabled(ColumnPath::from("b"), true)
+            .build();
+
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props)).unwrap();
+        for _ in 0..3 {
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        let metadata = writer.close().unwrap();
+
+        assert_eq!(metadata.num_row_groups(), 3);
+        for row_group in metadata.row_groups() {
+            let has_dictionary: Vec<_> = row_group
+                .columns()
+                .iter()
+                .map(|column| column.dictionary_page_offset().is_some())
+                .collect();
+            // Leaves in order: a, s.x, s.y, b
+            assert_eq!(has_dictionary, [false, true, false, true]);
+        }
     }
 
     #[test]

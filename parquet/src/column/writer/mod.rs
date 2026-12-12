@@ -123,30 +123,62 @@ pub fn get_column_writer<'a>(
     props: WriterPropertiesPtr,
     page_writer: Box<dyn PageWriter + 'a>,
 ) -> ColumnWriter<'a> {
+    let column_props = props.resolve_column_properties(descr.path());
+    get_column_writer_with_props(descr, props, column_props, page_writer)
+}
+
+/// Like [`get_column_writer`], but with the per-column settings already resolved.
+pub(crate) fn get_column_writer_with_props<'a>(
+    descr: ColumnDescPtr,
+    props: WriterPropertiesPtr,
+    column_props: ResolvedColumnProperties,
+    page_writer: Box<dyn PageWriter + 'a>,
+) -> ColumnWriter<'a> {
     match descr.physical_type() {
-        Type::BOOLEAN => {
-            ColumnWriter::BoolColumnWriter(ColumnWriterImpl::new(descr, props, page_writer))
-        }
-        Type::INT32 => {
-            ColumnWriter::Int32ColumnWriter(ColumnWriterImpl::new(descr, props, page_writer))
-        }
-        Type::INT64 => {
-            ColumnWriter::Int64ColumnWriter(ColumnWriterImpl::new(descr, props, page_writer))
-        }
-        Type::INT96 => {
-            ColumnWriter::Int96ColumnWriter(ColumnWriterImpl::new(descr, props, page_writer))
-        }
-        Type::FLOAT => {
-            ColumnWriter::FloatColumnWriter(ColumnWriterImpl::new(descr, props, page_writer))
-        }
-        Type::DOUBLE => {
-            ColumnWriter::DoubleColumnWriter(ColumnWriterImpl::new(descr, props, page_writer))
-        }
-        Type::BYTE_ARRAY => {
-            ColumnWriter::ByteArrayColumnWriter(ColumnWriterImpl::new(descr, props, page_writer))
-        }
+        Type::BOOLEAN => ColumnWriter::BoolColumnWriter(ColumnWriterImpl::new_with_props(
+            descr,
+            props,
+            column_props,
+            page_writer,
+        )),
+        Type::INT32 => ColumnWriter::Int32ColumnWriter(ColumnWriterImpl::new_with_props(
+            descr,
+            props,
+            column_props,
+            page_writer,
+        )),
+        Type::INT64 => ColumnWriter::Int64ColumnWriter(ColumnWriterImpl::new_with_props(
+            descr,
+            props,
+            column_props,
+            page_writer,
+        )),
+        Type::INT96 => ColumnWriter::Int96ColumnWriter(ColumnWriterImpl::new_with_props(
+            descr,
+            props,
+            column_props,
+            page_writer,
+        )),
+        Type::FLOAT => ColumnWriter::FloatColumnWriter(ColumnWriterImpl::new_with_props(
+            descr,
+            props,
+            column_props,
+            page_writer,
+        )),
+        Type::DOUBLE => ColumnWriter::DoubleColumnWriter(ColumnWriterImpl::new_with_props(
+            descr,
+            props,
+            column_props,
+            page_writer,
+        )),
+        Type::BYTE_ARRAY => ColumnWriter::ByteArrayColumnWriter(ColumnWriterImpl::new_with_props(
+            descr,
+            props,
+            column_props,
+            page_writer,
+        )),
         Type::FIXED_LEN_BYTE_ARRAY => ColumnWriter::FixedLenByteArrayColumnWriter(
-            ColumnWriterImpl::new(descr, props, page_writer),
+            ColumnWriterImpl::new_with_props(descr, props, column_props, page_writer),
         ),
     }
 }
@@ -492,6 +524,16 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         page_writer: Box<dyn PageWriter + 'a>,
     ) -> Self {
         let column_props = props.resolve_column_properties(descr.path());
+        Self::new_with_props(descr, props, column_props, page_writer)
+    }
+
+    /// Like [`Self::new`], but with the per-column settings already resolved.
+    pub(crate) fn new_with_props(
+        descr: ColumnDescPtr,
+        props: WriterPropertiesPtr,
+        column_props: ResolvedColumnProperties,
+        page_writer: Box<dyn PageWriter + 'a>,
+    ) -> Self {
         let codec = column_props.compression;
         let codec_options = CodecOptionsBuilder::default().build();
         let compressor = create_codec(codec, &codec_options).unwrap();
