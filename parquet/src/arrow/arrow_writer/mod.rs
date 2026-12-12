@@ -374,9 +374,11 @@ impl<W: Write + Send> ArrowWriter<W> {
     /// With content-defined chunking enabled, this writes a filtered copy of `batch` with
     /// [`Self::write`].
     ///
-    /// A `selection` that selects no rows writes nothing. This fails in the same cases as
-    /// [`Self::write`] would for the filtered batch, and, without writing any rows, if
-    /// `selection` does not span exactly `batch.num_rows()` rows.
+    /// A `selection` that selects no rows writes nothing. This fails, without writing any
+    /// rows, if `selection` does not span exactly `batch.num_rows()` rows, and otherwise as
+    /// [`Self::write`] would for the filtered batch. Run-end encoded arrays and dictionaries
+    /// of nested values are expanded for the skipped rows too, however, which fails if the
+    /// expanded values are more than an array of their type can hold.
     ///
     /// [`filter_record_batch`]: arrow_select::filter::filter_record_batch
     ///
@@ -6763,9 +6765,6 @@ mod tests {
 
     #[test]
     fn write_with_selection_matches_filter_and_write_with_cdc() {
-        let batch = selection_test_batch();
-        // Leave out the list view column, which `write` cannot chunk (#12391)
-        let columns: Vec<usize> = (0..batch.num_columns() - 1).collect();
         let props = WriterProperties::builder()
             .set_content_defined_chunking(Some(CdcOptions {
                 min_chunk_size: 16,
@@ -6773,7 +6772,7 @@ mod tests {
                 norm_level: 0,
             }))
             .build();
-        assert_selected_rows_match_filtered_rows(&batch.project(&columns).unwrap(), props);
+        assert_selected_rows_match_filtered_rows(&selection_test_batch(), props);
     }
 
     #[test]
