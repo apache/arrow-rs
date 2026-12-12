@@ -1373,6 +1373,15 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
         let (row_groups, selection) = row_group_plan.into_global()?;
 
         let row_groups = row_groups.unwrap_or_else(|| (0..metadata.num_row_groups()).collect());
+        if let Some(idx) = row_groups
+            .iter()
+            .find(|idx| **idx >= metadata.num_row_groups())
+        {
+            return Err(general_err!(
+                "Row group index {idx} out of bounds for file with {} row groups",
+                metadata.num_row_groups()
+            ));
+        }
 
         let reader = ReaderRowGroups {
             reader: Arc::new(input.0),
