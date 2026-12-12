@@ -2663,10 +2663,12 @@ dependencies = [
  "chrono",
  "criterion",
  "half",
+ "lexical-core",
  "num-traits",
  "parquet-variant",
  "parquet-variant-json",
  "rand",
+ "ryu",
  "serde_json",
  "uuid",
 ]
