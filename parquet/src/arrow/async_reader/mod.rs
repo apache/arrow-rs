@@ -814,6 +814,75 @@ where
     /// - `Ok(None)` if the stream has ended.
     /// - `Err(error)` if the stream has errored. All subsequent calls will return `Ok(None)`.
     /// - `Ok(Some(reader))` which holds all the data for the row group.
+    ///
+    /// ## Example
+    ///
+    /// Fetch row groups in one task and decode them on a blocking thread, so
+    /// the next row group is fetched while the current one is decoded. The
+    /// channel needs Tokio's `sync` feature, which the `async` feature does
+    /// not enable.
+    ///
+    /// ```
+    /// # use std::io::Cursor;
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+    /// # use bytes::Bytes;
+    /// # use parquet::arrow::{ArrowWriter, ParquetRecordBatchStreamBuilder};
+    /// # use parquet::errors::ParquetError;
+    /// # use parquet::file::properties::WriterProperties;
+    /// # // write 4 row groups of 100 rows each into memory
+    /// # fn write_data() -> parquet::errors::Result<Bytes> {
+    /// #     let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..400));
+    /// #     let batch = RecordBatch::try_from_iter([("id", ids)])?;
+    /// #     let props = WriterProperties::builder()
+    /// #         .set_max_row_group_row_count(Some(100))
+    /// #         .build();
+    /// #     let mut buffer = vec![];
+    /// #     let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props))?;
+    /// #     writer.write(&batch)?;
+    /// #     writer.close()?;
+    /// #     Ok(buffer.into())
+    /// # }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> parquet::errors::Result<()> {
+    /// # let data = write_data()?;
+    /// // `data` holds a parquet file in memory. Any `AsyncFileReader` works
+    /// // here, such as a reader for an object store
+    /// let builder = ParquetRecordBatchStreamBuilder::new(Cursor::new(data)).await?;
+    /// let mut stream = builder.build()?;
+    ///
+    /// // Holds up to 2 fetched row groups that wait to be decoded
+    /// let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    ///
+    /// let fetch_task = tokio::spawn(async move {
+    ///     while let Some(reader) = stream.next_row_group().await? {
+    ///         // The receiver is dropped when decoding fails, so stop fetching
+    ///         if tx.send(reader).await.is_err() {
+    ///             break;
+    ///         }
+    ///     }
+    ///     Ok::<_, ParquetError>(())
+    /// });
+    ///
+    /// let mut batches = vec![];
+    /// while let Some(reader) = rx.recv().await {
+    ///     // Decoding is CPU bound, so keep it off the async runtime
+    ///     let decoded = tokio::task::spawn_blocking(move || {
+    ///         reader.collect::<Result<Vec<_>, _>>()
+    ///     })
+    ///     .await
+    ///     .map_err(|e| ParquetError::External(Box::new(e)))??;
+    ///     batches.extend(decoded);
+    /// }
+    /// fetch_task
+    ///     .await
+    ///     .map_err(|e| ParquetError::External(Box::new(e)))??;
+    ///
+    /// assert_eq!(batches.len(), 4);
+    /// assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 400);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn next_row_group(&mut self) -> Result<Option<ParquetRecordBatchReader>> {
         loop {
             // Take ownership of request state to process, leaving self in a
