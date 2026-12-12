@@ -1020,7 +1020,7 @@ mod test {
     use arrow::compute::kernels::cmp::{gt, lt};
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
+    use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringViewArray};
     use arrow_buffer::BooleanBuffer;
     use arrow_select::concat::concat_batches;
     use bytes::Bytes;
@@ -1059,6 +1059,41 @@ mod test {
         let all_output = concat_batches(&TEST_BATCH.schema(), &results).unwrap();
         // Check that the output matches the input batch
         assert_eq!(all_output, *TEST_BATCH);
+    }
+
+    /// A row group with fewer rows than the batch size is read into buffers sized for its rows
+    #[test]
+    fn test_decoder_sizes_buffers_for_row_group_rows() {
+        let mut decoder = prefetched_decoder(TEST_BATCH.num_rows());
+
+        let batch = expect_data(decoder.try_decode());
+        assert_eq!(batch.num_rows(), 200);
+        let values = batch.column(0).as_primitive::<Int64Type>().values();
+        assert!(values.inner().capacity() < TEST_BATCH.num_rows() * size_of::<i64>());
+    }
+
+    /// As above, for a column a filter decodes into the predicate cache
+    #[test]
+    fn test_decoder_sizes_cached_filter_column_for_row_group_rows() {
+        let builder = ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata())
+            .unwrap()
+            .with_batch_size(TEST_BATCH.num_rows());
+        let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
+        let keep_all = ArrowPredicateFn::new(
+            ProjectionMask::columns(&schema_descr, ["a"]),
+            |batch: RecordBatch| Ok(BooleanArray::from(vec![true; batch.num_rows()])),
+        );
+        let mut decoder = builder
+            .with_projection(ProjectionMask::columns(&schema_descr, ["a"]))
+            .with_row_filter(RowFilter::new(vec![Box::new(keep_all)]))
+            .build()
+            .unwrap();
+        prefetch_test_file(&mut decoder);
+
+        let batch = expect_data(decoder.try_decode());
+        assert_eq!(batch.num_rows(), 200);
+        let values = batch.column(0).as_primitive::<Int64Type>().values();
+        assert!(values.inner().capacity() < TEST_BATCH.num_rows() * size_of::<i64>());
     }
 
     /// Decode the entire file incrementally, simulating a scenario where data is
