@@ -4,6 +4,8 @@
 
 use crate::cast::*;
 use crate::parse::{DecimalParseError, parse_decimal_checked};
+use arrow_data::decimal::format_decimal;
+use num_traits::CheckedMul;
 
 /// A utility trait that provides checked conversions between
 /// decimal types inspired by [`NumCast`]
@@ -825,11 +827,47 @@ pub(crate) fn cast_decimal_to_integer<D, T>(
 ) -> Result<ArrayRef, ArrowError>
 where
     T: ArrowPrimitiveType,
-    <T as ArrowPrimitiveType>::Native: NumCast,
+    <T as ArrowPrimitiveType>::Native: NumCast + CheckedMul,
     D: DecimalType + ArrowPrimitiveType,
     <D as ArrowPrimitiveType>::Native: ToPrimitive,
 {
     let array = array.as_primitive::<D>();
+
+    if scale < 0 {
+        let out_of_range = |v: D::Native| {
+            ArrowError::CastError(format!(
+                "value of {} is out of range {}",
+                format_decimal(v, scale),
+                T::DATA_TYPE
+            ))
+        };
+
+        let mul = T::Native::usize_as(10)
+            .pow_checked(scale.unsigned_abs() as u32)
+            .ok();
+
+        let out = match (mul, cast_options.safe) {
+            (Some(mul), true) => {
+                array.unary_opt::<_, T>(|v| <T::Native as NumCast>::from(v)?.checked_mul(&mul))
+            }
+            (Some(mul), false) => array.try_unary::<_, T, _>(|v| {
+                <T::Native as NumCast>::from(v)
+                    .and_then(|v| v.checked_mul(&mul))
+                    .ok_or_else(|| out_of_range(v))
+            })?,
+            // Only zero fits when the multiplier exceeds the target maximum.
+            // For signed targets it cannot equal |MIN|: it is divisible by 5.
+            (None, true) => {
+                array.unary_opt::<_, T>(|v| (v == D::Native::ZERO).then_some(T::Native::ZERO))
+            }
+            (None, false) => array.try_unary::<_, T, _>(|v| {
+                (v == D::Native::ZERO)
+                    .then_some(T::Native::ZERO)
+                    .ok_or_else(|| out_of_range(v))
+            })?,
+        };
+        return Ok(Arc::new(out));
+    }
 
     // div is always > 0, so div_wrapping(div) can never overflow/panic
     let div: D::Native = D::Native::usize_as(10)
@@ -844,74 +882,34 @@ where
 
     let mut value_builder = PrimitiveBuilder::<T>::with_capacity(array.len());
 
-    if scale < 0 {
-        match cast_options.safe {
-            true => {
-                for i in 0..array.len() {
-                    if array.is_null(i) {
-                        value_builder.append_null();
-                    } else {
-                        let v = array
-                            .value(i)
-                            .mul_checked(div)
-                            .ok()
-                            .and_then(<T::Native as NumCast>::from::<D::Native>);
-                        value_builder.append_option(v);
-                    }
-                }
-            }
-            false => {
-                for i in 0..array.len() {
-                    if array.is_null(i) {
-                        value_builder.append_null();
-                    } else {
-                        let v = array.value(i).mul_checked(div)?;
-
-                        let value =
-                            <T::Native as NumCast>::from::<D::Native>(v).ok_or_else(|| {
-                                ArrowError::CastError(format!(
-                                    "value of {:?} is out of range {}",
-                                    v,
-                                    T::DATA_TYPE
-                                ))
-                            })?;
-
-                        value_builder.append_value(value);
-                    }
+    match cast_options.safe {
+        true => {
+            for i in 0..array.len() {
+                if array.is_null(i) {
+                    value_builder.append_null();
+                } else {
+                    let v = array.value(i).div_wrapping(div);
+                    let v = <T::Native as NumCast>::from(v);
+                    value_builder.append_option(v);
                 }
             }
         }
-    } else {
-        match cast_options.safe {
-            true => {
-                for i in 0..array.len() {
-                    if array.is_null(i) {
-                        value_builder.append_null();
-                    } else {
-                        let v = array.value(i).div_wrapping(div);
-                        let v = <T::Native as NumCast>::from(v);
-                        value_builder.append_option(v);
-                    }
-                }
-            }
-            false => {
-                for i in 0..array.len() {
-                    if array.is_null(i) {
-                        value_builder.append_null();
-                    } else {
-                        let v = array.value(i).div_wrapping(div);
+        false => {
+            for i in 0..array.len() {
+                if array.is_null(i) {
+                    value_builder.append_null();
+                } else {
+                    let v = array.value(i).div_wrapping(div);
 
-                        let value =
-                            <T::Native as NumCast>::from::<D::Native>(v).ok_or_else(|| {
-                                ArrowError::CastError(format!(
-                                    "value of {:?} is out of range {}",
-                                    v,
-                                    T::DATA_TYPE
-                                ))
-                            })?;
+                    let value = <T::Native as NumCast>::from::<D::Native>(v).ok_or_else(|| {
+                        ArrowError::CastError(format!(
+                            "value of {:?} is out of range {}",
+                            v,
+                            T::DATA_TYPE
+                        ))
+                    })?;
 
-                        value_builder.append_value(value);
-                    }
+                    value_builder.append_value(value);
                 }
             }
         }
