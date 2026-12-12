@@ -4,7 +4,8 @@
 
 //! Configuration and utilities for decryption of files using Parquet Modular Encryption
 
-use crate::encryption::ciphers::{BlockDecryptor, RingGcmBlockDecryptor, TAG_LEN};
+use crate::encryption::ciphers::{BlockDecryptor, CtrKey, GcmKey, NONCE_LEN, TAG_LEN};
+use crate::encryption::encrypt::ParquetCipher;
 use crate::encryption::modules::{ModuleType, create_footer_aad, create_module_aad};
 use crate::errors::{ParquetError, Result};
 use crate::file::column_crypto_metadata::ColumnCryptoMetaData;
@@ -131,9 +132,12 @@ impl CryptoContext {
     ) -> Result<Self> {
         let (data_decryptor, metadata_decryptor) = match column_crypto_metadata {
             ColumnCryptoMetaData::ENCRYPTION_WITH_FOOTER_KEY => {
-                // TODO: In GCM-CTR mode will this need to be a non-GCM decryptor?
-                let data_decryptor = file_decryptor.get_footer_decryptor()?;
                 let metadata_decryptor = file_decryptor.get_footer_decryptor()?;
+                let data_decryptor = file_decryptor
+                    .footer_ctr
+                    .clone()
+                    .map(|k| k as Arc<dyn BlockDecryptor>)
+                    .unwrap_or_else(|| Arc::clone(&metadata_decryptor));
                 (data_decryptor, metadata_decryptor)
             }
             ColumnCryptoMetaData::ENCRYPTION_WITH_COLUMN_KEY(column_key_encryption) => {
@@ -145,10 +149,16 @@ impl CryptoContext {
                     full_column_name = column_key_encryption.path_in_schema.join(".");
                     &full_column_name
                 };
-                let data_decryptor = file_decryptor
-                    .get_column_data_decryptor(column_name, key_metadata.as_deref())?;
-                let metadata_decryptor = file_decryptor
-                    .get_column_metadata_decryptor(column_name, key_metadata.as_deref())?;
+                let key = file_decryptor
+                    .decryption_properties
+                    .column_key(column_name, key_metadata.as_deref())?;
+                let metadata_decryptor: Arc<dyn BlockDecryptor> = Arc::new(GcmKey::new(&key)?);
+                let data_decryptor = match file_decryptor.algorithm {
+                    ParquetCipher::AesGcmV1 => Arc::clone(&metadata_decryptor),
+                    ParquetCipher::AesGcmCtrV1 => {
+                        Arc::new(CtrKey::new(&key)?) as Arc<dyn BlockDecryptor>
+                    }
+                };
                 (data_decryptor, metadata_decryptor)
             }
         };
@@ -557,13 +567,17 @@ impl DecryptionPropertiesBuilderWithRetriever {
 #[derive(Clone, Debug)]
 pub(crate) struct FileDecryptor {
     decryption_properties: Arc<FileDecryptionProperties>,
-    footer_decryptor: Arc<dyn BlockDecryptor>,
+    algorithm: ParquetCipher,
+    footer_decryptor: Arc<GcmKey>,
+    footer_ctr: Option<Arc<CtrKey>>,
     file_aad: Vec<u8>,
 }
 
 impl PartialEq for FileDecryptor {
     fn eq(&self, other: &Self) -> bool {
-        self.decryption_properties == other.decryption_properties && self.file_aad == other.file_aad
+        self.decryption_properties == other.decryption_properties
+            && self.algorithm == other.algorithm
+            && self.file_aad == other.file_aad
     }
 }
 
@@ -577,7 +591,8 @@ impl PartialEq for FileDecryptor {
 impl HeapSize for FileDecryptor {
     fn heap_size(&self) -> usize {
         self.decryption_properties.heap_size()
-            + (Arc::clone(&self.footer_decryptor) as Arc<dyn HeapSize>).heap_size()
+            + self.footer_decryptor.heap_size()
+            + self.footer_ctr.heap_size()
             + self.file_aad.heap_size()
     }
 }
@@ -588,19 +603,26 @@ impl FileDecryptor {
         footer_key_metadata: Option<&[u8]>,
         aad_file_unique: Vec<u8>,
         aad_prefix: Vec<u8>,
+        algorithm: ParquetCipher,
     ) -> Result<Self> {
         let file_aad = [aad_prefix.as_slice(), aad_file_unique.as_slice()].concat();
         let footer_key = decryption_properties.footer_key(footer_key_metadata)?;
-        let footer_decryptor = RingGcmBlockDecryptor::new(&footer_key).map_err(|e| {
+        let footer_decryptor = GcmKey::new(&footer_key).map_err(|e| {
             general_err!(
                 "Invalid footer key. {}",
                 e.to_string().replace("Parquet error: ", "")
             )
         })?;
+        let footer_ctr = match algorithm {
+            ParquetCipher::AesGcmV1 => None,
+            ParquetCipher::AesGcmCtrV1 => Some(Arc::new(CtrKey::new(&footer_key)?)),
+        };
 
         Ok(Self {
-            footer_decryptor: Arc::new(footer_decryptor),
             decryption_properties: Arc::clone(decryption_properties),
+            algorithm,
+            footer_decryptor: Arc::new(footer_decryptor),
+            footer_ctr,
             file_aad,
         })
     }
@@ -612,11 +634,14 @@ impl FileDecryptor {
     /// Verify the signature of the footer
     pub(crate) fn verify_plaintext_footer_signature(&self, plaintext_footer: &[u8]) -> Result<()> {
         // Plaintext footer format is: [plaintext metadata, nonce, authentication tag]
-        let tag = &plaintext_footer[plaintext_footer.len() - TAG_LEN..];
+        let (data, signature) = plaintext_footer
+            .split_last_chunk::<{ NONCE_LEN + TAG_LEN }>()
+            .ok_or_else(|| general_err!("Truncated footer signature"))?;
+        let (nonce, tag) = signature.split_first_chunk::<NONCE_LEN>().unwrap();
         let aad = create_footer_aad(self.file_aad())?;
-        let footer_decryptor = self.get_footer_decryptor()?;
-
-        let computed_tag = footer_decryptor.compute_plaintext_tag(&aad, plaintext_footer)?;
+        let computed_tag = self
+            .footer_decryptor
+            .compute_plaintext_tag(nonce, &aad, data)?;
 
         if computed_tag != tag {
             return Err(general_err!(
@@ -628,7 +653,7 @@ impl FileDecryptor {
         Ok(())
     }
 
-    pub(crate) fn get_column_data_decryptor(
+    pub(crate) fn get_column_metadata_decryptor(
         &self,
         column_name: &str,
         key_metadata: Option<&[u8]>,
@@ -636,16 +661,7 @@ impl FileDecryptor {
         let column_key = self
             .decryption_properties
             .column_key(column_name, key_metadata)?;
-        Ok(Arc::new(RingGcmBlockDecryptor::new(&column_key)?))
-    }
-
-    pub(crate) fn get_column_metadata_decryptor(
-        &self,
-        column_name: &str,
-        key_metadata: Option<&[u8]>,
-    ) -> Result<Arc<dyn BlockDecryptor>> {
-        // Once GCM CTR mode is implemented, data and metadata decryptors may be different
-        self.get_column_data_decryptor(column_name, key_metadata)
+        Ok(Arc::new(GcmKey::new(&column_key)?))
     }
 
     pub(crate) fn file_aad(&self) -> &Vec<u8> {

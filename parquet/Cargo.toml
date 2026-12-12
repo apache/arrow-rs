@@ -61,6 +61,8 @@ half = { version = "2.1", default-features = false, features = ["num-traits"] }
 crc32fast = { version = "1.4.2", optional = true, default-features = false }
 simdutf8 = { workspace = true , optional = true }
 ring = { version = "0.17", default-features = false, features = ["std"], optional = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"], optional = true }
+ctr = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
@@ -116,7 +118,7 @@ crc = ["dep:crc32fast"]
 # Enable SIMD UTF-8 validation
 simdutf8 = ["dep:simdutf8"]
 # Enable Parquet modular encryption support
-encryption = ["dep:ring"]
+encryption = ["dep:ring", "dep:aes-gcm", "dep:ctr"]
 # Enable flate2's default Rust backend
 flate2-rust_backend = ["flate2/rust_backend"]
 # Enable flate2's zlib-rs backend

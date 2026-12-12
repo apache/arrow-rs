@@ -3,10 +3,16 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::errors::ParquetError;
-use crate::errors::ParquetError::General;
 use crate::errors::Result;
 use crate::file::metadata::HeapSize;
-use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, NonceSequence, UnboundKey};
+use aes_gcm::aes::{Aes128Enc, Aes192Enc, Aes256Enc};
+use aes_gcm::{
+    AesGcm, KeyInit,
+    aead::{AeadInOut, consts::U12},
+};
+use ctr::cipher::{InnerIvInit, StreamCipherCore};
+use ctr::{CtrCore, flavors::Ctr32BE};
+use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fmt::Debug;
 
@@ -17,79 +23,117 @@ pub(crate) const SIZE_LEN: usize = 4;
 
 pub(crate) trait BlockDecryptor: Debug + Send + Sync + HeapSize {
     fn decrypt(&self, length_and_ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>>;
-
-    fn compute_plaintext_tag(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>>;
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct RingGcmBlockDecryptor {
-    key: LessSafeKey,
+// Temporary split between `ring` (128/256-bit) and `aes-gcm` (192-bit) until
+// Parquet modular encryption moves fully to RustCrypto (#12604).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "GcmKey is already behind an Arc or boxed encryptor; keep the common ring key in that allocation"
+)]
+#[derive(Debug)]
+pub(crate) enum GcmKey {
+    Ring(LessSafeKey),
+    Aes192(Box<AesGcm<Aes192Enc, U12>>),
 }
 
-impl RingGcmBlockDecryptor {
-    /// Create a new `RingGcmBlockDecryptor` with a given key.
-    pub(crate) fn new(key_bytes: &[u8]) -> Result<Self> {
-        let algorithm = if key_bytes.len() == AES_128_GCM.key_len() {
-            &AES_128_GCM
-        } else if key_bytes.len() == AES_256_GCM.key_len() {
-            &AES_256_GCM
-        } else {
-            return Err(general_err!(
-                "Error creating RingGcmBlockDecryptor with unsupported key length: {}",
-                key_bytes.len()
-            ));
+impl GcmKey {
+    pub(crate) fn new(key: &[u8]) -> Result<Self> {
+        let algorithm = match key.len() {
+            16 => &AES_128_GCM,
+            24 => {
+                return Ok(Self::Aes192(Box::new(AesGcm::new_from_slice(key).unwrap())));
+            }
+            32 => &AES_256_GCM,
+            len => return Err(general_err!("Unsupported AES key length: {len}")),
         };
-        let key = UnboundKey::new(algorithm, key_bytes)
-            .map_err(|_| general_err!("Failed to create {:?} key", algorithm))?;
+        Ok(Self::Ring(LessSafeKey::new(UnboundKey::new(
+            algorithm, key,
+        )?)))
+    }
 
-        Ok(Self {
-            key: LessSafeKey::new(key),
-        })
+    fn seal(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], data: &mut [u8]) -> Result<[u8; TAG_LEN]> {
+        match self {
+            Self::Ring(key) => {
+                let nonce = ring::aead::Nonce::assume_unique_for_key(*nonce);
+                let tag = key.seal_in_place_separate_tag(nonce, Aad::from(aad), data)?;
+                Ok(tag.as_ref().try_into().unwrap())
+            }
+            Self::Aes192(key) => Ok(key
+                .encrypt_inout_detached(nonce.into(), aad, data.into())
+                .map_err(|e| ParquetError::External(Box::new(e)))?
+                .into()),
+        }
+    }
+
+    pub(crate) fn compute_plaintext_tag(
+        &self,
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<[u8; TAG_LEN]> {
+        self.seal(nonce, aad, &mut plaintext.to_vec())
     }
 }
 
-impl HeapSize for RingGcmBlockDecryptor {
+impl HeapSize for GcmKey {
     fn heap_size(&self) -> usize {
-        // Ring's LessSafeKey doesn't allocate on the heap
-        0
+        match self {
+            Self::Ring(_) => 0,
+            Self::Aes192(key) => std::mem::size_of_val(key.as_ref()),
+        }
     }
 }
 
-impl BlockDecryptor for RingGcmBlockDecryptor {
-    fn decrypt(&self, length_and_ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        let mut result = Vec::with_capacity(length_and_ciphertext.len() - SIZE_LEN - NONCE_LEN);
-        result.extend_from_slice(&length_and_ciphertext[SIZE_LEN + NONCE_LEN..]);
-
-        let nonce = ring::aead::Nonce::try_assume_unique_for_key(
-            &length_and_ciphertext[SIZE_LEN..SIZE_LEN + NONCE_LEN],
-        )?;
-
-        self.key.open_in_place(nonce, Aad::from(aad), &mut result)?;
-
-        // Truncate result to remove the tag
-        result.resize(result.len() - TAG_LEN, 0u8);
-        Ok(result)
+impl BlockDecryptor for GcmKey {
+    fn decrypt(&self, buffer: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let (nonce, ciphertext) = split_module(buffer)?;
+        let end = ciphertext
+            .len()
+            .checked_sub(TAG_LEN)
+            .ok_or_else(|| general_err!("Truncated GCM tag"))?;
+        let mut data = ciphertext.to_vec();
+        match self {
+            Self::Ring(key) => {
+                key.open_in_place(
+                    ring::aead::Nonce::assume_unique_for_key(*nonce),
+                    Aad::from(aad),
+                    &mut data,
+                )?;
+            }
+            Self::Aes192(key) => {
+                let (data, tag) = data.split_last_chunk_mut::<TAG_LEN>().unwrap();
+                key.decrypt_inout_detached(nonce.into(), aad, data.into(), (&*tag).into())
+                    .map_err(|e| ParquetError::External(Box::new(e)))?;
+            }
+        }
+        data.truncate(end);
+        Ok(data)
     }
+}
 
-    fn compute_plaintext_tag(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-        let mut plaintext = plaintext.to_vec();
-        let nonce = &plaintext[plaintext.len() - NONCE_LEN - TAG_LEN..plaintext.len() - TAG_LEN];
-        let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce)?;
-        let plaintext_end = plaintext.len() - NONCE_LEN - TAG_LEN;
-        let tag = self.key.seal_in_place_separate_tag(
-            nonce,
-            Aad::from(aad),
-            &mut plaintext[..plaintext_end],
-        )?;
-        Ok(tag.as_ref().to_vec())
-    }
+fn split_module(buffer: &[u8]) -> Result<(&[u8; NONCE_LEN], &[u8])> {
+    let (header, ciphertext) = buffer
+        .split_at_checked(SIZE_LEN + NONCE_LEN)
+        .ok_or_else(|| general_err!("Truncated encrypted module"))?;
+    Ok((header[SIZE_LEN..].try_into().unwrap(), ciphertext))
+}
+
+fn module_buffer(plaintext: &[u8], nonce: &[u8; NONCE_LEN], tag_len: usize) -> Result<Vec<u8>> {
+    let length = u32::try_from(plaintext.len() + NONCE_LEN + tag_len)
+        .map_err(|_| general_err!("Plaintext data too long"))?;
+    let mut buffer = Vec::with_capacity(SIZE_LEN + length as usize);
+    buffer.extend_from_slice(&length.to_le_bytes());
+    buffer.extend_from_slice(nonce);
+    buffer.extend_from_slice(plaintext);
+    Ok(buffer)
 }
 
 pub(crate) trait BlockEncryptor: Debug + Send + Sync {
     fn encrypt(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CounterNonce {
     start: u128,
     counter: u128,
@@ -113,82 +157,118 @@ impl CounterNonce {
     pub fn get_bytes(&self) -> [u8; NONCE_LEN] {
         self.counter.to_le_bytes()[0..NONCE_LEN].try_into().unwrap()
     }
-}
 
-impl NonceSequence for CounterNonce {
-    fn advance(&mut self) -> Result<ring::aead::Nonce, ring::error::Unspecified> {
+    fn advance(&mut self) -> Result<[u8; NONCE_LEN]> {
         // If we've wrapped around, we've exhausted this nonce sequence
         if (self.counter & RIGHT_TWELVE) == (self.start & RIGHT_TWELVE) {
-            Err(ring::error::Unspecified)
+            Err(general_err!("Nonce sequence exhausted"))
         } else {
             // Otherwise, just advance and return the new value
-            let buf: [u8; NONCE_LEN] = self.get_bytes();
+            let buf = self.get_bytes();
             self.counter = self.counter.wrapping_add(1);
-            Ok(ring::aead::Nonce::assume_unique_for_key(buf))
+            Ok(buf)
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct RingGcmBlockEncryptor {
-    key: LessSafeKey,
+#[derive(Debug)]
+pub(crate) struct GcmBlockEncryptor {
+    key: GcmKey,
     nonce_sequence: CounterNonce,
 }
 
-impl RingGcmBlockEncryptor {
-    /// Create a new `RingGcmBlockEncryptor` with a given key and random nonce.
-    /// The nonce will advance appropriately with each block encryption and
-    /// return an error if it wraps around.
-    pub(crate) fn new(key_bytes: &[u8]) -> Result<Self> {
-        let rng = SystemRandom::new();
-        let algorithm = if key_bytes.len() == AES_128_GCM.key_len() {
-            &AES_128_GCM
-        } else if key_bytes.len() == AES_256_GCM.key_len() {
-            &AES_256_GCM
-        } else {
-            return Err(general_err!(
-                "Error creating RingGcmBlockEncryptor with unsupported key length: {}",
-                key_bytes.len()
-            ));
-        };
-
-        let key = UnboundKey::new(algorithm, key_bytes)
-            .map_err(|e| general_err!("Error creating {:?} key: {}", algorithm, e))?;
-        let nonce = CounterNonce::new(&rng)?;
-
+impl GcmBlockEncryptor {
+    pub(crate) fn new(key: &[u8]) -> Result<Self> {
         Ok(Self {
-            key: LessSafeKey::new(key),
-            nonce_sequence: nonce,
+            key: GcmKey::new(key)?,
+            nonce_sequence: CounterNonce::new(&SystemRandom::new())?,
         })
     }
 }
 
-impl BlockEncryptor for RingGcmBlockEncryptor {
+impl BlockEncryptor for GcmBlockEncryptor {
     fn encrypt(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        // Create encrypted buffer.
-        // Format is: [ciphertext size, nonce, ciphertext, authentication tag]
-        let ciphertext_length: u32 = (NONCE_LEN + plaintext.len() + TAG_LEN)
-            .try_into()
-            .map_err(|err| General(format!("Plaintext data too long. {err:?}")))?;
-        // Not checking for overflow here because we've already checked for it with ciphertext_length
-        let mut ciphertext = Vec::with_capacity(SIZE_LEN + ciphertext_length as usize);
-        ciphertext.extend((ciphertext_length).to_le_bytes());
-
         let nonce = self.nonce_sequence.advance()?;
-        ciphertext.extend(nonce.as_ref());
-        ciphertext.extend(plaintext);
+        let mut buffer = module_buffer(plaintext, &nonce, TAG_LEN)?;
+        let tag = self
+            .key
+            .seal(&nonce, aad, &mut buffer[SIZE_LEN + NONCE_LEN..])?;
+        buffer.extend_from_slice(&tag);
+        Ok(buffer)
+    }
+}
 
-        let tag = self.key.seal_in_place_separate_tag(
-            nonce,
-            Aad::from(aad),
-            &mut ciphertext[SIZE_LEN + NONCE_LEN..],
-        )?;
+#[derive(Debug)]
+pub(crate) enum CtrKey {
+    Aes128(Aes128Enc),
+    Aes192(Aes192Enc),
+    Aes256(Aes256Enc),
+}
 
-        ciphertext.extend(tag.as_ref());
+impl CtrKey {
+    pub(crate) fn new(key: &[u8]) -> Result<Self> {
+        match key.len() {
+            16 => Ok(Self::Aes128(Aes128Enc::new_from_slice(key).unwrap())),
+            24 => Ok(Self::Aes192(Aes192Enc::new_from_slice(key).unwrap())),
+            32 => Ok(Self::Aes256(Aes256Enc::new_from_slice(key).unwrap())),
+            len => Err(general_err!("Unsupported AES key length: {len}")),
+        }
+    }
 
-        debug_assert_eq!(SIZE_LEN + ciphertext_length as usize, ciphertext.len());
+    fn apply(&self, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
+        // Parquet stores only the nonce. The low 32 bits of the IV start at one.
+        let mut iv = [0; 16];
+        iv[..NONCE_LEN].copy_from_slice(nonce);
+        iv[15] = 1;
+        let iv = iv.into();
+        match self {
+            Self::Aes128(key) => {
+                CtrCore::<_, Ctr32BE>::inner_iv_init(key, &iv).apply_keystream_partial(data.into())
+            }
+            Self::Aes192(key) => {
+                CtrCore::<_, Ctr32BE>::inner_iv_init(key, &iv).apply_keystream_partial(data.into())
+            }
+            Self::Aes256(key) => {
+                CtrCore::<_, Ctr32BE>::inner_iv_init(key, &iv).apply_keystream_partial(data.into())
+            }
+        }
+    }
+}
 
-        Ok(ciphertext)
+impl HeapSize for CtrKey {
+    fn heap_size(&self) -> usize {
+        0
+    }
+}
+
+impl BlockDecryptor for CtrKey {
+    fn decrypt(&self, buffer: &[u8], _aad: &[u8]) -> Result<Vec<u8>> {
+        let (nonce, ciphertext) = split_module(buffer)?;
+        let mut data = ciphertext.to_vec();
+        self.apply(nonce, &mut data);
+        Ok(data)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CtrBlockEncryptor {
+    key: CtrKey,
+    nonce_sequence: CounterNonce,
+}
+
+impl CtrBlockEncryptor {
+    pub(crate) fn new(key: &[u8]) -> Result<Self> {
+        Ok(Self {
+            key: CtrKey::new(key)?,
+            nonce_sequence: CounterNonce::new(&SystemRandom::new())?,
+        })
+    }
+
+    pub(crate) fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let nonce = self.nonce_sequence.advance()?;
+        let mut buffer = module_buffer(plaintext, &nonce, 0)?;
+        self.key.apply(&nonce, &mut buffer[SIZE_LEN + NONCE_LEN..]);
+        Ok(buffer)
     }
 }
 
@@ -196,18 +276,135 @@ impl BlockEncryptor for RingGcmBlockEncryptor {
 mod tests {
     use super::*;
 
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        let (chunks, remainder) = hex.as_bytes().as_chunks::<2>();
+        assert!(remainder.is_empty());
+        chunks
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
     #[test]
     fn test_round_trip() {
-        let key = [0u8; 16];
-        let mut encryptor = RingGcmBlockEncryptor::new(&key).unwrap();
-        let decryptor = RingGcmBlockDecryptor::new(&key).unwrap();
+        for key_len in [16, 24, 32] {
+            let key = vec![0; key_len];
+            let wrong_key = vec![1; key_len];
+            let mut encryptor = GcmBlockEncryptor::new(&key).unwrap();
+            let decryptor = GcmKey::new(&key).unwrap();
+            let wrong_decryptor = GcmKey::new(&wrong_key).unwrap();
 
-        let plaintext = b"hello, world!";
-        let aad = b"some aad";
+            let ciphertext = encryptor.encrypt(b"hello, world!", b"some aad").unwrap();
+            assert_eq!(
+                decryptor.decrypt(&ciphertext, b"some aad").unwrap(),
+                b"hello, world!"
+            );
+            assert!(matches!(
+                decryptor.decrypt(&ciphertext, b"wrong aad"),
+                Err(ParquetError::External(_))
+            ));
+            assert!(matches!(
+                wrong_decryptor.decrypt(&ciphertext, b"some aad"),
+                Err(ParquetError::External(_))
+            ));
 
-        let ciphertext = encryptor.encrypt(plaintext, aad).unwrap();
-        let decrypted = decryptor.decrypt(&ciphertext, aad).unwrap();
+            let mut tampered = ciphertext.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(matches!(
+                decryptor.decrypt(&tampered, b"some aad"),
+                Err(ParquetError::External(_))
+            ));
+        }
+    }
 
-        assert_eq!(plaintext, decrypted.as_slice());
+    #[test]
+    fn test_aes192_gcm_nist_kat() {
+        // NIST SP 800-38D Test Case 9 (AES-192-GCM, 96-bit IV, 60-byte PT, 20-byte AAD)
+        let key = decode_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c");
+        let nonce: [u8; NONCE_LEN] = decode_hex("cafebabefacedbaddecaf888").try_into().unwrap();
+        let aad = decode_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let plaintext = decode_hex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+             1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        );
+        let expected_ciphertext = decode_hex(
+            "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c\
+             7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710",
+        );
+        let expected_tag: [u8; TAG_LEN] = decode_hex("2519498e80f1478f37ba55bd6d27618c")
+            .try_into()
+            .unwrap();
+
+        let gcm = GcmKey::new(&key).unwrap();
+        let mut buf = plaintext.clone();
+        let tag = gcm.seal(&nonce, &aad, &mut buf).unwrap();
+        assert_eq!(buf, expected_ciphertext);
+        assert_eq!(tag, expected_tag);
+
+        let mut module = module_buffer(&expected_ciphertext, &nonce, TAG_LEN).unwrap();
+        module.extend_from_slice(&expected_tag);
+        assert_eq!(gcm.decrypt(&module, &aad).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn test_ctr_round_trip() {
+        for key_len in [16, 24, 32] {
+            let key = vec![key_len as u8; key_len];
+            let mut encryptor = CtrBlockEncryptor::new(&key).unwrap();
+            let decryptor = CtrKey::new(&key).unwrap();
+            let mut prev_nonce = None;
+
+            for len in [0, 1, 15, 16, 17, 65] {
+                let plaintext: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let module = encryptor.encrypt(&plaintext).unwrap();
+                assert_eq!(module.len(), SIZE_LEN + NONCE_LEN + len);
+                let encoded_len = u32::from_le_bytes(module[..SIZE_LEN].try_into().unwrap());
+                assert_eq!(encoded_len as usize, NONCE_LEN + len);
+
+                let nonce = &module[SIZE_LEN..SIZE_LEN + NONCE_LEN];
+                if let Some(prev) = prev_nonce {
+                    assert_ne!(nonce, prev);
+                }
+                prev_nonce = Some(nonce.to_vec());
+
+                assert_eq!(decryptor.decrypt(&module, &[]).unwrap(), plaintext);
+            }
+
+            assert!(decryptor.decrypt(&[0; SIZE_LEN], &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn test_ctr_kat() {
+        // Reference vectors verified with OpenSSL `enc -aes-{128,192,256}-ctr`
+        // using Parquet IV = 12-byte nonce || 0x00000001 on 37 bytes (2 blocks + 5 tail bytes).
+        let nonce: [u8; NONCE_LEN] = decode_hex("a0a1a2a3a4a5a6a7a8a9aaab").try_into().unwrap();
+        let plaintext: Vec<u8> = (0..37u8).collect();
+
+        let cases = [
+            (
+                "000102030405060708090a0b0c0d0e0f",
+                "fcef6b1e26c27fb4a9afd2a97b5d7e6aba972aa86a9c251d9261af1b5a0fae7f73cf012ba7",
+            ),
+            (
+                "000102030405060708090a0b0c0d0e0f1011121314151617",
+                "85f56a005b580bca1cb5eab4e555d1f62b73ac71ed460e64e62ca5daf3c0ea66b4360931b9",
+            ),
+            (
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                "5c689426ab4e95a7f02b00216d14cbdff6096e3e51de14a87a7c9dc81b67dec1508d7b33b6",
+            ),
+        ];
+
+        for (key_hex, expected_ct_hex) in cases {
+            let key = CtrKey::new(&decode_hex(key_hex)).unwrap();
+            let expected_ct = decode_hex(expected_ct_hex);
+            let module = module_buffer(&expected_ct, &nonce, 0).unwrap();
+            assert_eq!(key.decrypt(&module, &[]).unwrap(), plaintext);
+
+            let mut encrypted = plaintext.clone();
+            key.apply(&nonce, &mut encrypted);
+            assert_eq!(encrypted, expected_ct);
+        }
     }
 }
