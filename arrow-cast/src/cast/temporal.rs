@@ -406,3 +406,31 @@ pub(crate) fn adjust_timestamp_to_timezone<T: ArrowTimestampType>(
     };
     Ok(adjusted)
 }
+
+/// `DIVISOR` is a const parameter so that each division is by a constant, which the compiler
+/// replaces with a multiply and shifts even when the loops aren't inlined into this function
+pub(crate) fn cast_time64_to_time32<FROM, TO, const DIVISOR: i64>(
+    array: &dyn Array,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    FROM: ArrowPrimitiveType<Native = i64>,
+    TO: ArrowPrimitiveType<Native = i32>,
+{
+    let array = array.as_primitive::<FROM>();
+    let result = if cast_options.safe {
+        array.unary_opt::<_, TO>(|value| i32::try_from(value / DIVISOR).ok())
+    } else {
+        array.try_unary::<_, TO, _>(|value| {
+            let value = value / DIVISOR;
+            i32::try_from(value).map_err(|_| {
+                ArrowError::CastError(format!(
+                    "Can't cast value {value:?} to type {}",
+                    TO::DATA_TYPE
+                ))
+            })
+        })?
+    };
+
+    Ok(Arc::new(result))
+}
