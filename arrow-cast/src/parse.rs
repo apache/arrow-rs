@@ -2100,6 +2100,8 @@ mod tests {
             ("+10999-01-+1T00:00:00", "error parsing date"),
             ("++1999-01-01T00:00:00", "error parsing date"),
             ("+-1999-01-01T00:00:00", "error parsing date"),
+            ("+10999-1-011T00:00:00", "error parsing date"),
+            ("+10999-011-1T00:00:00", "error parsing date"),
         ];
 
         for (s, ctx) in cases {
