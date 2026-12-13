@@ -1,24 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::array::{get_offsets_from_buffer, print_long_array};
 use crate::builder::MapFieldNames;
 use crate::iterator::MapArrayIter;
-use crate::{Array, ArrayAccessor, ArrayRef, ListArray, StringArray, StructArray, make_array};
+use crate::{Array, ArrayAccessor, ArrayRef, ListArray, StringArray, StructArray};
 use arrow_buffer::{ArrowNativeType, Buffer, NullBuffer, OffsetBuffer, ToByteSlice};
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields};
@@ -31,6 +18,26 @@ use std::sync::Arc;
 ///
 /// [`MapArray`] is physically a [`ListArray`] of key values pairs stored as an `entries`
 /// [`StructArray`] with 2 child fields.
+///
+/// # Slicing
+///
+/// Slicing a `MapArray` via [`Self::slice`] creates a new `MapArray` without
+/// copying any data. The sliced array shares the same `entries` child array and
+/// only narrows its offsets and validity, which means:
+///
+/// 1. [`Self::entries`], [`Self::keys`] and [`Self::values`] are unchanged and
+///    may contain entries both before and after the slice.
+/// 2. [`Self::offsets`] do not necessarily start at `0`, nor cover all entries.
+///
+/// For example, given a `MapArray` holding the three maps `{a: 1, b: 2}`,
+/// `{c: 3}` and `{d: 4, e: 5}`, the `entries` array holds five key-value pairs
+/// and the offsets are `[0, 2, 3, 5]`. Calling `slice(1, 1)` yields a `MapArray`
+/// holding the single map `{c: 3}`, but [`Self::keys`] still returns all five
+/// keys `a, b, c, d, e` and [`Self::offsets`] is `[2, 3]`. Use the offsets, or
+/// [`Self::value`], to find the entries belonging to each map.
+///
+/// The same applies to any `MapArray` constructed with offsets that do not start
+/// at `0` or do not extend to the end of `entries`.
 ///
 /// # See also
 /// * [`MapBuilder`](crate::builder::MapBuilder) for how to construct a [`MapArray`]
@@ -210,22 +217,40 @@ impl MapArray {
     ///
     /// Unlike [`Self::value_offsets`] this returns the [`OffsetBuffer`]
     /// allowing for zero-copy cloning
+    ///
+    /// Note: The offsets may not start at `0` and may not cover all entries in
+    /// [`Self::entries`]. This can happen when the map array was sliced via
+    /// [`Self::slice`]. See documentation for [`Self`] for more details.
     #[inline]
     pub fn offsets(&self) -> &OffsetBuffer<i32> {
         &self.value_offsets
     }
 
-    /// Returns a reference to the keys of this map
+    /// Returns a reference to all keys in the entries backing this map
+    ///
+    /// Note: The map array may not refer to all keys in the returned array, for
+    /// example after slicing via [`Self::slice`]. Use [`Self::offsets`] to find
+    /// the keys for each map; those offsets index into the returned array and
+    /// may not start at `0`. See documentation for [`Self`] for more details.
     pub fn keys(&self) -> &ArrayRef {
         self.entries.column(0)
     }
 
-    /// Returns a reference to the values of this map
+    /// Returns a reference to all values in the entries backing this map
+    ///
+    /// Note: The map array may not refer to all values in the returned array, for
+    /// example after slicing via [`Self::slice`]. Use [`Self::offsets`] to find
+    /// the values for each map; those offsets index into the returned array and
+    /// may not start at `0`. See documentation for [`Self`] for more details.
     pub fn values(&self) -> &ArrayRef {
         self.entries.column(1)
     }
 
     /// Returns a reference to the [`StructArray`] entries of this map
+    ///
+    /// Note: The map array may not refer to all entries in the returned array,
+    /// for example after slicing via [`Self::slice`]. See documentation for
+    /// [`Self`] for more details.
     pub fn entries(&self) -> &StructArray {
         &self.entries
     }
@@ -278,6 +303,8 @@ impl MapArray {
     }
 
     /// Returns the offset values in the offsets buffer
+    ///
+    /// See [`Self::offsets`] for more details.
     #[inline]
     pub fn value_offsets(&self) -> &[i32] {
         &self.value_offsets
@@ -418,7 +445,7 @@ impl MapArray {
 
         let entry_struct = StructArray::from(vec![
             (keys_field, Arc::new(keys_data) as ArrayRef),
-            (values_field, make_array(values.to_data())),
+            (values_field, values.to_arc()),
         ]);
 
         let map_data_type = DataType::Map(
@@ -527,6 +554,10 @@ impl MapArray {
 unsafe impl Array for MapArray {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn to_arc(&self) -> ArrayRef {
+        Arc::new(self.clone())
     }
 
     fn to_data(&self) -> ArrayData {
@@ -642,7 +673,7 @@ mod tests {
     use crate::builder::{Int32Builder, MapBuilder, StringBuilder};
     use crate::cast::AsArray;
     use crate::types::UInt32Type;
-    use crate::{Int32Array, UInt32Array};
+    use crate::{Int32Array, UInt32Array, make_array};
     use arrow_schema::Fields;
 
     use super::*;

@@ -1,25 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`GetTablesBuilder`] for building responses to [`CommandGetTables`] queries.
 //!
 //! [`CommandGetTables`]: crate::sql::CommandGetTables
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow_arith::boolean::{and, or};
 use arrow_array::builder::{BinaryBuilder, StringBuilder};
@@ -28,7 +15,6 @@ use arrow_ord::cmp::eq;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::{filter::filter_record_batch, take::take};
 use arrow_string::like::like;
-use once_cell::sync::Lazy;
 
 use super::lexsort_to_indices;
 use crate::error::*;
@@ -289,7 +275,7 @@ fn get_tables_schema(include_schema: bool) -> SchemaRef {
 }
 
 /// The schema for GetTables without `table_schema` column
-static GET_TABLES_SCHEMA_WITHOUT_TABLE_SCHEMA: Lazy<SchemaRef> = Lazy::new(|| {
+static GET_TABLES_SCHEMA_WITHOUT_TABLE_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(Schema::new(vec![
         Field::new("catalog_name", DataType::Utf8, true),
         Field::new("db_schema_name", DataType::Utf8, true),
@@ -299,7 +285,7 @@ static GET_TABLES_SCHEMA_WITHOUT_TABLE_SCHEMA: Lazy<SchemaRef> = Lazy::new(|| {
 });
 
 /// The schema for GetTables with `table_schema` column
-static GET_TABLES_SCHEMA_WITH_TABLE_SCHEMA: Lazy<SchemaRef> = Lazy::new(|| {
+static GET_TABLES_SCHEMA_WITH_TABLE_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(Schema::new(vec![
         Field::new("catalog_name", DataType::Utf8, true),
         Field::new("db_schema_name", DataType::Utf8, true),
@@ -313,6 +299,7 @@ static GET_TABLES_SCHEMA_WITH_TABLE_SCHEMA: Lazy<SchemaRef> = Lazy::new(|| {
 mod tests {
     use super::*;
     use arrow_array::{StringArray, UInt32Array};
+    use rstest::rstest;
 
     fn get_ref_batch() -> RecordBatch {
         RecordBatch::try_new(
@@ -383,47 +370,28 @@ mod tests {
         builder
     }
 
-    #[test]
-    fn test_tables_are_filtered() {
+    #[rstest]
+    #[case::no_filters(None, None, None, vec![], vec![0, 1, 2, 3, 4, 5, 6, 7])]
+    #[case::schema_and_table_pattern(None, Some("a%"), Some("a%"), vec![], vec![0, 4, 5])]
+    #[case::catalog(Some("a_catalog"), None, None, vec![], vec![0, 1, 2, 3])]
+    #[case::table_type(None, None, None, vec!["VIEW"], vec![5, 7])]
+    fn test_tables_are_filtered(
+        #[case] catalog: Option<&str>,
+        #[case] db_schema_filter_pattern: Option<&str>,
+        #[case] table_name_filter_pattern: Option<&str>,
+        #[case] table_types: Vec<&str>,
+        #[case] expected_indices: Vec<u32>,
+    ) {
         let ref_batch = get_ref_batch();
-
-        let builder = get_ref_builder(None, None, None, Vec::new(), false);
+        let builder = get_ref_builder(
+            catalog,
+            db_schema_filter_pattern,
+            table_name_filter_pattern,
+            table_types,
+            false,
+        );
         let table_batch = builder.build().unwrap();
-        assert_eq!(table_batch, ref_batch);
-
-        let builder = get_ref_builder(None, Some("a%"), Some("a%"), Vec::new(), false);
-        let table_batch = builder.build().unwrap();
-        let indices = UInt32Array::from(vec![0, 4, 5]);
-        let ref_filtered = RecordBatch::try_new(
-            get_tables_schema(false),
-            ref_batch
-                .columns()
-                .iter()
-                .map(|c| take(c, &indices, None))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(table_batch, ref_filtered);
-
-        let builder = get_ref_builder(Some("a_catalog"), None, None, Vec::new(), false);
-        let table_batch = builder.build().unwrap();
-        let indices = UInt32Array::from(vec![0, 1, 2, 3]);
-        let ref_filtered = RecordBatch::try_new(
-            get_tables_schema(false),
-            ref_batch
-                .columns()
-                .iter()
-                .map(|c| take(c, &indices, None))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(table_batch, ref_filtered);
-
-        let builder = get_ref_builder(None, None, None, vec!["VIEW"], false);
-        let table_batch = builder.build().unwrap();
-        let indices = UInt32Array::from(vec![5, 7]);
+        let indices = UInt32Array::from(expected_indices);
         let ref_filtered = RecordBatch::try_new(
             get_tables_schema(false),
             ref_batch

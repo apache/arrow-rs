@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`CachedArrayReader`] wrapper around [`ArrayReader`]
 
@@ -25,7 +12,7 @@ use arrow_array::{ArrayRef, BooleanArray, new_empty_array};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType as ArrowType;
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 /// Role of the cached array reader
@@ -72,6 +59,8 @@ pub struct CachedArrayReader {
     shared_cache: Arc<RwLock<RowGroupCache>>,
     /// Column index for cache key generation
     column_idx: usize,
+    /// Number of rows in the row group
+    row_count: usize,
     /// Current logical position in the data stream for this reader (for cache key generation)
     outer_position: usize,
     /// Current position in `inner`
@@ -85,8 +74,14 @@ pub struct CachedArrayReader {
     /// Local cache to store batches between read_records and consume_batch calls
     /// This ensures data is available even if the shared cache evicts items
     local_cache: HashMap<BatchID, ArrayRef>,
+    /// Local-cache batch IDs loaded from the shared predicate cache.
+    /// Cache-read metrics count only those hits.
+    local_from_shared_cache: HashSet<BatchID>,
     /// Statistics to report on the Cache behavior
     metrics: ArrowReaderMetrics,
+    /// Exclusive upper bound of the batch ids already removed from the shared
+    /// cache by [`Self::cleanup_consumed_batches`].
+    cleaned_up_to: usize,
 }
 
 impl CachedArrayReader {
@@ -95,6 +90,7 @@ impl CachedArrayReader {
         inner: Box<dyn ArrayReader>,
         cache: Arc<RwLock<RowGroupCache>>,
         column_idx: usize,
+        row_count: usize,
         role: CacheRole,
         metrics: ArrowReaderMetrics,
     ) -> Self {
@@ -104,13 +100,16 @@ impl CachedArrayReader {
             inner,
             shared_cache: cache,
             column_idx,
+            row_count,
             outer_position: 0,
             inner_position: 0,
             batch_size,
             selections: BooleanBufferBuilder::new(0),
             role,
             local_cache: HashMap::new(),
+            local_from_shared_cache: HashSet::new(),
             metrics,
+            cleaned_up_to: 0,
         }
     }
 
@@ -168,22 +167,28 @@ impl CachedArrayReader {
 
     /// Remove batches from cache that have been completely consumed
     /// This is only called for Consumer role readers
-    fn cleanup_consumed_batches(&self) {
+    fn cleanup_consumed_batches(&mut self) {
         let current_batch_id = self.get_batch_id_from_position(self.outer_position);
+        // `outer_position` only moves forward, so the watermark can never run
+        // ahead of the batch the reader is currently on.
+        debug_assert!(current_batch_id.val >= self.cleaned_up_to);
 
         // Remove batches that are at least one batch behind the current position
         // This ensures we don't remove batches that might still be needed for the current batch
         // We can safely remove batch_id if current_batch_id > batch_id + 1
-        if current_batch_id.val > 1 {
-            let mut cache = self.shared_cache.write().unwrap();
-            for batch_id_to_remove in 0..(current_batch_id.val - 1) {
-                cache.remove(
-                    self.column_idx,
-                    BatchID {
-                        val: batch_id_to_remove,
-                    },
-                );
-            }
+        if current_batch_id.val <= 1 {
+            return;
+        }
+        let end = current_batch_id.val - 1;
+        // Everything below `cleaned_up_to` was removed by an earlier call.
+        if end <= self.cleaned_up_to {
+            return;
+        }
+        let start = self.cleaned_up_to;
+        self.cleaned_up_to = end;
+        let mut cache = self.shared_cache.write().unwrap();
+        for val in start..end {
+            cache.remove(self.column_idx, BatchID { val });
         }
     }
 }
@@ -203,8 +208,11 @@ impl ArrayReader for CachedArrayReader {
             let batch_id = self.get_batch_id_from_position(self.outer_position);
 
             // Check local cache first
-            let cached = if let Some(array) = self.local_cache.get(&batch_id) {
-                Some(Arc::clone(array))
+            let (cached, from_shared_cache) = if let Some(array) = self.local_cache.get(&batch_id) {
+                (
+                    Some(Arc::clone(array)),
+                    self.local_from_shared_cache.contains(&batch_id),
+                )
             } else {
                 // If not in local cache, i.e., we are consumer, check shared cache
                 let cache_content = self
@@ -215,8 +223,9 @@ impl ArrayReader for CachedArrayReader {
                 if let Some(array) = cache_content.as_ref() {
                     // Store in local cache for later use in consume_batch
                     self.local_cache.insert(batch_id, Arc::clone(array));
+                    self.local_from_shared_cache.insert(batch_id);
                 }
-                cache_content
+                (cache_content, true)
             };
 
             match cached {
@@ -227,7 +236,11 @@ impl ArrayReader for CachedArrayReader {
                         let v = array_len + batch_id.val * self.batch_size - self.outer_position;
                         let select_cnt = std::cmp::min(num_records - read, v);
                         read += select_cnt;
-                        self.metrics.increment_cache_reads(select_cnt);
+                        // Shared-cache hits only; later local hits of those
+                        // batches still count.
+                        if from_shared_cache {
+                            self.metrics.increment_cache_reads(select_cnt);
+                        }
                         self.outer_position += select_cnt;
                         self.selections.append_n(select_cnt, true);
                     } else {
@@ -236,6 +249,11 @@ impl ArrayReader for CachedArrayReader {
                     }
                 }
                 None => {
+                    // Past the last row there is no batch to fetch, and looking for one would
+                    // skip an inner reader that served nothing through the whole row group
+                    if self.outer_position >= self.row_count {
+                        break;
+                    }
                     let read_from_inner = self.fetch_batch(batch_id)?;
                     // Reached end-of-file, no more records to read
                     if read_from_inner == 0 {
@@ -323,6 +341,8 @@ impl ArrayReader for CachedArrayReader {
         let current_batch_id = self.get_batch_id_from_position(self.outer_position);
         self.local_cache
             .retain(|batch_id, _| batch_id.val >= current_batch_id.val);
+        self.local_from_shared_cache
+            .retain(|batch_id| batch_id.val >= current_batch_id.val);
 
         // For consumers, cleanup batches that have been completely consumed
         // This reduces the memory usage of the shared cache
@@ -423,17 +443,34 @@ mod tests {
         }
     }
 
+    fn new_cached_reader(
+        data: Vec<i32>,
+        cache: &Arc<RwLock<RowGroupCache>>,
+        column_idx: usize,
+        role: CacheRole,
+        metrics: &ArrowReaderMetrics,
+    ) -> CachedArrayReader {
+        let row_count = data.len();
+        CachedArrayReader::new(
+            Box::new(MockArrayReader::new(data)),
+            Arc::clone(cache),
+            column_idx,
+            row_count,
+            role,
+            metrics.clone(),
+        )
+    }
+
     #[test]
     fn test_cached_reader_basic() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3, 4, 5]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
-        let mut cached_reader = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache,
+        let mut cached_reader = new_cached_reader(
+            vec![1, 2, 3, 4, 5],
+            &cache,
             0,
             CacheRole::Producer,
-            metrics,
+            &metrics,
         );
 
         // Read 3 records
@@ -454,14 +491,13 @@ mod tests {
     #[test]
     fn test_read_skip_pattern() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(5, usize::MAX))); // Batch size 5
-        let mut cached_reader = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache,
+        let mut cached_reader = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            &cache,
             0,
             CacheRole::Consumer,
-            metrics,
+            &metrics,
         );
 
         let read1 = cached_reader.read_records(2).unwrap();
@@ -488,14 +524,13 @@ mod tests {
     #[test]
     fn test_multiple_reads_before_consume() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3, 4, 5, 6]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
-        let mut cached_reader = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache,
+        let mut cached_reader = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6],
+            &cache,
             0,
             CacheRole::Consumer,
-            metrics,
+            &metrics,
         );
 
         // Multiple reads should accumulate
@@ -515,15 +550,9 @@ mod tests {
     #[test]
     fn test_eof_behavior() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(5, usize::MAX))); // Batch size 5
-        let mut cached_reader = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache,
-            0,
-            CacheRole::Consumer,
-            metrics,
-        );
+        let mut cached_reader =
+            new_cached_reader(vec![1, 2, 3], &cache, 0, CacheRole::Consumer, &metrics);
 
         // Try to read more than available
         let read1 = cached_reader.read_records(5).unwrap();
@@ -546,13 +575,12 @@ mod tests {
         let cache = Arc::new(RwLock::new(RowGroupCache::new(5, usize::MAX))); // Batch size 5
 
         // First reader - populate cache
-        let mock_reader1 = MockArrayReader::new(vec![1, 2, 3, 4, 5]);
-        let mut cached_reader1 = CachedArrayReader::new(
-            Box::new(mock_reader1),
-            cache.clone(),
+        let mut cached_reader1 = new_cached_reader(
+            vec![1, 2, 3, 4, 5],
+            &cache,
             0,
             CacheRole::Producer,
-            metrics.clone(),
+            &metrics,
         );
 
         cached_reader1.read_records(3).unwrap();
@@ -560,13 +588,12 @@ mod tests {
         assert_eq!(array1.len(), 3);
 
         // Second reader with different column index should not interfere
-        let mock_reader2 = MockArrayReader::new(vec![10, 20, 30, 40, 50]);
-        let mut cached_reader2 = CachedArrayReader::new(
-            Box::new(mock_reader2),
-            cache.clone(),
+        let mut cached_reader2 = new_cached_reader(
+            vec![10, 20, 30, 40, 50],
+            &cache,
             1,
             CacheRole::Consumer,
-            metrics.clone(),
+            &metrics,
         );
 
         cached_reader2.read_records(2).unwrap();
@@ -581,14 +608,13 @@ mod tests {
     #[test]
     fn test_consumer_removes_batches() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
-        let mut consumer_reader = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache.clone(),
+        let mut consumer_reader = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            &cache,
             0,
             CacheRole::Consumer,
-            metrics,
+            &metrics,
         );
 
         // Read first batch (positions 0-2, batch 0)
@@ -604,6 +630,8 @@ mod tests {
         // After first consume_batch, batch 0 should still be in cache
         // (current_batch_id = 3/3 = 1, cleanup only happens if current_batch_id > 1)
         assert!(cache.read().unwrap().get(0, BatchID { val: 0 }).is_some());
+        // Nothing was removed, so the watermark has not moved
+        assert_eq!(consumer_reader.cleaned_up_to, 0);
 
         // Read second batch (positions 3-5, batch 1)
         let read2 = consumer_reader.read_records(3).unwrap();
@@ -616,6 +644,8 @@ mod tests {
         // (current_batch_id = 6/3 = 2, cleanup removes batches 0..(2-1) = 0..1, so removes batch 0)
         assert!(cache.read().unwrap().get(0, BatchID { val: 0 }).is_none());
         assert!(cache.read().unwrap().get(0, BatchID { val: 1 }).is_some());
+        // Watermark records that batch 0 is gone
+        assert_eq!(consumer_reader.cleaned_up_to, 1);
 
         // Read third batch (positions 6-8, batch 2)
         let read3 = consumer_reader.read_records(3).unwrap();
@@ -629,19 +659,89 @@ mod tests {
         assert!(cache.read().unwrap().get(0, BatchID { val: 0 }).is_none());
         assert!(cache.read().unwrap().get(0, BatchID { val: 1 }).is_none());
         assert!(cache.read().unwrap().get(0, BatchID { val: 2 }).is_some());
+        // Watermark advanced by exactly one batch: only batch 1 was newly removed
+        assert_eq!(consumer_reader.cleaned_up_to, 2);
+
+        // Read one more record (position 9, still batch 3) and consume again.
+        // current_batch_id is unchanged, so cleanup has nothing new to remove:
+        // the watermark must stay put and batch 2 must remain cached.
+        let read4 = consumer_reader.read_records(1).unwrap();
+        assert_eq!(read4, 1);
+        assert_eq!(consumer_reader.outer_position, 10);
+        let array4 = consumer_reader.consume_batch().unwrap();
+        assert_eq!(array4.len(), 1);
+        assert_eq!(consumer_reader.cleaned_up_to, 2);
+        assert!(cache.read().unwrap().get(0, BatchID { val: 2 }).is_some());
+    }
+
+    #[test]
+    fn test_consumer_cleanup_after_skip() {
+        // A consumer that skips several batches (e.g. rows filtered out by a
+        // predicate) must still remove the skipped batches from the shared
+        // cache, even though it never fetched them itself: one cleanup call
+        // covers the whole skipped range.
+        let metrics = ArrowReaderMetrics::disabled();
+        let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
+
+        // Producer populates batches 0..=3 (12 values).
+        let producer_values: Vec<i32> = (1..=12).collect();
+        let mut producer = new_cached_reader(
+            producer_values.clone(),
+            &cache,
+            0,
+            CacheRole::Producer,
+            &metrics,
+        );
+        for _ in 0..4 {
+            producer.read_records(3).unwrap();
+            producer.consume_batch().unwrap();
+        }
+        for batch in 0..4 {
+            assert!(
+                cache
+                    .read()
+                    .unwrap()
+                    .get(0, BatchID { val: batch })
+                    .is_some()
+            );
+        }
+
+        // Consumer skips batches 0..=2 outright and reads batch 3.
+        let mut consumer =
+            new_cached_reader(producer_values, &cache, 0, CacheRole::Consumer, &metrics);
+        assert_eq!(consumer.skip_records(9).unwrap(), 9);
+        assert_eq!(consumer.read_records(3).unwrap(), 3);
+        // Skipping and reading do not touch the shared cache; only consume does
+        assert_eq!(consumer.cleaned_up_to, 0);
+        let array = consumer.consume_batch().unwrap();
+        assert_eq!(array.len(), 3);
+
+        // current_batch_id = 12 / 3 = 4, so cleanup covers batches 0..3 in a
+        // single call, including the ones the consumer never fetched.
+        for batch in 0..3 {
+            assert!(
+                cache
+                    .read()
+                    .unwrap()
+                    .get(0, BatchID { val: batch })
+                    .is_none()
+            );
+        }
+        assert!(cache.read().unwrap().get(0, BatchID { val: 3 }).is_some());
+        // Watermark jumped over the skipped batches in one step
+        assert_eq!(consumer.cleaned_up_to, 3);
     }
 
     #[test]
     fn test_producer_keeps_batches() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
-        let mut producer_reader = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache.clone(),
+        let mut producer_reader = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            &cache,
             0,
             CacheRole::Producer,
-            metrics,
+            &metrics,
         );
 
         // Read first batch (positions 0-2)
@@ -667,14 +767,13 @@ mod tests {
     #[test]
     fn test_local_cache_protects_against_eviction() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3, 4, 5, 6]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
-        let mut cached_reader = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache.clone(),
+        let mut cached_reader = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6],
+            &cache,
             0,
             CacheRole::Consumer,
-            metrics,
+            &metrics,
         );
 
         // Read records which should populate both shared and local cache
@@ -704,15 +803,9 @@ mod tests {
     #[test]
     fn test_local_cache_is_cleared_properly() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3, 4]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(3, 0))); // Batch size 3, cache 0
-        let mut cached_reader = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache.clone(),
-            0,
-            CacheRole::Consumer,
-            metrics,
-        );
+        let mut cached_reader =
+            new_cached_reader(vec![1, 2, 3, 4], &cache, 0, CacheRole::Consumer, &metrics);
 
         // Read records which should populate both shared and local cache
         let records_read = cached_reader.read_records(1).unwrap();
@@ -729,16 +822,15 @@ mod tests {
     #[test]
     fn test_batch_id_calculation_with_incremental_reads() {
         let metrics = ArrowReaderMetrics::disabled();
-        let mock_reader = MockArrayReader::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
         let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
 
         // Create a producer to populate cache
-        let mut producer = CachedArrayReader::new(
-            Box::new(MockArrayReader::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9])),
-            cache.clone(),
+        let mut producer = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &cache,
             0,
             CacheRole::Producer,
-            metrics.clone(),
+            &metrics,
         );
 
         // Populate cache with first batch (1, 2, 3)
@@ -746,12 +838,12 @@ mod tests {
         producer.consume_batch().unwrap();
 
         // Now create a consumer that will try to read from cache
-        let mut consumer = CachedArrayReader::new(
-            Box::new(mock_reader),
-            cache.clone(),
+        let mut consumer = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &cache,
             0,
             CacheRole::Consumer,
-            metrics,
+            &metrics,
         );
 
         // - We want to read 4 records starting from position 0
@@ -765,5 +857,108 @@ mod tests {
 
         let int32_array = array.as_any().downcast_ref::<Int32Array>().unwrap();
         assert_eq!(int32_array.values(), &[1, 2, 3, 4]);
+    }
+
+    /// Regression test for <https://github.com/apache/arrow-rs/issues/8307>.
+    /// With the shared cache disabled, later hits of a decoded batch in
+    /// `local_cache` must not increment `records_read_from_cache`.
+    #[test]
+    fn test_local_cache_hits_do_not_count_as_cache_reads() {
+        let metrics = ArrowReaderMetrics::enabled();
+        let cache = Arc::new(RwLock::new(RowGroupCache::new(3, 0))); // Batch size 3, cache disabled
+        let mut reader = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6],
+            &cache,
+            0,
+            CacheRole::Consumer,
+            &metrics,
+        );
+
+        assert_eq!(reader.read_records(1).unwrap(), 1);
+        assert_eq!(reader.consume_batch().unwrap().len(), 1);
+        assert_eq!(metrics.records_read_from_inner(), Some(3));
+        assert_eq!(metrics.records_read_from_cache(), Some(0));
+
+        assert_eq!(reader.read_records(2).unwrap(), 2);
+        let array = reader.consume_batch().unwrap();
+        assert_eq!(array.len(), 2);
+        let int32_array = array.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(int32_array.values(), &[2, 3]);
+        assert_eq!(metrics.records_read_from_inner(), Some(3));
+        assert_eq!(
+            metrics.records_read_from_cache(),
+            Some(0),
+            "local-only hits must not increment cache-read metrics"
+        );
+    }
+
+    /// Regression test for <https://github.com/apache/arrow-rs/issues/8307>.
+    /// Rows loaded from the shared cache must increment
+    /// `records_read_from_cache`, including later local hits of the same batch.
+    #[test]
+    fn test_shared_cache_hits_count_across_partial_reads() {
+        let producer_metrics = ArrowReaderMetrics::enabled();
+        let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
+        let mut producer = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6],
+            &cache,
+            0,
+            CacheRole::Producer,
+            &producer_metrics,
+        );
+        assert_eq!(producer.read_records(3).unwrap(), 3);
+        producer.consume_batch().unwrap();
+        assert_eq!(producer_metrics.records_read_from_inner(), Some(3));
+        assert_eq!(producer_metrics.records_read_from_cache(), Some(0));
+
+        let consumer_metrics = ArrowReaderMetrics::enabled();
+        let mut consumer = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6],
+            &cache,
+            0,
+            CacheRole::Consumer,
+            &consumer_metrics,
+        );
+        assert_eq!(consumer.read_records(1).unwrap(), 1);
+        assert_eq!(consumer.consume_batch().unwrap().len(), 1);
+        assert_eq!(consumer_metrics.records_read_from_cache(), Some(1));
+        assert_eq!(consumer_metrics.records_read_from_inner(), Some(0));
+
+        assert_eq!(consumer.read_records(2).unwrap(), 2);
+        let array = consumer.consume_batch().unwrap();
+        let int32_array = array.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(int32_array.values(), &[2, 3]);
+        assert_eq!(consumer_metrics.records_read_from_cache(), Some(3));
+        assert_eq!(consumer_metrics.records_read_from_inner(), Some(0));
+    }
+
+    /// A row count that is a multiple of the batch size leaves no short batch to mark the end
+    #[test]
+    fn test_consumer_does_not_fetch_past_the_last_row() {
+        let metrics = ArrowReaderMetrics::disabled();
+        let cache = Arc::new(RwLock::new(RowGroupCache::new(3, usize::MAX))); // Batch size 3
+
+        let mut producer = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6],
+            &cache,
+            0,
+            CacheRole::Producer,
+            &metrics,
+        );
+        assert_eq!(producer.read_records(6).unwrap(), 6);
+        producer.consume_batch().unwrap();
+
+        let mut consumer = new_cached_reader(
+            vec![1, 2, 3, 4, 5, 6],
+            &cache,
+            0,
+            CacheRole::Consumer,
+            &metrics,
+        );
+        assert_eq!(consumer.read_records(6).unwrap(), 6);
+        assert_eq!(consumer.consume_batch().unwrap().len(), 6);
+
+        assert_eq!(consumer.read_records(3).unwrap(), 0);
+        assert_eq!(consumer.inner_position, 0);
     }
 }

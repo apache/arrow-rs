@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Helpers for building responses to [`CommandGetSqlInfo`] metadata requests.
 //!
@@ -25,7 +12,7 @@
 //!
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow_arith::boolean::or;
 use arrow_array::array::{Array, UInt32Array, UnionArray};
@@ -38,7 +25,6 @@ use arrow_data::ArrayData;
 use arrow_ord::cmp::eq;
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, UnionFields, UnionMode};
 use arrow_select::filter::filter_record_batch;
-use once_cell::sync::Lazy;
 
 use crate::error::Result;
 use crate::sql::{CommandGetSqlInfo, SqlInfo};
@@ -163,7 +149,7 @@ struct SqlInfoUnionBuilder {
 }
 
 /// [`DataType`] for the output union array
-static UNION_TYPE: Lazy<DataType> = Lazy::new(|| {
+static UNION_TYPE: LazyLock<DataType> = LazyLock::new(|| {
     let fields = vec![
         Field::new("string_value", DataType::Utf8, false),
         Field::new("bool_value", DataType::Boolean, false),
@@ -460,7 +446,7 @@ impl GetSqlInfoBuilder<'_> {
 }
 
 // The schema produced by [`SqlInfoData`]
-static SQL_INFO_SCHEMA: Lazy<Schema> = Lazy::new(|| {
+static SQL_INFO_SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
     Schema::new(vec![
         Field::new("info_name", DataType::UInt32, false),
         Field::new("value", SqlInfoUnionBuilder::schema().clone(), false),

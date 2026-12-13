@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Defines push-based APIs for constructing arrays
 //!
@@ -261,6 +248,8 @@ mod primitive_run_builder;
 pub use primitive_run_builder::*;
 mod struct_builder;
 pub use struct_builder::*;
+mod struct_array_assembler;
+pub use struct_array_assembler::*;
 mod generic_bytes_dictionary_builder;
 pub use generic_bytes_dictionary_builder::*;
 mod generic_byte_run_builder;
@@ -567,7 +556,7 @@ pub fn make_builder(datatype: &DataType, capacity: usize) -> Box<dyn ArrayBuilde
                 LargeListViewBuilder::with_capacity(builder, capacity).with_field(field.clone()),
             )
         }
-        DataType::Map(field, _) => match field.data_type() {
+        DataType::Map(field, keys_sorted) => match field.data_type() {
             DataType::Struct(fields) => {
                 let map_field_names = MapFieldNames {
                     key: fields[0].name().clone(),
@@ -584,7 +573,8 @@ pub fn make_builder(datatype: &DataType, capacity: usize) -> Box<dyn ArrayBuilde
                         capacity,
                     )
                     .with_keys_field(fields[0].clone())
-                    .with_values_field(fields[1].clone()),
+                    .with_values_field(fields[1].clone())
+                    .with_keys_sorted(*keys_sorted),
                 )
             }
             t => panic!("The field of Map data type {t} should have a child Struct field"),

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! ALP (Adaptive Lossless floating-Point) encoder.
 //!
@@ -383,12 +370,16 @@ fn encode_vector<F: AlpFloat>(
     // width means every value equals the frame of reference, so nothing is
     // stored.
     if bit_width > 0 {
-        let mut writer = BitWriter::new_from_buf(std::mem::take(out));
-        for &encoded_value in encoded.iter() {
+        // The encoded values are dead after choosing the frame and bit width.
+        // Reuse their allocation for deltas; signed BitPacking preserves the
+        // underlying two's-complement bit patterns.
+        for encoded_value in encoded.iter_mut() {
             let delta =
-                F::Exact::reinterpret_from_signed(encoded_value).wrapping_sub(frame_of_reference);
-            writer.put_value(delta.to_u64(), bit_width as usize);
+                F::Exact::reinterpret_from_signed(*encoded_value).wrapping_sub(frame_of_reference);
+            *encoded_value = delta.reinterpret_as_signed();
         }
+        let mut writer = BitWriter::new_from_buf(std::mem::take(out));
+        writer.put_batch(encoded, bit_width as usize);
         // Pads to a byte boundary, giving exactly the ceil(n * bit_width / 8)
         // bytes the decoder derives from the metadata.
         *out = writer.consume();
@@ -597,7 +588,7 @@ impl<F: AlpFloat> StreamingPage<F> {
 /// The first page is buffered whole: ALP samples it to choose the column chunk's
 /// candidate `(exponent, factor)` set, which needs all of the page's data. Once
 /// that preset is fixed, later pages are encoded incrementally, a vector at a
-/// time, without ever holding the whole page of raw floats (see [`StreamingPage`]).
+/// time, without ever holding the whole page of raw floats.
 pub struct AlpEncoder<T: DataType>
 where
     T::T: AlpFloat,
@@ -614,11 +605,20 @@ where
     streaming: StreamingPage<T::T>,
 }
 
+impl<T: DataType> Default for AlpEncoder<T>
+where
+    T::T: AlpFloat,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: DataType> AlpEncoder<T>
 where
     T::T: AlpFloat,
 {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             values: Vec::new(),
             preset: None,
@@ -697,9 +697,13 @@ where
             streaming,
         } = self;
 
-        // The first flush builds the preset from the whole buffered page and
-        // encodes it in one pass; that also arms streaming for later pages.
+        // The first nonempty flush builds the preset from the whole buffered
+        // page and encodes it in one pass; that also arms streaming for later pages.
         let page = match preset {
+            // Nothing to sample, so no preset to build. Leaving it unset keeps the
+            // chunk off the fallback parameters, which would make every later
+            // fractional value an exception.
+            None if values.is_empty() => encode_page(values, &[], scratch)?,
             None => {
                 let built = build_preset(values);
                 let page = encode_page(values, &built, scratch)?;
@@ -1077,5 +1081,35 @@ mod tests {
         // `SAMPLING_EARLY_EXIT_THRESHOLD` non-improving candidates. The
         // round-trip proves the page survives both paths losslessly.
         assert_bits_eq(&roundtrip::<DoubleType>(&values), &values);
+    }
+
+    /// An empty first data page must not pin the chunk's preset to exponent 0 /
+    /// factor 0: `flush_buffer` caches the first page's preset for the whole
+    /// chunk, so a degenerate one makes every later fractional value an exception.
+    #[test]
+    fn test_empty_first_page_does_not_poison_preset() {
+        let values: Vec<f64> = (0..3000).map(|i| (i as f64) * 0.01).collect();
+
+        // Baseline: the same values encoded as the first page of a chunk.
+        let mut baseline_encoder = AlpEncoder::<DoubleType>::new();
+        baseline_encoder.put(&values).unwrap();
+        let baseline = baseline_encoder.flush_buffer().unwrap();
+
+        // The same values, but preceded by an empty first page.
+        let mut encoder = AlpEncoder::<DoubleType>::new();
+        let empty = encoder.flush_buffer().unwrap();
+        assert_eq!(
+            empty.len(),
+            ALP_HEADER_SIZE,
+            "an empty page should be header-only"
+        );
+
+        encoder.put(&values).unwrap();
+        let after_empty = encoder.flush_buffer().unwrap();
+
+        assert_eq!(
+            after_empty, baseline,
+            "a leading empty page must not affect encoding of the first nonempty page"
+        );
     }
 }

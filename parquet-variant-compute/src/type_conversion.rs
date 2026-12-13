@@ -1,49 +1,48 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Module for transforming a typed arrow `Array` to `VariantArray`.
 
 use arrow::array::ArrowNativeTypeOp;
 use arrow::compute::kernels::cast_utils::parse_decimal;
 use arrow::compute::{
-    CastOptions, DecimalCast, cast_num_to_bool, cast_single_string_to_boolean_default, num_cast,
-    rescale_decimal, single_bool_to_numeric, single_decimal_to_float_lossy,
-    single_float_to_decimal,
+    CastOptions, DecimalCast, cast_num_to_bool, cast_single_string_to_boolean_default,
+    float_to_decimal_opt, num_cast, rescale_decimal, single_bool_to_numeric,
+    single_decimal_to_float_lossy,
 };
 use arrow::datatypes::{
     self, ArrowPrimitiveType, ArrowTimestampType, Decimal32Type, Decimal64Type, Decimal128Type,
-    Decimal256Type, DecimalType,
+    Decimal256Type, DecimalNativeType, DecimalType,
 };
 use arrow::error::{ArrowError, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use half::f16;
+use lexical_core::FormattedSize;
 use num_traits::NumCast;
 use parquet_variant::{Variant, VariantDecimal4, VariantDecimal8, VariantDecimal16};
+use ryu::Float;
+use std::fmt::Write;
+
+/// Controls the conversions allowed when extracting a typed value from a variant.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum VariantCastMode {
+    /// Use the conversions permitted by the variant shredding specification.
+    Shred,
+    /// Allow casts when extracting a value with `variant_get`.
+    Get,
+}
 
 /// Extension trait for Arrow primitive types that can extract their native value from a Variant
 pub(crate) trait PrimitiveFromVariant: ArrowPrimitiveType {
-    fn from_variant(variant: &Variant<'_, '_>, shred: bool) -> Option<Self::Native>;
+    fn from_variant(variant: &Variant<'_, '_>, cast_mode: VariantCastMode) -> Option<Self::Native>;
 }
 
 /// Extension trait for Arrow timestamp types that can extract their native value from a Variant
 /// We can't use [`PrimitiveFromVariant`] directly because we need _two_ implementations for each
 /// timestamp type -- the `NTZ` param here.
 pub(crate) trait TimestampFromVariant<const NTZ: bool>: ArrowTimestampType {
-    fn from_variant(variant: &Variant<'_, '_>, shred: bool) -> Option<Self::Native>;
+    fn from_variant(variant: &Variant<'_, '_>, cast_mode: VariantCastMode) -> Option<Self::Native>;
 }
 
 /// Cast a single `Variant` value with safe/strict semantics.
@@ -51,6 +50,7 @@ pub(crate) trait TimestampFromVariant<const NTZ: bool>: ArrowTimestampType {
 /// Returns `Ok(Some(_))` on successful conversion.
 /// Returns `Ok(None)` when conversion fails in safe mode or the source value is `Variant::Null`.
 /// Returns `Err(_)` when conversion fails in strict mode.
+#[inline(always)]
 pub(crate) fn variant_cast_with_options<'a, 'm, 'v, T>(
     variant: &'a Variant<'m, 'v>,
     cast_options: &CastOptions<'_>,
@@ -71,10 +71,10 @@ pub(crate) fn variant_cast_with_options<'a, 'm, 'v, T>(
 macro_rules! impl_primitive_from_variant {
     ($arrow_type:ty, $shred_fun:expr, $get_method:ident $(, $cast_fn:expr)?) => {
         impl PrimitiveFromVariant for $arrow_type {
-            fn from_variant(variant: &Variant<'_, '_>, shred: bool) -> Option<Self::Native> {
-                let value = match shred {
-                    true => $shred_fun(variant),
-                    false => $get_method(variant),
+            fn from_variant(variant: &Variant<'_, '_>, cast_mode: VariantCastMode) -> Option<Self::Native> {
+                let value = match cast_mode {
+                    VariantCastMode::Shred => $shred_fun(variant),
+                    VariantCastMode::Get => $get_method(variant),
                 };
                 $( let value = value.and_then($cast_fn); )?
                 value
@@ -86,10 +86,13 @@ macro_rules! impl_primitive_from_variant {
 macro_rules! impl_timestamp_from_variant {
     ($timestamp_type:ty, $shred_fun:expr, $variant_method:expr, ntz=$ntz:ident, $cast_fn:expr $(,)?) => {
         impl TimestampFromVariant<{ $ntz }> for $timestamp_type {
-            fn from_variant(variant: &Variant<'_, '_>, shred: bool) -> Option<Self::Native> {
-                let value = match shred {
-                    true => ($shred_fun)(variant),
-                    false => $variant_method(variant),
+            fn from_variant(
+                variant: &Variant<'_, '_>,
+                cast_mode: VariantCastMode,
+            ) -> Option<Self::Native> {
+                let value = match cast_mode {
+                    VariantCastMode::Shred => ($shred_fun)(variant),
+                    VariantCastMode::Get => $variant_method(variant),
                 };
 
                 value.and_then($cast_fn)
@@ -370,7 +373,7 @@ impl_timestamp_from_variant!(
 /// - Decimal variants (`Decimal4/8/16`) use their embedded precision and scale
 ///
 /// The value is rescaled to (`precision`, `scale`) using `rescale_decimal` for integers,
-/// `single_float_to_decimal` for floats, and `parse_decimal` for strings.
+/// `float_to_decimal_opt` for floats, and `parse_decimal` for strings.
 /// returns `None` if it cannot fit the requested precision.
 pub(crate) fn variant_to_unscaled_decimal<O>(
     variant: &Variant<'_, '_>,
@@ -381,8 +384,6 @@ where
     O: DecimalType,
     O::Native: DecimalCast,
 {
-    let mul = 10_f64.powi(scale as i32);
-
     match variant {
         Variant::Int8(i) => rescale_decimal::<Decimal32Type, O>(
             *i as i32,
@@ -412,8 +413,10 @@ where
             precision,
             scale,
         ),
-        Variant::Float(f) => single_float_to_decimal::<O>(<f64 as From<f32>>::from(*f), mul),
-        Variant::Double(f) => single_float_to_decimal::<O>(*f, mul),
+        Variant::Float(f) => {
+            float_to_decimal_opt::<O>(<f64 as From<f32>>::from(*f), precision, scale)
+        }
+        Variant::Double(f) => float_to_decimal_opt::<O>(*f, precision, scale),
         Variant::String(v) => parse_decimal::<O>(v, precision, scale).ok(),
         Variant::ShortString(v) => parse_decimal::<O>(v, precision, scale).ok(),
         Variant::Decimal4(d) => rescale_decimal::<Decimal32Type, O>(
@@ -685,8 +688,11 @@ impl ShredDecimalVariant for Decimal256Type {
     }
 }
 
-pub(crate) fn variant_to_boolean(variant: &Variant<'_, '_>, shred: bool) -> Option<bool> {
-    if shred {
+pub(crate) fn variant_to_boolean(
+    variant: &Variant<'_, '_>,
+    cast_mode: VariantCastMode,
+) -> Option<bool> {
+    if matches!(cast_mode, VariantCastMode::Shred) {
         return variant.as_boolean();
     }
 
@@ -703,6 +709,61 @@ pub(crate) fn variant_to_boolean(variant: &Variant<'_, '_>, shred: bool) -> Opti
         Variant::String(s) => cast_single_string_to_boolean_default(s),
         _ => None,
     }
+}
+
+#[inline(never)]
+fn write_float_to_string<F: Float>(out: &mut String, f: F) {
+    let mut buffer = ryu::Buffer::new();
+    out.push_str(buffer.format(f));
+}
+
+#[inline(never)]
+fn write_lexical_to_string<N: lexical_core::ToLexical>(out: &mut String, n: N) {
+    // i64::FORMATTED_SIZE is the upper bound for all integer types we support
+    // (i8/i16/i32/i64). With power-of-two feature it's 128, otherwise 20.
+    // We can't use N::FORMATTED_SIZE in a generic function (generic_const_exprs).
+    let mut buf = [0u8; i64::FORMATTED_SIZE];
+    let written = lexical_core::write(n, &mut buf);
+    // Lexical core produces valid UTF-8
+    out.push_str(unsafe { std::str::from_utf8_unchecked(written) });
+}
+
+/// Strips trailing fractional zeros and the dangling decimal point.
+/// The scale of a Variant decimal is physical, so equal Exact Number values(int8 1, decimal 1.00) should produce the same string.
+#[inline(never)]
+fn write_decimal_to_string<V: DecimalNativeType>(out: &mut String, value: V, scale: u8) {
+    datatypes::write_decimal(out, value, scale as _).expect("writing to string shouldn't fail");
+    if scale > 0 {
+        let len = out.trim_end_matches('0').trim_end_matches('.').len();
+        out.truncate(len);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn write_variant_to_string(out: &mut String, variant: &Variant<'_, '_>) -> bool {
+    match variant {
+        Variant::BooleanTrue => out.push_str("true"),
+        Variant::BooleanFalse => out.push_str("false"),
+        Variant::Int8(i) => write_lexical_to_string(out, *i),
+        Variant::Int16(i) => write_lexical_to_string(out, *i),
+        Variant::Int32(i) => write_lexical_to_string(out, *i),
+        Variant::Int64(i) => write_lexical_to_string(out, *i),
+        Variant::Float(f) => write_float_to_string(out, *f),
+        Variant::Double(d) => write_float_to_string(out, *d),
+        Variant::Decimal4(d) => write_decimal_to_string(out, d.integer(), d.scale()),
+        Variant::Decimal8(d) => write_decimal_to_string(out, d.integer(), d.scale()),
+        Variant::Decimal16(d) => write_decimal_to_string(out, d.integer(), d.scale()),
+        // Arrow has no UUID type, FixedSizeBinary(16) -> Utf8 is unsupported.
+        // Emit the canonical hyphenated UUID as a deliberate Variant extension.
+        Variant::Uuid(u) => write!(out, "{u}").expect("writing to string shouldn't fail"),
+        // Top level object can't cast to string
+        Variant::Object(_) => return false,
+        // TODO: Other types need to be implemented
+        // Null/String/ShortString has been handled in the caller, add them back when supporting list
+        _ => return false,
+    }
+
+    true
 }
 
 /// Convert the value at a specific index in the given array into a `Variant`.
