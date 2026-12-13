@@ -282,7 +282,7 @@ mod tests {
     use crate::arrow::array_reader::test_util::make_int32_page_reader;
     use crate::arrow::arrow_reader::DEFAULT_BATCH_SIZE;
     use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
-    use crate::arrow::schema::{ArrowTypeHintOptions, parquet_to_arrow_schema_and_fields};
+    use crate::arrow::schema::{ArrowSchemaOptions, parquet_to_arrow_schema_and_fields};
     use crate::arrow::{ArrowWriter, ProjectionMask, parquet_to_arrow_schema};
     use crate::file::properties::WriterProperties;
     use crate::file::reader::{FileReader, SerializedFileReader};
@@ -669,7 +669,7 @@ mod tests {
             ProjectionMask::all(),
             file_metadata.key_value_metadata(),
             &[],
-            &ArrowTypeHintOptions::default()
+            &ArrowSchemaOptions::default()
         )
         .unwrap();
 

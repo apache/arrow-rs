@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::arrow::schema::{ArrowTypeHintOptions, ParquetToArrowSchemaOptions};
+use crate::arrow::schema::{ArrowSchemaOptions, ParquetToArrowSchemaOptions};
 use crate::arrow::schema::extension::try_add_extension_type;
 use crate::arrow::schema::primitive::convert_primitive;
 use crate::arrow::schema::virtual_type::{RowGroupIndex, RowNumber};
@@ -166,7 +166,7 @@ struct VisitorContext<'a> {
     /// [1]: https://github.com/apache/parquet-format/blob/38818fa0e7efd54b535001a4448030a40619c2a3/LogicalTypes.md?plain=1#L718-L806
     treat_repeated_as_list_arrow_hint: bool,
 
-    arrow_type_hint_options: &'a ArrowTypeHintOptions
+    arrow_type_hint_options: &'a ArrowSchemaOptions
 }
 
 impl<'a> VisitorContext<'a> {
@@ -816,7 +816,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
         data_type: None,
         // We might be inside list
         treat_repeated_as_list_arrow_hint: false,
-        arrow_type_hint_options: &ArrowTypeHintOptions::default()
+        arrow_type_hint_options: &ArrowSchemaOptions::default()
     };
 
     Ok(visitor.dispatch(parquet_type, context)?.unwrap())

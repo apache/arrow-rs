@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::arrow::schema::ArrowTypeHintOptions;
+use crate::arrow::schema::ArrowSchemaOptions;
 use crate::basic::{
     ConvertedType, IntType, LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
 };
@@ -17,18 +17,18 @@ use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, IntervalUnit, TimeUnit};
 pub fn convert_primitive(
     parquet_type: &Type,
     arrow_type_hint: Option<DataType>,
-    hint_options: &ArrowTypeHintOptions
+    options: &ArrowSchemaOptions
 ) -> Result<DataType> {
-    let physical_type = from_parquet(parquet_type, hint_options)?;
+    let physical_type = from_parquet(parquet_type, options)?;
     Ok(match arrow_type_hint {
-        Some(hint) => apply_hint(physical_type, hint, hint_options),
+        Some(hint) => apply_hint(physical_type, hint, options),
         None => physical_type,
     })
 }
 
 /// Uses an type hint from the embedded arrow schema to aid in faithfully
 /// reproducing the data as it was written into parquet
-fn apply_hint(parquet: DataType, hint: DataType, hint_options: &ArrowTypeHintOptions) -> DataType {
+fn apply_hint(parquet: DataType, hint: DataType, options: &ArrowSchemaOptions) -> DataType {
     match (&parquet, &hint) {
         // Not all time units can be represented as LogicalType / ConvertedType
         (DataType::Int32 | DataType::Int64, DataType::Timestamp(_, _)) => hint,
@@ -61,17 +61,17 @@ fn apply_hint(parquet: DataType, hint: DataType, hint_options: &ArrowTypeHintOpt
         ) => hint,
 
         // Determine offset size
-        (DataType::Utf8, DataType::LargeUtf8) => hint_options.apply_string_hint(hint),
-        (DataType::Binary, DataType::LargeBinary) => hint_options.apply_binary_hint(hint),
+        (DataType::Utf8, DataType::LargeUtf8) => options.apply_string_override(hint),
+        (DataType::Binary, DataType::LargeBinary) => options.apply_binary_override(hint),
 
         // Read as Utf8
-        (DataType::Binary, DataType::Utf8) => hint_options.apply_binary_hint(hint),
-        (DataType::Binary, DataType::LargeUtf8) => hint_options.apply_binary_hint(hint),
-        (DataType::Binary, DataType::Utf8View) => hint_options.apply_binary_hint(hint),
+        (DataType::Binary, DataType::Utf8) => options.apply_string_override(hint),
+        (DataType::Binary, DataType::LargeUtf8) => options.apply_string_override(hint),
+        (DataType::Binary, DataType::Utf8View) => options.apply_string_override(hint),
 
         // Determine view type
-        (DataType::Utf8, DataType::Utf8View) => hint_options.apply_string_hint(hint),
-        (DataType::Binary, DataType::BinaryView) =>  hint_options.apply_binary_hint(hint),
+        (DataType::Utf8, DataType::Utf8View) => options.apply_string_override(hint),
+        (DataType::Binary, DataType::BinaryView) =>  options.apply_binary_override(hint),
 
         // Determine interval time unit (#1666)
         (DataType::Interval(_), DataType::Interval(_)) => hint,
@@ -84,7 +84,7 @@ fn apply_hint(parquet: DataType, hint: DataType, hint_options: &ArrowTypeHintOpt
         // Potentially preserve dictionary encoding
         (_, DataType::Dictionary(_, value)) => {
             // Apply hint to inner type
-            let hinted = apply_hint(parquet, value.as_ref().clone(), hint_options);
+            let hinted = apply_hint(parquet, value.as_ref().clone(), options);
 
             // If matches dictionary value - preserve dictionary
             // otherwise use hinted inner type
@@ -97,7 +97,7 @@ fn apply_hint(parquet: DataType, hint: DataType, hint_options: &ArrowTypeHintOpt
     }
 }
 
-fn from_parquet(parquet_type: &Type, hint_options: &ArrowTypeHintOptions) -> Result<DataType> {
+fn from_parquet(parquet_type: &Type, options: &ArrowSchemaOptions) -> Result<DataType> {
     match parquet_type {
         Type::PrimitiveType {
             physical_type,
@@ -117,7 +117,7 @@ fn from_parquet(parquet_type: &Type, hint_options: &ArrowTypeHintOptions) -> Res
                 PhysicalType::INT96 => Ok(DataType::Timestamp(TimeUnit::Nanosecond, None)),
                 PhysicalType::FLOAT => Ok(DataType::Float32),
                 PhysicalType::DOUBLE => Ok(DataType::Float64),
-                PhysicalType::BYTE_ARRAY => from_byte_array(basic_info, *precision, *scale, hint_options),
+                PhysicalType::BYTE_ARRAY => from_byte_array(basic_info, *precision, *scale, options),
                 PhysicalType::FIXED_LEN_BYTE_ARRAY => {
                     from_fixed_len_byte_array(basic_info, *scale, *precision, *type_length)
                 }
@@ -262,20 +262,20 @@ fn from_int64(info: &BasicTypeInfo, scale: i32, precision: i32) -> Result<DataTy
     }
 }
 
-fn from_byte_array(info: &BasicTypeInfo, precision: i32, scale: i32, hint_options: &ArrowTypeHintOptions) -> Result<DataType> {
+fn from_byte_array(info: &BasicTypeInfo, precision: i32, scale: i32, options: &ArrowSchemaOptions) -> Result<DataType> {
     match (info.logical_type_ref(), info.converted_type()) {
-        (Some(LogicalType::String), _) => Ok(hint_options.apply_string_hint(DataType::Utf8)),
-        (Some(LogicalType::Json), _) => Ok(hint_options.apply_string_hint(DataType::Utf8)),
-        (Some(LogicalType::Bson), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
-        (Some(LogicalType::Enum), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
-        (Some(LogicalType::Geometry { .. }), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
-        (Some(LogicalType::Geography { .. }), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
-        (Some(LogicalType::_Unknown { .. }), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
-        (None, ConvertedType::NONE) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
-        (None, ConvertedType::JSON) => Ok(hint_options.apply_string_hint(DataType::Utf8)),
-        (None, ConvertedType::BSON) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
-        (None, ConvertedType::ENUM) =>Ok(hint_options.apply_binary_hint(DataType::Binary)),
-        (None, ConvertedType::UTF8) => Ok(hint_options.apply_string_hint(DataType::Utf8)),
+        (Some(LogicalType::String), _) => Ok(options.apply_string_override(DataType::Utf8)),
+        (Some(LogicalType::Json), _) => Ok(options.apply_string_override(DataType::Utf8)),
+        (Some(LogicalType::Bson), _) => Ok(options.apply_binary_override(DataType::Binary)),
+        (Some(LogicalType::Enum), _) => Ok(options.apply_binary_override(DataType::Binary)),
+        (Some(LogicalType::Geometry { .. }), _) => Ok(options.apply_binary_override(DataType::Binary)),
+        (Some(LogicalType::Geography { .. }), _) => Ok(options.apply_binary_override(DataType::Binary)),
+        (Some(LogicalType::_Unknown { .. }), _) => Ok(options.apply_binary_override(DataType::Binary)),
+        (None, ConvertedType::NONE) => Ok(options.apply_binary_override(DataType::Binary)),
+        (None, ConvertedType::JSON) => Ok(options.apply_string_override(DataType::Utf8)),
+        (None, ConvertedType::BSON) => Ok(options.apply_binary_override(DataType::Binary)),
+        (None, ConvertedType::ENUM) =>Ok(options.apply_binary_override(DataType::Binary)),
+        (None, ConvertedType::UTF8) => Ok(options.apply_string_override(DataType::Utf8)),
         (Some(LogicalType::Decimal(decimal)), _) => decimal_type(decimal.scale, decimal.precision),
         (None, ConvertedType::DECIMAL) => decimal_type(scale, precision),
         (logical, converted) => Err(arrow_err!(
@@ -405,7 +405,7 @@ mod tests {
     }
 
     fn assert_err_contains(ty: &Type, needle: &str) {
-        let err = convert_primitive(ty, None, &ArrowTypeHintOptions::default()).expect_err("expected an error");
+        let err = convert_primitive(ty, None, &ArrowSchemaOptions::default()).expect_err("expected an error");
         let msg = err.to_string();
         assert!(msg.contains(needle), "expected {needle:?} in error: {msg}");
     }
@@ -427,11 +427,11 @@ mod tests {
     #[test]
     fn decimal_accepts_valid_lengths() {
         assert!(matches!(
-            convert_primitive(&flba_decimal_logical(16), None, &ArrowTypeHintOptions::default()).unwrap(),
+            convert_primitive(&flba_decimal_logical(16), None, &ArrowSchemaOptions::default()).unwrap(),
             DataType::Decimal128(_, _)
         ));
         assert!(matches!(
-            convert_primitive(&flba_decimal_logical(32), None, &ArrowTypeHintOptions::default()).unwrap(),
+            convert_primitive(&flba_decimal_logical(32), None, &ArrowSchemaOptions::default()).unwrap(),
             DataType::Decimal256(_, _)
         ));
     }
@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn interval_accepts_length_12() {
         assert_eq!(
-            convert_primitive(&flba_interval(12), None, &ArrowTypeHintOptions::default()).unwrap(),
+            convert_primitive(&flba_interval(12), None, &ArrowSchemaOptions::default()).unwrap(),
             DataType::Interval(IntervalUnit::DayTime)
         );
     }
@@ -468,8 +468,9 @@ mod tests {
     {
         let string_parquet_type = parquet_byte_type(maybe_logical_type, converted_type);
 
-        let default_options = ArrowTypeHintOptions::default();
-        let large_utf8_options = ArrowTypeHintOptions::default().with_string_type_hint(Some(ArrowStringType::LargeUtf8));
+        let default_options = ArrowSchemaOptions::default();
+        let large_utf8_options = ArrowSchemaOptions::default()
+            .with_string_override(Some(ArrowStringType::LargeUtf8));
 
         // Neither a type hint not a type override provided. Arrow type derived from the parquet type.
         let arrow_type = convert_primitive(&string_parquet_type, None, &default_options).unwrap();
@@ -506,9 +507,9 @@ mod tests {
         #[case] converted_type: ConvertedType,
         #[case] expected_arrow_type: DataType)
     {
-        let options = ArrowTypeHintOptions::default()
-            .with_string_type_hint(Some(ArrowStringType::Utf8View))
-            .with_binary_type_hint(Some(ArrowBinaryType::BinaryView));
+        let options = ArrowSchemaOptions::default()
+            .with_string_override(Some(ArrowStringType::Utf8View))
+            .with_binary_override(Some(ArrowBinaryType::BinaryView));
 
         let parquet_type = parquet_byte_type(maybe_logical_type, converted_type);
         let arrow_type = from_parquet(&parquet_type, &options).unwrap();

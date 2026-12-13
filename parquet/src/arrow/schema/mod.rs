@@ -33,42 +33,42 @@ use crate::arrow::schema::extension::{
 };
 pub(crate) use complex::{ParquetField, ParquetFieldType, VirtualColumnType};
 
-/// Arrow string type as which to read Parquet STRING columns
+/// Represents possible Arrow string type variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrowStringType {
-    /// Read Parquet STRING as Arrow Utf8Arrays
+    /// Standard variable-length UT-F8 strings (see [`DataType::Utf8`])
     Utf8,
-    /// Read Parquet STRING as Arrow LargeUtf8Arrays
+    /// Large variable-length UTF-8 strings (see [`DataType::LargeUtf8`])
     LargeUtf8,
-    /// Read Parquet STRING as Arrow Utf8ViewArrays
+    /// German-style UTF-8 string views (see [`DataType::Utf8`])
     Utf8View,
 }
 
-/// Arrow binary type as which to read Parquet BINARY columns
+/// Represents possible Arrow binary type variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrowBinaryType {
-    /// Read Parquet BINARY as Arrow BinaryArrays
+    /// Standard variable-length binary data (see [`DataType::Binary`])
     Binary,
-    /// Read Parquet STRING as Arrow LargeBinaryArrays
+    /// Large variable-length binary data (see [`DataType::LargeBinary`])
     LargeBinary,
-    /// Read Parquet STRING as Arrow BinaryViewArrays
+    /// German-style binary data views (see [`DataType::BinaryView`])
     BinaryView
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct ArrowTypeHintOptions  {
-    pub(crate) string_type_hint: Option<ArrowStringType>,
-    pub(crate) binary_type_hint: Option<ArrowBinaryType>,
+pub(crate) struct ArrowSchemaOptions  {
+    pub(crate) string_override: Option<ArrowStringType>,
+    pub(crate) binary_override: Option<ArrowBinaryType>,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct ParquetToArrowSchemaOptions<'a> {
     pub fields_hint: Option<&'a Fields>,
-    pub type_hint_options: ArrowTypeHintOptions,
+    pub type_hint_options: ArrowSchemaOptions,
 }
 
 impl ArrowStringType {
-    pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
+    pub(crate) fn apply_override(&self) -> arrow_schema::DataType {
         match &self {
             ArrowStringType::Utf8 => arrow_schema::DataType::Utf8,
             ArrowStringType::LargeUtf8 => arrow_schema::DataType::LargeUtf8,
@@ -78,7 +78,7 @@ impl ArrowStringType {
 }
 
 impl ArrowBinaryType {
-    pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
+    pub(crate) fn apply_override(&self) -> arrow_schema::DataType {
         match &self {
             ArrowBinaryType::Binary => arrow_schema::DataType::Binary,
             ArrowBinaryType::LargeBinary => arrow_schema::DataType::LargeBinary,
@@ -87,23 +87,23 @@ impl ArrowBinaryType {
     }
 }
 
-impl ArrowTypeHintOptions {
-    pub(crate) fn with_string_type_hint(mut self, hint: Option<ArrowStringType>) -> Self {
-        self.string_type_hint = hint;
+impl ArrowSchemaOptions {
+    pub(crate) fn with_string_override(mut self, type_override: Option<ArrowStringType>) -> Self {
+        self.string_override = type_override;
         self
     }
 
-    pub(crate) fn with_binary_type_hint(mut self, hint: Option<ArrowBinaryType>) -> Self {
-        self.binary_type_hint = hint;
+    pub(crate) fn with_binary_override(mut self, type_override: Option<ArrowBinaryType>) -> Self {
+        self.binary_override = type_override;
         self
     }
 
-    pub(crate) fn apply_string_hint(&self, orig: DataType) -> DataType {
-        self.string_type_hint.as_ref().map_or(orig, ArrowStringType::apply_hint)
+    pub(crate) fn apply_string_override(&self, orig: DataType) -> DataType {
+        self.string_override.as_ref().map_or(orig, ArrowStringType::apply_override)
     }
 
-    pub(crate) fn apply_binary_hint(&self, orig: DataType) -> DataType {
-        self.binary_type_hint.as_ref().map_or(orig, ArrowBinaryType::apply_hint)
+    pub(crate) fn apply_binary_override(&self, orig: DataType) -> DataType {
+        self.binary_override.as_ref().map_or(orig, ArrowBinaryType::apply_override)
     }
 }
 
@@ -113,7 +113,7 @@ impl<'a> ParquetToArrowSchemaOptions<'a> {
         self
     }
 
-    pub(crate) fn with_type_hint_options(mut self, hint: ArrowTypeHintOptions) -> Self {
+    pub(crate) fn with_type_hint_options(mut self, hint: ArrowSchemaOptions) -> Self {
         self.type_hint_options = hint;
         self
     }
@@ -137,7 +137,7 @@ pub fn parquet_to_arrow_schema_by_columns(
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
 ) -> Result<Schema> {
-    Ok(parquet_to_arrow_schema_and_fields(parquet_schema, mask, key_value_metadata, &[], &ArrowTypeHintOptions::default())?.0)
+    Ok(parquet_to_arrow_schema_and_fields(parquet_schema, mask, key_value_metadata, &[], &ArrowSchemaOptions::default())?.0)
 }
 
 /// Determines the Arrow Schema from a Parquet schema
@@ -150,7 +150,7 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
     virtual_columns: &[FieldRef],
-    arrow_type_hint_options: &ArrowTypeHintOptions,
+    arrow_type_hint_options: &ArrowSchemaOptions,
 ) -> Result<(Schema, Option<ParquetField>)> {
     let mut metadata = parse_key_value_metadata(key_value_metadata).unwrap_or_default();
     let maybe_schema = metadata
@@ -2992,37 +2992,37 @@ mod tests {
     }
 
     #[test]
-    fn test_arrow_binary_type_apply_hint() {
-        assert_eq!(ArrowBinaryType::Binary.apply_hint(), DataType::Binary);
-        assert_eq!(ArrowBinaryType::LargeBinary.apply_hint(), DataType::LargeBinary);
-        assert_eq!(ArrowBinaryType::BinaryView.apply_hint(), DataType::BinaryView);
+    fn test_arrow_binary_type_apply_override() {
+        assert_eq!(ArrowBinaryType::Binary.apply_override(), DataType::Binary);
+        assert_eq!(ArrowBinaryType::LargeBinary.apply_override(), DataType::LargeBinary);
+        assert_eq!(ArrowBinaryType::BinaryView.apply_override(), DataType::BinaryView);
     }
 
     #[test]
-    fn test_arrow_string_type_apply_hint() {
-        assert_eq!(ArrowStringType::Utf8.apply_hint(), DataType::Utf8);
-        assert_eq!(ArrowStringType::LargeUtf8.apply_hint(), DataType::LargeUtf8);
-        assert_eq!(ArrowStringType::Utf8View.apply_hint(), DataType::Utf8View);
+    fn test_arrow_string_type_apply_override() {
+        assert_eq!(ArrowStringType::Utf8.apply_override(), DataType::Utf8);
+        assert_eq!(ArrowStringType::LargeUtf8.apply_override(), DataType::LargeUtf8);
+        assert_eq!(ArrowStringType::Utf8View.apply_override(), DataType::Utf8View);
     }
 
     #[test]
-    fn test_apply_arrow_type_hints() {
-        let options = ArrowTypeHintOptions::default();
-        assert!(options.binary_type_hint.is_none());
-        assert!(options.string_type_hint.is_none());
+    fn test_arrow_schema_options_apply_overrides() {
+        let options = ArrowSchemaOptions::default();
+        assert!(options.binary_override.is_none());
+        assert!(options.string_override.is_none());
 
-        // Returns the original data type if the arrow type hint is not provided.
-        assert_eq!(options.apply_binary_hint(DataType::BinaryView), DataType::BinaryView);
-        assert_eq!(options.apply_string_hint(DataType::LargeUtf8), DataType::LargeUtf8);
+        // Returns the input DataType value if a type override is not provided.
+        assert_eq!(options.apply_binary_override(DataType::BinaryView), DataType::BinaryView);
+        assert_eq!(options.apply_string_override(DataType::LargeUtf8), DataType::LargeUtf8);
     
-        // Returns the data type associated with the binary type hint if provided.
-        let options = ArrowTypeHintOptions::default()
-            .with_binary_type_hint(Some(ArrowBinaryType::LargeBinary));
-        assert_eq!(options.apply_binary_hint(DataType::BinaryView), DataType::LargeBinary);
+        // Specify a type override for Arrow binary types.
+        let options = ArrowSchemaOptions::default()
+            .with_binary_override(Some(ArrowBinaryType::LargeBinary));
+        assert_eq!(options.apply_binary_override(DataType::BinaryView), DataType::LargeBinary);
 
-        // Returns the data type associated with the string type hint if provided.
-        let options = ArrowTypeHintOptions::default()
-            .with_string_type_hint(Some(ArrowStringType::Utf8View));
-        assert_eq!(options.apply_binary_hint(DataType::LargeUtf8), DataType::Utf8View);
+        // Specify a type override for Arrow string types.
+        let options = ArrowSchemaOptions::default()
+            .with_string_override(Some(ArrowStringType::Utf8View));
+        assert_eq!(options.apply_string_override(DataType::LargeUtf8), DataType::Utf8View);
     }
 }
