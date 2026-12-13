@@ -36,35 +36,50 @@ pub(crate) use complex::{ParquetField, ParquetFieldType, VirtualColumnType};
 /// Represents possible Arrow string type variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrowStringType {
-    /// Standard variable-length UT-F8 strings (see [`DataType::Utf8`])
+    /// Use [`DataType::Utf8`]
     Utf8,
-    /// Large variable-length UTF-8 strings (see [`DataType::LargeUtf8`])
+    /// Use [`DataType::LargeUtf8`]
     LargeUtf8,
-    /// German-style UTF-8 string views (see [`DataType::Utf8`])
+    // Use [`DataType::Utf8`]
     Utf8View,
 }
 
 /// Represents possible Arrow binary type variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrowBinaryType {
-    /// Standard variable-length binary data (see [`DataType::Binary`])
+    /// Use [`DataType::Binary`]
     Binary,
-    /// Large variable-length binary data (see [`DataType::LargeBinary`])
+    /// Use [`DataType::LargeBinary`]
     LargeBinary,
-    /// German-style binary data views (see [`DataType::BinaryView`])
+    /// Use [`DataType::BinaryView`]
     BinaryView
 }
+
+/// Represents possible Arrow list type variants.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrowListType {
+    /// Use [`DataType::List`]
+    List,
+    /// Use [`DataType::LargeList`]
+    LargeList,
+    /// Use [`DataType::ListView`]
+    ListView,
+    /// Use [`DataType::LargeListView`]
+    LargeListView,
+}
+
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ArrowSchemaOptions  {
     pub(crate) string_override: Option<ArrowStringType>,
     pub(crate) binary_override: Option<ArrowBinaryType>,
+    pub(crate) list_override: Option<ArrowListType>
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct ParquetToArrowSchemaOptions<'a> {
     pub fields_hint: Option<&'a Fields>,
-    pub type_hint_options: ArrowSchemaOptions,
+    pub arrow_schema_options: ArrowSchemaOptions,
 }
 
 impl ArrowStringType {
@@ -87,6 +102,29 @@ impl ArrowBinaryType {
     }
 }
 
+impl ArrowListType {
+    pub(crate) fn apply_override(&self, item_field: FieldRef) -> arrow_schema::DataType {
+        match &self {
+            ArrowListType::List => arrow_schema::DataType::List(item_field),
+            ArrowListType::LargeList => arrow_schema::DataType::LargeList(item_field),
+            ArrowListType::ListView => arrow_schema::DataType::ListView(item_field),
+            ArrowListType::LargeListView => arrow_schema::DataType::LargeListView(item_field)
+        }
+    }
+}
+
+fn extract_list_item_field(list_type: DataType) -> FieldRef {
+    match list_type {
+        
+        DataType::List(item_field) |
+        DataType::LargeList(item_field) |
+        DataType::ListView(item_field) |
+        DataType::LargeListView(item_field) |
+        DataType::FixedSizeList(item_field, ..)  => item_field,
+        _ => unreachable!("Expected a list-like arrow type")
+    }
+}
+
 impl ArrowSchemaOptions {
     pub(crate) fn with_string_override(mut self, type_override: Option<ArrowStringType>) -> Self {
         self.string_override = type_override;
@@ -98,12 +136,26 @@ impl ArrowSchemaOptions {
         self
     }
 
+
+    pub(crate) fn with_list_override(mut self, type_override: Option<ArrowListType>) -> Self {
+        self.list_override = type_override;
+        self
+    }
+
     pub(crate) fn apply_string_override(&self, orig: DataType) -> DataType {
         self.string_override.as_ref().map_or(orig, ArrowStringType::apply_override)
     }
 
     pub(crate) fn apply_binary_override(&self, orig: DataType) -> DataType {
         self.binary_override.as_ref().map_or(orig, ArrowBinaryType::apply_override)
+    }
+
+    pub(crate) fn apply_list_override(&self, orig: DataType) -> DataType {
+        if let Some(list_type_override) = &self.list_override {
+            list_type_override.apply_override(extract_list_item_field(orig))
+        } else {
+            orig
+        }
     }
 }
 
@@ -113,8 +165,8 @@ impl<'a> ParquetToArrowSchemaOptions<'a> {
         self
     }
 
-    pub(crate) fn with_type_hint_options(mut self, hint: ArrowSchemaOptions) -> Self {
-        self.type_hint_options = hint;
+    pub(crate) fn with_arrow_schema_options(mut self, hint: ArrowSchemaOptions) -> Self {
+        self.arrow_schema_options = hint;
         self
     }
 }
@@ -150,7 +202,7 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
     virtual_columns: &[FieldRef],
-    arrow_type_hint_options: &ArrowSchemaOptions,
+    arrow_schema_options: &ArrowSchemaOptions,
 ) -> Result<(Schema, Option<ParquetField>)> {
     let mut metadata = parse_key_value_metadata(key_value_metadata).unwrap_or_default();
     let maybe_schema = metadata
@@ -167,7 +219,7 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
 
     let hint = maybe_schema.as_ref().map(|s| s.fields());
 
-    let options = ParquetToArrowSchemaOptions::default().with_fields_hint(hint).with_type_hint_options(arrow_type_hint_options.clone());
+    let options = ParquetToArrowSchemaOptions::default().with_fields_hint(hint).with_arrow_schema_options(arrow_schema_options.clone());
 
     let field_levels =
         parquet_to_arrow_field_levels_with_virtual_with_options(parquet_schema, mask, virtual_columns, &options)?;
@@ -3005,16 +3057,28 @@ mod tests {
         assert_eq!(ArrowStringType::Utf8View.apply_override(), DataType::Utf8View);
     }
 
+    fn test_arrow_list_type_apply_override() {
+        let item_field = Arc::new(Field::new("item", DataType::UInt16, true));
+        assert_eq!(ArrowListType::List.apply_override(item_field.clone()), DataType::List(item_field.clone()));
+        assert_eq!(ArrowListType::LargeList.apply_override(item_field.clone()), DataType::LargeList(item_field.clone()));
+        assert_eq!(ArrowListType::ListView.apply_override(item_field.clone()), DataType::ListView(item_field.clone()));
+        assert_eq!(ArrowListType::LargeListView.apply_override(item_field.clone()), DataType::LargeListView(item_field.clone()));
+    }
+
     #[test]
     fn test_arrow_schema_options_apply_overrides() {
         let options = ArrowSchemaOptions::default();
         assert!(options.binary_override.is_none());
         assert!(options.string_override.is_none());
+        assert!(options.list_override.is_none());
+
+        let item_field = Arc::new(Field::new("f", DataType::Int8, false));
 
         // Returns the input DataType value if a type override is not provided.
         assert_eq!(options.apply_binary_override(DataType::BinaryView), DataType::BinaryView);
         assert_eq!(options.apply_string_override(DataType::LargeUtf8), DataType::LargeUtf8);
-    
+        assert_eq!(options.apply_list_override(DataType::List(item_field.clone())), DataType::List(item_field.clone()));
+
         // Specify a type override for Arrow binary types.
         let options = ArrowSchemaOptions::default()
             .with_binary_override(Some(ArrowBinaryType::LargeBinary));
@@ -3024,5 +3088,10 @@ mod tests {
         let options = ArrowSchemaOptions::default()
             .with_string_override(Some(ArrowStringType::Utf8View));
         assert_eq!(options.apply_string_override(DataType::LargeUtf8), DataType::Utf8View);
+
+        // Specify a type override for Arrow list types.
+        let options = ArrowSchemaOptions::default()
+            .with_list_override(Some(ArrowListType::LargeList));
+        assert_eq!(options.apply_string_override(DataType::List(item_field.clone())), DataType::List(item_field.clone()));
     }
 }
