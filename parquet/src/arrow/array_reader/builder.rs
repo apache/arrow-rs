@@ -606,8 +606,7 @@ impl<'a> ArrayReaderBuilder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arrow::arrow_reader::ArrowTypeHintOptions;
-use crate::arrow::schema::parquet_to_arrow_schema_and_fields;
+    use crate::arrow::schema::{ArrowTypeHintOptions, parquet_to_arrow_schema_and_fields};
     use crate::arrow::schema::virtual_type::RowNumber;
     use crate::file::reader::{FileReader, SerializedFileReader};
     use crate::util::test_common::file_util::get_test_file;
