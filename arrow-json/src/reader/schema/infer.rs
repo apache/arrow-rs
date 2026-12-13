@@ -63,7 +63,7 @@ fn infer_scalar(scalar: ScalarTy, expected: InferTy) -> Result<InferTy, ArrowErr
             _ => String,
         })),
         // Coerce scalars to arrays
-        InferTy::Array(expect) => infer_array([scalar], (*expect).clone()),
+        InferTy::Array(_) => infer_array([scalar], expected),
         InferTy::Object(_) => Err(ArrowError::JsonError(format!(
             "Expected {expected}, found {scalar}"
         )))?,
@@ -125,19 +125,27 @@ where
             .enumerate()
             .find(|(_, (existing_key, _))| &**existing_key == key);
 
-        match existing_field {
-            Some((field_idx, (key, expect_ty))) => {
-                let ty = infer_json_type(value, expect_ty.clone())?;
-                if !ty.ptr_eq(expect_ty) {
-                    substs.insert(field_idx, (key.clone(), ty));
-                }
-            }
+        let (field_idx, base) = match existing_field {
+            Some((idx, (_, expect_ty))) => (idx, expect_ty.clone()),
             None => {
-                let field_idx = num_fields;
-                num_fields += 1;
-                let ty = infer_json_type(value, InferTy::Any)?;
-                substs.insert(field_idx, (key.into(), ty));
+                let idx = substs
+                    .iter()
+                    .filter(|&(&idx, _)| idx >= expected_fields.len())
+                    .find(|(_, (existing_key, _))| &**existing_key == key)
+                    .map(|(&idx, _)| idx)
+                    .unwrap_or_else(|| {
+                        num_fields += 1;
+                        num_fields - 1
+                    });
+                (idx, InferTy::Any)
             }
+        };
+
+        let ty = infer_json_type(value, base.clone())?;
+        if field_idx < expected_fields.len() && ty.ptr_eq(&base) {
+            substs.remove(&field_idx);
+        } else {
+            substs.insert(field_idx, (key.into(), ty));
         }
     }
 

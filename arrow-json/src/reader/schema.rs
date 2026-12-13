@@ -106,7 +106,7 @@ pub fn infer_json_schema<R: BufRead>(
         let decoded = decoder.decode(buf)?;
         reader.consume(decoded);
 
-        if decoded == 0 || decoder.has_read_max_records() {
+        if decoder.has_read_max_records() {
             break;
         }
     }
@@ -134,8 +134,14 @@ where
 {
     value_iter
         .into_iter()
-        .try_fold(InferTy::any(), |ty, record| {
-            infer_json_type(record?.borrow(), ty)
+        .try_fold(InferTy::empty_object(), |ty, record| {
+            let record = record?;
+            if matches!(record.borrow(), Value::Null) {
+                return Err(ArrowError::JsonError(
+                    "expected an object, found null".into(),
+                ));
+            }
+            infer_json_type(record.borrow(), ty)
         })?
         .into_schema()
 }
@@ -426,10 +432,54 @@ mod tests {
     }
 
     #[test]
+    fn test_read_all_rows_chunk_boundary() {
+        let mut data = "{\"a\":1}\n".repeat(1024);
+        data.push_str("{\"late\":true}\n");
+        let reader = BufReader::with_capacity(8192, Cursor::new(data));
+        let (_schema, record_count) = infer_json_schema(reader, None).unwrap();
+        assert_eq!(record_count, 1025); // Fail: only reads 1024, should read entire input
+    }
+
+    #[test]
+    fn test_nested_list_and_scalar_coercion() {
+        fn list_type_of(ty: DataType) -> DataType {
+            DataType::List(Arc::new(Field::new_list_field(ty, true)))
+        }
+        let data = b"{\"a\": [[1]]}\n{\"a\": 2}\n";
+        let (schema, _) = infer_json_schema(Cursor::new(data), None).unwrap();
+        // Inferred as just Int64; interesting case, not sure whats correct
+        assert_eq!(
+            schema,
+            Schema::new(vec![Field::new(
+                "a",
+                list_type_of(list_type_of(DataType::Int64)),
+                true,
+            )])
+        );
+    }
+
+    #[test]
     fn test_empty_input() {
         let values = std::iter::empty::<Result<Value, ArrowError>>();
         let schema = infer_json_schema_from_iterator(values).unwrap();
         assert_eq!(schema, Schema::empty());
+    }
+
+    #[test]
+    fn test_iterator_top_level_null_rejected() {
+        let values = vec![Ok(Value::Null)];
+        let err = infer_json_schema_from_iterator(values.into_iter()).unwrap_err();
+        assert!(err.to_string().contains("Json error:"));
+    }
+
+    #[test]
+    fn test_duplicate_fields() {
+        let data = r#"{"a":1,"a":"value"}"#;
+        let (schema, _) = infer_json_schema(Cursor::new(data), None).unwrap();
+        assert_eq!(
+            schema,
+            Schema::new(vec![Field::new("a", DataType::Utf8, true)])
+        );
     }
 
     #[test]
