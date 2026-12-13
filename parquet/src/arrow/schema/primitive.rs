@@ -19,7 +19,7 @@ pub fn convert_primitive(
     arrow_type_hint: Option<DataType>,
     hint_options: &ArrowTypeHintOptions
 ) -> Result<DataType> {
-    let physical_type = from_parquet(parquet_type)?;
+    let physical_type = from_parquet(parquet_type, hint_options)?;
     Ok(match arrow_type_hint {
         Some(hint) => apply_hint(physical_type, hint, hint_options),
         None => physical_type,
@@ -97,7 +97,7 @@ fn apply_hint(parquet: DataType, hint: DataType, hint_options: &ArrowTypeHintOpt
     }
 }
 
-fn from_parquet(parquet_type: &Type) -> Result<DataType> {
+fn from_parquet(parquet_type: &Type, hint_options: &ArrowTypeHintOptions) -> Result<DataType> {
     match parquet_type {
         Type::PrimitiveType {
             physical_type,
@@ -117,7 +117,7 @@ fn from_parquet(parquet_type: &Type) -> Result<DataType> {
                 PhysicalType::INT96 => Ok(DataType::Timestamp(TimeUnit::Nanosecond, None)),
                 PhysicalType::FLOAT => Ok(DataType::Float32),
                 PhysicalType::DOUBLE => Ok(DataType::Float64),
-                PhysicalType::BYTE_ARRAY => from_byte_array(basic_info, *precision, *scale),
+                PhysicalType::BYTE_ARRAY => from_byte_array(basic_info, *precision, *scale, hint_options),
                 PhysicalType::FIXED_LEN_BYTE_ARRAY => {
                     from_fixed_len_byte_array(basic_info, *scale, *precision, *type_length)
                 }
@@ -262,20 +262,20 @@ fn from_int64(info: &BasicTypeInfo, scale: i32, precision: i32) -> Result<DataTy
     }
 }
 
-fn from_byte_array(info: &BasicTypeInfo, precision: i32, scale: i32) -> Result<DataType> {
+fn from_byte_array(info: &BasicTypeInfo, precision: i32, scale: i32, hint_options: &ArrowTypeHintOptions) -> Result<DataType> {
     match (info.logical_type_ref(), info.converted_type()) {
-        (Some(LogicalType::String), _) => Ok(DataType::Utf8),
-        (Some(LogicalType::Json), _) => Ok(DataType::Utf8),
-        (Some(LogicalType::Bson), _) => Ok(DataType::Binary),
-        (Some(LogicalType::Enum), _) => Ok(DataType::Binary),
-        (Some(LogicalType::Geometry { .. }), _) => Ok(DataType::Binary),
-        (Some(LogicalType::Geography { .. }), _) => Ok(DataType::Binary),
-        (Some(LogicalType::_Unknown { .. }), _) => Ok(DataType::Binary),
-        (None, ConvertedType::NONE) => Ok(DataType::Binary),
-        (None, ConvertedType::JSON) => Ok(DataType::Utf8),
-        (None, ConvertedType::BSON) => Ok(DataType::Binary),
-        (None, ConvertedType::ENUM) => Ok(DataType::Binary),
-        (None, ConvertedType::UTF8) => Ok(DataType::Utf8),
+        (Some(LogicalType::String), _) => Ok(hint_options.apply_string_hint(DataType::Utf8)),
+        (Some(LogicalType::Json), _) => Ok(hint_options.apply_string_hint(DataType::Utf8)),
+        (Some(LogicalType::Bson), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
+        (Some(LogicalType::Enum), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
+        (Some(LogicalType::Geometry { .. }), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
+        (Some(LogicalType::Geography { .. }), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
+        (Some(LogicalType::_Unknown { .. }), _) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
+        (None, ConvertedType::NONE) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
+        (None, ConvertedType::JSON) => Ok(hint_options.apply_string_hint(DataType::Utf8)),
+        (None, ConvertedType::BSON) => Ok(hint_options.apply_binary_hint(DataType::Binary)),
+        (None, ConvertedType::ENUM) =>Ok(hint_options.apply_binary_hint(DataType::Binary)),
+        (None, ConvertedType::UTF8) => Ok(hint_options.apply_string_hint(DataType::Utf8)),
         (Some(LogicalType::Decimal(decimal)), _) => decimal_type(decimal.scale, decimal.precision),
         (None, ConvertedType::DECIMAL) => decimal_type(scale, precision),
         (logical, converted) => Err(arrow_err!(
