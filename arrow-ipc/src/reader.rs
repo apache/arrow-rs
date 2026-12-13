@@ -30,9 +30,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use arrow_array::*;
-use arrow_buffer::{
-    ArrowNativeType, BooleanBuffer, Buffer, MutableBuffer, NullBuffer, ScalarBuffer,
-};
+use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
 use arrow_data::{ArrayData, ArrayDataBuilder, UnsafeFlag};
 use arrow_schema::*;
 
@@ -997,17 +995,46 @@ fn get_dictionary_values(
     Ok(dictionary_values)
 }
 
-/// Read the data for a given block
-fn read_block<R: Read + Seek>(mut reader: R, block: &Block) -> Result<Buffer, ArrowError> {
-    reader.seek(SeekFrom::Start(block.offset() as u64))?;
-    let body_len = block.bodyLength().to_usize().unwrap();
-    let metadata_len = block.metaDataLength().to_usize().unwrap();
-    let total_len = body_len.checked_add(metadata_len).unwrap();
+/// Read the data for a given block, ensuring it lies within `0..max_end`.
+fn read_block<R: Read + Seek>(
+    mut reader: R,
+    block: &Block,
+    max_end: u64,
+) -> Result<Buffer, ArrowError> {
+    let offset = u64::try_from(block.offset()).map_err(|_| {
+        ArrowError::ParseError(format!("Invalid IPC block offset: {}", block.offset()))
+    })?;
+    let metadata_len = u64::try_from(block.metaDataLength()).map_err(|_| {
+        ArrowError::ParseError(format!(
+            "Invalid IPC block metadata length: {}",
+            block.metaDataLength()
+        ))
+    })?;
+    let body_len = u64::try_from(block.bodyLength()).map_err(|_| {
+        ArrowError::ParseError(format!(
+            "Invalid IPC block body length: {}",
+            block.bodyLength()
+        ))
+    })?;
+    let total_len_u64 = metadata_len + body_len;
+    let block_end = offset.checked_add(total_len_u64).ok_or_else(|| {
+        ArrowError::ParseError(format!(
+            "IPC block range overflow: offset ({offset}) + length ({total_len_u64})"
+        ))
+    })?;
+    if block_end > max_end {
+        return Err(ArrowError::ParseError(format!(
+            "IPC block extends beyond data section: offset ({offset}) + length ({total_len_u64}) = {block_end} > {max_end}"
+        )));
+    }
+    let total_len = usize::try_from(total_len_u64).map_err(|_| {
+        ArrowError::ParseError(format!(
+            "IPC block length {total_len_u64} exceeds addressable memory"
+        ))
+    })?;
 
-    let mut buf = MutableBuffer::try_from_len_zeroed(total_len)
-        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
-    reader.read_exact(&mut buf)?;
-    Ok(buf.into())
+    reader.seek(SeekFrom::Start(offset))?;
+    Ok(read_body_bounded(&mut reader, total_len)?.into())
 }
 
 /// One variadic buffer count is consumed per `BinaryView` or `Utf8View` column in
@@ -1030,10 +1057,17 @@ fn check_variadic_counts_consumed(variadic_counts: &VecDeque<i64>) -> Result<(),
 ///
 /// <https://arrow.apache.org/docs/format/Columnar.html#encapsulated-message-format>
 fn parse_message(buf: &[u8]) -> Result<Message::Message<'_>, ArrowError> {
-    let buf = match buf[..4] == CONTINUATION_MARKER {
-        true => &buf[8..],
-        false => &buf[4..],
+    let offset = if buf.get(..4) == Some(CONTINUATION_MARKER.as_slice()) {
+        8
+    } else {
+        4
     };
+    let buf = buf.get(offset..).ok_or_else(|| {
+        ArrowError::ParseError(format!(
+            "IPC message buffer too short: expected at least {offset} bytes, got {}",
+            buf.len()
+        ))
+    })?;
     crate::root_as_message(buf)
         .map_err(|err| ArrowError::ParseError(format!("Unable to get root as message: {err:?}")))
 }
@@ -1192,14 +1226,30 @@ impl FileDecoder {
         Ok(message)
     }
 
+    fn block_metadata_len(block: &Block, buf_len: usize) -> Result<usize, ArrowError> {
+        let metadata_len = usize::try_from(block.metaDataLength()).map_err(|_| {
+            ArrowError::ParseError(format!(
+                "Invalid IPC block metadata length: {}",
+                block.metaDataLength()
+            ))
+        })?;
+        if metadata_len > buf_len {
+            return Err(ArrowError::ParseError(format!(
+                "IPC block metadata length ({metadata_len}) exceeds buffer length ({buf_len})"
+            )));
+        }
+        Ok(metadata_len)
+    }
+
     /// Read the dictionary with the given block and data buffer
     pub fn read_dictionary(&mut self, block: &Block, buf: &Buffer) -> Result<(), ArrowError> {
-        let message = self.read_message(buf)?;
+        let metadata_len = Self::block_metadata_len(block, buf.len())?;
+        let message = self.read_message(&buf[..metadata_len])?;
         match message.header_type() {
             crate::MessageHeader::DictionaryBatch => {
                 let batch = message.header_as_dictionary_batch().unwrap();
                 read_dictionary_impl(
-                    &buf.slice(block.metaDataLength() as _),
+                    &buf.slice(metadata_len),
                     batch,
                     &self.schema,
                     &mut self.dictionaries,
@@ -1220,7 +1270,8 @@ impl FileDecoder {
         block: &Block,
         buf: &Buffer,
     ) -> Result<Option<RecordBatch>, ArrowError> {
-        let message = self.read_message(buf)?;
+        let metadata_len = Self::block_metadata_len(block, buf.len())?;
+        let message = self.read_message(&buf[..metadata_len])?;
         match message.header_type() {
             crate::MessageHeader::Schema => Err(ArrowError::IpcError(
                 "Not expecting a schema when messages are read".to_string(),
@@ -1231,7 +1282,7 @@ impl FileDecoder {
                 })?;
                 // read the block that makes up the record batch into a buffer
                 RecordBatchDecoder::try_new(
-                    &buf.slice(block.metaDataLength() as _),
+                    &buf.slice(metadata_len),
                     batch,
                     self.schema.clone(),
                     &self.dictionaries,
@@ -1325,24 +1376,31 @@ impl FileReaderBuilder {
     pub fn build<R: Read + Seek>(self, mut reader: R) -> Result<FileReader<R>, ArrowError> {
         // Space for ARROW_MAGIC (6 bytes) and length (4 bytes)
         let mut buffer = [0; 10];
-        reader.seek(SeekFrom::End(-10))?;
+        let trailer_start = reader.seek(SeekFrom::End(-10))?;
         reader.read_exact(&mut buffer)?;
 
         let footer_len = read_footer_length(buffer)?;
+        let footer_start = trailer_start
+            .checked_sub(footer_len as u64)
+            .ok_or_else(|| {
+                ArrowError::ParseError(format!(
+                    "Invalid footer length: {footer_len} exceeds available bytes ({trailer_start})"
+                ))
+            })?;
 
         // read footer
-        let mut footer_data = vec![0; footer_len];
-        reader.seek(SeekFrom::End(-10 - footer_len as i64))?;
-        reader.read_exact(&mut footer_data)?;
+        reader.seek(SeekFrom::Start(footer_start))?;
+        let footer_data = read_body_bounded(&mut reader, footer_len)?;
 
         let verifier_options = VerifierOptions {
             max_tables: self.max_footer_fb_tables,
             max_depth: self.max_footer_fb_depth,
             ..Default::default()
         };
-        let footer = crate::root_as_footer_with_opts(&verifier_options, &footer_data[..]).map_err(
-            |err| ArrowError::ParseError(format!("Unable to get root as footer: {err:?}")),
-        )?;
+        let footer = crate::root_as_footer_with_opts(&verifier_options, footer_data.as_slice())
+            .map_err(|err| {
+                ArrowError::ParseError(format!("Unable to get root as footer: {err:?}"))
+            })?;
 
         let blocks = footer.recordBatches().ok_or_else(|| {
             ArrowError::ParseError("Unable to get record batches from IPC Footer".to_string())
@@ -1386,7 +1444,7 @@ impl FileReaderBuilder {
         // Create an array of optional dictionary value arrays, one per field.
         if let Some(dictionaries) = footer.dictionaries() {
             for block in dictionaries {
-                let buf = read_block(&mut reader, block)?;
+                let buf = read_block(&mut reader, block, footer_start)?;
                 decoder.read_dictionary(block, &buf)?;
             }
         }
@@ -1396,6 +1454,7 @@ impl FileReaderBuilder {
             blocks: blocks.iter().copied().collect(),
             current_block: 0,
             total_blocks,
+            footer_start,
             decoder,
             schema: projected_schema,
             custom_metadata,
@@ -1467,6 +1526,9 @@ pub struct FileReader<R> {
 
     /// The total number of blocks, which may contain record batches and other types
     total_blocks: usize,
+
+    /// Byte offset where the IPC footer begins; blocks must lie within `0..footer_start`
+    footer_start: u64,
 
     /// User defined metadata
     custom_metadata: HashMap<String, String>,
@@ -1547,7 +1609,7 @@ impl<R: Read + Seek> FileReader<R> {
         self.current_block += 1;
 
         // read length
-        let buffer = read_block(&mut self.reader, block)?;
+        let buffer = read_block(&mut self.reader, block, self.footer_start)?;
         self.decoder.read_record_batch(block, &buffer)
     }
 
@@ -2075,7 +2137,7 @@ mod tests {
         ListBuilder, ListViewBuilder, PrimitiveRunBuilder, StringViewBuilder, UnionBuilder,
     };
     use arrow_array::types::*;
-    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer};
     use arrow_data::ArrayDataBuilder;
     use rstest::rstest;
 
@@ -4607,5 +4669,262 @@ mod tests {
             err.to_string().contains("Unexpected end of stream"),
             "unexpected error: {err}"
         );
+    }
+
+    fn ipc_file_with_blocks(dictionaries: &[Block], record_batches: &[Block]) -> (Vec<u8>, u64) {
+        use crate::r#gen::File::{Footer, FooterArgs};
+        use crate::r#gen::Schema::{Endianness, Schema as FbSchema, SchemaArgs};
+        use flatbuffers::FlatBufferBuilder;
+
+        let mut fbb = FlatBufferBuilder::new();
+        let fields = fbb.create_vector::<flatbuffers::WIPOffset<crate::Field<'_>>>(&[]);
+        let endianness = if cfg!(target_endian = "big") {
+            Endianness::Big
+        } else {
+            Endianness::Little
+        };
+        let schema = FbSchema::create(
+            &mut fbb,
+            &SchemaArgs {
+                endianness,
+                fields: Some(fields),
+                custom_metadata: None,
+                features: None,
+            },
+        );
+        let dicts = if dictionaries.is_empty() {
+            None
+        } else {
+            Some(fbb.create_vector(dictionaries))
+        };
+        let batches = fbb.create_vector(record_batches);
+        let footer = Footer::create(
+            &mut fbb,
+            &FooterArgs {
+                version: MetadataVersion::V5,
+                schema: Some(schema),
+                dictionaries: dicts,
+                recordBatches: Some(batches),
+                custom_metadata: None,
+            },
+        );
+        fbb.finish(footer, None);
+        let footer_data = fbb.finished_data();
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&crate::ARROW_MAGIC);
+        buf.extend_from_slice(&[0u8; 2]);
+        buf.extend_from_slice(&[0u8; 8]);
+        let footer_start = buf.len() as u64;
+        buf.extend_from_slice(footer_data);
+        buf.extend_from_slice(&(footer_data.len() as i32).to_le_bytes());
+        buf.extend_from_slice(&crate::ARROW_MAGIC);
+        (buf, footer_start)
+    }
+
+    #[test]
+    fn test_file_reader_rejects_footer_length_exceeding_file() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&crate::ARROW_MAGIC);
+        buf.extend_from_slice(&i32::MAX.to_le_bytes());
+        buf.extend_from_slice(&crate::ARROW_MAGIC);
+
+        let err = FileReader::try_new(Cursor::new(buf), None)
+            .expect_err("footer length exceeding available bytes must fail");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("Invalid footer length")),
+            "expected ParseError for footer length, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_reader_rejects_negative_block_offset() {
+        let (buf, _) = ipc_file_with_blocks(&[], &[Block::new(-1, 8, 0)]);
+        let mut reader = FileReader::try_new(Cursor::new(buf), None).unwrap();
+        let err = reader
+            .next()
+            .unwrap()
+            .expect_err("negative block offset must fail");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("Invalid IPC block offset")),
+            "expected ParseError for negative offset, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_reader_rejects_negative_block_metadata_length() {
+        let (buf, _) = ipc_file_with_blocks(&[], &[Block::new(8, -1, 0)]);
+        let mut reader = FileReader::try_new(Cursor::new(buf), None).unwrap();
+        let err = reader
+            .next()
+            .unwrap()
+            .expect_err("negative block metadata length must fail");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("Invalid IPC block metadata length")),
+            "expected ParseError for negative metadata length, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_reader_rejects_negative_block_body_length() {
+        let (buf, _) = ipc_file_with_blocks(&[], &[Block::new(8, 8, -1)]);
+        let mut reader = FileReader::try_new(Cursor::new(buf), None).unwrap();
+        let err = reader
+            .next()
+            .unwrap()
+            .expect_err("negative block body length must fail");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("Invalid IPC block body length")),
+            "expected ParseError for negative body length, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_reader_rejects_block_range_overflow() {
+        let (buf, _) = ipc_file_with_blocks(&[], &[Block::new(i64::MAX, i32::MAX, i64::MAX)]);
+        let mut reader = FileReader::try_new(Cursor::new(buf), None).unwrap();
+        let err = reader
+            .next()
+            .unwrap()
+            .expect_err("overflowing block range must fail");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("overflow")),
+            "expected ParseError for block overflow, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_reader_rejects_block_exceeding_file_length() {
+        // 44 TB declared body length on a tiny file must fail immediately without allocating.
+        let (buf, _) = ipc_file_with_blocks(&[], &[Block::new(8, 8, 44_000_000_000_000)]);
+        let mut reader = FileReader::try_new(Cursor::new(buf), None).unwrap();
+        let err = reader
+            .next()
+            .unwrap()
+            .expect_err("out-of-bounds block must fail without allocating");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("extends beyond data section")),
+            "expected ParseError for out-of-bounds block, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_reader_rejects_block_overlapping_footer() {
+        // `ipc_file_with_blocks` places the footer at byte offset 16 (6 magic + 2 padding + 8 data).
+        // A block ending at 17 extends 1 byte into the footer while remaining within file length.
+        let (buf, footer_start) = ipc_file_with_blocks(&[], &[Block::new(12, 5, 0)]);
+        assert_eq!(footer_start, 16);
+        assert!((footer_start as usize + 1) < buf.len());
+
+        let mut reader = FileReader::try_new(Cursor::new(buf), None).unwrap();
+        let err = reader
+            .next()
+            .unwrap()
+            .expect_err("block overlapping footer must fail");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("extends beyond data section")),
+            "expected ParseError for footer-overlapping block, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_reader_rejects_invalid_dictionary_block() {
+        let (buf, _) = ipc_file_with_blocks(&[Block::new(8, 8, 44_000_000_000_000)], &[]);
+        let err = FileReader::try_new(Cursor::new(buf), None)
+            .expect_err("invalid dictionary block must fail during FileReader initialization");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("extends beyond data section")),
+            "expected ParseError for invalid dictionary block, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_reader_rejects_empty_block_without_panicking() {
+        let (buf, _) = ipc_file_with_blocks(&[], &[Block::new(8, 0, 0)]);
+        let mut reader = FileReader::try_new(Cursor::new(buf), None).unwrap();
+        let err = reader
+            .next()
+            .unwrap()
+            .expect_err("empty block must return an error, not panic");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("too short")),
+            "expected ParseError for short message buffer, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_decoder_enforces_block_metadata_length() {
+        let schema = Arc::new(Schema::empty());
+        let mut decoder = FileDecoder::new(schema, MetadataVersion::V5);
+        let valid_msg = Buffer::from_vec(stream_with_declared_body(0, 0));
+
+        // Negative or out-of-bounds metadata length must be rejected for both entry points.
+        for bad_len in [-1, valid_msg.len() as i32 + 1] {
+            let block = Block::new(0, bad_len, 0);
+            assert!(matches!(
+                decoder.read_record_batch(&block, &valid_msg),
+                Err(ArrowError::ParseError(_))
+            ));
+            assert!(matches!(
+                decoder.read_dictionary(&block, &valid_msg),
+                Err(ArrowError::ParseError(_))
+            ));
+        }
+
+        // A short metadata length must not borrow trailing bytes from the buffer to pass parsing.
+        let truncated = Block::new(0, 8, 0);
+        assert!(matches!(
+            decoder.read_record_batch(&truncated, &valid_msg),
+            Err(ArrowError::ParseError(_))
+        ));
+    }
+
+    #[test]
+    fn test_file_reader_does_not_add_extra_seeks() {
+        struct CountingSeek<R> {
+            inner: R,
+            seeks: usize,
+        }
+
+        impl<R: Read> Read for CountingSeek<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+
+        impl<R: Seek> Seek for CountingSeek<R> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seeks += 1;
+                self.inner.seek(pos)
+            }
+        }
+
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+            (
+                "d",
+                Arc::new(DictionaryArray::<Int32Type>::from_iter(["x", "y", "x"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        let mut buf = Vec::new();
+        {
+            let mut writer = crate::writer::FileWriter::try_new(&mut buf, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let reader = CountingSeek {
+            inner: Cursor::new(buf),
+            seeks: 0,
+        };
+        let mut file_reader = FileReader::try_new(reader, None).unwrap();
+        // 2 seeks for trailer + footer, plus 1 seek for the dictionary block.
+        assert_eq!(file_reader.get_ref().seeks, 3);
+
+        let read_batch = file_reader.next().unwrap().unwrap();
+        assert_eq!(read_batch, batch);
+        assert_eq!(file_reader.get_ref().seeks, 4);
     }
 }
