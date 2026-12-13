@@ -1328,7 +1328,7 @@ fn test_arrow_schema_precedence() {
         builder.push(Field::new("col1", arrow_schema::DataType::Utf8, true));
         builder.push(Field::new("col2", arrow_schema::DataType::Binary, true));
         builder.push(Field::new(
-            "col2",
+            "col3",
             arrow_schema::DataType::LargeList(int32_field.clone()),
             true,
         ));
@@ -1357,7 +1357,7 @@ fn test_arrow_schema_precedence() {
             true,
         ));
         builder.push(Field::new(
-            "col2",
+            "col3",
             arrow_schema::DataType::LargeListView(int32_field.clone()),
             true,
         ));
@@ -1380,7 +1380,7 @@ fn test_arrow_schema_precedence() {
         builder.push(Field::new("col1", arrow_schema::DataType::Utf8, true));
         builder.push(Field::new("col2", arrow_schema::DataType::Binary, true));
         builder.push(Field::new(
-            "col2",
+            "col3",
             arrow_schema::DataType::List(int32_field.clone()),
             true,
         ));
