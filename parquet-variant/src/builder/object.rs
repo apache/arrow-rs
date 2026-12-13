@@ -151,6 +151,32 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
         Ok(())
     }
 
+    /// Adds the field named by entry `field_id` of the metadata dictionary, copying the encoded
+    /// `value` as is.
+    ///
+    /// The caller must ensure that `field_id`, and every field id inside `value`, belong to the
+    /// builder's metadata dictionary. For example, during shredding, when copying fields to the
+    /// output (residual) variant that are not shredded.
+    pub fn insert_encoded(&mut self, field_id: u32, value: &[u8]) -> Result<(), ArrowError> {
+        let state = &mut self.parent_state;
+        let field_start = state.value_builder.offset() - state.saved_value_builder_offset;
+        // Check before writing, so that a rejected duplicate leaves the object unchanged
+        match self.fields.entry(field_id) {
+            Entry::Occupied(_) if self.validate_unique_fields => {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Duplicate field name: {}",
+                    state.metadata_builder.field_name(field_id as _)
+                )));
+            }
+            Entry::Occupied(mut entry) => *entry.get_mut() = field_start,
+            Entry::Vacant(entry) => {
+                entry.insert(field_start);
+            }
+        }
+        state.value_builder.append_slice(value);
+        Ok(())
+    }
+
     /// Builder style API for adding a field with key and value to the object
     ///
     /// Same as [`ObjectBuilder::insert`], but returns `self` for chaining.
@@ -251,9 +277,7 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
         let metadata_builder = self.parent_state.metadata_builder();
 
         self.fields.sort_by(|&field_a_id, _, &field_b_id, _| {
-            let field_a_name = metadata_builder.field_name(field_a_id as usize);
-            let field_b_name = metadata_builder.field_name(field_b_id as usize);
-            field_a_name.cmp(field_b_name)
+            metadata_builder.cmp_field_names(field_a_id, field_b_id)
         });
 
         let max_id = self.fields.iter().map(|(i, _)| *i).max().unwrap_or(0);
@@ -514,6 +538,41 @@ mod tests {
             vec![("name", Variant::from("Metta World Peace"))],
             obj.iter().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_insert_encoded_duplicate() {
+        // Int8 values 7 and 8, encoded
+        let (seven, eight) = ([3 << 2, 7], [3 << 2, 8]);
+        for validate_unique_fields in [true, false] {
+            let mut builder = VariantBuilder::new().with_field_names(["a"]);
+            let mut object = builder
+                .new_object()
+                .with_validate_unique_fields(validate_unique_fields);
+            object.insert_encoded(0, &seven).unwrap();
+            // A rejected duplicate leaves the first value, and an accepted one replaces it
+            let expected = match object.insert_encoded(0, &eight) {
+                Err(err) => {
+                    assert!(validate_unique_fields);
+                    assert_eq!(
+                        err.to_string(),
+                        "Invalid argument error: Duplicate field name: a"
+                    );
+                    7i8
+                }
+                Ok(()) => {
+                    assert!(!validate_unique_fields);
+                    8i8
+                }
+            };
+            object.finish();
+
+            let (metadata, value) = builder.finish();
+            let variant = Variant::try_new(&metadata, &value).unwrap();
+            let object = variant.as_object().unwrap();
+            assert_eq!(object.len(), 1);
+            assert_eq!(object.get("a"), Some(Variant::from(expected)));
+        }
     }
 
     #[test]
