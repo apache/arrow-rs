@@ -76,7 +76,7 @@ pub(crate) struct ArrowSchemaOptions {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct ParquetToArrowSchemaOptions<'a> {
+pub(crate) struct ParquetToArrowSchemaOptions<'a> {
     pub fields_hint: Option<&'a Fields>,
     pub arrow_schema_options: ArrowSchemaOptions,
 }
