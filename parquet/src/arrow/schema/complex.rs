@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::arrow::schema::{ArrowSchemaOptions, ParquetToArrowSchemaOptions};
+use crate::arrow::schema::{ArrowListType, ArrowSchemaOptions, ParquetToArrowSchemaOptions};
 use crate::arrow::schema::extension::try_add_extension_type;
 use crate::arrow::schema::primitive::convert_primitive;
 use crate::arrow::schema::virtual_type::{RowGroupIndex, RowNumber};
@@ -49,12 +49,19 @@ impl ParquetField {
     /// Converts `self` into an arrow list, with its current type as the field type
     ///
     /// This is used to convert repeated columns, into their arrow representation
-    fn into_list(self, name: &str) -> Self {
+    fn into_list(self, name: &str, list_type_override: &Option<ArrowListType>) -> Self {
+        let item_field = Arc::new(Field::new(name, self.arrow_type.clone(), false));
+        let arrow_type = if let Some(list_type_override) = list_type_override {
+            list_type_override.apply_override(item_field)
+        } else {
+            DataType::List(item_field)
+        };
+
         ParquetField {
             rep_level: self.rep_level,
             def_level: self.def_level,
             nullable: false,
-            arrow_type: DataType::List(Arc::new(Field::new(name, self.arrow_type.clone(), false))),
+            arrow_type: arrow_type,
             field_type: ParquetFieldType::Group {
                 children: vec![self],
             },
@@ -70,9 +77,10 @@ impl ParquetField {
     fn into_list_with_arrow_list_hint(
         self,
         parquet_field_type: &Type,
-        list_data_type: Option<DataType>,
+        list_data_type_hint: Option<DataType>,
+        list_data_type_override: &Option<ArrowListType>,
     ) -> Result<Self, ParquetError> {
-        let arrow_field = match &list_data_type {
+        let arrow_field = match &list_data_type_hint {
             Some(
                 DataType::List(field_hint)
                 | DataType::LargeList(field_hint)
@@ -80,7 +88,7 @@ impl ParquetField {
             ) => Some(field_hint.as_ref()),
             Some(_) => {
                 return Err(general_err!(
-                    "Internal error: should be validated earlier that list_data_type is only a type of list"
+                    "Internal error: should be validated earlier that list_data_type_hint is only a type of list"
                 ));
             }
             None => None,
@@ -95,18 +103,24 @@ impl ParquetField {
         )?
         .with_nullable(false);
 
-        Ok(ParquetField {
-            rep_level: self.rep_level,
-            def_level: self.def_level,
-            nullable: false,
-            arrow_type: match list_data_type {
+        let arrow_type = if let Some(list_type_override) = list_data_type_override {
+            list_type_override.apply_override(Arc::new(arrow_field))
+        } else { 
+            match list_data_type_hint {
                 Some(DataType::List(_)) => DataType::List(Arc::new(arrow_field)),
                 Some(DataType::LargeList(_)) => DataType::LargeList(Arc::new(arrow_field)),
                 Some(DataType::FixedSizeList(_, len)) => {
                     DataType::FixedSizeList(Arc::new(arrow_field), len)
                 }
-                _ => DataType::List(Arc::new(arrow_field)),
-            },
+                _ => DataType::List(Arc::new(arrow_field))
+            }
+        };
+
+        Ok(ParquetField {
+            rep_level: self.rep_level,
+            def_level: self.def_level,
+            nullable: false,
+            arrow_type: arrow_type,
             field_type: ParquetFieldType::Group {
                 children: vec![self],
             },
@@ -166,7 +180,7 @@ struct VisitorContext<'a> {
     /// [1]: https://github.com/apache/parquet-format/blob/38818fa0e7efd54b535001a4448030a40619c2a3/LogicalTypes.md?plain=1#L718-L806
     treat_repeated_as_list_arrow_hint: bool,
 
-    arrow_type_hint_options: &'a ArrowSchemaOptions
+    arrow_schema_options: &'a ArrowSchemaOptions
 }
 
 impl<'a> VisitorContext<'a> {
@@ -230,7 +244,7 @@ impl Visitor {
             _ => context.data_type.clone(),
         };
 
-        let arrow_type = convert_primitive(primitive_type, primitive_arrow_data_type, &context.arrow_type_hint_options)?;
+        let arrow_type = convert_primitive(primitive_type, primitive_arrow_data_type, &context.arrow_schema_options)?;
 
         let primitive_field = ParquetField {
             rep_level,
@@ -243,11 +257,12 @@ impl Visitor {
             },
         };
 
+        let list_type_override = &context.arrow_schema_options.list_override;
         Ok(Some(match repetition {
             Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => {
-                primitive_field.into_list_with_arrow_list_hint(primitive_type, context.data_type)?
+                primitive_field.into_list_with_arrow_list_hint(primitive_type, context.data_type, &list_type_override)?
             }
-            Repetition::REPEATED => primitive_field.into_list(primitive_type.name()),
+            Repetition::REPEATED => primitive_field.into_list(primitive_type.name(), list_type_override),
             _ => primitive_field,
         }))
     }
@@ -338,7 +353,7 @@ impl Visitor {
                 // and needs to be unwrapped accordingly.
                 treat_repeated_as_list_arrow_hint: true,
 
-                arrow_type_hint_options: context.arrow_type_hint_options
+                arrow_schema_options: context.arrow_schema_options
             };
 
             if let Some(child) = self.dispatch(parquet_field, child_ctx)? {
@@ -361,11 +376,13 @@ impl Visitor {
             field_type: ParquetFieldType::Group { children },
         };
 
+        let list_type_override = &context.arrow_schema_options.list_override;
+
         Ok(Some(match repetition {
             Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => {
-                struct_field.into_list_with_arrow_list_hint(struct_type, context.data_type)?
+                struct_field.into_list_with_arrow_list_hint(struct_type, context.data_type, list_type_override)?
             }
-            Repetition::REPEATED => struct_field.into_list(struct_type.name()),
+            Repetition::REPEATED => struct_field.into_list(struct_type.name(), list_type_override),
             _ => struct_field,
         }))
     }
@@ -462,7 +479,7 @@ impl Visitor {
                 // Key is not repeated
                 treat_repeated_as_list_arrow_hint: false,
 
-                arrow_type_hint_options: context.arrow_type_hint_options
+                arrow_schema_options: context.arrow_schema_options
             };
 
             self.dispatch(map_key, context)?
@@ -476,7 +493,7 @@ impl Visitor {
                 // Value type can be repeated
                 treat_repeated_as_list_arrow_hint: true,
 
-                arrow_type_hint_options: context.arrow_type_hint_options
+                arrow_schema_options: context.arrow_schema_options
             };
 
             self.dispatch(map_value, context)?
@@ -575,7 +592,7 @@ impl Visitor {
                 def_level,
                 data_type: arrow_field.map(|f| f.data_type().clone()),
                 treat_repeated_as_list_arrow_hint: false,
-                arrow_type_hint_options: context.arrow_type_hint_options
+                arrow_schema_options: context.arrow_schema_options
             };
 
             return match self.visit_primitive(repeated_field, context) {
@@ -608,7 +625,7 @@ impl Visitor {
                 def_level,
                 data_type: arrow_field.map(|f| f.data_type().clone()),
                 treat_repeated_as_list_arrow_hint: false,
-                arrow_type_hint_options: context.arrow_type_hint_options
+                arrow_schema_options: context.arrow_schema_options
             };
 
             return match self.visit_struct(repeated_field, context) {
@@ -630,13 +647,14 @@ impl Visitor {
             rep_level,
             data_type: arrow_field.map(|f| f.data_type().clone()),
             treat_repeated_as_list_arrow_hint: true,
-            arrow_type_hint_options: context.arrow_type_hint_options
+            arrow_schema_options: context.arrow_schema_options
         };
 
         match self.dispatch(item_type, new_context) {
             Ok(Some(item)) => {
                 let item_field = Arc::new(convert_field(item_type, &item, arrow_field, true)?);
 
+                
                 // Use arrow type as hint for index size
                 let arrow_type = match context.data_type {
                     Some(DataType::LargeList(_)) => DataType::LargeList(item_field),
@@ -647,6 +665,9 @@ impl Visitor {
                     Some(DataType::LargeListView(_)) => DataType::LargeListView(item_field),
                     _ => DataType::List(item_field),
                 };
+
+                // Applies the type override if present.
+                let arrow_type = context.arrow_schema_options.apply_list_override(arrow_type);
 
                 Ok(Some(ParquetField {
                     rep_level,
@@ -796,7 +817,7 @@ pub fn convert_schema(
         def_level: 0,
         data_type: parquet_to_arrow_schema_options.fields_hint.map(|fields| DataType::Struct(fields.clone())),
         treat_repeated_as_list_arrow_hint: true,
-        arrow_type_hint_options: &parquet_to_arrow_schema_options.type_hint_options
+        arrow_schema_options: &parquet_to_arrow_schema_options.arrow_schema_options
 
     };
 
@@ -816,7 +837,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
         data_type: None,
         // We might be inside list
         treat_repeated_as_list_arrow_hint: false,
-        arrow_type_hint_options: &ArrowSchemaOptions::default()
+        arrow_schema_options: &ArrowSchemaOptions::default()
     };
 
     Ok(visitor.dispatch(parquet_type, context)?.unwrap())
