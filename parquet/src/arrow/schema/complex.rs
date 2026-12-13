@@ -845,7 +845,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
 
 #[cfg(test)]
 mod tests {
-use crate::arrow::schema::ParquetToArrowSchemaOptions;
+use crate::arrow::schema::{ParquetField, ParquetFieldType, ParquetToArrowSchemaOptions};
 use crate::arrow::schema::complex::convert_schema;
     use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
     use crate::schema::parser::parse_message_type;

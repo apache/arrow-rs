@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 pub use crate::arrow::array_reader::RowGroups;
 use crate::arrow::array_reader::{ArrayReader, ArrayReaderBuilder};
-use crate::arrow::schema::{ArrowBinaryType, ArrowStringType, ArrowSchemaOptions, ParquetToArrowSchemaOptions, parquet_to_arrow_field_levels_with_virtual_with_options};
+use crate::arrow::schema::{ArrowBinaryType, ArrowListType, ArrowSchemaOptions, ArrowStringType, ParquetToArrowSchemaOptions, parquet_to_arrow_field_levels_with_virtual_with_options};
 use crate::arrow::schema::{
     ParquetField, parquet_to_arrow_schema_and_fields, virtual_type::is_virtual_column,
 };
@@ -579,8 +579,8 @@ pub struct ArrowReaderOptions {
     supplied_schema: Option<SchemaRef>,
 
     arrow_string_type: Option<ArrowStringType>,
-
     arrow_binary_type: Option<ArrowBinaryType>,
+    arrow_list_type: Option<ArrowListType>,
 
     column_index: PageIndexPolicy,
     offset_index: PageIndexPolicy,
@@ -738,8 +738,8 @@ impl ArrowReaderOptions {
     /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
     /// 
     /// Takes precedence over any embedded Arrow schema in the metadata.
-    pub fn with_arrow_string_type(mut self, string_hint: ArrowStringType) -> Self {
-        self.arrow_string_type = Some(string_hint);
+    pub fn with_arrow_string_type(mut self, string_type: ArrowStringType) -> Self {
+        self.arrow_string_type = Some(string_type);
         self
     }
 
@@ -749,8 +749,19 @@ impl ArrowReaderOptions {
     /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
     /// 
     /// Takes precedence over any embedded Arrow schema in the metadata.
-    pub fn with_arrow_binary_type(mut self, binary_hint: ArrowBinaryType) -> Self {
-        self.arrow_binary_type = Some(binary_hint);
+    pub fn with_arrow_binary_type(mut self, binary_type: ArrowBinaryType) -> Self {
+        self.arrow_binary_type = Some(binary_type);
+        self
+    }
+
+    /// Specifies which Arrow list array variant to use when reading Parquet
+    /// columns that decode to Arrow list arrays.
+    /// 
+    /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
+    /// 
+    /// Takes precedence over any embedded Arrow schema in the metadata.
+    pub fn with_arrow_list_type(mut self, list_type: ArrowListType) -> Self {
+        self.arrow_list_type = Some(list_type);
         self
     }
 
@@ -1149,6 +1160,7 @@ impl ArrowReaderMetadata {
                     &&&ArrowSchemaOptions::default()
                         .with_string_override(options.arrow_string_type.clone())
                         .with_binary_override(options.arrow_binary_type.clone())
+                        .with_list_override(options.arrow_list_type.clone())
                 )?;
 
                 Ok(Self {
