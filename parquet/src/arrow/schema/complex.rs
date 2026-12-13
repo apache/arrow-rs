@@ -49,7 +49,7 @@ impl ParquetField {
     /// Converts `self` into an arrow list, with its current type as the field type
     ///
     /// This is used to convert repeated columns, into their arrow representation
-    fn into_list(self, name: &str, list_type_override: &Option<ArrowListType>) -> Self {
+    fn into_list(self, name: &str, list_type_override: Option<&ArrowListType>) -> Self {
         let item_field = Arc::new(Field::new(name, self.arrow_type.clone(), false));
         let arrow_type = if let Some(list_type_override) = list_type_override {
             list_type_override.apply_override(item_field)
@@ -61,7 +61,7 @@ impl ParquetField {
             rep_level: self.rep_level,
             def_level: self.def_level,
             nullable: false,
-            arrow_type: arrow_type,
+            arrow_type,
             field_type: ParquetFieldType::Group {
                 children: vec![self],
             },
@@ -78,7 +78,7 @@ impl ParquetField {
         self,
         parquet_field_type: &Type,
         list_data_type_hint: Option<DataType>,
-        list_data_type_override: &Option<ArrowListType>,
+        list_data_type_override: Option<&ArrowListType>,
     ) -> Result<Self, ParquetError> {
         let arrow_field = match &list_data_type_hint {
             Some(
@@ -120,7 +120,7 @@ impl ParquetField {
             rep_level: self.rep_level,
             def_level: self.def_level,
             nullable: false,
-            arrow_type: arrow_type,
+            arrow_type,
             field_type: ParquetFieldType::Group {
                 children: vec![self],
             },
@@ -183,7 +183,7 @@ struct VisitorContext<'a> {
     arrow_schema_options: &'a ArrowSchemaOptions,
 }
 
-impl<'a> VisitorContext<'a> {
+impl VisitorContext<'_> {
     /// Compute the resulting definition level, repetition level and nullability
     /// for a child field with the given [`Repetition`]
     fn levels(&self, repetition: Repetition) -> (i16, i16, bool) {
@@ -247,7 +247,7 @@ impl Visitor {
         let arrow_type = convert_primitive(
             primitive_type,
             primitive_arrow_data_type,
-            &context.arrow_schema_options,
+            context.arrow_schema_options,
         )?;
 
         let primitive_field = ParquetField {
@@ -267,10 +267,10 @@ impl Visitor {
                 .into_list_with_arrow_list_hint(
                     primitive_type,
                     context.data_type,
-                    &list_type_override,
+                    list_type_override.as_ref(),
                 )?,
             Repetition::REPEATED => {
-                primitive_field.into_list(primitive_type.name(), list_type_override)
+                primitive_field.into_list(primitive_type.name(), list_type_override.as_ref())
             }
             _ => primitive_field,
         }))
@@ -392,9 +392,9 @@ impl Visitor {
                 .into_list_with_arrow_list_hint(
                     struct_type,
                     context.data_type,
-                    list_type_override,
+                    list_type_override.as_ref(),
                 )?,
-            Repetition::REPEATED => struct_field.into_list(struct_type.name(), list_type_override),
+            Repetition::REPEATED => struct_field.into_list(struct_type.name(), list_type_override.as_ref()),
             _ => struct_field,
         }))
     }

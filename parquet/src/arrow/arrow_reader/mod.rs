@@ -1159,7 +1159,7 @@ impl ArrowReaderMetadata {
                     ProjectionMask::all(),
                     kv_metadata,
                     &options.virtual_columns,
-                    &&&ArrowSchemaOptions::default()
+                    &ArrowSchemaOptions::default()
                         .with_string_override(options.arrow_string_type.clone())
                         .with_binary_override(options.arrow_binary_type.clone())
                         .with_list_override(options.arrow_list_type.clone()),

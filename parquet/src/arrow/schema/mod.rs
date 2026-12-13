@@ -272,7 +272,6 @@ pub struct FieldLevels {
 /// and its embedded arrow schema. The parquet `schema` must be treated as authoritative in such
 /// an event. See [#1663](https://github.com/apache/arrow-rs/issues/1663) for more information
 ///
-
 /// [`parquet_to_arrow_schema`] for decoding metadata from a parquet file.
 pub fn parquet_to_arrow_field_levels(
     schema: &SchemaDescriptor,
@@ -3084,6 +3083,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn test_arrow_list_type_apply_override() {
         let item_field = Arc::new(Field::new("item", DataType::UInt16, true));
         assert_eq!(
