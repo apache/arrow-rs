@@ -2675,6 +2675,7 @@ dependencies = [
  "proptest",
  "rand",
  "ring",
+ "rstest",
  "seq-macro",
  "serde",
  "serde_json",

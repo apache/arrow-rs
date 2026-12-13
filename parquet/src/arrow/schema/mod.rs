@@ -2990,4 +2990,39 @@ mod tests {
                 .contains("is not a virtual column")
         );
     }
+
+    #[test]
+    fn test_arrow_binary_type_apply_hint() {
+        assert_eq!(ArrowBinaryType::Binary.apply_hint(), DataType::Binary);
+        assert_eq!(ArrowBinaryType::LargeBinary.apply_hint(), DataType::LargeBinary);
+        assert_eq!(ArrowBinaryType::BinaryView.apply_hint(), DataType::BinaryView);
+    }
+
+    #[test]
+    fn test_arrow_string_type_apply_hint() {
+        assert_eq!(ArrowStringType::Utf8.apply_hint(), DataType::Utf8);
+        assert_eq!(ArrowStringType::LargeUtf8.apply_hint(), DataType::LargeUtf8);
+        assert_eq!(ArrowStringType::Utf8View.apply_hint(), DataType::Utf8View);
+    }
+
+    #[test]
+    fn test_apply_arrow_type_hints() {
+        let options = ArrowTypeHintOptions::default();
+        assert!(options.binary_type_hint.is_none());
+        assert!(options.string_type_hint.is_none());
+
+        // Returns the original data type if the arrow type hint is not provided.
+        assert_eq!(options.apply_binary_hint(DataType::BinaryView), DataType::BinaryView);
+        assert_eq!(options.apply_string_hint(DataType::LargeUtf8), DataType::LargeUtf8);
+    
+        // Returns the data type associated with the binary type hint if provided.
+        let options = ArrowTypeHintOptions::default()
+            .with_binary_type_hint(Some(ArrowBinaryType::LargeBinary));
+        assert_eq!(options.apply_binary_hint(DataType::BinaryView), DataType::LargeBinary);
+
+        // Returns the data type associated with the string type hint if provided.
+        let options = ArrowTypeHintOptions::default()
+            .with_string_type_hint(Some(ArrowStringType::Utf8View));
+        assert_eq!(options.apply_binary_hint(DataType::LargeUtf8), DataType::Utf8View);
+    }
 }

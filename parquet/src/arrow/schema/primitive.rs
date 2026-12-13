@@ -338,8 +338,12 @@ fn from_fixed_len_byte_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::schema::{ArrowBinaryType, ArrowStringType};
+    use crate::basic::Type::BYTE_ARRAY;
     use crate::basic::{DecimalType, Repetition};
     use crate::schema::types::Type;
+
+    use rstest::*;
 
     // The PrimitiveTypeBuilder rejects bad lengths at construction. To exercise
     // the reader-side checks, build a valid type then overwrite its type_length,
@@ -445,5 +449,69 @@ mod tests {
             convert_primitive(&flba_interval(12), None, &ArrowTypeHintOptions::default()).unwrap(),
             DataType::Interval(IntervalUnit::DayTime)
         );
+    }
+
+    fn parquet_byte_type(maybe_logical_type: Option<LogicalType>, converted_type: ConvertedType) -> Type {
+        Type::primitive_type_builder("a", BYTE_ARRAY)
+            .with_logical_type(maybe_logical_type)
+            .with_converted_type(converted_type)
+            .build()
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::logical_string_type(Some(LogicalType::String), ConvertedType::NONE)]
+    #[case::logical_string_type(None, ConvertedType::UTF8)]
+    fn test_precedence_type_override_and_hint(
+        #[case] maybe_logical_type: Option<LogicalType>,
+        #[case] converted_type: ConvertedType)
+    {
+        let string_parquet_type = parquet_byte_type(maybe_logical_type, converted_type);
+
+        let default_options = ArrowTypeHintOptions::default();
+        let large_utf8_options = ArrowTypeHintOptions::default().with_string_type_hint(Some(ArrowStringType::LargeUtf8));
+
+        // Neither a type hint not a type override provided. Arrow type derived from the parquet type.
+        let arrow_type = convert_primitive(&string_parquet_type, None, &default_options).unwrap();
+        assert_eq!(arrow_type, DataType::Utf8);
+
+        // Type hint provided without an override. Arrow type derived from the type hint.
+        let arrow_type = convert_primitive(&string_parquet_type, Some(DataType::Utf8View), &default_options).unwrap();
+        assert_eq!(arrow_type, DataType::Utf8View);
+
+        // Override provided without a type hint. Arrow type derrived from the override.
+        let arrow_type = convert_primitive(&string_parquet_type, None, &large_utf8_options).unwrap();
+        assert_eq!(arrow_type, DataType::LargeUtf8);
+
+        // Both type hint and type override provided. Arrow type derived from the override.
+        let arrow_type = convert_primitive(&string_parquet_type, Some(DataType::Utf8View), &large_utf8_options).unwrap();
+        assert_eq!(arrow_type, DataType::LargeUtf8);
+    }
+
+    #[rstest]
+    #[case::logical_string(Some(LogicalType::String), ConvertedType::NONE, DataType::Utf8View)]
+    #[case::logical_json(Some(LogicalType::Json), ConvertedType::NONE, DataType::Utf8View)]
+    #[case::logical_bson(Some(LogicalType::Bson), ConvertedType::NONE, DataType::BinaryView)]
+    #[case::logical_enum(Some(LogicalType::Enum), ConvertedType::NONE, DataType::BinaryView)]
+    #[case::logical_geometry(Some(LogicalType::geometry(None)),  ConvertedType::NONE, DataType::BinaryView)]
+    #[case::logical_geography(Some(LogicalType::geography(None, None)), ConvertedType::NONE, DataType::BinaryView)]
+    #[case::logical_unknown(Some(LogicalType::_Unknown { field_id: 1 }), ConvertedType::NONE, DataType::BinaryView)]
+    #[case::converted_none(None, ConvertedType::NONE, DataType::BinaryView)]
+    #[case::converted_json(None, ConvertedType::JSON, DataType::Utf8View)]
+    #[case::converted_bson(None, ConvertedType::BSON, DataType::BinaryView)]
+    #[case::converted_enum(None, ConvertedType::ENUM, DataType::BinaryView)]
+    #[case::converted_utf8(None, ConvertedType::UTF8, DataType::Utf8View)]
+    fn test_from_byte_array_type_override(
+        #[case] maybe_logical_type: Option<LogicalType>,
+        #[case] converted_type: ConvertedType,
+        #[case] expected_arrow_type: DataType)
+    {
+        let options = ArrowTypeHintOptions::default()
+            .with_string_type_hint(Some(ArrowStringType::Utf8View))
+            .with_binary_type_hint(Some(ArrowBinaryType::BinaryView));
+
+        let parquet_type = parquet_byte_type(maybe_logical_type, converted_type);
+        let arrow_type = from_parquet(&parquet_type, &options).unwrap();
+        assert_eq!(arrow_type, expected_arrow_type);
     }
 }
