@@ -801,7 +801,8 @@ impl<'a> MutableArrayData<'a> {
     /// Returns an error if
     /// * `index` >= the number of source arrays,
     /// * `start..end` is not a valid range within the `index`th array, or
-    /// * offset arithmetic overflows the underlying integer type.
+    /// * offset arithmetic overflows the underlying integer type, or
+    /// * the output exceeds a run-end type's capacity ([`ArrowError::RunEndIndexOverflowError`]).
     pub fn try_extend(&mut self, index: usize, start: usize, end: usize) -> Result<(), ArrowError> {
         let Some(array_len) = self.arrays.get(index).map(|array| array.len()) else {
             return Err(ArrowError::InvalidArgumentError(format!(
@@ -856,7 +857,8 @@ impl<'a> MutableArrayData<'a> {
     /// # Errors
     ///
     /// Returns an error if this [`MutableArrayData`] was not created with `use_nulls` and none
-    /// of the source arrays are nullable, or if the run-end counter overflows.
+    /// of the source arrays are nullable. Returns [`ArrowError::RunEndIndexOverflowError`] if
+    /// the output exceeds a run-end type's capacity.
     pub fn try_extend_nulls(&mut self, len: usize) -> Result<(), ArrowError> {
         if self.data.null_buffer.is_none() {
             return Err(ArrowError::InvalidArgumentError(

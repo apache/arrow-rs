@@ -714,7 +714,7 @@ mod tests {
         GenericListBuilder, Int32Builder as Int32ArrayBuilder, Int64Builder, ListViewBuilder,
         MapBuilder, StringBuilder, StringDictionaryBuilder,
     };
-    use arrow_schema::{Field, Schema};
+    use arrow_schema::{Field, Schema, UnionFields};
     use std::fmt::Debug;
 
     #[test]
@@ -2076,6 +2076,43 @@ mod tests {
 
         let err = concat(&[&array1, &array2]).unwrap_err();
         assert!(matches!(err, ArrowError::RunEndIndexOverflowError));
+    }
+
+    #[test]
+    fn test_concat_list_run_end_index_overflow() {
+        let values = RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![20_000]),
+            &Int32Array::from(vec![7]),
+        )
+        .unwrap();
+        let field = Arc::new(Field::new("item", values.data_type().clone(), true));
+        let offsets = OffsetBuffer::from_lengths([values.len()]);
+        let list = ListArray::new(field, offsets, Arc::new(values), None);
+
+        let err = concat(&[&list, &list]).unwrap_err();
+        assert!(
+            matches!(err, ArrowError::RunEndIndexOverflowError),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_concat_sparse_union_run_end_index_overflow() {
+        let values = RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![20_000]),
+            &Int32Array::from(vec![7]),
+        )
+        .unwrap();
+        let field = Field::new("item", values.data_type().clone(), true);
+        let fields = UnionFields::try_new([0], [field]).unwrap();
+        let type_ids = vec![0; values.len()].into();
+        let union = UnionArray::try_new(fields, type_ids, None, vec![Arc::new(values)]).unwrap();
+
+        let err = concat(&[&union, &union]).unwrap_err();
+        assert!(
+            matches!(err, ArrowError::RunEndIndexOverflowError),
+            "{err:?}"
+        );
     }
 
     #[test]
