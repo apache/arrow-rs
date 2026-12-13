@@ -369,17 +369,20 @@ impl<W: Write + Send> ArrowWriter<W> {
     ///
     /// This writes the rows that [`filter_record_batch`] would return for the same
     /// selection, as [`Self::write`] would write them, but without first copying them to a
-    /// new batch. The pages of a nullable column can still differ when one call writes rows
-    /// to more than one row group and only some of them have nulls in that column.
+    /// new batch. The pages of a nullable column can still differ when the writer splits the
+    /// rows of one call, at a row group boundary or to apply a row group byte limit, and only
+    /// some of the parts have nulls in that column.
     ///
     /// With content-defined chunking enabled, this writes a filtered copy of `batch` with
     /// [`Self::write`].
     ///
-    /// A `selection` that selects no rows writes nothing. This fails, without writing any
-    /// rows, if `selection` does not span exactly `batch.num_rows()` rows, and otherwise as
-    /// [`Self::write`] would for the filtered batch. Run-end encoded arrays and dictionaries
-    /// of nested values are expanded for the skipped rows too, however, which fails if the
-    /// expanded values are more than an array of their type can hold.
+    /// A `selection` that selects no rows writes nothing. This returns an error, without
+    /// writing any rows, if `selection` does not span exactly `batch.num_rows()` rows.
+    /// Otherwise it fails in the same cases as [`Self::write`] for the filtered batch, though
+    /// the row indices in error messages can differ, with one exception: run-end encoded
+    /// arrays, and dictionaries of values other than strings and binary, are expanded for the
+    /// skipped rows too. That takes time and memory, and fails if the expanded values are more
+    /// than an array of their type can hold.
     ///
     /// [`filter_record_batch`]: arrow_select::filter::filter_record_batch
     ///
