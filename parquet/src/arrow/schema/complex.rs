@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::arrow::arrow_reader::ArrowTypeHintOptions;
+use crate::arrow::schema::{ArrowTypeHintOptions, ParquetToArrowSchemaOptions};
 use crate::arrow::schema::extension::try_add_extension_type;
 use crate::arrow::schema::primitive::convert_primitive;
 use crate::arrow::schema::virtual_type::{RowGroupIndex, RowNumber};
@@ -14,7 +14,7 @@ use crate::basic::{ConvertedType, Repetition};
 use crate::errors::ParquetError;
 use crate::errors::Result;
 use crate::schema::types::{SchemaDescriptor, Type, TypePtr};
-use arrow_schema::{DataType, Field, Fields, SchemaBuilder, extension::ExtensionType};
+use arrow_schema::{DataType, Field, SchemaBuilder, extension::ExtensionType};
 
 fn get_repetition(t: &Type) -> Repetition {
     let info = t.get_basic_info();
@@ -784,8 +784,7 @@ fn convert_field(
 pub fn convert_schema(
     schema: &SchemaDescriptor,
     mask: ProjectionMask,
-    embedded_arrow_schema: Option<&Fields>,
-    arrow_type_hint_options: &ArrowTypeHintOptions
+    parquet_to_arrow_schema_options: &ParquetToArrowSchemaOptions,
 ) -> Result<Option<ParquetField>> {
     let mut visitor = Visitor {
         next_col_idx: 0,
@@ -795,9 +794,9 @@ pub fn convert_schema(
     let context = VisitorContext {
         rep_level: 0,
         def_level: 0,
-        data_type: embedded_arrow_schema.map(|fields| DataType::Struct(fields.clone())),
+        data_type: parquet_to_arrow_schema_options.fields_hint.map(|fields| DataType::Struct(fields.clone())),
         treat_repeated_as_list_arrow_hint: true,
-        arrow_type_hint_options: arrow_type_hint_options
+        arrow_type_hint_options: &parquet_to_arrow_schema_options.type_hint_options
 
     };
 
@@ -825,7 +824,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
 
 #[cfg(test)]
 mod tests {
-    use crate::arrow::arrow_reader::ArrowTypeHintOptions;
+use crate::arrow::schema::ParquetToArrowSchemaOptions;
 use crate::arrow::schema::complex::convert_schema;
     use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
     use crate::schema::parser::parse_message_type;
@@ -847,15 +846,18 @@ use crate::arrow::schema::complex::convert_schema;
     fn test_roundtrip(message_type: &str) -> crate::errors::Result<()> {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
-        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
+        let options = ParquetToArrowSchemaOptions::default();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
         };
 
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(schema_fields));
+
         // Should be able to convert the same thing
         let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields), &ArrowTypeHintOptions::default())?.unwrap();
+            convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         // Assert that we changed to Utf8
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
@@ -871,8 +873,9 @@ use crate::arrow::schema::complex::convert_schema;
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1146,8 +1149,9 @@ use crate::arrow::schema::complex::convert_schema;
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1184,8 +1188,9 @@ use crate::arrow::schema::complex::convert_schema;
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1221,12 +1226,13 @@ use crate::arrow::schema::complex::convert_schema;
             .with_metadata(schema_fields[0].metadata().clone()),
         )]);
 
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(&utf8_instead_of_binary));
+
         // Should be able to convert the same thing
         let converted_again = convert_schema(
             &schema,
             ProjectionMask::all(),
-            Some(&utf8_instead_of_binary),
-            &ArrowTypeHintOptions::default()
+            &options,
         )?
         .unwrap();
 
@@ -1250,8 +1256,8 @@ use crate::arrow::schema::complex::convert_schema;
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
-
-        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
+        let options = ParquetToArrowSchemaOptions::default();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1288,12 +1294,13 @@ use crate::arrow::schema::complex::convert_schema;
             .with_metadata(schema_fields[0].metadata().clone()),
         )]);
 
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(&utf8_instead_of_binary));
+
         // Should be able to convert the same thing
         let converted_again = convert_schema(
             &schema,
             ProjectionMask::all(),
-            Some(&utf8_instead_of_binary),
-            &ArrowTypeHintOptions::default()
+            &options,
         )?
         .unwrap();
 
@@ -1342,18 +1349,20 @@ use crate::arrow::schema::complex::convert_schema;
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
-
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
+        
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
         };
 
         assert_eq!(schema_fields.len(), 1);
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(schema_fields));
 
         // Should be able to convert the same thing
         let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields), &ArrowTypeHintOptions::default())?.unwrap();
+            convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         // Assert that we changed to Utf8
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
@@ -1378,8 +1387,9 @@ message schema {
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None, &ArrowTypeHintOptions::default())?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1459,8 +1469,9 @@ message schema {
         assert_eq!(converted.arrow_type, expected_schema);
 
         // Test conversion with inferred schema
+            let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(schema_fields));
         let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields), &ArrowTypeHintOptions::default())?.unwrap();
+            convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
 
@@ -1538,11 +1549,12 @@ message schema {
             .with_field_id(1),
         )]);
 
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(&modified_schema_fields));
+
         let converted_with_modified = convert_schema(
             &schema,
             ProjectionMask::all(),
-            Some(&modified_schema_fields),
-            &ArrowTypeHintOptions::default()
+            &options
         )?
         .unwrap();
 

@@ -19,10 +19,11 @@ use std::sync::Arc;
 
 pub use crate::arrow::array_reader::RowGroups;
 use crate::arrow::array_reader::{ArrayReader, ArrayReaderBuilder};
+use crate::arrow::schema::{ArrowBinaryType, ArrowStringType, ArrowTypeHintOptions, ParquetToArrowSchemaOptions, parquet_to_arrow_field_levels_with_virtual_with_options};
 use crate::arrow::schema::{
     ParquetField, parquet_to_arrow_schema_and_fields, virtual_type::is_virtual_column,
 };
-use crate::arrow::{FieldLevels, ProjectionMask, parquet_to_arrow_field_levels_with_virtual};
+use crate::arrow::{FieldLevels, ProjectionMask};
 use crate::bloom_filter::Sbbf;
 use crate::column::page::{PageIterator, PageReader};
 #[cfg(feature = "encryption")]
@@ -553,74 +554,74 @@ impl<T> ArrowReaderBuilder<T> {
     }
 }
 
-/// Arrow string type as which to read Parquet STRING columns
-#[derive(Debug, Clone, PartialEq)]
-pub enum ArrowStringType {
-    /// Read Parquet STRING as Arrow Utf8Arrays
-    Utf8,
-    /// Read Parquet STRING as Arrow LargeUtf8Arrays
-    LargeUtf8,
-    /// Read Parquet STRING as Arrow Utf8ViewArrays
-    Utf8View,
-}
+// /// Arrow string type as which to read Parquet STRING columns
+// #[derive(Debug, Clone, PartialEq)]
+// pub enum ArrowStringType {
+//     /// Read Parquet STRING as Arrow Utf8Arrays
+//     Utf8,
+//     /// Read Parquet STRING as Arrow LargeUtf8Arrays
+//     LargeUtf8,
+//     /// Read Parquet STRING as Arrow Utf8ViewArrays
+//     Utf8View,
+// }
 
-impl ArrowStringType {
-    pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
-        match &self {
-            ArrowStringType::Utf8 => arrow_schema::DataType::Utf8,
-            ArrowStringType::LargeUtf8 => arrow_schema::DataType::LargeUtf8,
-            ArrowStringType::Utf8View => arrow_schema::DataType::Utf8View
-        }
-    }
-}
-/// Arrow binary type as which to read Parquet BINARY columns
-#[derive(Debug, Clone, PartialEq)]
-pub enum ArrowBinaryType {
-    /// Read Parquet BINARY as Arrow BinaryArrays
-    Binary,
-    /// Read Parquet STRING as Arrow LargeBinaryArrays
-    LargeBinary,
-    /// Read Parquet STRING as Arrow BinaryViewArrays
-    BinaryView
-}
+// impl ArrowStringType {
+//     pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
+//         match &self {
+//             ArrowStringType::Utf8 => arrow_schema::DataType::Utf8,
+//             ArrowStringType::LargeUtf8 => arrow_schema::DataType::LargeUtf8,
+//             ArrowStringType::Utf8View => arrow_schema::DataType::Utf8View
+//         }
+//     }
+// }
+// /// Arrow binary type as which to read Parquet BINARY columns
+// #[derive(Debug, Clone, PartialEq)]
+// pub enum ArrowBinaryType {
+//     /// Read Parquet BINARY as Arrow BinaryArrays
+//     Binary,
+//     /// Read Parquet STRING as Arrow LargeBinaryArrays
+//     LargeBinary,
+//     /// Read Parquet STRING as Arrow BinaryViewArrays
+//     BinaryView
+// }
 
-impl ArrowBinaryType {
-    pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
-        match &self {
-            ArrowBinaryType::Binary => arrow_schema::DataType::LargeBinary,
-            ArrowBinaryType::LargeBinary => arrow_schema::DataType::LargeBinary,
-            ArrowBinaryType::BinaryView => arrow_schema::DataType::BinaryView
-        }
-    }
-}
+// impl ArrowBinaryType {
+//     pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
+//         match &self {
+//             ArrowBinaryType::Binary => arrow_schema::DataType::LargeBinary,
+//             ArrowBinaryType::LargeBinary => arrow_schema::DataType::LargeBinary,
+//             ArrowBinaryType::BinaryView => arrow_schema::DataType::BinaryView
+//         }
+//     }
+// }
 
-/// Arrow list type as which to read Parquet LIST columns
-#[derive(Debug, Clone, PartialEq)]
-pub enum ArrowListType {
-    /// Read Parquet LIST columns as Arrow ListArrays
-    List,
-    /// Read Parquet LIST columns as Arrow LargeListArrays
-    LargeList,
-    /// Read Parquet LIST columns as Arrow ListViewArrays
-    ListView
-}
+// /// Arrow list type as which to read Parquet LIST columns
+// #[derive(Debug, Clone, PartialEq)]
+// pub enum ArrowListType {
+//     /// Read Parquet LIST columns as Arrow ListArrays
+//     List,
+//     /// Read Parquet LIST columns as Arrow LargeListArrays
+//     LargeList,
+//     /// Read Parquet LIST columns as Arrow ListViewArrays
+//     ListView
+// }
 
-/// TODO
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ArrowTypeHintOptions {
-    string_hint: Option<ArrowStringType>,
-    binary_hint: Option<ArrowBinaryType>,
-}
+// /// TODO
+// #[derive(Clone, Debug, Default, PartialEq)]
+// pub struct ArrowTypeHintOptions {
+//     string_hint: Option<ArrowStringType>,
+//     binary_hint: Option<ArrowBinaryType>,
+// }
 
-impl ArrowTypeHintOptions {
-    pub(crate) fn apply_string_hint(&self, orig: arrow_schema::DataType) -> arrow_schema::DataType {
-        self.string_hint.as_ref().map_or(orig, ArrowStringType::apply_hint)
-    }
+// impl ArrowTypeHintOptions {
+//     pub(crate) fn apply_string_hint(&self, orig: arrow_schema::DataType) -> arrow_schema::DataType {
+//         self.string_hint.as_ref().map_or(orig, ArrowStringType::apply_hint)
+//     }
 
-    pub(crate) fn apply_binary_hint(&self, orig: arrow_schema::DataType) -> arrow_schema::DataType {
-        self.binary_hint.as_ref().map_or(orig, ArrowBinaryType::apply_hint)
-    }
-}
+//     pub(crate) fn apply_binary_hint(&self, orig: arrow_schema::DataType) -> arrow_schema::DataType {
+//         self.binary_hint.as_ref().map_or(orig, ArrowBinaryType::apply_hint)
+//     }
+// }
 
 /// Options that control how [`ParquetMetaData`] is read when constructing
 /// an Arrow reader.
@@ -659,7 +660,10 @@ pub struct ArrowReaderOptions {
 
     virtual_columns: Vec<FieldRef>,
 
-    arrow_type_hint_options: ArrowTypeHintOptions
+    string_type_hint: Option<ArrowStringType>,
+
+    binary_type_hint: Option<ArrowBinaryType>,
+
     // /// If provided, species the Arrow type into which to read Parquet LIST
     // /// columns.
     // /// 
@@ -1086,13 +1090,13 @@ impl ArrowReaderOptions {
 
     /// Specifies arrow type in which to read Parquet STRING columns.
     pub fn with_arrow_string_type(mut self, string_hint: ArrowStringType) -> Self {
-        self.arrow_type_hint_options.string_hint = Some(string_hint);
+        self.string_type_hint = Some(string_hint);
         self
     }
 
     /// Specifies arrow type in which to read Parquet BINARY columns.
     pub fn with_arrow_binary_type(mut self, binary_hint: ArrowBinaryType) -> Self {
-        self.arrow_type_hint_options.binary_hint = Some(binary_hint);
+        self.binary_type_hint = Some(binary_hint);
         self
     }
 }
@@ -1225,7 +1229,7 @@ impl ArrowReaderMetadata {
                     ProjectionMask::all(),
                     kv_metadata,
                     &options.virtual_columns,
-                    &ArrowTypeHintOptions::default(),
+                    &ArrowTypeHintOptions::default().with_string_type_hint(options.string_type_hint.clone()).with_binary_type_hint(options.binary_type_hint.clone())
                 )?;
 
                 Ok(Self {
@@ -1243,12 +1247,11 @@ impl ArrowReaderMetadata {
         virtual_columns: &[FieldRef],
     ) -> Result<Self> {
         let parquet_schema = metadata.file_metadata().schema_descr();
-        let field_levels = parquet_to_arrow_field_levels_with_virtual(
+        let field_levels = parquet_to_arrow_field_levels_with_virtual_with_options(
             parquet_schema,
             ProjectionMask::all(),
-            Some(supplied_schema.fields()),
             virtual_columns,
-            &ArrowTypeHintOptions::default(),
+            &ParquetToArrowSchemaOptions::default().with_fields_hint(Some(supplied_schema.fields()))
         )?;
         let fields = field_levels.fields;
         let inferred_len = fields.len();

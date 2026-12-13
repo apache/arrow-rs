@@ -12,7 +12,6 @@ use std::sync::Arc;
 use arrow_ipc::writer;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, TimeUnit};
 
-use crate::arrow::arrow_reader::ArrowTypeHintOptions;
 use crate::basic::{
     ConvertedType, LogicalType, Repetition, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
 };
@@ -33,6 +32,92 @@ use crate::arrow::schema::extension::{
     try_add_extension_type,
 };
 pub(crate) use complex::{ParquetField, ParquetFieldType, VirtualColumnType};
+
+/// Arrow string type as which to read Parquet STRING columns
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrowStringType {
+    /// Read Parquet STRING as Arrow Utf8Arrays
+    Utf8,
+    /// Read Parquet STRING as Arrow LargeUtf8Arrays
+    LargeUtf8,
+    /// Read Parquet STRING as Arrow Utf8ViewArrays
+    Utf8View,
+}
+
+/// Arrow binary type as which to read Parquet BINARY columns
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrowBinaryType {
+    /// Read Parquet BINARY as Arrow BinaryArrays
+    Binary,
+    /// Read Parquet STRING as Arrow LargeBinaryArrays
+    LargeBinary,
+    /// Read Parquet STRING as Arrow BinaryViewArrays
+    BinaryView
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ArrowTypeHintOptions  {
+    pub(crate) string_type_hint: Option<ArrowStringType>,
+    pub(crate) binary_type_hint: Option<ArrowBinaryType>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ParquetToArrowSchemaOptions<'a> {
+    pub fields_hint: Option<&'a Fields>,
+    pub type_hint_options: ArrowTypeHintOptions,
+}
+
+impl ArrowStringType {
+    pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
+        match &self {
+            ArrowStringType::Utf8 => arrow_schema::DataType::Utf8,
+            ArrowStringType::LargeUtf8 => arrow_schema::DataType::LargeUtf8,
+            ArrowStringType::Utf8View => arrow_schema::DataType::Utf8View
+        }
+    }
+}
+
+impl ArrowBinaryType {
+    pub(crate) fn apply_hint(&self) -> arrow_schema::DataType {
+        match &self {
+            ArrowBinaryType::Binary => arrow_schema::DataType::Binary,
+            ArrowBinaryType::LargeBinary => arrow_schema::DataType::LargeBinary,
+            ArrowBinaryType::BinaryView => arrow_schema::DataType::BinaryView
+        }
+    }
+}
+
+impl ArrowTypeHintOptions {
+    pub(crate) fn with_string_type_hint(mut self, hint: Option<ArrowStringType>) -> Self {
+        self.string_type_hint = hint;
+        self
+    }
+
+    pub(crate) fn with_binary_type_hint(mut self, hint: Option<ArrowBinaryType>) -> Self {
+        self.binary_type_hint = hint;
+        self
+    }
+
+    pub(crate) fn apply_string_hint(&self, orig: DataType) -> DataType {
+        self.string_type_hint.as_ref().map_or(orig, ArrowStringType::apply_hint)
+    }
+
+    pub(crate) fn apply_binary_hint(&self, orig: DataType) -> DataType {
+        self.binary_type_hint.as_ref().map_or(orig, ArrowBinaryType::apply_hint)
+    }
+}
+
+impl<'a> ParquetToArrowSchemaOptions<'a> {
+    pub(crate) fn with_fields_hint(mut self, hint: Option<&'a Fields>) -> Self {
+        self.fields_hint = hint;
+        self
+    }
+
+    pub(crate) fn with_type_hint_options(mut self, hint: ArrowTypeHintOptions) -> Self {
+        self.type_hint_options = hint;
+        self
+    }
+}
 
 /// Convert Parquet schema to Arrow schema including optional metadata
 ///
@@ -81,8 +166,11 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
     }
 
     let hint = maybe_schema.as_ref().map(|s| s.fields());
+
+    let options = ParquetToArrowSchemaOptions::default().with_fields_hint(hint).with_type_hint_options(arrow_type_hint_options.clone());
+
     let field_levels =
-        parquet_to_arrow_field_levels_with_virtual(parquet_schema, mask, hint, virtual_columns, arrow_type_hint_options)?;
+        parquet_to_arrow_field_levels_with_virtual_with_options(parquet_schema, mask, virtual_columns, &options)?;
     let schema = Schema::new_with_metadata(field_levels.fields, metadata);
     Ok((schema, field_levels.levels))
 }
@@ -124,9 +212,8 @@ pub fn parquet_to_arrow_field_levels(
     schema: &SchemaDescriptor,
     mask: ProjectionMask,
     hint: Option<&Fields>,
-    arrow_type_hint_options: &ArrowTypeHintOptions,
 ) -> Result<FieldLevels> {
-    parquet_to_arrow_field_levels_with_virtual(schema, mask, hint, &[], arrow_type_hint_options)
+    parquet_to_arrow_field_levels_with_virtual(schema, mask, hint, &[])
 }
 
 /// Convert a parquet [`SchemaDescriptor`] to [`FieldLevels`] with support for virtual columns
@@ -158,12 +245,20 @@ pub fn parquet_to_arrow_field_levels(
 ///
 /// Note: this is a low-level API, most users will want to make use of the higher-level
 /// [`parquet_to_arrow_schema`] for decoding metadata from a parquet file.
-pub fn parquet_to_arrow_field_levels_with_virtual(
-    schema: &SchemaDescriptor,
+pub fn parquet_to_arrow_field_levels_with_virtual(schema: &SchemaDescriptor,
     mask: ProjectionMask,
     hint: Option<&Fields>,
+    virtual_columns: &[FieldRef]
+) -> Result<FieldLevels> {
+    let options = ParquetToArrowSchemaOptions::default().with_fields_hint(hint);
+    parquet_to_arrow_field_levels_with_virtual_with_options(schema, mask, virtual_columns, &options)
+}
+
+pub(crate) fn parquet_to_arrow_field_levels_with_virtual_with_options(
+    schema: &SchemaDescriptor,
+    mask: ProjectionMask,
     virtual_columns: &[FieldRef],
-    arrow_type_hint_options: &ArrowTypeHintOptions,
+    options: &ParquetToArrowSchemaOptions,
 ) -> Result<FieldLevels> {
     // Validate that all fields are virtual columns
     for field in virtual_columns {
@@ -176,7 +271,7 @@ pub fn parquet_to_arrow_field_levels_with_virtual(
     }
 
     // Convert the regular schema first
-    let mut parquet_field = match complex::convert_schema(schema, mask, hint, arrow_type_hint_options)? {
+    let mut parquet_field = match complex::convert_schema(schema, mask, options)? {
         Some(field) => field,
         None if virtual_columns.is_empty() => {
             return Ok(FieldLevels {
@@ -2885,7 +2980,6 @@ mod tests {
             ProjectionMask::all(),
             None,
             &[regular_field],
-            &ArrowTypeHintOptions::default()
         );
 
         assert!(result.is_err());

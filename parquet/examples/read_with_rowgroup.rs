@@ -158,7 +158,6 @@ impl InMemoryRowGroup {
             &self.row_group_metadata().schema_descr_ptr(),
             self.mask.clone(),
             None,
-            &ArrowTypeHintOptions::default()
         )?;
 
         ParquetRecordBatchReader::try_new_with_row_groups(&levels, self, batch_size, selection)
