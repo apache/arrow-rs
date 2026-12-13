@@ -17,7 +17,7 @@ use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, IntervalUnit, TimeUnit};
 pub fn convert_primitive(
     parquet_type: &Type,
     arrow_type_hint: Option<DataType>,
-    options: &ArrowSchemaOptions
+    options: &ArrowSchemaOptions,
 ) -> Result<DataType> {
     let physical_type = from_parquet(parquet_type, options)?;
     Ok(match arrow_type_hint {
@@ -71,7 +71,7 @@ fn apply_hint(parquet: DataType, hint: DataType, options: &ArrowSchemaOptions) -
 
         // Determine view type
         (DataType::Utf8, DataType::Utf8View) => options.apply_string_override(hint),
-        (DataType::Binary, DataType::BinaryView) =>  options.apply_binary_override(hint),
+        (DataType::Binary, DataType::BinaryView) => options.apply_binary_override(hint),
 
         // Determine interval time unit (#1666)
         (DataType::Interval(_), DataType::Interval(_)) => hint,
@@ -117,7 +117,9 @@ fn from_parquet(parquet_type: &Type, options: &ArrowSchemaOptions) -> Result<Dat
                 PhysicalType::INT96 => Ok(DataType::Timestamp(TimeUnit::Nanosecond, None)),
                 PhysicalType::FLOAT => Ok(DataType::Float32),
                 PhysicalType::DOUBLE => Ok(DataType::Float64),
-                PhysicalType::BYTE_ARRAY => from_byte_array(basic_info, *precision, *scale, options),
+                PhysicalType::BYTE_ARRAY => {
+                    from_byte_array(basic_info, *precision, *scale, options)
+                }
                 PhysicalType::FIXED_LEN_BYTE_ARRAY => {
                     from_fixed_len_byte_array(basic_info, *scale, *precision, *type_length)
                 }
@@ -262,19 +264,30 @@ fn from_int64(info: &BasicTypeInfo, scale: i32, precision: i32) -> Result<DataTy
     }
 }
 
-fn from_byte_array(info: &BasicTypeInfo, precision: i32, scale: i32, options: &ArrowSchemaOptions) -> Result<DataType> {
+fn from_byte_array(
+    info: &BasicTypeInfo,
+    precision: i32,
+    scale: i32,
+    options: &ArrowSchemaOptions,
+) -> Result<DataType> {
     match (info.logical_type_ref(), info.converted_type()) {
         (Some(LogicalType::String), _) => Ok(options.apply_string_override(DataType::Utf8)),
         (Some(LogicalType::Json), _) => Ok(options.apply_string_override(DataType::Utf8)),
         (Some(LogicalType::Bson), _) => Ok(options.apply_binary_override(DataType::Binary)),
         (Some(LogicalType::Enum), _) => Ok(options.apply_binary_override(DataType::Binary)),
-        (Some(LogicalType::Geometry { .. }), _) => Ok(options.apply_binary_override(DataType::Binary)),
-        (Some(LogicalType::Geography { .. }), _) => Ok(options.apply_binary_override(DataType::Binary)),
-        (Some(LogicalType::_Unknown { .. }), _) => Ok(options.apply_binary_override(DataType::Binary)),
+        (Some(LogicalType::Geometry { .. }), _) => {
+            Ok(options.apply_binary_override(DataType::Binary))
+        }
+        (Some(LogicalType::Geography { .. }), _) => {
+            Ok(options.apply_binary_override(DataType::Binary))
+        }
+        (Some(LogicalType::_Unknown { .. }), _) => {
+            Ok(options.apply_binary_override(DataType::Binary))
+        }
         (None, ConvertedType::NONE) => Ok(options.apply_binary_override(DataType::Binary)),
         (None, ConvertedType::JSON) => Ok(options.apply_string_override(DataType::Utf8)),
         (None, ConvertedType::BSON) => Ok(options.apply_binary_override(DataType::Binary)),
-        (None, ConvertedType::ENUM) =>Ok(options.apply_binary_override(DataType::Binary)),
+        (None, ConvertedType::ENUM) => Ok(options.apply_binary_override(DataType::Binary)),
         (None, ConvertedType::UTF8) => Ok(options.apply_string_override(DataType::Utf8)),
         (Some(LogicalType::Decimal(decimal)), _) => decimal_type(decimal.scale, decimal.precision),
         (None, ConvertedType::DECIMAL) => decimal_type(scale, precision),
@@ -405,7 +418,8 @@ mod tests {
     }
 
     fn assert_err_contains(ty: &Type, needle: &str) {
-        let err = convert_primitive(ty, None, &ArrowSchemaOptions::default()).expect_err("expected an error");
+        let err = convert_primitive(ty, None, &ArrowSchemaOptions::default())
+            .expect_err("expected an error");
         let msg = err.to_string();
         assert!(msg.contains(needle), "expected {needle:?} in error: {msg}");
     }
@@ -427,11 +441,21 @@ mod tests {
     #[test]
     fn decimal_accepts_valid_lengths() {
         assert!(matches!(
-            convert_primitive(&flba_decimal_logical(16), None, &ArrowSchemaOptions::default()).unwrap(),
+            convert_primitive(
+                &flba_decimal_logical(16),
+                None,
+                &ArrowSchemaOptions::default()
+            )
+            .unwrap(),
             DataType::Decimal128(_, _)
         ));
         assert!(matches!(
-            convert_primitive(&flba_decimal_logical(32), None, &ArrowSchemaOptions::default()).unwrap(),
+            convert_primitive(
+                &flba_decimal_logical(32),
+                None,
+                &ArrowSchemaOptions::default()
+            )
+            .unwrap(),
             DataType::Decimal256(_, _)
         ));
     }
@@ -451,7 +475,10 @@ mod tests {
         );
     }
 
-    fn parquet_byte_type(maybe_logical_type: Option<LogicalType>, converted_type: ConvertedType) -> Type {
+    fn parquet_byte_type(
+        maybe_logical_type: Option<LogicalType>,
+        converted_type: ConvertedType,
+    ) -> Type {
         Type::primitive_type_builder("a", BYTE_ARRAY)
             .with_logical_type(maybe_logical_type)
             .with_converted_type(converted_type)
@@ -464,28 +491,39 @@ mod tests {
     #[case::logical_string_type(None, ConvertedType::UTF8)]
     fn test_precedence_type_override_and_hint(
         #[case] maybe_logical_type: Option<LogicalType>,
-        #[case] converted_type: ConvertedType)
-    {
+        #[case] converted_type: ConvertedType,
+    ) {
         let string_parquet_type = parquet_byte_type(maybe_logical_type, converted_type);
 
         let default_options = ArrowSchemaOptions::default();
-        let large_utf8_options = ArrowSchemaOptions::default()
-            .with_string_override(Some(ArrowStringType::LargeUtf8));
+        let large_utf8_options =
+            ArrowSchemaOptions::default().with_string_override(Some(ArrowStringType::LargeUtf8));
 
         // Neither a type hint not a type override provided. Arrow type derived from the parquet type.
         let arrow_type = convert_primitive(&string_parquet_type, None, &default_options).unwrap();
         assert_eq!(arrow_type, DataType::Utf8);
 
         // Type hint provided without an override. Arrow type derived from the type hint.
-        let arrow_type = convert_primitive(&string_parquet_type, Some(DataType::Utf8View), &default_options).unwrap();
+        let arrow_type = convert_primitive(
+            &string_parquet_type,
+            Some(DataType::Utf8View),
+            &default_options,
+        )
+        .unwrap();
         assert_eq!(arrow_type, DataType::Utf8View);
 
         // Override provided without a type hint. Arrow type derrived from the override.
-        let arrow_type = convert_primitive(&string_parquet_type, None, &large_utf8_options).unwrap();
+        let arrow_type =
+            convert_primitive(&string_parquet_type, None, &large_utf8_options).unwrap();
         assert_eq!(arrow_type, DataType::LargeUtf8);
 
         // Both type hint and type override provided. Arrow type derived from the override.
-        let arrow_type = convert_primitive(&string_parquet_type, Some(DataType::Utf8View), &large_utf8_options).unwrap();
+        let arrow_type = convert_primitive(
+            &string_parquet_type,
+            Some(DataType::Utf8View),
+            &large_utf8_options,
+        )
+        .unwrap();
         assert_eq!(arrow_type, DataType::LargeUtf8);
     }
 
@@ -494,8 +532,16 @@ mod tests {
     #[case::logical_json(Some(LogicalType::Json), ConvertedType::NONE, DataType::Utf8View)]
     #[case::logical_bson(Some(LogicalType::Bson), ConvertedType::NONE, DataType::BinaryView)]
     #[case::logical_enum(Some(LogicalType::Enum), ConvertedType::NONE, DataType::BinaryView)]
-    #[case::logical_geometry(Some(LogicalType::geometry(None)),  ConvertedType::NONE, DataType::BinaryView)]
-    #[case::logical_geography(Some(LogicalType::geography(None, None)), ConvertedType::NONE, DataType::BinaryView)]
+    #[case::logical_geometry(
+        Some(LogicalType::geometry(None)),
+        ConvertedType::NONE,
+        DataType::BinaryView
+    )]
+    #[case::logical_geography(
+        Some(LogicalType::geography(None, None)),
+        ConvertedType::NONE,
+        DataType::BinaryView
+    )]
     #[case::logical_unknown(Some(LogicalType::_Unknown { field_id: 1 }), ConvertedType::NONE, DataType::BinaryView)]
     #[case::converted_none(None, ConvertedType::NONE, DataType::BinaryView)]
     #[case::converted_json(None, ConvertedType::JSON, DataType::Utf8View)]
@@ -505,8 +551,8 @@ mod tests {
     fn test_from_byte_array_type_override(
         #[case] maybe_logical_type: Option<LogicalType>,
         #[case] converted_type: ConvertedType,
-        #[case] expected_arrow_type: DataType)
-    {
+        #[case] expected_arrow_type: DataType,
+    ) {
         let options = ArrowSchemaOptions::default()
             .with_string_override(Some(ArrowStringType::Utf8View))
             .with_binary_override(Some(ArrowBinaryType::BinaryView));

@@ -1294,15 +1294,15 @@ fn test_raw_repetition() {
 
 #[test]
 fn test_arrow_schema_precedence() {
-    use arrow_array::{BinaryArray, LargeListArray, LargeStringArray};
     use arrow_array::types::Int32Type;
+    use arrow_array::{BinaryArray, LargeListArray, LargeStringArray};
 
     let col1 = Arc::new(LargeStringArray::from(vec!["a", "b"])) as Arc<dyn Array>;
-    let col2 = Arc::new(BinaryArray::from_opt_vec(vec![Some(b"one"), Some(b"two")]))  as Arc<dyn Array>;
-    let col3 = Arc::new(LargeListArray::from_iter_primitive::<Int32Type, _, _>(vec![
-            Some([Some(1)]), 
-            Some([Some(2)]),
-    ])) as Arc<dyn Array>;
+    let col2 =
+        Arc::new(BinaryArray::from_opt_vec(vec![Some(b"one"), Some(b"two")])) as Arc<dyn Array>;
+    let col3 = Arc::new(LargeListArray::from_iter_primitive::<Int32Type, _, _>(
+        vec![Some([Some(1)]), Some([Some(2)])],
+    )) as Arc<dyn Array>;
 
     let schema = {
         let mut builder = arrow_schema::SchemaBuilder::new();
@@ -1327,8 +1327,12 @@ fn test_arrow_schema_precedence() {
         let mut builder = arrow_schema::SchemaBuilder::new();
         builder.push(Field::new("col1", arrow_schema::DataType::Utf8, true));
         builder.push(Field::new("col2", arrow_schema::DataType::Binary, true));
-        builder.push(Field::new("col2", arrow_schema::DataType::LargeList(int32_field.clone()), true));
-       Arc::new(builder.finish())
+        builder.push(Field::new(
+            "col2",
+            arrow_schema::DataType::LargeList(int32_field.clone()),
+            true,
+        ));
+        Arc::new(builder.finish())
     };
     let reader_options = ArrowReaderOptions::new()
         .with_schema(schema.clone())
@@ -1341,14 +1345,22 @@ fn test_arrow_schema_precedence() {
     // Supplied type overrides take precendence over embedded arrow schema.
     let reader_options = ArrowReaderOptions::new()
         .with_arrow_string_type(ArrowStringType::Utf8View)
-        .with_arrow_binary_type(ArrowBinaryType::LargeBinary);
+        .with_arrow_binary_type(ArrowBinaryType::LargeBinary)
         .with_arrow_list_type(ArrowListType::LargeListView);
     let reader = ArrowReaderMetadata::load(&bytes, reader_options).unwrap();
     let schema = {
         let mut builder = arrow_schema::SchemaBuilder::new();
         builder.push(Field::new("col1", arrow_schema::DataType::Utf8View, true));
-        builder.push(Field::new("col2", arrow_schema::DataType::LargeBinary, true));
-        builder.push(Field::new("col2", arrow_schema::DataType::LargeListView(item_field.clone()), true));
+        builder.push(Field::new(
+            "col2",
+            arrow_schema::DataType::LargeBinary,
+            true,
+        ));
+        builder.push(Field::new(
+            "col2",
+            arrow_schema::DataType::LargeListView(int32_field.clone()),
+            true,
+        ));
         Arc::new(builder.finish())
     };
     assert_eq!(reader.schema(), &schema);
@@ -1367,7 +1379,11 @@ fn test_arrow_schema_precedence() {
         let mut builder = arrow_schema::SchemaBuilder::new();
         builder.push(Field::new("col1", arrow_schema::DataType::Utf8, true));
         builder.push(Field::new("col2", arrow_schema::DataType::Binary, true));
-        builder.push(Field::new("col2", arrow_schema::DataType::List(item_field.clone()), true));
+        builder.push(Field::new(
+            "col2",
+            arrow_schema::DataType::List(int32_field.clone()),
+            true,
+        ));
         Arc::new(builder.finish())
     };
     assert_eq!(reader.schema(), &schema);
