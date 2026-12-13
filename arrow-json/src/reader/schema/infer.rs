@@ -171,11 +171,6 @@ macro_rules! memoize {
 }
 
 impl InferTy {
-    /// Returns an `InferTy` that represents any possible JSON type.
-    pub const fn any() -> Self {
-        Self::Any
-    }
-
     /// Returns an `InferTy` that represents an empty JSON object.
     pub fn empty_object() -> Self {
         Self::Object(Self::empty_fields())
