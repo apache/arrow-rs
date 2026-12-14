@@ -170,14 +170,7 @@ impl<R: RunEndIndexType> RunArray<R> {
     ///
     /// [`RunArray` invariants]: RunArray#offset-and-len
     pub fn try_new(run_ends: &PrimitiveArray<R>, values: &dyn Array) -> Result<Self, ArrowError> {
-        if run_ends.len() != values.len() {
-            return Err(ArrowError::InvalidArgumentError(format!(
-                "The run_ends array length should be the same as values array length. Run_ends array length is {}, values array length is {}",
-                run_ends.len(),
-                values.len()
-            )));
-        }
-
+        // run_ends must not contain null values.
         if run_ends.null_count() != 0 {
             return Err(ArrowError::InvalidArgumentError(
                 "Found null values in run_ends array. The run_ends array should not have null values."
@@ -185,31 +178,23 @@ impl<R: RunEndIndexType> RunArray<R> {
             ));
         }
 
-        let logical_len = Self::validate_run_ends(run_ends.values())?;
+        let run_ends_field = Arc::new(Field::new(
+            Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
+            R::DATA_TYPE,
+            false,
+        ));
+        let values_field = Arc::new(Field::new(
+            Field::REE_VALUES_FIELD_DEFAULT_NAME,
+            values.data_type().clone(),
+            true,
+        ));
 
-        let data_type = DataType::RunEndEncoded(
-            Arc::new(Field::new(
-                Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
-                run_ends.data_type().clone(),
-                false,
-            )),
-            Arc::new(Field::new(
-                Field::REE_VALUES_FIELD_DEFAULT_NAME,
-                values.data_type().clone(),
-                true,
-            )),
-        );
-
-        // Safety: validated above that the run ends are strictly increasing, strictly
-        // positive integers, so the last value equals the logical length.
-        let run_ends_buffer =
-            unsafe { RunEndBuffer::new_unchecked(run_ends.values().clone(), 0, logical_len) };
-
-        Ok(Self {
-            data_type,
-            run_ends: run_ends_buffer,
-            values: values.to_arc(),
-        })
+        Self::try_new_with_fields(
+            run_ends_field,
+            values_field,
+            run_ends.values().clone(),
+            values.to_arc(),
+        )
     }
 
     /// Attempts to create a [`RunArray`] using the provided `run_ends_field`, `values_field`,
@@ -268,6 +253,7 @@ impl<R: RunEndIndexType> RunArray<R> {
         run_ends: ScalarBuffer<R::Native>,
         values: ArrayRef,
     ) -> Result<Self, ArrowError> {
+        // 1. run_ends_field must be non-nullable and match R::DATA_TYPE.
         if run_ends_field.is_nullable() {
             return Err(ArrowError::InvalidArgumentError(
                 "The nullable should be set to false for the field defining run_ends array."
@@ -284,6 +270,7 @@ impl<R: RunEndIndexType> RunArray<R> {
             )));
         }
 
+        // 2. values_field data type must match values array data type.
         if values_field.data_type() != values.data_type() {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "RunArray expected values data type {} got {} for {:?}",
@@ -293,6 +280,7 @@ impl<R: RunEndIndexType> RunArray<R> {
             )));
         }
 
+        // 3. run_ends and values must have the same (physical) length.
         if run_ends.len() != values.len() {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "The run_ends array length should be the same as values array length. Run_ends array length is {}, values array length is {}",
@@ -301,6 +289,7 @@ impl<R: RunEndIndexType> RunArray<R> {
             )));
         }
 
+        // 4. non-nullable values_field must not contain logical nulls.
         if !values_field.is_nullable() && values.logical_null_count() != 0 {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "Non-nullable values field of RunArray {:?} cannot contain nulls",
@@ -308,6 +297,7 @@ impl<R: RunEndIndexType> RunArray<R> {
             )));
         }
 
+        // 5. run_ends must be strictly increasing, strictly positive integers.
         let logical_len = Self::validate_run_ends(&run_ends)?;
         let data_type = DataType::RunEndEncoded(run_ends_field, values_field);
 
@@ -322,6 +312,8 @@ impl<R: RunEndIndexType> RunArray<R> {
         })
     }
 
+    /// Validates that `run_ends` consists of strictly increasing, strictly positive
+    /// integers and returns the logical length (the last run end, or `0` if empty).
     fn validate_run_ends(run_ends: &[R::Native]) -> Result<usize, ArrowError> {
         let Some(&first) = run_ends.first() else {
             return Ok(0);
@@ -354,10 +346,14 @@ impl<R: RunEndIndexType> RunArray<R> {
     ///
     /// # Safety
     ///
-    /// `data_type` must be [`DataType::RunEndEncoded`], its fields and `values`
-    /// must satisfy the field and nullability constraints checked by
-    /// [`Self::try_new_with_fields`], and `run_ends` and `values` must satisfy
-    /// the [`RunArray` invariants].
+    /// - `data_type` must be [`DataType::RunEndEncoded`] with `(run_ends_field, values_field)`
+    /// - `run_ends_field` must be non-nullable and `run_ends_field.data_type() == &R::DATA_TYPE`
+    /// - `values_field.data_type() == values.data_type()`
+    /// - If `values_field` is non-nullable, `values` must not contain logical nulls
+    /// - `run_ends.values().len() == values.len()`
+    /// - `run_ends` must satisfy the [`RunArray` invariants]: `run_ends.values()` must consist
+    ///   of strictly increasing positive integers, and if `!run_ends.is_empty()`, the last run
+    ///   end must be greater than or equal to `run_ends.offset() + run_ends.len()`
     ///
     /// [`RunArray` invariants]: RunArray#offset-and-len
     pub unsafe fn new_unchecked(
