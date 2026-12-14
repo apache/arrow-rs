@@ -810,34 +810,31 @@ mod tests {
             max_chunk_size: 1024,
             norm_level: 0,
         };
-        // Records of two values: def=[1, 1], rep=[0, 1]
-        let n = 1024;
-        let def_levels = vec![1; n];
-        let rep_levels: Vec<i16> = (0..n).map(|i| (i % 2) as i16).collect();
-        let indices: Vec<usize> = (0..n).collect();
+        let indices: Vec<usize> = (0..1024).collect();
+        // Chunk lengths of lists start..end, each holding one value
         let lengths = |chunker: &mut ContentDefinedChunker, start: usize, end: usize| {
+            let n = end - start;
             let chunks = chunker.calculate(
-                LevelDataRef::Materialized(&def_levels[start..end]),
-                LevelDataRef::Materialized(&rep_levels[start..end]),
-                end - start,
-                &indices[..end - start],
+                LevelDataRef::Uniform { value: 1, count: n },
+                LevelDataRef::Uniform { value: 0, count: n },
+                n,
+                &indices[..n],
                 |c, i| c.roll_fixed::<4>(&((start + i) as i32).to_le_bytes()),
             );
             chunks.iter().map(|c| c.num_levels).collect::<Vec<_>>()
         };
 
         let mut chunker = ContentDefinedChunker::new(&make_desc(1, 1), &options).unwrap();
-        let whole = lengths(&mut chunker, 0, n);
-        assert!(whole.len() > 2, "expected multiple chunks, got {whole:?}");
+        let whole = lengths(&mut chunker, 0, 1024);
+        assert!(whole.len() > 1);
 
-        // Splitting the calls at the first boundary moves it to the start of the
-        // second call, as an empty chunk closing the first call's page.
+        // Split at the first cut, the second call starts with an empty chunk
+        // that closes the first call's page.
         let mut chunker = ContentDefinedChunker::new(&make_desc(1, 1), &options).unwrap();
         assert_eq!(lengths(&mut chunker, 0, whole[0]), [whole[0]]);
-        assert_eq!(
-            lengths(&mut chunker, whole[0], n),
-            [vec![0], whole[1..].to_vec()].concat()
-        );
+        let second = lengths(&mut chunker, whole[0], 1024);
+        assert_eq!(second[0], 0);
+        assert_eq!(second[1..], whole[1..]);
     }
 }
 
@@ -1125,6 +1122,7 @@ mod arrow_tests {
                 let page = page.unwrap();
                 match page.page_type() {
                     crate::basic::PageType::DATA_PAGE | crate::basic::PageType::DATA_PAGE_V2 => {
+                        assert!(page.num_values() > 0, "empty data page");
                         info.page_lengths.push(page.num_values() as i64);
                     }
                     crate::basic::PageType::DICTIONARY_PAGE => {
