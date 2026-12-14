@@ -512,7 +512,7 @@ mod tests {
         .unwrap();
         assert_eq!(arrow_type, DataType::Utf8View);
 
-        // Override provided without a type hint. Arrow type derrived from the override.
+        // Override provided without a type hint. Arrow type derived from the override.
         let arrow_type =
             convert_primitive(&string_parquet_type, None, &large_utf8_options).unwrap();
         assert_eq!(arrow_type, DataType::LargeUtf8);

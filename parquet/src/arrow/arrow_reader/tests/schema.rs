@@ -1342,7 +1342,7 @@ fn test_arrow_schema_precedence() {
     let reader = ArrowReaderMetadata::load(&bytes, reader_options).unwrap();
     assert_eq!(reader.schema(), &schema);
 
-    // Supplied type overrides take precendence over embedded arrow schema.
+    // Supplied type overrides take precedence over embedded arrow schema.
     let reader_options = ArrowReaderOptions::new()
         .with_arrow_string_type(ArrowStringType::Utf8View)
         .with_arrow_binary_type(ArrowBinaryType::LargeBinary)

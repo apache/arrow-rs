@@ -394,7 +394,9 @@ impl Visitor {
                     context.data_type,
                     list_type_override.as_ref(),
                 )?,
-            Repetition::REPEATED => struct_field.into_list(struct_type.name(), list_type_override.as_ref()),
+            Repetition::REPEATED => {
+                struct_field.into_list(struct_type.name(), list_type_override.as_ref())
+            }
             _ => struct_field,
         }))
     }
@@ -809,9 +811,9 @@ fn convert_field(
 }
 
 /// Computes the [`ParquetField`] for the provided [`SchemaDescriptor`] with `leaf_columns` listing
-/// the indexes of leaf columns to project, and `embedded_arrow_schema` the optional
-/// [`Fields`] embedded in the parquet metadata
-///
+/// the indexes of leaf columns to project, and `parquet_to_arrow_schema_options`
+/// the embedded fields in the parquet metadata and arrow type overrides.
+/// 
 /// Note: This does not support out of order column projection
 pub fn convert_schema(
     schema: &SchemaDescriptor,
@@ -858,7 +860,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
 #[cfg(test)]
 mod tests {
     use crate::arrow::schema::complex::convert_schema;
-    use crate::arrow::schema::{ParquetField, ParquetFieldType, ParquetToArrowSchemaOptions};
+    use crate::arrow::schema::ParquetToArrowSchemaOptions;
     use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
     use crate::schema::parser::parse_message_type;
     use crate::schema::types::SchemaDescriptor;
