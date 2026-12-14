@@ -598,6 +598,9 @@ pub struct ArrowReaderOptions {
     pub(crate) file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
 
     virtual_columns: Vec<FieldRef>,
+
+    /// Overrides the flatbuffers depth limit for the embedded arrow schema
+    max_arrow_schema_fb_depth: Option<usize>,
 }
 
 impl ArrowReaderOptions {
@@ -615,6 +618,26 @@ impl ArrowReaderOptions {
     pub fn with_skip_arrow_metadata(self, skip_arrow_metadata: bool) -> Self {
         Self {
             skip_arrow_metadata,
+            ..self
+        }
+    }
+
+    /// Flatbuffers option for decoding the arrow schema embedded in the file's metadata.
+    /// Controls the max depth for schemas with nested fields.
+    ///
+    /// By default this is set to `64` which roughly translates to a schema with
+    /// a field nested 60 levels down through other struct fields.
+    ///
+    /// This default limit is enforced to protect against malicious files with an extremely
+    /// deep flatbuffer structure which could cause a denial of service attack.
+    ///
+    /// If you need to read a trusted file with a deeply nested field and are facing the
+    /// error `"Unable to get root as message stored in ARROW:schema: DepthLimitReached"`
+    /// then increase this parameter as necessary. This has no effect when the embedded
+    /// schema is not read, see [`Self::with_skip_arrow_metadata`] and [`Self::with_schema`].
+    pub fn with_max_arrow_schema_fb_depth(self, max_arrow_schema_fb_depth: usize) -> Self {
+        Self {
+            max_arrow_schema_fb_depth: Some(max_arrow_schema_fb_depth),
             ..self
         }
     }
@@ -1170,7 +1193,8 @@ impl ArrowReaderMetadata {
                     &ArrowSchemaOptions::default()
                         .with_string_override(options.arrow_string_type)
                         .with_binary_override(options.arrow_binary_type)
-                        .with_list_override(options.arrow_list_type),
+                        .with_list_override(options.arrow_list_type)
+                        .with_max_arrow_schema_fb_depth(options.max_arrow_schema_fb_depth),
                 )?;
 
                 Ok(Self {
