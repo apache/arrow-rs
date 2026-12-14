@@ -560,24 +560,26 @@ impl Visitor {
         }
 
         let fields = list_type.get_fields();
+
+        // Check for FINITE_VECTOR(n), and extract "n".
         let finite_vector_size = match list_type.get_basic_info().logical_type_ref() {
-            Some(LogicalType::FiniteVector(vector)) => {
+            Some(LogicalType::FiniteVector(finite_vector)) => {
                 validate_finite_vector_type(
                     list_type.name(),
                     Some(get_repetition(list_type)),
                     fields,
-                    vector.num_elements,
+                    finite_vector.num_elements,
                 )?;
                 if let Some(DataType::FixedSizeList(_, size)) = &context.data_type
-                    && *size != vector.num_elements
+                    && *size != finite_vector.num_elements
                 {
                     return Err(arrow_err!(
                         "FINITE_VECTOR length {} does not match Arrow fixed-size list length {}",
-                        vector.num_elements,
+                        finite_vector.num_elements,
                         size
                     ));
                 }
-                Some(vector.num_elements)
+                Some(finite_vector.num_elements)
             }
             _ => None,
         };
@@ -690,14 +692,17 @@ impl Visitor {
                 let item_field = Arc::new(convert_field(item_type, &item, arrow_field, true)?);
 
                 // Use arrow type as hint for index size
-                let arrow_type = match (finite_vector_size, context.data_type) {
-                    (Some(size), None) => DataType::FixedSizeList(item_field, size),
-                    (_, Some(DataType::LargeList(_))) => DataType::LargeList(item_field),
-                    (_, Some(DataType::FixedSizeList(_, len))) => {
+                let arrow_type = match context.data_type {
+                    Some(DataType::LargeList(_)) => DataType::LargeList(item_field),
+                    Some(DataType::FixedSizeList(_, len)) => {
                         DataType::FixedSizeList(item_field, len)
                     }
-                    (_, Some(DataType::ListView(_))) => DataType::ListView(item_field),
-                    (_, Some(DataType::LargeListView(_))) => DataType::LargeListView(item_field),
+                    Some(DataType::ListView(_)) => DataType::ListView(item_field),
+                    Some(DataType::LargeListView(_)) => DataType::LargeListView(item_field),
+                    None => match finite_vector_size {
+                        Some(size) => DataType::FixedSizeList(item_field, size),
+                        None => DataType::List(item_field),
+                    },
                     _ => DataType::List(item_field),
                 };
 

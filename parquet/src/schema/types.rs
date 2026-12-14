@@ -702,19 +702,23 @@ impl<'a> GroupTypeBuilder<'a> {
     }
 }
 
-/// Validates the canonical schema and positive element count of a finite vector.
+// Unlike LIST, FINITE_VECTOR is specific as to the format of the three-level list.
+// This function validates the form of the definition and also ensures that the
+// number of elements is greater than zero.
 pub(crate) fn validate_finite_vector_type(
     name: &str,
     repetition: Option<Repetition>,
     fields: &[TypePtr],
     num_elements: i32,
 ) -> Result<()> {
+    // num_elements must be greater than zero
     if num_elements <= 0 {
         return Err(general_err!(
-            "FINITE_VECTOR field '{}' must have positive num_elements",
+            "FINITE_VECTOR field '{}' must have positive and non-zero num_elements",
             name
         ));
     }
+    // cannot be REPEATED
     if !matches!(
         repetition,
         Some(Repetition::REQUIRED | Repetition::OPTIONAL)
@@ -724,6 +728,7 @@ pub(crate) fn validate_finite_vector_type(
             name
         ));
     }
+    // second level must be unannotated "repeated group list"
     let [list] = fields else {
         return Err(general_err!(
             "FINITE_VECTOR field '{}' must contain exactly one repeated group list",
@@ -742,6 +747,7 @@ pub(crate) fn validate_finite_vector_type(
             name
         ));
     }
+    // third level is "required <element-type> element"
     let [element] = list.get_fields() else {
         return Err(general_err!(
             "FINITE_VECTOR list in field '{}' must contain exactly one element",
@@ -758,6 +764,7 @@ pub(crate) fn validate_finite_vector_type(
             name
         ));
     }
+    // must be a supported element type
     if !is_supported_finite_vector_element(element) {
         return Err(general_err!(
             "Unsupported FINITE_VECTOR element type in field '{}': {:?}",
@@ -768,6 +775,10 @@ pub(crate) fn validate_finite_vector_type(
     Ok(())
 }
 
+// types supported by the spec are
+// - unannotated BOOLEAN, FLOAT or DOUBLE
+// - INT32 or INT64, either unannotated or annotated with INTEGER or DECIMAL
+// - FIXED_LEN_BYTE_ARRAY annotated with FLOAT16 or DECIMAL.
 fn is_supported_finite_vector_element(element: &Type) -> bool {
     let info = element.get_basic_info();
     match (element.get_physical_type(), info.logical_type_ref()) {
