@@ -337,6 +337,7 @@ impl Parser<'_> {
             if let Some(type_) = &logical {
                 match type_ {
                     LogicalType::FiniteVector(_) => {
+                        // Reject the invalid placement before parsing an unused element count.
                         return Err(general_err!(
                             "FINITE_VECTOR cannot be applied to a primitive type for field '{}'",
                             name
