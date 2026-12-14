@@ -43,7 +43,7 @@ use crate::cast::list::*;
 use crate::cast::map::*;
 pub(crate) use crate::cast::numeric::{
     cast_bool_to_numeric, cast_f64_to_f16, cast_numeric_arrays, cast_numeric_to_bool,
-    cmp_decimal_text_to_f16_midpoint, round_to_f16_via_f64,
+    cmp_decimal_to_f16_midpoint, round_to_f16_via_f64,
 };
 pub use crate::cast::numeric::{cast_num_to_bool, num_cast, single_bool_to_numeric};
 use crate::cast::run_array::*;
@@ -229,7 +229,7 @@ where
     // value is 2^53 or more or the scale is outside `-22..=22`. Those values already
     // get their nearest `f64` from their text in `decimal_to_f64_rounded_once`.
     let text = |x: D::Native, nearest: f64| {
-        cmp_decimal_text_to_f16_midpoint(&D::format_decimal(x, u8::MAX, scale), nearest)
+        cmp_decimal_to_f16_midpoint(&D::format_decimal(x, u8::MAX, 0), scale, nearest)
     };
     let values = array.values();
     // No power of ten outside this range is exactly representable.

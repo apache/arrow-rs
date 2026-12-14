@@ -234,33 +234,15 @@ fn is_f16_midpoint(v: f64) -> bool {
     in_range & (significand & significand.wrapping_neg() == 1 << half_ulp)
 }
 
-/// Compares the exact value of the decimal literal `text` with `midpoint`, which
-/// must be an `f16` midpoint. Returns `Equal` if `text` is not a decimal literal.
-pub(crate) fn cmp_decimal_text_to_f16_midpoint(text: &str, midpoint: f64) -> Ordering {
+/// Compares the decimal `digits * 10^-scale` with `midpoint`, which must be an
+/// `f16` midpoint. `digits` is an integer as `format_decimal` writes it at scale 0.
+pub(crate) fn cmp_decimal_to_f16_midpoint(digits: &str, scale: i8, midpoint: f64) -> Ordering {
     debug_assert!(is_f16_midpoint(midpoint), "{midpoint:e}");
-    let (negative, rest) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    let (negative, digits) = match digits.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, digits),
     };
-    // `b | 0x20` lowercases `E`.
-    let (mantissa, exponent) = match rest.bytes().position(|b| b | 0x20 == b'e') {
-        Some(e) => match rest[e + 1..].parse::<i64>() {
-            Ok(exponent) => (&rest[..e], exponent),
-            Err(_) => return Ordering::Equal,
-        },
-        None => (rest, 0),
-    };
-    let (integer, fraction) = match mantissa.bytes().position(|b| b == b'.') {
-        Some(point) => (&mantissa[..point], &mantissa[point + 1..]),
-        None => (mantissa, ""),
-    };
-    if integer.len() + fraction.len() == 0 {
-        return Ordering::Equal;
-    }
-    let digits = integer
-        .bytes()
-        .chain(fraction.bytes())
-        .map(|b| b.wrapping_sub(b'0'));
+    debug_assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
     // `|midpoint| = odd * 2^e`, with `odd < 2^12` and `-25 <= e <= 4`, so
     // `|midpoint| * 10^k` is an integer below 2^71 for `k = max(0, -e)`.
     let bits = midpoint.abs().to_bits();
@@ -268,20 +250,12 @@ pub(crate) fn cmp_decimal_text_to_f16_midpoint(text: &str, midpoint: f64) -> Ord
     let zeros = significand.trailing_zeros();
     let odd = (significand >> zeros) as u128;
     let e = (bits >> 52) as i32 - 1075 + zeros as i32;
-    let (target, k) = match u32::try_from(-e) {
-        Ok(k) => (odd * 5u128.pow(k), k as i64),
+    let (target, k): (u128, i64) = match u32::try_from(-e) {
+        Ok(k) => (odd * 5u128.pow(k), k.into()),
         Err(_) => (odd << e, 0),
     };
-    let shift = i64::try_from(fraction.len())
-        .ok()
-        .and_then(|len| exponent.checked_sub(len)?.checked_add(k));
-    let Some(shift) = shift else {
-        return Ordering::Equal;
-    };
-    let Some(magnitude) = cmp_scaled_digits(digits, integer.len() + fraction.len(), shift, target)
-    else {
-        return Ordering::Equal;
-    };
+    let scale: i64 = scale.into();
+    let magnitude = cmp_scaled_digits(digits, k - scale, target);
     match (negative, midpoint < 0.0) {
         (false, false) => magnitude,
         (true, true) => magnitude.reverse(),
@@ -290,24 +264,16 @@ pub(crate) fn cmp_decimal_text_to_f16_midpoint(text: &str, midpoint: f64) -> Ord
     }
 }
 
-/// Compares `digits * 10^shift` with `target`, or returns `None` if a digit is
-/// above 9. The value stops growing once it passes `target`, so it can't overflow.
-fn cmp_scaled_digits(
-    digits: impl Iterator<Item = u8>,
-    len: usize,
-    shift: i64,
-    target: u128,
-) -> Option<Ordering> {
+/// Compares `digits * 10^shift` with `target`. The value stops growing once it
+/// passes `target`, so it can't overflow.
+fn cmp_scaled_digits(digits: &str, shift: i64, target: u128) -> Ordering {
     // The digits past the first `whole` fall below the units place.
     let whole =
-        usize::try_from(shift.saturating_add_unsigned(len as u64)).map_or(0, |w| w.min(len));
+        usize::try_from(-shift).map_or(digits.len(), |below| digits.len().saturating_sub(below));
     let mut value = 0u128;
     let mut passed = false;
     let mut below_units = false;
-    for (i, d) in digits.enumerate() {
-        if d > 9 {
-            return None;
-        }
+    for (i, d) in digits.bytes().map(|b| b.wrapping_sub(b'0')).enumerate() {
         if i >= whole {
             below_units |= d != 0;
         } else if !passed {
@@ -316,7 +282,7 @@ fn cmp_scaled_digits(
         }
     }
     if passed {
-        return Some(Ordering::Greater);
+        return Ordering::Greater;
     }
     for _ in 0..shift.max(0) {
         if value == 0 {
@@ -324,13 +290,13 @@ fn cmp_scaled_digits(
         }
         value *= 10;
         if value > target {
-            return Some(Ordering::Greater);
+            return Ordering::Greater;
         }
     }
-    Some(match value.cmp(&target) {
+    match value.cmp(&target) {
         Ordering::Equal if below_units => Ordering::Greater,
         ordering => ordering,
-    })
+    }
 }
 
 /// Cast numeric types to Boolean
@@ -484,50 +450,41 @@ mod tests {
     }
 
     #[test]
-    fn test_cmp_decimal_text_to_f16_midpoint() {
+    fn test_cmp_decimal_to_f16_midpoint() {
         use Ordering::*;
-        let check = |text: &str, midpoint: f64, expected| {
-            let actual = cmp_decimal_text_to_f16_midpoint(text, midpoint);
-            assert_eq!(actual, expected, "{text:?} {midpoint}");
+        let check = |digits: &str, scale: i8, midpoint: f64, expected| {
+            let actual = cmp_decimal_to_f16_midpoint(digits, scale, midpoint);
+            assert_eq!(actual, expected, "{digits} {scale} {midpoint}");
         };
         let m = 1.00048828125;
-        check("1.00048828125", m, Equal);
-        check("+001.000488281250000e0", m, Equal);
-        check("100048828125e-11", m, Equal);
-        check(".100048828125E+1", m, Equal);
-        check("1.000488281250000000001E0", m, Greater);
-        check("1.000488281250000000001", m, Greater);
-        check("1.000488281249999999999", m, Less);
-        check("1.0004882812", m, Less);
-        check("2", m, Greater);
-        check("0", m, Less);
-        check("-0", m, Less);
-        check("0", -m, Greater);
-        check("-1.00048828125", m, Less);
-        check("-1.000488281250000000001", -m, Less);
-        check("1e-9999", m, Less);
-        check("1e9999", m, Greater);
-        check("0e999999999999999999", m, Less);
-        // Not literals this can decode
-        check("1e99999999999999999999", m, Equal);
-        check("1.0.0", m, Equal);
-        check("", m, Equal);
+        check("100048828125", 11, m, Equal);
+        check("1000488281250000000000", 21, m, Equal);
+        check("1000488281250000000001", 21, m, Greater);
+        check("1000488281249999999999", 21, m, Less);
+        check("10004882812", 10, m, Less);
+        check("2", 0, m, Greater);
+        check("0", 0, m, Less);
+        check("0", 5, m, Less);
+        check("0", 0, -m, Greater);
+        check("-100048828125", 11, m, Less);
+        check("-1000488281250000000001", 21, -m, Less);
+        check("-1000488281249999999999", 21, -m, Greater);
+        check("1", i8::MAX, m, Less);
+        check("1", i8::MIN, m, Greater);
         // More digits than any integer type holds
         let zeros = "0".repeat(100);
-        check(&format!("1.00048828125{zeros}"), m, Equal);
-        check(&format!("1.00048828125{zeros}1"), m, Greater);
-        check(&format!("1.00048828124{}", "9".repeat(100)), m, Less);
-        check(&format!("{zeros}1.00048828125"), m, Equal);
-        check(&format!("0.{zeros}100048828125e101"), m, Equal);
-        check(&format!("100048828125{zeros}e-111"), m, Equal);
+        check(&format!("100048828125{zeros}"), 111, m, Equal);
+        check(&format!("100048828125{zeros}1"), 112, m, Greater);
+        check(&format!("100048828124{}", "9".repeat(100)), 111, m, Less);
         // The smallest midpoint, 2^-25, and integer midpoints
-        check("0.0000000298023223876953125000001", 2f64.powi(-25), Greater);
-        check("2049", 2049.0, Equal);
-        check("2.049e3", 2049.0, Equal);
-        check("20490e-1", 2049.0, Equal);
-        check("2049.0000000000000000000001", 2049.0, Greater);
-        check("2048.9999999999999999999999", 2049.0, Less);
-        check("65520", 65520.0, Equal);
-        check("65520.5", 65520.0, Greater);
+        check("298023223876953125", 25, 2f64.powi(-25), Equal);
+        check("2980232238769531250000001", 32, 2f64.powi(-25), Greater);
+        check("2049", 0, 2049.0, Equal);
+        check("20490", 1, 2049.0, Equal);
+        check("205", -1, 2049.0, Greater);
+        check("20490000000000000000000001", 22, 2049.0, Greater);
+        check("20489999999999999999999999", 22, 2049.0, Less);
+        check("6552", -1, 65520.0, Equal);
+        check("655205", 1, 65520.0, Greater);
     }
 }
