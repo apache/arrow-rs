@@ -278,6 +278,9 @@ dependencies = [
 [[package]]
 name = "arrow-bit-utils"
 version = "60.2.0"
+dependencies = [
+ "rand",
+]
 
 [[package]]
 name = "arrow-buffer"
