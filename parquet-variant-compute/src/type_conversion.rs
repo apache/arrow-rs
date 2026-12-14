@@ -198,6 +198,47 @@ where
     }
 }
 
+fn as_f16(variant: &Variant) -> Option<f16> {
+    use arrow::datatypes::i256;
+    use std::cmp::Ordering;
+
+    let value = match *variant {
+        Variant::Double(v) => v,
+        Variant::Decimal4(_) | Variant::Decimal8(_) | Variant::Decimal16(_) => as_num(variant)?,
+        _ => return as_num(variant),
+    };
+    let nearest = value as f32;
+
+    // Rounding to f32 first can only change the result at an f16 midpoint.
+    // Normal values discard 13 bits. Subnormals have a fixed step of 2^-24.
+    let magnitude = nearest.abs();
+    let halfway = if magnitude < f16::MIN_POSITIVE.to_f32() {
+        (magnitude / f16::MIN_POSITIVE_SUBNORMAL.to_f32()).fract() == 0.5
+    } else {
+        nearest.to_bits() & 0x1fff == 0x1000 && magnitude <= 65_520.0
+    };
+    if !halfway {
+        return Some(f16::from_f32(nearest));
+    }
+
+    let side = if value == nearest as f64
+        && let Some(d) = variant.as_decimal16()
+    {
+        // The decimal may have rounded to the midpoint even in f64. Every
+        // midpoint is a multiple of 2^-25, so compare as exact integers.
+        let midpoint = i256::from_i128((value * 2_f64.powi(25)) as i128);
+        let scale = i256::from_i128(10_i128.checked_pow(d.scale().into())?);
+        (i256::from_i128(d.integer()) << 25_u8).cmp(&(midpoint * scale))
+    } else {
+        value.total_cmp(&(nearest as f64))
+    };
+    Some(f16::from_f32(match side {
+        Ordering::Less => nearest.next_down(),
+        Ordering::Equal => nearest,
+        Ordering::Greater => nearest.next_up(),
+    }))
+}
+
 fn cast_naive_date(value: &Variant<'_, '_>) -> Option<NaiveDate> {
     value.as_naive_date()
 }
@@ -219,7 +260,7 @@ impl_primitive_from_variant!(datatypes::UInt8Type, always_none, as_num);
 impl_primitive_from_variant!(datatypes::UInt16Type, always_none, as_num);
 impl_primitive_from_variant!(datatypes::UInt32Type, always_none, as_num);
 impl_primitive_from_variant!(datatypes::UInt64Type, always_none, as_num);
-impl_primitive_from_variant!(datatypes::Float16Type, always_none, as_num);
+impl_primitive_from_variant!(datatypes::Float16Type, always_none, as_f16);
 impl_primitive_from_variant!(datatypes::Float32Type, Variant::as_f32, as_num);
 impl_primitive_from_variant!(datatypes::Float64Type, Variant::as_f64, as_num);
 impl_primitive_from_variant!(
