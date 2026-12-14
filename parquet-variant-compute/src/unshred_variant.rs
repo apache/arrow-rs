@@ -20,7 +20,6 @@ use arrow::datatypes::{
 use arrow::error::{ArrowError, Result};
 use arrow::temporal_conversions::time64us_to_time;
 use chrono::{DateTime, Utc};
-use indexmap::IndexMap;
 use parquet_variant::{
     ObjectFieldBuilder, Variant, VariantBuilderExt, VariantDecimal4, VariantDecimal8,
     VariantDecimal16, VariantDecimalType, VariantMetadata,
@@ -579,13 +578,14 @@ where
 struct StructUnshredVariantBuilder<'a> {
     value: Option<&'a ArrayRef>,
     typed_value: &'a arrow::array::StructArray,
-    field_unshredders: IndexMap<&'a str, Option<UnshredVariantRowBuilder<'a>>>,
+    /// One unshredder per shredded field, sorted by field name.
+    field_unshredders: Vec<(&'a str, Option<UnshredVariantRowBuilder<'a>>)>,
 }
 
 impl<'a> StructUnshredVariantBuilder<'a> {
     fn try_new(value: Option<&'a ArrayRef>, typed_value: &'a StructArray) -> Result<Self> {
         // Create unshredders for each field in constructor
-        let mut field_unshredders = IndexMap::new();
+        let mut field_unshredders = Vec::with_capacity(typed_value.num_columns());
         for (field, field_array) in typed_value.fields().iter().zip(typed_value.columns()) {
             // Factory returns None for None/None case -- these are missing fields we should skip
             let Some(field_array) = field_array.as_struct_opt() else {
@@ -595,9 +595,19 @@ impl<'a> StructUnshredVariantBuilder<'a> {
                 )));
             };
             let field_unshredder = UnshredVariantRowBuilder::try_new_opt(field_array)?;
-            field_unshredders.insert(field.name().as_ref(), field_unshredder);
+            field_unshredders.push((field.name().as_str(), field_unshredder));
         }
 
+        field_unshredders.sort_unstable_by_key(|(name, _)| *name);
+        if let Some(pair) = field_unshredders
+            .windows(2)
+            .find(|pair| pair[0].0 == pair[1].0)
+        {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Duplicate field name: {}",
+                pair[0].0
+            )));
+        }
         Ok(Self {
             value,
             typed_value,
@@ -632,14 +642,21 @@ impl<'a> StructUnshredVariantBuilder<'a> {
                 ));
             };
 
-            for entry in object.iter_try() {
-                let (field_name, field_value) = entry?;
-                if self.field_unshredders.contains_key(field_name) {
+            // The leftover fields keep their field ids and encoded bytes, because the output uses
+            // the same metadata dictionary.
+            let object = object.view();
+            for i in 0..object.len() {
+                let field_name = object.field_name(i)?;
+                let shredded = self
+                    .field_unshredders
+                    .binary_search_by(|(name, _)| name.as_bytes().cmp(field_name));
+                if shredded.is_ok() {
                     return Err(ArrowError::InvalidArgumentError(format!(
-                        "Field '{field_name}' appears in both typed_value and value",
+                        "Field '{}' appears in both typed_value and value",
+                        String::from_utf8_lossy(field_name),
                     )));
                 }
-                object_builder.try_insert_bytes(field_name, field_value)?;
+                object_builder.insert_encoded(object.field_id(i)?, object.field(i)?.bytes()?)?;
             }
         }
 
@@ -1031,6 +1048,43 @@ mod tests {
                 "Invalid argument error: Field name 'a' not found in metadata dictionary"
             );
         }
+    }
+
+    #[test]
+    fn test_unshred_typed_value_with_duplicate_field_names_errors() {
+        let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"a": 1, "b": 2}"#]));
+        let original = json_to_variant(&json).unwrap();
+        let object_type = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let shredded = shred_variant(&original, &object_type).unwrap();
+
+        // Rename the shredded field "b" to "a"
+        let typed_value = shredded.typed_value_column().unwrap().as_struct();
+        let mut fields: Vec<Field> = typed_value
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        fields[1] = fields[1].clone().with_name("a");
+        let typed_value = arrow::array::StructArray::new(
+            Fields::from(fields),
+            typed_value.columns().to_vec(),
+            typed_value.nulls().cloned(),
+        );
+        let input = VariantArray::from_parts(
+            shredded.metadata_column().clone(),
+            shredded.value_column().clone(),
+            Some(Arc::new(typed_value)),
+            None,
+        );
+
+        let err = crate::unshred_variant(&input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: Duplicate field name: a"
+        );
     }
 
     #[test]

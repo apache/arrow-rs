@@ -383,7 +383,11 @@ pub unsafe fn decode_fixed_size_list(
     let null_element_encoded = null_element_encoded.row(0);
     let null_element_slice = null_element_encoded.as_ref();
 
-    let mut child_rows = Vec::new();
+    // Every element of these types, null or not, has the encoded length of a null element
+    let element_width =
+        is_fixed_width(element_field.data_type()).then_some(null_element_slice.len());
+
+    let mut child_rows = Vec::with_capacity(num_rows * value_length);
     for row in rows {
         let valid = row[0] == 1;
         let mut row_offset = 1;
@@ -391,6 +395,10 @@ pub unsafe fn decode_fixed_size_list(
             for _ in 0..value_length {
                 child_rows.push(null_element_slice);
             }
+        } else if let Some(width) = element_width {
+            let end = row_offset + width * value_length;
+            child_rows.extend(row[row_offset..end].chunks_exact(width));
+            row_offset = end;
         } else {
             for _ in 0..value_length {
                 let mut temp_child_rows = vec![&row[row_offset..]];
@@ -423,6 +431,15 @@ pub unsafe fn decode_fixed_size_list(
         nulls,
         num_rows,
     )
+}
+
+/// Returns true if the row format encodes every value of `data_type` with the same length
+fn is_fixed_width(data_type: &DataType) -> bool {
+    data_type.is_primitive()
+        || matches!(
+            data_type,
+            DataType::Null | DataType::Boolean | DataType::FixedSizeBinary(_)
+        )
 }
 
 /// Computes the encoded length for a single list/map element given its child rows.
