@@ -91,8 +91,8 @@ pub use self::reader::{
     ArrayDecoder, DecoderContext, DecoderFactory, Reader, ReaderBuilder, Tape, TapeElement,
 };
 pub use self::writer::{
-    ArrayWriter, Encoder, EncoderFactory, EncoderOptions, LineDelimitedWriter, Writer,
-    WriterBuilder,
+    ArrayWriter, Encoder, EncoderFactory, EncoderOptions, LineDelimitedWriter,
+    NonFiniteFloatFormat, Writer, WriterBuilder,
 };
 use half::f16;
 use serde_json::{Number, Value};

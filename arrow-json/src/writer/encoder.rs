@@ -35,8 +35,22 @@ pub struct EncoderOptions {
     timestamp_tz_format: Option<String>,
     /// Optional time format for time arrays
     time_format: Option<String>,
-    /// Whether to write non-finite floats as JSON strings instead of `null`.
-    non_finite_floats_as_strings: bool,
+    /// How to write `NaN` and infinite floating point values.
+    non_finite_float_format: NonFiniteFloatFormat,
+}
+
+/// How the JSON writer encodes `NaN` and infinite floating point values.
+///
+/// JSON has no representation for these values.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NonFiniteFloatFormat {
+    /// Write them as `null`.
+    #[default]
+    Null,
+    /// Write them as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, which
+    /// [`ReaderBuilder`](crate::ReaderBuilder) parses back into floating point columns.
+    String,
 }
 
 impl EncoderOptions {
@@ -73,15 +87,15 @@ impl EncoderOptions {
         self.encoder_factory.as_ref()
     }
 
-    /// Set whether to write `NaN`, `Infinity` and `-Infinity` as JSON strings instead of `null`.
-    pub fn with_non_finite_floats_as_strings(mut self, non_finite_floats_as_strings: bool) -> Self {
-        self.non_finite_floats_as_strings = non_finite_floats_as_strings;
+    /// Set how to write `NaN` and infinite floating point values.
+    pub fn with_non_finite_float_format(mut self, format: NonFiniteFloatFormat) -> Self {
+        self.non_finite_float_format = format;
         self
     }
 
-    /// Get whether non-finite floats are written as JSON strings instead of `null`.
-    pub fn non_finite_floats_as_strings(&self) -> bool {
-        self.non_finite_floats_as_strings
+    /// Get how `NaN` and infinite floating point values are written.
+    pub fn non_finite_float_format(&self) -> NonFiniteFloatFormat {
+        self.non_finite_float_format
     }
 
     /// Set the JSON file's date format
@@ -348,15 +362,16 @@ pub fn make_encoder<'a>(
 
     macro_rules! float_helper {
         ($t:ty) => {{
-            if options.non_finite_floats_as_strings() {
-                let array = array.as_primitive::<$t>();
-                let nulls = array.nulls().cloned();
-                NullableEncoder::new(
-                    Box::new(NonFiniteAsStringEncoder(PrimitiveEncoder::new(array))),
-                    nulls,
-                )
-            } else {
-                primitive_helper!($t)
+            match options.non_finite_float_format() {
+                NonFiniteFloatFormat::Null => primitive_helper!($t),
+                NonFiniteFloatFormat::String => {
+                    let array = array.as_primitive::<$t>();
+                    let nulls = array.nulls().cloned();
+                    NullableEncoder::new(
+                        Box::new(NonFiniteStringEncoder(PrimitiveEncoder::new(array))),
+                        nulls,
+                    )
+                }
             }
         }};
     }
@@ -643,14 +658,15 @@ impl PrimitiveEncode for f16 {
 }
 
 trait FloatEncode: PrimitiveEncode {
-    fn non_finite_json_string(self) -> Option<&'static [u8]>;
+    /// The quoted JSON string for `NaN` and infinities, `None` for finite values.
+    fn non_finite_string(self) -> Option<&'static [u8]>;
 }
 
-macro_rules! float_non_finite_encode {
+macro_rules! float_encode {
     ($($t:ty),*) => {
         $(
             impl FloatEncode for $t {
-                fn non_finite_json_string(self) -> Option<&'static [u8]> {
+                fn non_finite_string(self) -> Option<&'static [u8]> {
                     if self.is_nan() {
                         Some(br#""NaN""#)
                     } else if self == <$t>::INFINITY {
@@ -665,7 +681,7 @@ macro_rules! float_non_finite_encode {
         )*
     };
 }
-float_non_finite_encode!(f16, f32, f64);
+float_encode!(f16, f32, f64);
 
 struct PrimitiveEncoder<N: PrimitiveEncode> {
     values: ScalarBuffer<N>,
@@ -687,11 +703,11 @@ impl<N: PrimitiveEncode> Encoder for PrimitiveEncoder<N> {
     }
 }
 
-struct NonFiniteAsStringEncoder<N: FloatEncode>(PrimitiveEncoder<N>);
+struct NonFiniteStringEncoder<N: FloatEncode>(PrimitiveEncoder<N>);
 
-impl<N: FloatEncode> Encoder for NonFiniteAsStringEncoder<N> {
+impl<N: FloatEncode> Encoder for NonFiniteStringEncoder<N> {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
-        match self.0.values[idx].non_finite_json_string() {
+        match self.0.values[idx].non_finite_string() {
             Some(s) => out.extend_from_slice(s),
             None => self.0.encode(idx, out),
         }

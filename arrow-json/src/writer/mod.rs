@@ -107,7 +107,9 @@ use crate::StructMode;
 use arrow_array::*;
 use arrow_schema::*;
 
-pub use encoder::{Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder};
+pub use encoder::{
+    Encoder, EncoderFactory, EncoderOptions, NonFiniteFloatFormat, NullableEncoder, make_encoder,
+};
 
 /// This trait defines how to format a sequence of JSON objects to a
 /// byte stream.
@@ -274,29 +276,26 @@ impl WriterBuilder {
         self
     }
 
-    /// Returns `true` if this writer is configured to write non-finite floats as strings.
-    pub fn non_finite_floats_as_strings(&self) -> bool {
-        self.0.non_finite_floats_as_strings()
+    /// Returns how this writer writes `NaN` and infinite floating point values.
+    pub fn non_finite_float_format(&self) -> NonFiniteFloatFormat {
+        self.0.non_finite_float_format()
     }
 
-    /// Set whether to write non-finite floating point values as JSON strings.
+    /// Set how to write `NaN` and infinite floating point values.
     ///
-    /// JSON has no representation for `NaN` or infinity, so by default they are
-    /// written as `null`. When set to `true`, they are written as the strings
-    /// `"NaN"`, `"Infinity"` and `"-Infinity"`, which [`ReaderBuilder`] parses
-    /// back into floating point columns:
+    /// JSON has no representation for these values, so by default they are
+    /// written as `null`. With [`NonFiniteFloatFormat::String`] they are written
+    /// as strings, which [`ReaderBuilder`] parses back into floating point columns:
     ///
     /// ```json
     /// {"a":"NaN","b":"Infinity","c":"-Infinity"}
     /// ```
     ///
-    /// Default is `false`.
+    /// Default is [`NonFiniteFloatFormat::Null`].
     ///
     /// [`ReaderBuilder`]: crate::ReaderBuilder
-    pub fn with_non_finite_floats_as_strings(mut self, non_finite_floats_as_strings: bool) -> Self {
-        self.0 = self
-            .0
-            .with_non_finite_floats_as_strings(non_finite_floats_as_strings);
+    pub fn with_non_finite_float_format(mut self, format: NonFiniteFloatFormat) -> Self {
+        self.0 = self.0.with_non_finite_float_format(format);
         self
     }
 
@@ -2858,11 +2857,11 @@ mod tests {
         .unwrap()
     }
 
-    fn write_non_finite_floats(batch: &RecordBatch, as_strings: bool) -> Vec<u8> {
+    fn write_non_finite_floats(batch: &RecordBatch, format: NonFiniteFloatFormat) -> Vec<u8> {
         let mut buf = Vec::new();
         let mut writer = WriterBuilder::new()
             .with_explicit_nulls(true)
-            .with_non_finite_floats_as_strings(as_strings)
+            .with_non_finite_float_format(format)
             .build::<_, LineDelimited>(&mut buf);
         writer.write(batch).unwrap();
         writer.finish().unwrap();
@@ -2881,7 +2880,7 @@ mod tests {
         ]);
 
         assert_json_eq(
-            &write_non_finite_floats(&batch, false),
+            &write_non_finite_floats(&batch, NonFiniteFloatFormat::Null),
             r#"{"f16":null,"f32":null,"f64":null,"list":[null]}
 {"f16":null,"f32":null,"f64":null,"list":[null]}
 {"f16":null,"f32":null,"f64":null,"list":[null]}
@@ -2892,7 +2891,7 @@ mod tests {
         );
 
         assert_json_eq(
-            &write_non_finite_floats(&batch, true),
+            &write_non_finite_floats(&batch, NonFiniteFloatFormat::String),
             r#"{"f16":"NaN","f32":"NaN","f64":"NaN","list":["NaN"]}
 {"f16":"Infinity","f32":"Infinity","f64":"Infinity","list":["Infinity"]}
 {"f16":"-Infinity","f32":"-Infinity","f64":"-Infinity","list":["-Infinity"]}
@@ -2913,7 +2912,7 @@ mod tests {
             Some(1.5),
             None,
         ]);
-        let buf = write_non_finite_floats(&batch, true);
+        let buf = write_non_finite_floats(&batch, NonFiniteFloatFormat::String);
 
         let read: Vec<RecordBatch> = ReaderBuilder::new(batch.schema())
             .build(std::io::Cursor::new(&buf))
