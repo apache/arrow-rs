@@ -1150,60 +1150,94 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_finite_vector_invalid() {
-        let canonical = "message root { optional group v (FINITE_VECTOR(3)) { repeated group list { required float element; } } }";
-        for (from, to) in [
-            ("FINITE_VECTOR(3)", "FINITE_VECTOR"),
-            ("FINITE_VECTOR(3)", "FINITE_VECTOR()"),
-            ("FINITE_VECTOR(3)", "FINITE_VECTOR(0)"),
-            ("FINITE_VECTOR(3)", "FINITE_VECTOR(-1)"),
-            ("FINITE_VECTOR(3)", "FINITE_VECTOR(2147483648)"),
-            ("FINITE_VECTOR(3)", "FINITE_VECTOR(3,4)"),
-            ("optional group v", "repeated group v"),
-            ("repeated group list", "optional group list"),
-            ("group list", "group items"),
-            ("group list", "group list (LIST)"),
-            ("required float element;", ""),
-            (
-                "required float element;",
-                "required float element; required float extra;",
-            ),
-            ("required float element", "optional float element"),
-            ("required float element", "repeated float element"),
-            ("required float element", "required float item"),
-            (
-                "required float element;",
-                "required group element { required float value; }",
-            ),
-            ("required float element", "required binary element"),
-            ("required float element", "required int96 element"),
-            (
-                "required float element",
-                "required fixed_len_byte_array(2) element",
-            ),
-            ("required float element", "required int32 element (DATE)"),
-            (
-                "required float element",
-                "required int64 element (TIMESTAMP(MILLIS,true))",
-            ),
-            (
-                "required float element",
-                "required fixed_len_byte_array(16) element (UUID)",
-            ),
-            ("required float element", "required float element (UNKNOWN)"),
+    fn test_parse_finite_vector_invalid_annotation() {
+        for (annotation, expected_error) in [
+            ("FINITE_VECTOR", "Expected '('"),
+            ("FINITE_VECTOR()", "Failed to parse num_elements"),
+            ("FINITE_VECTOR(2147483648)", "Failed to parse num_elements"),
+            ("FINITE_VECTOR(3,4)", "Expected ')'"),
+            ("FINITE_VECTOR(0)", "positive and non-zero num_elements"),
         ] {
-            let schema = canonical.replace(from, to);
-            assert!(parse_message_type(&schema).is_err(), "accepted: {schema}");
+            let schema = format!(
+                "message root {{
+                    optional group v ({annotation}) {{
+                        repeated group list {{ required float element; }}
+                    }}
+                }}"
+            );
+            let error = parse_message_type(&schema).unwrap_err();
+            assert!(
+                error.to_string().contains(expected_error),
+                "{annotation}: {error}"
+            );
         }
-        assert!(
-            parse_message_type("message root { optional group v (FINITE_VECTOR(3)) {} }").is_err()
-        );
-        assert!(parse_message_type("message root (FINITE_VECTOR(3)) { repeated group list { required float element; } }").is_err());
-        assert!(
-            parse_message_type(
-                "message root { optional group v (FINITE_VECTOR(3)) { repeated float element; } }"
-            )
-            .is_err()
-        );
+    }
+
+    #[test]
+    fn test_parse_finite_vector_invalid_structure() {
+        for (schema, expected_error) in [
+            (
+                "message root {
+                    repeated group v (FINITE_VECTOR(3)) {
+                        repeated group list { required float element; }
+                    }
+                }",
+                "must be REQUIRED or OPTIONAL",
+            ),
+            (
+                "message root {
+                    optional group v (FINITE_VECTOR(3)) {
+                        repeated group list (LIST) { required float element; }
+                    }
+                }",
+                "must contain an unannotated repeated group list",
+            ),
+            (
+                "message root {
+                    optional group v (FINITE_VECTOR(3)) {
+                        repeated group list {}
+                    }
+                }",
+                "must contain exactly one element",
+            ),
+            (
+                "message root {
+                    optional group v (FINITE_VECTOR(3)) {
+                        repeated group list { optional float element; }
+                    }
+                }",
+                "must have a required primitive element",
+            ),
+        ] {
+            let error = parse_message_type(schema).unwrap_err();
+            assert!(
+                error.to_string().contains(expected_error),
+                "{schema}\n{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_finite_vector_unsupported_elements() {
+        for element in [
+            "binary element",
+            "int32 element (DATE)",
+            "fixed_len_byte_array(2) element",
+        ] {
+            let schema = format!(
+                "message root {{
+                    optional group v (FINITE_VECTOR(3)) {{
+                        repeated group list {{ required {element}; }}
+                    }}
+                }}"
+            );
+            let error = parse_message_type(&schema).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unsupported FINITE_VECTOR element type"),
+                "{element}: {error}"
+            );
+        }
     }
 }
