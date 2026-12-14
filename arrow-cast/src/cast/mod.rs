@@ -209,9 +209,12 @@ where
     Ok(Arc::new(values))
 }
 
-/// Converts to `f64` as [`cast_decimal_to_f64`] does, then rounds to `f16` with
-/// [`round_to_f16_via_f64`]. A midpoint is resolved by the sign of
-/// `nearest * 10^scale - unscaled`, which `mul_add` rounds once, or by the text.
+/// Casts a decimal array to `Float16`, rounding each value once. `f16` can't hold
+/// `10^scale` from scale 5 up, so the division happens in `f64`, as in
+/// [`cast_decimal_to_f64`]. Narrowing that `f64` rounds a second time, which goes
+/// wrong only where the `f64` is an `f16` midpoint, and [`round_to_f16_via_f64`]
+/// corrects those values. The sign of `nearest * 10^scale - unscaled`, which
+/// `mul_add` computes with one rounding, says which way each one rounds.
 fn cast_decimal_to_f16<D, F>(
     array: &dyn Array,
     as_float: &F,
@@ -222,6 +225,9 @@ where
     F: Fn(D::Native) -> f64,
 {
     let array = array.as_primitive::<D>();
+    // Compares a value with a midpoint where `mul_add` can't, because the unscaled
+    // value is 2^53 or more or the scale is outside `-22..=22`. Those values already
+    // get their nearest `f64` from their text in `decimal_to_f64_rounded_once`.
     let text = |x: D::Native, nearest: f64| {
         cmp_decimal_text_to_f16_midpoint(&D::format_decimal(x, u8::MAX, scale), nearest)
     };
