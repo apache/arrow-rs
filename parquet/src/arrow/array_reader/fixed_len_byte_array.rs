@@ -270,7 +270,7 @@ impl ArrayReader for FixedLenByteArrayReader {
                             IntervalMonthDayNano::new(
                                 i32::from_le_bytes(b[0..4].try_into().unwrap()),
                                 i32::from_le_bytes(b[4..8].try_into().unwrap()),
-                                i32::from_le_bytes(b[8..12].try_into().unwrap()) as i64 * 1_000_000,
+                                u32::from_le_bytes(b[8..12].try_into().unwrap()) as i64 * 1_000_000,
                             )
                         };
                         Arc::new(IntervalMonthDayNanoArray::from_unary(&binary, f)) as ArrayRef
@@ -844,7 +844,7 @@ mod tests {
             SerializedFileWriter::new(&mut buffer, Arc::new(schema), Default::default()).unwrap();
         let mut row_group = writer.next_row_group().unwrap();
         let mut column = row_group.next_column().unwrap().unwrap();
-        let value = [1u32, 2, 3].map(u32::to_le_bytes).concat();
+        let value = [1u32, 2, 3_000_000_000].map(u32::to_le_bytes).concat();
         column
             .typed::<FixedLenByteArrayType>()
             .write_batch(&[FixedLenByteArray::from(value)], None, None)
@@ -864,8 +864,11 @@ mod tests {
                 .next()
                 .unwrap()
                 .unwrap();
-        let expected =
-            IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(1, 2, 3_000_000)]);
+        let expected = IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(
+            1,
+            2,
+            3_000_000_000_000_000,
+        )]);
         assert_eq!(batch.column(0).as_ref(), &expected as &dyn Array);
     }
 }
