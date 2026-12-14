@@ -503,11 +503,11 @@ fn get_arrow_schema_from_metadata(
             } else {
                 bytes.as_slice()
             };
-            let mut verifier_options = flatbuffers::VerifierOptions::default();
-            if let Some(max_fb_depth) = max_fb_depth {
-                verifier_options.max_depth = max_fb_depth;
-            }
-            match arrow_ipc::root_as_message_with_opts(&verifier_options, slice) {
+            let message = match max_fb_depth {
+                Some(max_depth) => arrow_ipc::root_as_message_with_max_depth(slice, max_depth),
+                None => arrow_ipc::root_as_message(slice),
+            };
+            match message {
                 Ok(message) => {
                     let schema = message
                         .header_as_schema()
