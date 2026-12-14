@@ -2600,7 +2600,6 @@ dependencies = [
  "clap",
  "crc32fast",
  "criterion",
- "flatbuffers",
  "flate2",
  "futures",
  "half",
