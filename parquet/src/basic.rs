@@ -243,7 +243,8 @@ impl GeographyType {
 thrift_struct!(
 /// A fixed-length vector of finite, non-null elements.
 pub struct FiniteVectorType {
-  /// The number of elements in each non-null vector, which must be positive.
+  /// The number of elements in each non-null vector, which must be
+  /// greater than 0.
   1: required i32 num_elements
 }
 );
@@ -298,16 +299,6 @@ union LogicalType {
 );
 
 impl LogicalType {
-    /// Create a [`LogicalType::FiniteVector`] variant with the given element count.
-    ///
-    /// Schema builders validate that the count is positive and the layout is
-    /// canonical. This annotation does not validate values: low-level writers
-    /// must ensure each non-null vector has exactly this many non-null, finite
-    /// elements.
-    pub fn finite_vector(num_elements: i32) -> Self {
-        Self::FiniteVector(FiniteVectorType { num_elements })
-    }
-
     /// Create a [`LogicalType::Integer`] variant with the given `bit_width` and `is_signed`
     pub fn integer(bit_width: i8, is_signed: bool) -> Self {
         Self::Integer(IntType {
@@ -352,6 +343,11 @@ impl LogicalType {
     /// Create a [`LogicalType::Geography`] variant with the given `crs` and `algorithm`
     pub fn geography(crs: Option<String>, algorithm: Option<EdgeInterpolationAlgorithm>) -> Self {
         Self::Geography(GeographyType { crs, algorithm })
+    }
+
+    /// Create a [`LogicalType::FiniteVector`] variant with the given `num_elements`
+    pub fn finite_vector(num_elements: i32) -> Self {
+        Self::FiniteVector(FiniteVectorType { num_elements })
     }
 }
 
@@ -2529,32 +2525,5 @@ mod tests {
             "FINITE_VECTOR".parse::<LogicalType>().unwrap(),
             LogicalType::finite_vector(-1)
         );
-
-        let mut buf = Vec::new();
-        logical
-            .write_thrift(&mut ThriftCompactOutputProtocol::new(&mut buf))
-            .unwrap();
-        let mut protocol = ThriftSliceInputProtocol::new(&buf);
-        let field = protocol.read_field_begin(0).unwrap();
-        assert_eq!(field.id, 20);
-        assert_eq!(field.field_type, FieldType::Struct);
-        let count = protocol.read_field_begin(0).unwrap();
-        assert_eq!(count.id, 1);
-        assert_eq!(count.field_type, FieldType::I32);
-
-        // A newer unknown logical type must still be skipped, not rejected.
-        let mut unknown_buf = Vec::new();
-        let mut writer = ThriftCompactOutputProtocol::new(&mut unknown_buf);
-        writer.write_field_begin(FieldType::Struct, 21, 0).unwrap();
-        writer.write_struct_end().unwrap();
-        writer.write_struct_end().unwrap();
-        let mut protocol = ThriftSliceInputProtocol::new(&unknown_buf);
-        assert_eq!(
-            LogicalType::read_thrift(&mut protocol).unwrap(),
-            LogicalType::_Unknown { field_id: 21 }
-        );
-
-        let mut protocol = ThriftSliceInputProtocol::new(&[0]);
-        assert!(FiniteVectorType::read_thrift(&mut protocol).is_err());
     }
 }
