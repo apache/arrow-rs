@@ -84,7 +84,8 @@ impl<'a> UnalignedBitChunk<'a> {
         let (alignment_padding, prefix) = match (offset_padding, prefix.is_empty()) {
             (0, true) => (0, None),
             (_, true) => {
-                let prefix = chunks[0] & prefix_mask;
+                // The masks assume the first byte is the least significant, as `read_u64` does
+                let prefix = chunks[0].to_le() & prefix_mask;
                 chunks = &chunks[1..];
                 (0, Some(prefix))
             }
@@ -102,7 +103,7 @@ impl<'a> UnalignedBitChunk<'a> {
         let suffix = match (trailing_padding, suffix.is_empty()) {
             (0, _) => None,
             (_, true) => {
-                let suffix = chunks[chunks.len() - 1] & suffix_mask;
+                let suffix = chunks[chunks.len() - 1].to_le() & suffix_mask;
                 chunks = &chunks[..chunks.len() - 1];
                 Some(suffix)
             }
