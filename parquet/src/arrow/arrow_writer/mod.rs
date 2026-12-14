@@ -2738,7 +2738,11 @@ mod tests {
         assert_eq!(write_string_dictionaries(&arrays), 5);
     }
 
-    fn dictionary_writer_memory_size(array: ArrayRef, batch_size: usize) -> usize {
+    fn dictionary_writer_memory_size(
+        array: ArrayRef,
+        batch_size: usize,
+        statistics: EnabledStatistics,
+    ) -> usize {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "col",
             array.data_type().clone(),
@@ -2747,6 +2751,7 @@ mod tests {
         let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
         let props = WriterProperties::builder()
             .set_write_batch_size(batch_size)
+            .set_statistics_enabled(statistics)
             .build();
         let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props)).unwrap();
         writer.write(&batch).unwrap();
@@ -2798,8 +2803,8 @@ mod tests {
                 let plain = cast(&array, &plain_type).unwrap();
                 // Neither input should retain a cache for only zero or two encoded values.
                 assert_eq!(
-                    dictionary_writer_memory_size(array, 2),
-                    dictionary_writer_memory_size(plain, 2)
+                    dictionary_writer_memory_size(array, 2, EnabledStatistics::None),
+                    dictionary_writer_memory_size(plain, 2, EnabledStatistics::None)
                 );
             }
         }
@@ -2825,11 +2830,19 @@ mod tests {
         let plain = cast(&array, &DataType::Utf8).unwrap();
         // Eight rows justify a four-slot cache, even with only two rows per mini-batch.
         let cache_size = 4 * std::mem::size_of::<u64>();
-        // The statistics bitmap is one 64-byte buffer, plus the four keys it last folded
-        let folded_values_size = 64 + 4 * std::mem::size_of::<usize>();
+        let cached = dictionary_writer_memory_size(array.clone(), 2, EnabledStatistics::None);
+        let plain_size = dictionary_writer_memory_size(plain.clone(), 2, EnabledStatistics::None);
+        assert_eq!(cached, plain_size + cache_size);
+        // The bitmap and the folded rows each have room for four elements, the smallest
+        // allocation of a `Vec`, plus one byte each for min and max.
         assert_eq!(
-            dictionary_writer_memory_size(array, 2),
-            dictionary_writer_memory_size(plain, 2) + cache_size + folded_values_size
+            dictionary_writer_memory_size(plain, 2, EnabledStatistics::Page),
+            plain_size + 4 * std::mem::size_of::<u64>() + 4 * std::mem::size_of::<usize>() + 2
+        );
+        // A 64-byte bitmap, the four keys last folded, and one byte each for min and max.
+        assert_eq!(
+            dictionary_writer_memory_size(array, 2, EnabledStatistics::Page),
+            cached + 64 + 4 * std::mem::size_of::<usize>() + 2
         );
     }
 

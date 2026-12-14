@@ -758,6 +758,97 @@ pub struct ByteArrayEncoder {
     geo_stats_accumulator: Option<Box<dyn GeoStatsAccumulator>>,
     is_decimal: bool,
     folded_values: Option<FoldedValues>,
+    page_keys: PageKeys,
+    high_cardinality: bool,
+    /// Whether a plain value on the in-progress page reused a key already in the dictionary
+    reused_key: bool,
+}
+
+/// The keys of the writer's dictionary that plain rows on the in-progress page reference
+#[derive(Debug, Default)]
+struct PageKeys {
+    /// A bit per dictionary key
+    seen: Vec<u64>,
+    /// The rows [`Self::first_rows`] returned last, kept to reuse its allocation
+    rows: Vec<usize>,
+    num_rows: u32,
+    num_distinct: u32,
+}
+
+impl PageKeys {
+    /// Marks `key` as seen, returning `true` if the page had not seen it before.
+    fn mark(&mut self, key: u64) -> bool {
+        let word = &mut self.seen[(key / 64) as usize];
+        let bit = 1u64 << (key % 64);
+        if *word & bit != 0 {
+            return false;
+        }
+        *word |= bit;
+        true
+    }
+
+    /// Returns the first row for each new key, or `None` if the page has high cardinality.
+    fn first_rows(
+        &mut self,
+        dict: &DictEncoder,
+        rows: &[usize],
+        reused_key: bool,
+    ) -> Option<&[usize]> {
+        const MIN_ROWS: u32 = 1024;
+        const MIN_NEW_KEYS: usize = 64;
+        // Every value written to the page so far added a key to the dictionary, so none repeats
+        // and folding skips nothing. Pages with few values, such as mostly-null ones, reach this
+        // long before `MIN_ROWS`.
+        if !reused_key && self.num_rows as usize + rows.len() >= MIN_NEW_KEYS {
+            return None;
+        }
+        self.rows.clear();
+        self.seen
+            .resize(dict.interner.num_unique_values().div_ceil(64), 0);
+        let mut remaining = rows;
+        while !remaining.is_empty() {
+            // Check the cardinality every `MIN_ROWS` rows, even within one write.
+            let len = remaining
+                .len()
+                .min((MIN_ROWS - self.num_rows % MIN_ROWS) as usize);
+            self.num_rows = self.num_rows.checked_add(len as u32)?;
+            // The last `remaining.len()` keys in `dict.indices` belong to `remaining`, in order.
+            let start = dict.indices.len() - remaining.len();
+            let (batch, rest) = remaining.split_at(len);
+            for (&key, &row) in dict.indices[start..].iter().zip(batch) {
+                if self.mark(key) {
+                    self.rows.push(row);
+                    self.num_distinct += 1;
+                }
+            }
+            if self.num_rows >= MIN_ROWS && self.num_distinct > self.num_rows / 2 {
+                return None;
+            }
+            remaining = rest;
+        }
+        Some(&self.rows)
+    }
+
+    fn clear(&mut self, keys: &[u64]) {
+        // Only the page's keys can have their bit set, so a page with fewer keys than bitmap
+        // words clears just those instead of the whole dictionary.
+        if keys.len() < self.seen.len() {
+            for &key in keys {
+                if let Some(word) = self.seen.get_mut((key / 64) as usize) {
+                    *word = 0;
+                }
+            }
+        } else {
+            self.seen.fill(0);
+        }
+        self.num_rows = 0;
+        self.num_distinct = 0;
+    }
+
+    fn size(&self) -> usize {
+        self.seen.capacity() * std::mem::size_of::<u64>()
+            + self.rows.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 /// The values of a dictionary already folded (included) in the page's
@@ -847,6 +938,9 @@ impl ColumnValueEncoder for ByteArrayEncoder {
             geo_stats_accumulator,
             is_decimal,
             folded_values: None,
+            page_keys: PageKeys::default(),
+            high_cardinality: false,
+            reused_key: false,
         })
     }
 
@@ -1019,7 +1113,7 @@ impl ColumnValueEncoder for ByteArrayEncoder {
             .map(|folded_values| folded_values.estimated_memory_size())
             .unwrap_or_default();
 
-        encoder_size + bloom_filter_size + stats_size + folded_values_size
+        encoder_size + bloom_filter_size + stats_size + folded_values_size + self.page_keys.size()
     }
 
     fn estimated_dict_page_size(&self) -> Option<usize> {
@@ -1051,6 +1145,7 @@ impl ColumnValueEncoder for ByteArrayEncoder {
                         bloom_filter.insert(value);
                     }
                 }
+                self.page_keys = PageKeys::default();
 
                 Ok(Some(encoder.flush_dict_page()))
             }
@@ -1061,6 +1156,10 @@ impl ColumnValueEncoder for ByteArrayEncoder {
     fn flush_data_page(&mut self) -> Result<DataPageValues<ByteArray>> {
         let min_value = self.min_value.take();
         let max_value = self.max_value.take();
+        let keys = self.dict_encoder.as_ref().map(|e| e.indices.as_slice());
+        self.page_keys.clear(keys.unwrap_or_default());
+        self.high_cardinality = false;
+        self.reused_key = false;
         if let Some(folded_values) = &mut self.folded_values {
             folded_values.values = Weak::<StringArray>::new();
         }
@@ -1084,12 +1183,33 @@ where
     T: ArrayAccessor + Copy,
     T::Item: Copy + Ord + AsRef<[u8]>,
 {
-    update_statistics(values, indices, encoder);
+    // Switching to per-row comparisons is safe: folding skips only values already
+    // compared on this page, and comparing them again cannot change min or max.
+    let fold_statistics = encoder.dict_encoder.is_some()
+        && encoder.statistics_enabled != EnabledStatistics::None
+        && encoder.geo_stats_accumulator.is_none()
+        && !matches!(values.data_type(), DataType::Dictionary(_, _))
+        && !encoder.high_cardinality;
+    if !fold_statistics {
+        update_statistics(values, indices, encoder);
+    }
 
     // While a dictionary is in use the filter is populated from its distinct values in
     // `flush_dict_page`, so each value is hashed once rather than once per row.
     match &mut encoder.dict_encoder {
-        Some(dict_encoder) => dict_encoder.encode(values, indices),
+        Some(dict_encoder) => {
+            let num_keys = dict_encoder.interner.num_unique_values();
+            dict_encoder.encode(values, indices)?;
+            if fold_statistics {
+                let new_keys = dict_encoder.interner.num_unique_values() - num_keys;
+                encoder.reused_key |= new_keys < indices.len();
+                let mut page_keys = std::mem::take(&mut encoder.page_keys);
+                let rows = page_keys.first_rows(dict_encoder, indices, encoder.reused_key);
+                encoder.high_cardinality = rows.is_none();
+                update_statistics(values, rows.unwrap_or(indices), encoder);
+                encoder.page_keys = page_keys;
+            }
+        }
         None => {
             if let Some(bloom_filter) = &mut encoder.bloom_filter {
                 for &idx in indices {
@@ -1097,10 +1217,9 @@ where
                 }
             }
             encoder.fallback.encode(values, indices);
-
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Encodes the rows of an arrow dictionary at `indices` to `encoder`, which must have a
@@ -1366,7 +1485,208 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{DictionaryArray, Int32Array, StringArray};
+    use crate::arrow::arrow_writer::{ArrowWriter, ArrowWriterOptions};
+    use crate::schema::{parser::parse_message_type, types::SchemaDescriptor};
+    use arrow_array::{DictionaryArray, Int32Array, RecordBatch, StringArray};
+
+    fn string_encoder() -> ByteArrayEncoder {
+        let schema = parse_message_type("message m { REQUIRED BYTE_ARRAY c; }").unwrap();
+        let col = SchemaDescriptor::new(Arc::new(schema)).column(0);
+        let props = WriterProperties::default();
+        ByteArrayEncoder::try_new(&col, &props, &props.resolve_column_properties(col.path()))
+            .unwrap()
+    }
+
+    /// An encoder whose dictionary already holds every value, so later pages reuse its keys
+    fn encoder_with_keys(values: &(dyn Array + 'static)) -> ByteArrayEncoder {
+        let mut encoder = string_encoder();
+        let rows = (0..values.len()).collect::<Vec<_>>();
+        write_rows(&mut encoder, values, &rows);
+        encoder.flush_data_page().unwrap();
+        encoder
+    }
+
+    /// Writes `rows` of `values`, returning whether the page still folds statistics
+    fn write_rows(
+        encoder: &mut ByteArrayEncoder,
+        values: &(dyn Array + 'static),
+        rows: &[usize],
+    ) -> bool {
+        encoder.write_gather(values, rows, rows.len()).unwrap();
+        !encoder.high_cardinality
+    }
+
+    #[test]
+    fn page_keys_stop_folding_until_flush() {
+        let values = string_values(1024);
+        let mut encoder = encoder_with_keys(&*values);
+        assert!(write_rows(
+            &mut encoder,
+            &*values,
+            &(0..512).collect::<Vec<_>>()
+        ));
+        assert!(write_rows(&mut encoder, &*values, &[0; 512]));
+        assert!(!write_rows(&mut encoder, &*values, &[512, 513]));
+        assert!(!write_rows(&mut encoder, &*values, &[514; 1024]));
+        assert!(!write_rows(&mut encoder, &*values, &[515; 8]));
+        assert_eq!(encoder.page_keys.num_rows, 1026);
+
+        encoder.flush_data_page().unwrap();
+        assert!(write_rows(&mut encoder, &*values, &[0, 0, 1, 1]));
+        assert_eq!(encoder.page_keys.rows, [0, 1]);
+    }
+
+    #[test]
+    fn page_keys_count_only_plain_rows() {
+        let rows = (0..2048).collect::<Vec<_>>();
+        // The writer caches an arrow dictionary only if it has at most as many values as rows
+        for num_values in [1024, 4096] {
+            let mut encoder = string_encoder();
+            let values = string_values(num_values);
+            let dictionary = DictionaryArray::new(Int32Array::from(vec![4; 2048]), values.clone());
+            assert!(write_rows(&mut encoder, &dictionary, &rows));
+            assert!(!write_rows(&mut encoder, &*values, &rows[..1024]));
+
+            let mut encoder = string_encoder();
+            assert!(write_rows(&mut encoder, &dictionary, &rows));
+            assert!(!write_rows(&mut encoder, &*values, &rows[100..164]));
+        }
+    }
+
+    #[test]
+    fn page_keys_match_keys_to_rows_across_checks() {
+        let mut encoder = string_encoder();
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(["a", "m", "z"]));
+        assert!(write_rows(&mut encoder, &*values, &[1; 1000]));
+        let rows = [[1; 24].as_slice(), &[0, 2]].concat();
+        assert!(write_rows(&mut encoder, &*values, &rows));
+        let page = encoder.flush_data_page().unwrap();
+        assert_eq!(page.min_value.unwrap().data(), b"a");
+        assert_eq!(page.max_value.unwrap().data(), b"z");
+    }
+
+    #[test]
+    fn page_keys_check_cardinality_within_a_write() {
+        let values = string_values(4096);
+        let mut encoder = encoder_with_keys(&*values);
+        let rows = std::iter::once(0)
+            .chain((1..4096).rev())
+            .collect::<Vec<_>>();
+        assert!(!write_rows(&mut encoder, &*values, &rows));
+        assert_eq!(encoder.page_keys.rows.len(), 1024);
+        let page = encoder.flush_data_page().unwrap();
+        assert_eq!(page.min_value.unwrap().data(), b"v0");
+        assert_eq!(page.max_value.unwrap().data(), b"v999");
+    }
+
+    #[test]
+    fn page_keys_stop_folding_when_every_value_adds_a_key() {
+        let mut encoder = string_encoder();
+        let values = string_values(512);
+        for rows in (0..63).collect::<Vec<_>>().chunks(9) {
+            assert!(write_rows(&mut encoder, &*values, rows));
+        }
+        assert!(!write_rows(&mut encoder, &*values, &[63]));
+
+        encoder.flush_data_page().unwrap();
+        let rows = (0..64).collect::<Vec<_>>();
+        assert!(write_rows(&mut encoder, &*values, &rows));
+
+        encoder.flush_data_page().unwrap();
+        assert!(write_rows(&mut encoder, &*values, &[0]));
+        let rows = (64..200).collect::<Vec<_>>();
+        assert!(write_rows(&mut encoder, &*values, &rows));
+
+        encoder.flush_data_page().unwrap();
+        let rows = (200..264).collect::<Vec<_>>();
+        assert!(!write_rows(&mut encoder, &*values, &rows));
+        let page = encoder.flush_data_page().unwrap();
+        assert_eq!(page.min_value.unwrap().data(), b"v200");
+        assert_eq!(page.max_value.unwrap().data(), b"v263");
+
+        let rows = [(264..327).collect::<Vec<_>>(), vec![264]].concat();
+        assert!(write_rows(&mut encoder, &*values, &rows));
+    }
+
+    #[test]
+    fn page_keys_clear_only_the_keys_of_a_small_page() {
+        let values = string_values(4096);
+        let mut encoder = encoder_with_keys(&*values);
+        assert!(write_rows(&mut encoder, &*values, &[0, 100, 0]));
+        assert_eq!(encoder.page_keys.rows, [0, 100]);
+        encoder.flush_data_page().unwrap();
+        assert!(write_rows(&mut encoder, &*values, &[100, 0]));
+        assert_eq!(encoder.page_keys.rows, [100, 0]);
+    }
+
+    #[test]
+    fn page_keys_free_memory_with_dictionary_page() {
+        let mut encoder = string_encoder();
+        let values = string_values(4);
+        write_rows(&mut encoder, &*values, &[0, 1, 2, 3]);
+        assert!(encoder.page_keys.size() > 0);
+        encoder.flush_data_page().unwrap();
+        encoder.flush_dict_page().unwrap();
+        assert_eq!(encoder.page_keys.size(), 0);
+    }
+
+    #[test]
+    fn page_keys_write_same_file_as_per_row_statistics() {
+        fn write(array: ArrayRef, decimal: bool, dict_limit: usize) -> Vec<u8> {
+            let batch = RecordBatch::try_from_iter_with_nullable([("c", array, true)]).unwrap();
+            let props = WriterProperties::builder()
+                .set_write_batch_size(64)
+                .set_data_page_row_count_limit(1536)
+                .set_dictionary_page_size_limit(dict_limit)
+                .build();
+            let mut options = ArrowWriterOptions::new()
+                .with_properties(props)
+                .with_skip_arrow_metadata(true);
+            if decimal {
+                let schema =
+                    parse_message_type("message m { OPTIONAL BYTE_ARRAY c (DECIMAL(9,0)); }")
+                        .unwrap();
+                options = options.with_parquet_schema(SchemaDescriptor::new(Arc::new(schema)));
+            }
+            let mut writer =
+                ArrowWriter::try_new_with_options(Vec::new(), batch.schema(), options).unwrap();
+            writer.write(&batch).unwrap();
+            writer.into_inner().unwrap()
+        }
+
+        for cardinality in [7, 5000] {
+            let keys = (0..5001).map(|i| (i % 8 != 0).then_some(i % cardinality));
+            let strings: StringArray = keys.clone().map(|v| v.map(|k| format!("{k:04}"))).collect();
+            let decimals: BinaryArray = keys
+                .map(|v| v.map(|k: i32| (k - 3).to_be_bytes()))
+                .collect();
+            let binary = Arc::new(decimals) as ArrayRef;
+            for (array, decimal) in [
+                (Arc::new(strings.clone()) as ArrayRef, false),
+                (Arc::new(LargeStringArray::from_iter(strings.iter())), false),
+                (Arc::new(StringViewArray::from_iter(strings.iter())), false),
+                (binary.clone(), false),
+                (binary, true),
+            ] {
+                // An extra unused dictionary entry keeps the reference on the uncached,
+                // per-row Arrow dictionary path.
+                let len = array.len() - 1;
+                let keys = Int32Array::from_iter_values(0..len as i32);
+                let reference = Arc::new(DictionaryArray::new(keys, array.clone()));
+                // Align fallback with a mini-batch boundary: only plain inputs are
+                // split to fit the remaining dictionary bytes.
+                for limit in [8 * 56 * 8, 24 * 56 * 8, 1 << 20] {
+                    let expected = write(reference.clone(), decimal, limit);
+                    let actual = write(array.slice(0, len), decimal, limit);
+                    assert!(
+                        actual == expected,
+                        "{:?}, {decimal}, {cardinality}, {limit}",
+                        array.data_type()
+                    );
+                }
+            }
+        }
+    }
 
     fn string_values(n: usize) -> ArrayRef {
         Arc::new(StringArray::from_iter_values(
