@@ -1100,4 +1100,32 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn test_boolean_reader_rle_page_with_fewer_values_than_levels_returns_error() {
+        let schema = parse_message_type("message m { OPTIONAL BOOLEAN leaf; }").unwrap();
+        let column_desc = SchemaDescriptor::new(Arc::new(schema)).column(0);
+        // Reading one value at a time checks the count left carries across reads
+        for batch_size in [4, 1] {
+            let mut page = DataPageBuilderImpl::new(column_desc.clone(), 4, true);
+            page.add_def_levels(1, &[1, 1, 1, 1]);
+            page.add_values::<BoolType>(Encoding::RLE, &[true, false, true, true]);
+            let mut page = page.consume();
+            // The header says one of the four levels is null, so the page has 3 values
+            let Page::DataPageV2 { num_nulls, .. } = &mut page else {
+                unreachable!()
+            };
+            *num_nulls = 1;
+
+            let mut reader = bool_reader(column_desc.clone(), vec![page]);
+            let err = (0..4)
+                .find_map(|_| reader.read_records(batch_size).err())
+                .unwrap();
+            assert!(
+                err.to_string()
+                    .contains("insufficient values read from column"),
+                "{err}"
+            );
+        }
+    }
 }

@@ -446,6 +446,7 @@ impl<T: DataType> RleValueDecoder<T> {
     }
 }
 
+#[cfg(feature = "arrow")]
 impl RleValueDecoder<BoolType> {
     /// Appends up to `num_values` booleans to `out`, returning the number read
     pub(crate) fn get_bitmap(

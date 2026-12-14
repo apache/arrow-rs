@@ -1054,6 +1054,7 @@ impl BitReader {
 
     /// Appends up to `num_values` one-bit values to `out` without unpacking them,
     /// returning the number appended
+    #[cfg(feature = "arrow")]
     pub(crate) fn append_bits(
         &mut self,
         out: &mut arrow_buffer::BooleanBufferBuilder,
