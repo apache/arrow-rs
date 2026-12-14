@@ -1395,10 +1395,10 @@ where
     let child_data = values.values().to_data();
     // The number of child values that the rows use, excluding values outside a slice
     let visible_child_len = (values.offsets().last() - values.offsets().first()).as_usize();
-    // An estimate of the output's child length, from the average length of the rows
-    let estimated_child_len = visible_child_len
-        .checked_div(values.len())
-        .map_or(0, |avg| avg.saturating_mul(indices.len()));
+    // An estimate of the output's child length, from the unrounded average length of the rows
+    let estimated_child_len = (visible_child_len as u128 * indices.len() as u128)
+        .checked_div(values.len() as u128)
+        .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX));
     let nulls = take_nulls::<_, VALIDATE_INDICES>(values.nulls(), indices);
 
     let mut dst_offsets = Vec::with_capacity(indices.len() + 1);
@@ -3905,6 +3905,26 @@ mod tests {
             values.capacity(),
             bit_util::round_upto_multiple_of_64(30 * 69)
         );
+    }
+
+    #[test]
+    fn test_take_every_list_row_allocates_primitive_child_at_its_size() {
+        let offsets = OffsetBuffer::from_lengths((0..100).map(|row| 2 + row % 2));
+        let index = UInt32Array::from_iter_values((0..100).rev());
+        for values in [
+            Int32Array::from_iter_values(0..250),
+            Int32Array::from_iter((0..250).map(|i| (i != 7).then_some(i))),
+        ] {
+            let field = Arc::new(Field::new_list_field(DataType::Int32, true));
+            let lists = ListArray::new(field, offsets.clone(), Arc::new(values), None);
+            let taken = take(&lists, &index, None).unwrap();
+            let child = taken.as_list::<i32>().values().as_primitive::<Int32Type>();
+            assert_eq!(child.len(), 250);
+            assert_eq!(
+                child.values().inner().capacity(),
+                bit_util::round_upto_multiple_of_64(250 * 4)
+            );
+        }
     }
 
     #[test]
