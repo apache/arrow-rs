@@ -17,7 +17,10 @@ use arrow_buffer::{
     NullBufferBuilder, OffsetBuffer, RunEndBuffer, ScalarBuffer, bit_util,
 };
 use arrow_cmp::make_comparator;
-use arrow_data::{ArrayData, transform::MutableArrayData};
+use arrow_data::{
+    ArrayData,
+    transform::{Capacities, MutableArrayData},
+};
 use arrow_schema::{ArrowError, DataType, FieldRef, SortOptions, UnionFields, UnionMode};
 
 use num_traits::{CheckedAdd, Zero};
@@ -1293,6 +1296,87 @@ fn take_byte_view<T: ByteViewType, IndexType: ArrowPrimitiveType, const VALIDATE
     Ok(unsafe { GenericByteViewArray::new_unchecked(new_views, buffers, new_nulls) })
 }
 
+/// Calls its argument with the `(start, end)` of every range of rows to be copied
+type RowRanges<'a> = dyn Fn(&mut dyn FnMut(usize, usize)) + 'a;
+
+/// The number of rows in `ranges`, and the capacities `MutableArrayData` needs to copy them from
+/// `array` without growing a buffer
+fn capacities_of_ranges(array: &dyn Array, ranges: &RowRanges<'_>) -> (usize, Capacities) {
+    fn rows(ranges: &RowRanges<'_>) -> usize {
+        let mut rows = 0usize;
+        ranges(&mut |start, end| rows = rows.saturating_add(end - start));
+        rows
+    }
+    fn bytes<O: OffsetSizeTrait>(offsets: &[O], ranges: &RowRanges<'_>) -> (usize, Capacities) {
+        let (mut rows, mut bytes) = (0usize, 0usize);
+        ranges(&mut |start, end| {
+            rows = rows.saturating_add(end - start);
+            bytes = bytes.saturating_add(offsets[end].as_usize() - offsets[start].as_usize());
+        });
+        (rows, Capacities::Binary(rows, Some(bytes)))
+    }
+    fn list<O: OffsetSizeTrait>(
+        values: &dyn Array,
+        offsets: &[O],
+        ranges: &RowRanges<'_>,
+    ) -> (usize, Capacities) {
+        let rows = rows(ranges);
+        let (_, child) = capacities_of_ranges(values, &|visit| {
+            ranges(&mut |start, end| visit(offsets[start].as_usize(), offsets[end].as_usize()))
+        });
+        (rows, Capacities::List(rows, Some(Box::new(child))))
+    }
+
+    match array.data_type() {
+        DataType::Utf8 => bytes(array.as_string::<i32>().value_offsets(), ranges),
+        DataType::LargeUtf8 => bytes(array.as_string::<i64>().value_offsets(), ranges),
+        DataType::Binary => bytes(array.as_binary::<i32>().value_offsets(), ranges),
+        DataType::LargeBinary => bytes(array.as_binary::<i64>().value_offsets(), ranges),
+        DataType::List(_) => {
+            let lists = array.as_list::<i32>();
+            list(lists.values(), lists.value_offsets(), ranges)
+        }
+        DataType::LargeList(_) => {
+            let lists = array.as_list::<i64>();
+            list(lists.values(), lists.value_offsets(), ranges)
+        }
+        DataType::Map(_, _) => {
+            let maps = array.as_map();
+            list(maps.entries(), maps.value_offsets(), ranges)
+        }
+        DataType::FixedSizeList(_, size) => {
+            let size = *size as usize;
+            let values = array.as_fixed_size_list().values();
+            let (child_rows, child) = capacities_of_ranges(values, &|visit| {
+                ranges(&mut |start, end| visit(size * start, size * end))
+            });
+            let rows = child_rows.checked_div(size).unwrap_or_else(|| rows(ranges));
+            (rows, Capacities::List(rows, Some(Box::new(child))))
+        }
+        DataType::Struct(_) => {
+            let columns = array.as_struct().columns();
+            let fields: Vec<_> = columns
+                .iter()
+                .map(|column| capacities_of_ranges(column.as_ref(), ranges))
+                .collect();
+            let rows = fields
+                .first()
+                .map_or_else(|| rows(ranges), |(rows, _)| *rows);
+            let fields = fields
+                .into_iter()
+                .map(|(_, capacities)| capacities)
+                .collect();
+            (rows, Capacities::Struct(rows, Some(fields)))
+        }
+        // Its buffers hold runs, which the logical length does not bound
+        DataType::RunEndEncoded(_, _) => (rows(ranges), Capacities::Array(0)),
+        _ => {
+            let rows = rows(ranges);
+            (rows, Capacities::Array(rows))
+        }
+    }
+}
+
 /// `take` implementation for list arrays
 ///
 /// Copies the selected list entries' child slices into a new child array
@@ -1407,10 +1491,31 @@ where
         return GenericListArray::<OffsetType::Native>::try_new(field, offsets, child, nulls);
     }
 
-    let mut mutable = MutableArrayData::try_new(
+    // An entry count sizes only a primitive child; the others need the taken bytes and lengths
+    let capacities = match child_data.data_type().primitive_width() {
+        Some(_) => Capacities::Array(estimated_child_len),
+        None => {
+            let ranges = |visit: &mut dyn FnMut(usize, usize)| {
+                let mut visit_row = |row: usize| {
+                    visit(src_offsets[row].as_usize(), src_offsets[row + 1].as_usize())
+                };
+                match nulls.as_ref().filter(|n| n.null_count() > 0) {
+                    None => indices
+                        .values()
+                        .iter()
+                        .for_each(|row| visit_row(row.as_usize())),
+                    Some(valid) => valid
+                        .valid_indices()
+                        .for_each(|i| visit_row(indices.value(i).as_usize())),
+                }
+            };
+            capacities_of_ranges(values.values().as_ref(), &ranges).1
+        }
+    };
+    let mut mutable = MutableArrayData::try_with_capacities(
         vec![&child_data],
         child_data.null_count() > 0,
-        estimated_child_len,
+        capacities,
     )?;
 
     match nulls.as_ref().filter(|n| n.null_count() > 0) {
@@ -3673,6 +3778,133 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(&expected, &result);
+    }
+
+    #[test]
+    fn test_take_list_allocates_its_child_at_the_taken_size() {
+        let mut builder = ListBuilder::new(StringBuilder::new());
+        for row in 0..12 {
+            builder.values().append_value("x".repeat(130 + row));
+            builder.append(row != 4);
+        }
+        let strings = builder.finish().slice(1, 11);
+        let index = UInt32Array::from(vec![Some(9), None, Some(3), Some(0), Some(5)]);
+        let taken = take(&strings, &index, None).unwrap();
+        let taken = taken.as_list::<i32>();
+        for (i, row) in index.iter().enumerate() {
+            match row.filter(|&row| strings.is_valid(row as usize)) {
+                Some(row) => assert_eq!(
+                    taken.value(i).as_ref(),
+                    strings.value(row as usize).as_ref()
+                ),
+                None => assert!(taken.is_null(i)),
+            }
+        }
+        let bytes: usize = [10, 1, 6].iter().map(|row| 130 + row).sum();
+        let child = taken.values().as_string::<i32>().values();
+        assert_eq!(child.capacity(), bit_util::round_upto_multiple_of_64(bytes));
+    }
+
+    #[test]
+    fn test_take_list_allocates_child_offsets_without_a_spare_slot() {
+        fn child_offsets_capacity(child: ArrayRef, entries: usize) -> usize {
+            let field = Arc::new(Field::new_list_field(child.data_type().clone(), false));
+            let offsets = OffsetBuffer::from_lengths([entries]);
+            let lists = ListArray::new(field, offsets, child, None);
+            let taken = take(&lists, &UInt32Array::from(vec![0]), None).unwrap();
+            taken.as_list::<i32>().values().to_data().buffers()[0].capacity()
+        }
+        let strings: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..15).map(|i| i.to_string()),
+        ));
+        assert_eq!(child_offsets_capacity(strings, 15), 64);
+        let strings: ArrayRef = Arc::new(LargeStringArray::from_iter_values(
+            (0..7).map(|i| i.to_string()),
+        ));
+        assert_eq!(child_offsets_capacity(strings, 7), 64);
+    }
+
+    #[test]
+    fn test_take_list_sizes_fixed_size_list_and_run_end_encoded_children() {
+        let strings = StringArray::from_iter_values((0..200).map(|i| "x".repeat(100 + i % 7)));
+        let pairs = FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(DataType::Utf8, false)),
+            2,
+            Arc::new(strings.clone()),
+            None,
+        );
+        let field = Arc::new(Field::new_list_field(pairs.data_type().clone(), false));
+        let lists = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([10; 10]),
+            Arc::new(pairs),
+            None,
+        );
+        let taken = take(&lists, &UInt32Array::from(vec![9, 2, 9]), None).unwrap();
+        let taken = taken.as_list::<i32>();
+        assert_eq!(taken.value(0).as_ref(), lists.value(9).as_ref());
+        let bytes: usize = [9, 2, 9]
+            .iter()
+            .flat_map(|row| row * 20..(row + 1) * 20)
+            .map(|i| strings.value(i).len())
+            .sum();
+        let child = taken
+            .values()
+            .as_fixed_size_list()
+            .values()
+            .as_string::<i32>()
+            .values();
+        assert_eq!(child.capacity(), bit_util::round_upto_multiple_of_64(bytes));
+
+        let runs = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1 << 20]),
+            &Int32Array::from(vec![7]),
+        )
+        .unwrap();
+        let field = Arc::new(Field::new_list_field(runs.data_type().clone(), false));
+        let lists = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([1 << 20]),
+            Arc::new(runs),
+            None,
+        );
+        let taken = take(&lists, &UInt32Array::from(vec![0]), None).unwrap();
+        let taken = taken.as_list::<i32>();
+        assert_eq!(taken.value_length(0), 1 << 20);
+        assert!(taken.values().get_buffer_memory_size() < 1024);
+    }
+
+    #[test]
+    fn test_take_map_allocates_keys_and_values_at_the_taken_size() {
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        for row in 0..10 {
+            for entry in 0..3 {
+                builder
+                    .keys()
+                    .append_value(format!("{row:02}{entry}").repeat(8));
+                builder
+                    .values()
+                    .append_value(format!("{row:02}{entry}").repeat(23));
+            }
+            builder.append(true).unwrap();
+        }
+        let maps = builder.finish();
+        let index = UInt32Array::from((0..10).rev().collect::<Vec<u32>>());
+        let taken = take(&maps, &index, None).unwrap();
+        let taken = taken.as_map();
+        for (i, row) in index.values().iter().enumerate() {
+            assert_eq!(taken.value(i), maps.value(*row as usize));
+        }
+        let keys = taken.keys().as_string::<i32>().values();
+        let values = taken.values().as_string::<i32>().values();
+        assert_eq!(
+            keys.capacity(),
+            bit_util::round_upto_multiple_of_64(30 * 24)
+        );
+        assert_eq!(
+            values.capacity(),
+            bit_util::round_upto_multiple_of_64(30 * 69)
+        );
     }
 
     #[test]
