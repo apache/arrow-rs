@@ -4106,6 +4106,79 @@ mod tests {
     }
 
     #[test]
+    fn test_ipc_schema_shared_dict_id() {
+        // Two fields that point to the same dictionary id in the schema message.
+        // The id is 1, so it differs from the default `Field::dict_id` of 0.
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let fields: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|name| {
+                let name = fbb.create_string(name);
+                let utf8 = crate::Utf8Builder::new(&mut fbb).finish().as_union_value();
+                let dict = crate::convert::get_fb_dictionary(&DataType::Int32, 1, false, &mut fbb);
+                let mut field = crate::FieldBuilder::new(&mut fbb);
+                field.add_name(name);
+                field.add_nullable(true);
+                field.add_type_type(crate::Type::Utf8);
+                field.add_type_(utf8);
+                field.add_dictionary(dict);
+                field.finish()
+            })
+            .collect();
+        let fields = fbb.create_vector(&fields);
+        let mut schema = crate::SchemaBuilder::new(&mut fbb);
+        schema.add_fields(fields);
+        let schema = schema.finish();
+        fbb.finish(schema, None);
+        let fb_schema = flatbuffers::root::<crate::Schema>(fbb.finished_data()).unwrap();
+        let ipc_schema = IpcSchema::try_from_fb(fb_schema).unwrap();
+        let ids = ipc_schema.dict_ids();
+        assert_eq!(ids[0].dict_id, Some(1));
+        assert_eq!(ids[1].dict_id, Some(1));
+
+        // Strip `Field::dict_id`, so the ids can only come from the tree
+        let stripped = Arc::new(schema_without_dict_ids(ipc_schema.schema()));
+        let ipc_schema = IpcSchema {
+            schema: stripped,
+            ..ipc_schema
+        };
+
+        // Both columns use the same dictionary values. The writer gives them
+        // ids 0 and 1, and only dictionary 1 is passed to the decoder below.
+        let dict = |keys: &[i32]| -> ArrayRef {
+            let values = Arc::new(StringArray::from(vec!["x", "y"]));
+            Arc::new(DictionaryArray::new(
+                Int32Array::from(keys.to_vec()),
+                values,
+            ))
+        };
+        let batch =
+            RecordBatch::try_from_iter(vec![("a", dict(&[0, 1])), ("b", dict(&[1, 1]))]).unwrap();
+        let buffer = write_file_for_ipc_schema_test(&batch);
+        let trailer_start = buffer.len() - 10;
+        let footer_len = read_footer_length(buffer[trailer_start..].try_into().unwrap()).unwrap();
+        let footer = root_as_footer(&buffer[trailer_start - footer_len..trailer_start]).unwrap();
+        let read = |decoder: &mut FileDecoder| {
+            let block = footer.dictionaries().unwrap().get(1);
+            let len = block.bodyLength() as usize + block.metaDataLength() as usize;
+            let data = buffer.slice_with_length(block.offset() as _, len);
+            decoder.read_dictionary(block, &data)?;
+            let block = footer.recordBatches().unwrap().get(0);
+            let len = block.bodyLength() as usize + block.metaDataLength() as usize;
+            let data = buffer.slice_with_length(block.offset() as _, len);
+            decoder.read_record_batch(block, &data).map(Option::unwrap)
+        };
+
+        let mut decoder = FileDecoder::new_with_ipc_schema(ipc_schema.clone(), footer.version());
+        let back = read(&mut decoder).unwrap();
+        assert_eq!(back.columns(), batch.columns());
+
+        // The old constructor relies on `Field::dict_id`, and so cannot find id 1
+        let mut decoder = FileDecoder::new(Arc::clone(ipc_schema.schema()), footer.version());
+        assert!(read(&mut decoder).is_err());
+    }
+
+    #[test]
     #[expect(deprecated)]
     fn test_ipc_schema_field_with_dict_id_matches_fields_with_dict_id() {
         let dict = |name: &str, id: i64| {
