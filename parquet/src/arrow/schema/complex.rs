@@ -813,7 +813,7 @@ fn convert_field(
 /// Computes the [`ParquetField`] for the provided [`SchemaDescriptor`] with `leaf_columns` listing
 /// the indexes of leaf columns to project, and `parquet_to_arrow_schema_options`
 /// the embedded fields in the parquet metadata and arrow type overrides.
-/// 
+///
 /// Note: This does not support out of order column projection
 pub fn convert_schema(
     schema: &SchemaDescriptor,
@@ -859,8 +859,8 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
 
 #[cfg(test)]
 mod tests {
-    use crate::arrow::schema::complex::convert_schema;
     use crate::arrow::schema::ParquetToArrowSchemaOptions;
+    use crate::arrow::schema::complex::convert_schema;
     use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
     use crate::schema::parser::parse_message_type;
     use crate::schema::types::SchemaDescriptor;
