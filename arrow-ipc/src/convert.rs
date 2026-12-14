@@ -1068,8 +1068,14 @@ impl Debug for MessageBuffer {
 impl MessageBuffer {
     /// Try to create a [`MessageBuffer`] from the provided [`Buffer`]
     pub fn try_new(buf: Buffer) -> Result<Self, ArrowError> {
-        let opts = VerifierOptions::default();
-        let mut v = Verifier::new(&opts, &buf);
+        Self::try_new_with_opts(buf, &VerifierOptions::default())
+    }
+
+    pub(crate) fn try_new_with_opts(
+        buf: Buffer,
+        opts: &VerifierOptions,
+    ) -> Result<Self, ArrowError> {
+        let mut v = Verifier::new(opts, &buf);
         <ForwardsUOffset<Message>>::run_verifier(&mut v, 0).map_err(|err| {
             ArrowError::ParseError(format!("Unable to get root as message: {err:?}"))
         })?;
