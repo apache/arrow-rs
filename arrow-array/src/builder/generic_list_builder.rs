@@ -188,6 +188,12 @@ where
         self.null_buffer_builder.append(is_valid);
     }
 
+    /// Returns the current child length as the next list offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the child length is less than the last recorded offset or
+    /// exceeds `OffsetSize::MAX`.
     #[inline]
     fn next_offset(&self) -> OffsetSize {
         let offset = OffsetSize::from_usize(self.values_builder.len()).unwrap();
@@ -389,6 +395,7 @@ where
         for v in iter {
             match v {
                 Some(elements) => {
+                    self.next_offset();
                     self.values_builder.extend(elements);
                     self.append(true);
                 }
@@ -540,6 +547,21 @@ mod tests {
         builder.append(true);
         builder.values().finish();
         builder
+    }
+
+    #[test]
+    fn test_append_value_rejects_truncated_values_before_extend() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut builder = list_builder_with_truncated_values();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            builder.append_value([Some("2"), Some("3")]);
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(builder.values_ref().len(), 0);
+        assert_eq!(builder.offsets_slice(), &[0, 1]);
+        assert_eq!(builder.len(), 1);
     }
 
     #[test]
