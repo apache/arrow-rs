@@ -21,6 +21,8 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 use parquet::arrow::arrow_reader::{ArrowReaderBuilder, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::{ArrowWriter, ParquetRecordBatchStreamBuilder, ProjectionMask};
 use parquet::file::properties::WriterProperties;
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -155,6 +157,60 @@ async fn test_async_predicate_on_single_leaf_nullable_struct() {
          got {row_count_cached} cached vs {row_count_uncached} uncached. \
          single-leaf struct roots must stay out of the cache."
     );
+}
+
+/// Regression: cache must match no-cache for a repeated primitive root, which reads as a list.
+#[tokio::test]
+async fn test_async_predicate_on_repeated_primitive_root() {
+    // Rows: values = [1, 2], then values = [].
+    let schema = Arc::new(parse_message_type("message test { REPEATED INT32 values; }").unwrap());
+    let mut output = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut output, schema, Default::default()).unwrap();
+    let mut row_group = writer.next_row_group().unwrap();
+    let mut column = row_group.next_column().unwrap().unwrap();
+    column
+        .typed::<parquet::data_type::Int32Type>()
+        .write_batch(&[1, 2], Some(&[1, 1, 0]), Some(&[0, 1, 0]))
+        .unwrap();
+    column.close().unwrap();
+    row_group.close().unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(output);
+
+    let count_non_empty_rows = |max_predicate_cache_size: Option<usize>| {
+        let bytes = bytes.clone();
+        async move {
+            let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+                TestReader::new(bytes),
+                ArrowReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+            let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
+            let mask = ProjectionMask::leaves(&schema_descr, vec![0]);
+            let predicate = ArrowPredicateFn::new(mask.clone(), |batch: RecordBatch| {
+                let values = batch.column(0).as_list::<i32>();
+                Ok((0..batch.num_rows())
+                    .map(|i| values.value_length(i) > 0)
+                    .collect::<arrow_array::BooleanArray>())
+            });
+            let mut builder = builder
+                .with_projection(mask)
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]));
+            if let Some(size) = max_predicate_cache_size {
+                builder = builder.with_max_predicate_cache_size(size);
+            }
+            let mut stream = builder.build().unwrap();
+            let mut rows = 0;
+            while let Some(batch) = stream.next().await {
+                rows += batch.unwrap().num_rows();
+            }
+            rows
+        }
+    };
+
+    assert_eq!(count_non_empty_rows(Some(0)).await, 1);
+    assert_eq!(count_non_empty_rows(None).await, 1);
 }
 
 // --  Begin test infrastructure --
