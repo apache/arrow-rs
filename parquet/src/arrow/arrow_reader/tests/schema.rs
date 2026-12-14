@@ -321,6 +321,49 @@ fn test_null_schema_inference() {
 }
 
 #[test]
+fn test_deeply_nested_arrow_schema_metadata() {
+    // Unoptimized builds need more than the default test stack to write and read 61 levels
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(deeply_nested_arrow_schema_metadata)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn deeply_nested_arrow_schema_metadata() {
+    // 60 is upper limit for the default flatbuffers depth (64)
+    let column = (0..61).fold(
+        Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+        |child, i| {
+            let field = Field::new(format!("f{i}"), child.data_type().clone(), false);
+            Arc::new(StructArray::new(vec![field].into(), vec![child], None)) as ArrayRef
+        },
+    );
+    let batch = RecordBatch::try_from_iter([("root", column)]).unwrap();
+
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let data = Bytes::from(buf);
+
+    let err = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap_err();
+    assert!(
+        err.to_string().contains("DepthLimitReached"),
+        "unexpected error: {err}"
+    );
+
+    let options = ArrowReaderOptions::new().with_max_arrow_schema_fb_depth(65);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)
+        .unwrap()
+        .build()
+        .unwrap();
+    let read = reader.collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(read, vec![batch]);
+}
+
+#[test]
 fn test_skip_metadata() {
     let col = Arc::new(TimestampNanosecondArray::from_iter_values(vec![0, 1, 2]));
     let field = Field::new("col", col.data_type().clone(), true);
