@@ -269,7 +269,6 @@ impl ContentDefinedChunker {
         &mut self,
         def_levels: LevelDataRef<'_>,
         rep_levels: LevelDataRef<'_>,
-        num_levels: usize,
         non_null_indices: &[usize],
         mut roll_value: F,
     ) -> Vec<CdcChunk>
@@ -278,6 +277,12 @@ impl ContentDefinedChunker {
     {
         let has_def_levels = self.max_def_level > 0;
         let has_rep_levels = self.max_rep_level > 0;
+        // Repeated columns always have definition levels.
+        let num_levels = if has_def_levels {
+            def_levels.len()
+        } else {
+            non_null_indices.len()
+        };
 
         let mut chunks = Vec::new();
         let mut prev_offset: usize = 0;
@@ -438,69 +443,36 @@ impl ContentDefinedChunker {
             None => array.as_ref(),
         };
 
-        // For nested (list) data, null list entries can own non-zero child
-        // ranges in the leaf array, so `array.len()` may exceed the number of
-        // levels.  Always drive the loop by the level count; fall back to the
-        // array length only when there are no levels at all.
-        let num_levels = match (def_levels.len(), rep_levels.len()) {
-            (0, 0) => array.len(),
-            (d, r) => d.max(r),
-        };
-
         macro_rules! fixed_width {
             ($N:literal) => {{
                 let data = array.to_data();
                 let buffer = data.buffers()[0].as_slice();
                 let values = &buffer[data.offset() * $N..];
-                self.calculate(
-                    def_levels,
-                    rep_levels,
-                    num_levels,
-                    non_null_indices,
-                    |c, i| {
-                        let offset = i * $N;
-                        let slice = &values[offset..offset + $N];
-                        c.roll_fixed::<$N>(slice.try_into().unwrap());
-                    },
-                )
+                self.calculate(def_levels, rep_levels, non_null_indices, |c, i| {
+                    let offset = i * $N;
+                    let slice = &values[offset..offset + $N];
+                    c.roll_fixed::<$N>(slice.try_into().unwrap());
+                })
             }};
         }
 
         macro_rules! binary_like {
             ($a:expr) => {{
                 let a = $a;
-                self.calculate(
-                    def_levels,
-                    rep_levels,
-                    num_levels,
-                    non_null_indices,
-                    |c, i| {
-                        c.roll(a.value(i).as_ref());
-                    },
-                )
+                self.calculate(def_levels, rep_levels, non_null_indices, |c, i| {
+                    c.roll(a.value(i).as_ref());
+                })
             }};
         }
 
         let dtype = array.data_type();
         let chunks = match dtype {
-            DataType::Null => self.calculate(
-                def_levels,
-                rep_levels,
-                num_levels,
-                non_null_indices,
-                |_, _| {},
-            ),
+            DataType::Null => self.calculate(def_levels, rep_levels, non_null_indices, |_, _| {}),
             DataType::Boolean => {
                 let a = array.as_boolean();
-                self.calculate(
-                    def_levels,
-                    rep_levels,
-                    num_levels,
-                    non_null_indices,
-                    |c, i| {
-                        c.roll_fixed(&[a.value(i) as u8]);
-                    },
-                )
+                self.calculate(def_levels, rep_levels, non_null_indices, |c, i| {
+                    c.roll_fixed(&[a.value(i) as u8]);
+                })
             }
             DataType::Int8 | DataType::UInt8 => fixed_width!(1),
             DataType::Int16 | DataType::UInt16 | DataType::Float16 => fixed_width!(2),
@@ -642,7 +614,6 @@ mod tests {
         let chunks = chunker.calculate(
             LevelDataRef::Absent,
             LevelDataRef::Absent,
-            num_values,
             &indices,
             |c, i| {
                 c.roll_fixed::<4>(&(i as i32).to_le_bytes());
@@ -670,7 +641,6 @@ mod tests {
         let chunks = chunker.calculate(
             LevelDataRef::Absent,
             LevelDataRef::Absent,
-            num_values,
             &indices,
             |c, i| {
                 c.roll_fixed::<4>(&(i as i32).to_le_bytes());
@@ -706,22 +676,12 @@ mod tests {
         let indices: Vec<usize> = (0..200).collect();
 
         let mut chunker1 = ContentDefinedChunker::new(&make_desc(0, 0), &options).unwrap();
-        let chunks1 = chunker1.calculate(
-            LevelDataRef::Absent,
-            LevelDataRef::Absent,
-            200,
-            &indices,
-            roll,
-        );
+        let chunks1 =
+            chunker1.calculate(LevelDataRef::Absent, LevelDataRef::Absent, &indices, roll);
 
         let mut chunker2 = ContentDefinedChunker::new(&make_desc(0, 0), &options).unwrap();
-        let chunks2 = chunker2.calculate(
-            LevelDataRef::Absent,
-            LevelDataRef::Absent,
-            200,
-            &indices,
-            roll,
-        );
+        let chunks2 =
+            chunker2.calculate(LevelDataRef::Absent, LevelDataRef::Absent, &indices, roll);
 
         assert_eq!(chunks1.len(), chunks2.len());
         for (a, b) in chunks1.iter().zip(chunks2.iter()) {
@@ -752,7 +712,6 @@ mod tests {
         let chunks = chunker.calculate(
             LevelDataRef::Materialized(&def_levels),
             LevelDataRef::Absent,
-            num_levels,
             &non_null_indices,
             |c, i| {
                 seen_indices.push(i);
@@ -790,7 +749,6 @@ mod tests {
         let chunks = chunker.calculate(
             LevelDataRef::Materialized(&def_levels),
             LevelDataRef::Materialized(&rep_levels),
-            def_levels.len(),
             &non_null_indices,
             |c, i| {
                 seen_indices.push(i);
@@ -817,7 +775,6 @@ mod tests {
             let chunks = chunker.calculate(
                 LevelDataRef::Uniform { value: 1, count: n },
                 LevelDataRef::Uniform { value: 0, count: n },
-                n,
                 &indices[..n],
                 |c, i| c.roll_fixed::<4>(&((start + i) as i32).to_le_bytes()),
             );
