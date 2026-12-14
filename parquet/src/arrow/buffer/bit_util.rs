@@ -1,21 +1,9 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
+use arrow_buffer::{BooleanBuffer, MutableBuffer, bit_util};
 use std::ops::Range;
 
 /// Counts the number of set bits in the provided range
@@ -51,6 +39,113 @@ pub fn iter_set_bits_rev(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// Scatters the next `mask_word.count_ones()` bits of `other` into each mask word.
+/// Requires `other.len() == mask.count_set_bits()`.
+#[inline(never)]
+pub fn and_then_dense_masks(mask: &BooleanBuffer, other: &BooleanBuffer) -> BooleanBuffer {
+    debug_assert_eq!(other.len(), mask.count_set_bits());
+
+    let other_bits = BitReader::new(other);
+    let mut output = MutableBuffer::from_len_zeroed(mask.len().div_ceil(64) * 8);
+    let mut words = output
+        .typed_data_mut::<u64>()
+        .iter_mut()
+        .zip(mask.bit_chunks().iter_padded());
+    let mut position = 0;
+
+    // A word's read depends only on `position`, not on the previous word's result, so
+    // consecutive words overlap. Bits of `source` past the taken ones are ignored by `deposit`.
+    // Reads that would run past the backing bytes go to the loop below.
+    while let Some(source) = other_bits.read(position) {
+        let Some((slot, mask_word)) = words.next() else {
+            break;
+        };
+        let (word, count) = deposit(source, mask_word);
+        *slot = word;
+        position += count;
+    }
+    for (slot, mask_word) in words {
+        let (word, count) = deposit(other_bits.read_padded(position), mask_word);
+        *slot = word;
+        position += count;
+    }
+
+    debug_assert_eq!(position, other.len());
+    output.truncate(mask.len().div_ceil(8));
+    BooleanBuffer::new(output.into(), 0, mask.len())
+}
+
+/// `expand` and the number of bits it takes from `source`.
+#[inline]
+fn deposit(source: u64, mask_word: u64) -> (u64, usize) {
+    // Without `popcnt` (the default x86-64 target) `count_ones` is a SWAR sequence. Filters on
+    // row groups and pages leave long runs of full words, for which this skips it and the call
+    // into `expand`. With `pdep` the branch costs more than it saves.
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    if mask_word == u64::MAX {
+        return (source, 64);
+    }
+    (
+        bit_util::expand(source, mask_word),
+        mask_word.count_ones() as usize,
+    )
+}
+
+/// Reads 64 bits of a [`BooleanBuffer`] from any bit position.
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+    /// The last 16 backing bytes followed by zeros, for the reads that run past the end. These
+    /// can be many: once a mask runs out of set bits, every remaining word reads at the end.
+    tail: [u8; 32],
+    tail_start: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(buffer: &'a BooleanBuffer) -> Self {
+        let bytes = buffer.values();
+        let tail_start = bytes.len().saturating_sub(16);
+        let mut tail = [0; 32];
+        tail[..bytes.len() - tail_start].copy_from_slice(&bytes[tail_start..]);
+        Self {
+            bytes,
+            offset: buffer.offset(),
+            tail,
+            tail_start,
+        }
+    }
+
+    /// The 64 bits from `position` on, or `None` if the 16 bytes holding them run past the
+    /// backing bytes. Bits past the buffer's length are whatever the backing bytes hold.
+    #[inline]
+    fn read(&self, position: usize) -> Option<u64> {
+        let position = self.offset + position;
+        let byte = position / 8;
+        // 16 bytes from the byte holding `position` cover 64 bits past any shift of up to 7.
+        // One compare per word, after which the slice below needs no check. `get(byte..)?`
+        // followed by `first_chunk()?` compiles to two.
+        let len = self.bytes.len();
+        if len < 16 || byte > len - 16 {
+            return None;
+        }
+        let window: [u8; 16] = self.bytes[byte..byte + 16].try_into().unwrap();
+        Some((u128::from_le_bytes(window) >> (position % 8)) as u64)
+    }
+
+    /// Same as [`Self::read`] for the positions it refuses, with bits past the backing bytes
+    /// read as zero.
+    #[inline]
+    fn read_padded(&self, position: usize) -> u64 {
+        let position = self.offset + position;
+        let window = self
+            .tail
+            .get(position / 8 - self.tail_start..)
+            .and_then(<[u8]>::first_chunk::<16>)
+            .unwrap_or(&[0; 16]);
+        (u128::from_le_bytes(*window) >> (position % 8)) as u64
+    }
+}
+
 /// Performs big endian sign extension
 pub fn sign_extend_be<const N: usize>(b: &[u8]) -> [u8; N] {
     assert!(b.len() <= N, "Array too large, expected less than {N}");
@@ -59,6 +154,22 @@ pub fn sign_extend_be<const N: usize>(b: &[u8]) -> [u8; N] {
     for (d, s) in result.iter_mut().skip(N - b.len()).zip(b) {
         *d = *s;
     }
+    result
+}
+
+/// Sign extends `b`, a big-endian two's complement value of `W` bytes, to `N` bytes.
+///
+/// Equivalent to [`sign_extend_be`] for a width known at compile time, which keeps the
+/// copy a constant-size move.
+#[inline]
+pub fn sign_extend_be_fixed<const W: usize, const N: usize>(b: &[u8; W]) -> [u8; N] {
+    const { assert!(W > 0 && W <= N, "invalid width for sign extension") };
+    let mut result = if b[0] & 0x80 != 0 {
+        [u8::MAX; N]
+    } else {
+        [0; N]
+    };
+    result[N - W..].copy_from_slice(b);
     result
 }
 

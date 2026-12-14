@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Criterion benchmark measuring the *memory footprint* of `ArrowWriter` when
 //! encoding an Arrow `RecordBatch` to Parquet.
@@ -329,6 +316,29 @@ fn create_primitive_bench_batch_non_null(
         null_density,
         true_density,
     )?)
+}
+
+/// A wide schema of nullable Int64 columns where only one column in
+/// `populated_every` has values and the rest are all null, so per-column
+/// writer state dominates the writer's memory.
+fn create_wide_sparse_int64_bench_batch(
+    num_columns: usize,
+    size: usize,
+    populated_every: usize,
+) -> RecordBatch {
+    let fields: Vec<Field> = (0..num_columns)
+        .map(|i| Field::new(format!("_{i}"), DataType::Int64, true))
+        .collect();
+    let columns: Vec<ArrayRef> = (0..num_columns)
+        .map(|i| {
+            if i % populated_every == 0 {
+                Arc::new(Int64Array::from_iter_values((0..size).map(|v| v as i64))) as ArrayRef
+            } else {
+                Arc::new(Int64Array::new_null(size)) as ArrayRef
+            }
+        })
+        .collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
 fn create_bool_bench_batch_non_null(
@@ -871,6 +881,10 @@ fn create_batches() -> Vec<BatchBenchmark> {
         (
             "primitive_sparse_99pct_null",
             create_primitive_bench_batch(BATCH_SIZE, 0.99, 0.75).unwrap(),
+        ),
+        (
+            "wide_sparse_int64",
+            create_wide_sparse_int64_bench_batch(1_000, 1024, 100),
         ),
         (
             "bool_non_null",

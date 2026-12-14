@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Parquet metadata API
 //!
@@ -50,6 +37,7 @@
 //!
 //! [`external_metadata.rs`]: https://github.com/apache/arrow-rs/tree/master/parquet/examples/external_metadata.rs
 //!
+mod column_chunk;
 #[cfg(feature = "arrow")]
 mod dictionary;
 mod footer_tail;
@@ -116,20 +104,25 @@ pub(crate) use writer::ThriftMetadataWriter;
 /// This structure is read by the various readers in this crate or can be read
 /// directly from a file using the [`ParquetMetaDataReader`] struct.
 ///
+/// The individual fields of this structure are stored in a way that make cloning
+/// this structure low-cost.
+///
+/// See [`PageIndexProvider`] for details on customizing page index handling.  
+///
 /// See the [`ParquetMetaDataBuilder`] to create and modify this structure.
 ///
 /// [`parquet.thrift`]: https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift
 #[derive(Debug, Clone)]
 pub struct ParquetMetaData {
     /// File level metadata
-    file_metadata: FileMetaData,
+    file_metadata: Arc<FileMetaData>,
     /// Row group metadata
-    row_groups: Vec<RowGroupMetaData>,
+    row_groups: Arc<[RowGroupMetaData]>,
     /// Page level index for each page in each column chunk
     page_index: Option<Arc<dyn PageIndexProvider>>,
     /// Optional file decryptor
     #[cfg(feature = "encryption")]
-    file_decryptor: Option<Box<FileDecryptor>>,
+    file_decryptor: Option<Arc<FileDecryptor>>,
 }
 
 impl ParquetMetaData {
@@ -137,22 +130,18 @@ impl ParquetMetaData {
     /// group metadata
     pub fn new(file_metadata: FileMetaData, row_groups: Vec<RowGroupMetaData>) -> Self {
         ParquetMetaData {
-            file_metadata,
-            row_groups,
+            file_metadata: Arc::new(file_metadata),
+            row_groups: row_groups.into(),
             page_index: None,
             #[cfg(feature = "encryption")]
             file_decryptor: None,
         }
     }
 
-    /// Adds [`FileDecryptor`] to this metadata instance to enable decryption of
-    /// encrypted data.
-    #[cfg(feature = "encryption")]
-    pub(crate) fn with_file_decryptor(&mut self, file_decryptor: Option<FileDecryptor>) {
-        self.file_decryptor = file_decryptor.map(Box::new);
-    }
-
-    /// Convert this ParquetMetaData into a [`ParquetMetaDataBuilder`]
+    /// Convert this ParquetMetaData into a [`ParquetMetaDataBuilder`].
+    ///
+    /// The builder initially shares any reference-counted metadata. Mutating shared
+    /// fields may clone their contents using copy-on-write.
     pub fn into_builder(self) -> ParquetMetaDataBuilder {
         self.into()
     }
@@ -182,6 +171,28 @@ impl ParquetMetaData {
     /// Returns slice of row groups in this file.
     pub fn row_groups(&self) -> &[RowGroupMetaData] {
         &self.row_groups
+    }
+
+    /// Returns [`ColumnChunkMetaData`] for a row-group position and physical leaf column index.
+    ///
+    /// Returns an error if either index is out of bounds.
+    pub fn column_chunk(
+        &self,
+        row_group_idx: usize,
+        column_idx: usize,
+    ) -> Result<&ColumnChunkMetaData> {
+        let row_group = self.row_groups().get(row_group_idx).ok_or_else(|| {
+            general_err!(
+                "Row group index {row_group_idx} out of bounds for file with {} row groups",
+                self.num_row_groups()
+            )
+        })?;
+        row_group.columns().get(column_idx).ok_or_else(|| {
+            general_err!(
+                "Column index {column_idx} out of bounds for row group {row_group_idx} with {} columns",
+                row_group.num_columns()
+            )
+        })
     }
 
     /// Returns the number of rows in `row_group_idx`.
@@ -223,14 +234,16 @@ impl ParquetMetaData {
     ///
     /// 1. Includes size of self
     ///
-    /// 2. Includes heap memory for sub fields such as [`FileMetaData`] and
-    ///    [`RowGroupMetaData`].
+    /// 2. Includes heap memory for sub fields such as [`FileMetaData`],
+    ///    [`RowGroupMetaData`], and the built-in [`PageIndex`] provider.
     ///
-    /// 3. Includes memory from shared pointers (e.g. [`SchemaDescPtr`]). This
-    ///    means `memory_size` will over estimate the memory size if such pointers
-    ///    are shared.
+    /// 3. Includes memory reachable through shared pointers, such as [`SchemaDescPtr`] and the
+    ///    [`Arc`]-wrapped page index provider. Therefore, the same allocation may be counted by
+    ///    multiple metadata values or when the provider is also retained in an external cache.
     ///
-    /// 4. Does not include any allocator overheads
+    /// 4. Does not include heap memory used by custom [`PageIndexProvider`] implementations.
+    ///
+    /// 5. Does not include any allocator overheads.
     pub fn memory_size(&self) -> usize {
         #[cfg(feature = "encryption")]
         let encryption_size = self.file_decryptor.heap_size();
@@ -296,6 +309,49 @@ impl PartialEq for ParquetMetaData {
     }
 }
 
+// helper enum for ParquetMetaDataBuilder
+enum RowGroups {
+    /// Owned vector - cheap to mutate
+    Owned(Vec<RowGroupMetaData>),
+    /// Shared Arc slice - cheap to clone
+    Shared(Arc<[RowGroupMetaData]>),
+}
+
+impl RowGroups {
+    /// Get a reference to the row groups
+    fn as_slice(&self) -> &[RowGroupMetaData] {
+        match self {
+            RowGroups::Owned(v) => v.as_slice(),
+            RowGroups::Shared(arc) => arc.as_ref(),
+        }
+    }
+
+    /// Take ownership of the row groups, converting to Vec
+    fn into_vec(self) -> Vec<RowGroupMetaData> {
+        match self {
+            RowGroups::Owned(v) => v,
+            RowGroups::Shared(arc) => arc.to_vec(),
+        }
+    }
+
+    /// Convert to Owned variant, cloning if necessary
+    fn convert_to_owned(&mut self) {
+        if matches!(self, RowGroups::Shared(_)) {
+            let old = std::mem::replace(self, RowGroups::Owned(Vec::new()));
+            *self = RowGroups::Owned(old.into_vec());
+        }
+    }
+
+    /// Get a mutable reference to the Vec, converting from Shared if necessary
+    fn as_mut_vec(&mut self) -> &mut Vec<RowGroupMetaData> {
+        self.convert_to_owned();
+        match self {
+            RowGroups::Owned(v) => v,
+            RowGroups::Shared(_) => unreachable!(),
+        }
+    }
+}
+
 /// A builder for creating / manipulating [`ParquetMetaData`]
 ///
 /// # Example creating a new [`ParquetMetaData`]
@@ -333,28 +389,61 @@ impl PartialEq for ParquetMetaData {
 ///   .add_row_group(last_row_group)
 ///   .build();
 /// ```
-pub struct ParquetMetaDataBuilder(ParquetMetaData);
+pub struct ParquetMetaDataBuilder {
+    file_metadata: Arc<FileMetaData>,
+    row_groups: RowGroups,
+    page_index: Option<Arc<dyn PageIndexProvider>>,
+    #[cfg(feature = "encryption")]
+    file_decryptor: Option<Arc<FileDecryptor>>,
+}
 
 impl ParquetMetaDataBuilder {
     /// Create a new builder from a file metadata, with no row groups
     pub fn new(file_meta_data: FileMetaData) -> Self {
-        Self(ParquetMetaData::new(file_meta_data, vec![]))
+        Self {
+            file_metadata: Arc::new(file_meta_data),
+            row_groups: RowGroups::Owned(Vec::new()),
+            page_index: None,
+            #[cfg(feature = "encryption")]
+            file_decryptor: None,
+        }
     }
 
     /// Create a new builder from an existing ParquetMetaData
     pub fn new_from_metadata(metadata: ParquetMetaData) -> Self {
-        Self(metadata)
+        Self {
+            file_metadata: metadata.file_metadata,
+            row_groups: RowGroups::Shared(metadata.row_groups),
+            page_index: metadata.page_index,
+            #[cfg(feature = "encryption")]
+            file_decryptor: metadata.file_decryptor,
+        }
+    }
+
+    /// Replaces the file-level key-value metadata.
+    ///
+    /// Pass `None` to remove all entries. This only updates the in-memory metadata;
+    /// it does not modify the Parquet file.
+    ///
+    /// Other metadata, including row groups, page indexes, and decryption state,
+    /// is preserved. Shared file metadata is cloned before modification.
+    pub fn set_key_value_metadata(mut self, key_value_metadata: Option<Vec<KeyValue>>) -> Self {
+        Arc::make_mut(&mut self.file_metadata).key_value_metadata = key_value_metadata;
+        self
     }
 
     /// Adds a row group to the metadata
+    ///
+    /// If the row groups are shared with another `ParquetMetaData`, this clones
+    /// the existing row groups before appending.
     pub fn add_row_group(mut self, row_group: RowGroupMetaData) -> Self {
-        self.0.row_groups.push(row_group);
+        self.row_groups.as_mut_vec().push(row_group);
         self
     }
 
     /// Sets all the row groups to the specified list
     pub fn set_row_groups(mut self, row_groups: Vec<RowGroupMetaData>) -> Self {
-        self.0.row_groups = row_groups;
+        self.row_groups = RowGroups::Owned(row_groups);
         self
     }
 
@@ -363,13 +452,16 @@ impl ParquetMetaDataBuilder {
     ///
     /// This can be used for more efficient creation of a new ParquetMetaData
     /// from an existing one.
+    ///
+    /// Returns the existing allocation when uniquely owned; otherwise clones the
+    /// shared row groups.
     pub fn take_row_groups(&mut self) -> Vec<RowGroupMetaData> {
-        std::mem::take(&mut self.0.row_groups)
+        std::mem::replace(&mut self.row_groups, RowGroups::Owned(Vec::new())).into_vec()
     }
 
     /// Return a reference to the current row groups
     pub fn row_groups(&self) -> &[RowGroupMetaData] {
-        &self.0.row_groups
+        self.row_groups.as_slice()
     }
 
     /// Sets the [`PageIndexProvider`]
@@ -381,37 +473,45 @@ impl ParquetMetaDataBuilder {
     ///
     /// [`custom_page_index.rs`]: https://github.com/apache/arrow-rs/blob/main/parquet/examples/custom_page_index.rs
     pub fn set_page_index(mut self, page_index: Option<Arc<dyn PageIndexProvider>>) -> Self {
-        self.0.page_index = page_index;
+        self.page_index = page_index;
         self
     }
 
     /// Returns the current [`PageIndexProvider`] from the builder, replacing it with `None`
     pub fn take_page_index(&mut self) -> Option<Arc<dyn PageIndexProvider>> {
-        std::mem::take(&mut self.0.page_index)
+        std::mem::take(&mut self.page_index)
     }
 
     /// Return a reference to the current [`PageIndexProvider`], if any
     pub fn page_index(&self) -> Option<&dyn PageIndexProvider> {
-        self.0.page_index.as_ref().map(|arc| arc.as_ref())
+        self.page_index.as_ref().map(|arc| arc.as_ref())
     }
 
     /// Sets the file decryptor needed to decrypt this metadata.
     #[cfg(feature = "encryption")]
     pub(crate) fn set_file_decryptor(mut self, file_decryptor: Option<FileDecryptor>) -> Self {
-        self.0.with_file_decryptor(file_decryptor);
+        self.file_decryptor = file_decryptor.map(Arc::new);
         self
     }
 
     /// Creates a new ParquetMetaData from the builder
     pub fn build(self) -> ParquetMetaData {
-        let Self(metadata) = self;
-        metadata
+        ParquetMetaData {
+            file_metadata: self.file_metadata,
+            row_groups: match self.row_groups {
+                RowGroups::Owned(v) => v.into(),
+                RowGroups::Shared(arc) => arc,
+            },
+            page_index: self.page_index,
+            #[cfg(feature = "encryption")]
+            file_decryptor: self.file_decryptor,
+        }
     }
 }
 
 impl From<ParquetMetaData> for ParquetMetaDataBuilder {
     fn from(meta_data: ParquetMetaData) -> Self {
-        Self(meta_data)
+        Self::new_from_metadata(meta_data)
     }
 }
 
@@ -663,6 +763,15 @@ impl RowGroupMetaData {
         self.columns.iter().map(|c| c.total_compressed_size).sum()
     }
 
+    pub(super) fn checked_compressed_size(&self) -> Result<i64> {
+        let size: i128 = self
+            .columns
+            .iter()
+            .map(|c| i128::from(c.total_compressed_size))
+            .sum();
+        i64::try_from(size).map_err(|_| general_err!("Row group compressed size exceeds i64 range"))
+    }
+
     /// Returns reference to a schema descriptor.
     pub fn schema_descr(&self) -> &SchemaDescriptor {
         self.schema_descr.as_ref()
@@ -691,6 +800,16 @@ impl RowGroupMetaData {
     /// Converts this [`RowGroupMetaData`] into a [`RowGroupMetaDataBuilder`]
     pub fn into_builder(self) -> RowGroupMetaDataBuilder {
         RowGroupMetaDataBuilder(self)
+    }
+}
+
+impl HeapSize for Arc<[RowGroupMetaData]> {
+    fn heap_size(&self) -> usize {
+        // account for the contents of the slice
+        let rg_size = self.iter().map(|t| t.heap_size()).sum::<usize>();
+        // The heap block contains the strong and weak counts followed by the slice,
+        // The fat pointer itself is stored inline.
+        2 * std::mem::size_of::<usize>() + std::mem::size_of_val(self.as_ref()) + rg_size
     }
 }
 
@@ -1740,6 +1859,7 @@ mod tests {
     use crate::file::metadata::thrift::tests::{
         read_column_chunk, read_column_chunk_with_options, read_row_group,
     };
+    use bytes::Bytes;
 
     #[test]
     #[expect(deprecated)]
@@ -1747,6 +1867,62 @@ mod tests {
         let mut histogram = LevelHistogram::try_new(2).unwrap();
         histogram.update_from_levels(&[0, 2, 1, 2, 2]);
         assert_eq!(histogram.values(), &[1, 1, 3]);
+    }
+
+    #[test]
+    fn test_column_chunk() {
+        let schema = get_test_schema_descr();
+        let row_groups = (0..2)
+            .map(|row| {
+                let columns = schema
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(column, descriptor)| {
+                        ColumnChunkMetaData::builder(descriptor.clone())
+                            .set_data_page_offset((row * 2 + column) as i64)
+                            .build()
+                            .unwrap()
+                    })
+                    .collect();
+                RowGroupMetaData::builder(schema.clone())
+                    .set_column_metadata(columns)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let metadata = ParquetMetaData::new(
+            FileMetaData::new(1, 0, None, None, schema, None),
+            row_groups,
+        );
+        for row in 0..2 {
+            for column in 0..2 {
+                assert_eq!(
+                    metadata
+                        .column_chunk(row, column)
+                        .unwrap()
+                        .data_page_offset(),
+                    (row * 2 + column) as i64
+                );
+            }
+        }
+        for index in [2, usize::MAX] {
+            assert_eq!(
+                metadata
+                    .column_chunk(index, usize::MAX)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "Parquet error: Row group index {index} out of bounds for file with 2 row groups"
+                )
+            );
+            assert_eq!(
+                metadata.column_chunk(1, index).unwrap_err().to_string(),
+                format!(
+                    "Parquet error: Column index {index} out of bounds for row group 1 with 2 columns"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1989,6 +2165,150 @@ mod tests {
     }
 
     #[test]
+    fn test_metadata_reader_rejects_negative_column_byte_ranges() {
+        let schema = get_test_schema_descr();
+        let column = ColumnChunkMetaData::builder(schema.column(0))
+            .build()
+            .unwrap();
+        let other_column = ColumnChunkMetaData::builder(schema.column(1))
+            .build()
+            .unwrap();
+
+        // A dictionary offset must not hide a negative data-page offset.
+        for (data_offset, dictionary_offset, compressed_size, expected_error) in [
+            (0, None, 0, None),
+            (0, Some(0), 0, None),
+            (-1, None, 0, Some("data_page_offset")),
+            (-1, Some(0), 0, Some("data_page_offset")),
+            (0, Some(-1), 0, Some("dictionary_page_offset")),
+            (0, None, -1, Some("total_compressed_size")),
+        ] {
+            let column = column
+                .clone()
+                .into_builder()
+                .set_data_page_offset(data_offset)
+                .set_dictionary_page_offset(dictionary_offset)
+                .set_total_compressed_size(compressed_size)
+                .build()
+                .unwrap();
+            let row_group = RowGroupMetaData::builder(schema.clone())
+                .set_column_metadata(vec![column, other_column.clone()])
+                .build()
+                .unwrap();
+            let metadata = ParquetMetaData::new(
+                FileMetaData::new(1, 0, None, None, schema.clone(), None),
+                vec![row_group],
+            );
+            let mut footer = Vec::new();
+            ParquetMetaDataWriter::new(&mut footer, &metadata)
+                .finish()
+                .unwrap();
+            let result = ParquetMetaDataReader::new().parse_and_finish(&Bytes::from(footer));
+            match expected_error {
+                Some(field) => {
+                    let err = result.unwrap_err();
+                    assert!(matches!(&err, ParquetError::General(_)));
+                    let message = err.to_string();
+                    assert!(message.contains(field), "{message}");
+                    assert!(message.contains("must not be negative"), "{message}");
+                }
+                None => assert_eq!(result.unwrap().row_group(0).column(0).byte_range(), (0, 0)),
+            }
+        }
+    }
+
+    #[test]
+    fn test_metadata_writer_checks_file_row_count_overflow() {
+        let schema = get_test_schema_descr();
+        let columns = schema
+            .columns()
+            .iter()
+            .map(|column| {
+                ColumnChunkMetaData::builder(column.clone())
+                    .build()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let row_group = RowGroupMetaData::builder(schema.clone())
+            .set_column_metadata(columns)
+            .build()
+            .unwrap();
+
+        for first_rows in [i64::MAX - 1, i64::MAX] {
+            let row_groups = [first_rows, 1]
+                .into_iter()
+                .map(|num_rows| {
+                    row_group
+                        .clone()
+                        .into_builder()
+                        .set_num_rows(num_rows)
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let metadata = ParquetMetaData::new(
+                FileMetaData::new(1, 0, None, None, schema.clone(), None),
+                row_groups,
+            );
+            let mut footer = Vec::new();
+            let result = ParquetMetaDataWriter::new(&mut footer, &metadata).finish();
+            if first_rows == i64::MAX {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("File row count exceeds i64 range"));
+            } else {
+                result.unwrap();
+                let decoded = ParquetMetaDataReader::new()
+                    .parse_and_finish(&Bytes::from(footer))
+                    .unwrap();
+                assert_eq!(decoded.file_metadata().num_rows(), i64::MAX);
+                assert_eq!(decoded.row_group(0).num_rows(), i64::MAX - 1);
+                assert_eq!(decoded.row_group(1).num_rows(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_metadata_writer_checks_row_group_compressed_size_overflow() {
+        let schema = get_test_schema_descr();
+        for first_size in [i64::MAX - 1, i64::MAX] {
+            let columns = schema
+                .columns()
+                .iter()
+                .zip([first_size, 1])
+                .map(|(column, compressed_size)| {
+                    ColumnChunkMetaData::builder(column.clone())
+                        .set_total_compressed_size(compressed_size)
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let row_group = RowGroupMetaData::builder(schema.clone())
+                .set_column_metadata(columns)
+                .build()
+                .unwrap();
+            let metadata = ParquetMetaData::new(
+                FileMetaData::new(1, 0, None, None, schema.clone(), None),
+                vec![row_group],
+            );
+            let mut footer = Vec::new();
+            let result = ParquetMetaDataWriter::new(&mut footer, &metadata).finish();
+            if first_size == i64::MAX {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("Row group compressed size exceeds i64 range")
+                );
+            } else {
+                result.unwrap();
+                let decoded = ParquetMetaDataReader::new()
+                    .parse_and_finish(&Bytes::from(footer))
+                    .unwrap();
+                assert_eq!(decoded.row_group(0).compressed_size(), i64::MAX);
+            }
+        }
+    }
+
+    #[test]
     fn test_compressed_size() {
         let schema_descr = get_test_schema_descr();
 
@@ -2085,9 +2405,9 @@ mod tests {
 
         // Base size without page index
         #[cfg(not(feature = "encryption"))]
-        let base_expected_size = 2766;
+        let base_expected_size = 2798;
         #[cfg(feature = "encryption")]
-        let base_expected_size = 2934;
+        let base_expected_size = 2966;
 
         assert_eq!(parquet_meta.memory_size(), base_expected_size);
 
@@ -2102,7 +2422,7 @@ mod tests {
             };
         }
 
-        page_index.put_column_index(column_index, 0, 0);
+        page_index.try_put_column_index(column_index, 0, 0).unwrap();
 
         // Now, add in OffsetIndex
         let mut offset_index = OffsetIndexBuilder::new();
@@ -2113,7 +2433,7 @@ mod tests {
         offset_index.append_offset_and_size(2, 3);
         offset_index.append_unencoded_byte_array_data_bytes(Some(10));
         let offset_index = offset_index.build();
-        page_index.put_offset_index(offset_index, 0, 0);
+        page_index.try_put_offset_index(offset_index, 0, 0).unwrap();
 
         let parquet_meta = ParquetMetaDataBuilder::new(file_metadata)
             .set_row_groups(row_group_meta)
@@ -2122,9 +2442,9 @@ mod tests {
 
         // Size with page index (includes Arc overhead plus PageIndex heap size)
         #[cfg(not(feature = "encryption"))]
-        let bigger_expected_size = 3280;
+        let bigger_expected_size = 3296;
         #[cfg(feature = "encryption")]
-        let bigger_expected_size = 3448;
+        let bigger_expected_size = 3464;
 
         // more set fields means more memory usage
         assert!(bigger_expected_size > base_expected_size);
@@ -2171,7 +2491,7 @@ mod tests {
             .set_row_groups(row_group_meta.clone())
             .build();
 
-        let base_expected_size = 2042;
+        let base_expected_size = 2074;
         assert_eq!(parquet_meta_data.memory_size(), base_expected_size);
 
         let footer_key = b"0123456789012345";
@@ -2197,7 +2517,7 @@ mod tests {
             .set_file_decryptor(Some(decryptor))
             .build();
 
-        let expected_size_with_decryptor = 3056;
+        let expected_size_with_decryptor = 3104;
         assert!(expected_size_with_decryptor > base_expected_size);
 
         assert_eq!(
@@ -2236,7 +2556,7 @@ mod tests {
         offset_idx_builder.append_row_count(50);
         offset_idx_builder.append_offset_and_size(1000, 500);
         let offset_idx = offset_idx_builder.build();
-        builder.put_offset_index(offset_idx, 0, 0);
+        builder.try_put_offset_index(offset_idx, 0, 0).unwrap();
 
         let page_index = builder.build();
 
@@ -2259,6 +2579,72 @@ mod tests {
     }
 
     #[test]
+    fn test_set_key_value_metadata_preserves_shared_metadata() {
+        let original = vec![KeyValue::new("original".to_string(), "value".to_string())];
+        let replacement = vec![KeyValue::new("replacement".to_string(), "new".to_string())];
+        for initial in [None, Some(original)] {
+            let file_metadata = FileMetaData::new(
+                2,
+                0,
+                Some("test writer".to_string()),
+                initial.clone(),
+                get_test_schema_descr(),
+                None,
+            );
+            #[cfg(feature = "encryption")]
+            let file_metadata = file_metadata
+                .with_encryption_algorithm(Some(EncryptionAlgorithm::AES_GCM_V1(
+                    crate::file::metadata::thrift::encryption::AesGcmV1 {
+                        aad_prefix: Some(vec![1; 8]),
+                        aad_file_unique: Some(vec![2; 8]),
+                        supply_aad_prefix: Some(true),
+                    },
+                )))
+                .with_footer_signing_key_metadata(Some(vec![3; 8]));
+            let cached = ParquetMetaDataBuilder::new(file_metadata)
+                .set_page_index(Some(Arc::new(PageIndexBuilder::new(0, 2).build())))
+                .build();
+            for values in [None, Some(vec![]), Some(replacement.clone())] {
+                let updated = cached
+                    .clone()
+                    .into_builder()
+                    .set_key_value_metadata(values.clone())
+                    .build();
+                let mut expected = cached.file_metadata().clone();
+                expected.key_value_metadata = values;
+                assert_eq!(updated.file_metadata(), &expected);
+                assert_eq!(
+                    cached.file_metadata().key_value_metadata(),
+                    initial.as_ref()
+                );
+                assert!(Arc::ptr_eq(&cached.row_groups, &updated.row_groups));
+                assert!(Arc::ptr_eq(
+                    cached.page_index().unwrap(),
+                    updated.page_index().unwrap()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn test_replace_page_index_preserves_shared_metadata() {
+        let schema_descr = get_test_schema_descr();
+        let file_metadata = FileMetaData::new(1, 0, None, None, schema_descr, None);
+        let cached = Arc::new(ParquetMetaData::new(file_metadata, vec![]));
+
+        let page_index = Arc::new(PageIndexBuilder::new(0, 0).build());
+        let rebuilt = cached
+            .as_ref()
+            .clone()
+            .into_builder()
+            .set_page_index(Some(page_index))
+            .build();
+
+        assert!(Arc::ptr_eq(&cached.file_metadata, &rebuilt.file_metadata));
+        assert!(Arc::ptr_eq(&cached.row_groups, &rebuilt.row_groups));
+    }
+
+    #[test]
     fn test_rebuild_page_index() {
         // Create builder with one rowgroup and two columns
         let mut builder = PageIndexBuilder::new(1, 2);
@@ -2267,14 +2653,16 @@ mod tests {
         let mut col_idx_builder = ColumnIndexBuilder::new(Type::INT32);
         col_idx_builder.append(false, vec![1, 0, 0, 0], vec![100, 0, 0, 0], 10, None);
         let col_idx = col_idx_builder.build().unwrap();
-        builder.put_column_index(col_idx.clone(), 0, 0);
+        builder.try_put_column_index(col_idx.clone(), 0, 0).unwrap();
 
         // Add an offset index for first column
         let mut offset_idx_builder = OffsetIndexBuilder::new();
         offset_idx_builder.append_row_count(50);
         offset_idx_builder.append_offset_and_size(1000, 500);
         let offset_idx = offset_idx_builder.build();
-        builder.put_offset_index(offset_idx.clone(), 0, 0);
+        builder
+            .try_put_offset_index(offset_idx.clone(), 0, 0)
+            .unwrap();
 
         let page_index = builder.build();
 
@@ -2291,8 +2679,8 @@ mod tests {
         let mut builder = PageIndexBuilder::new_from(page_index);
 
         // Add indexes for second column
-        builder.put_column_index(col_idx, 0, 1);
-        builder.put_offset_index(offset_idx, 0, 1);
+        builder.try_put_column_index(col_idx, 0, 1).unwrap();
+        builder.try_put_offset_index(offset_idx, 0, 1).unwrap();
         let page_index = builder.build();
 
         // now all populated
