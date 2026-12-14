@@ -2586,6 +2586,7 @@ dependencies = [
  "ahash",
  "arrow",
  "arrow-array",
+ "arrow-bit-utils",
  "arrow-buffer",
  "arrow-cast",
  "arrow-csv",

@@ -102,6 +102,9 @@ fn build_test_schema() -> SchemaDescPtr {
             OPTIONAL BOOLEAN optional_bool_leaf;
             REQUIRED FIXED_LEN_BYTE_ARRAY (7) mandatory_decimal5_leaf (DECIMAL(15,2));
             OPTIONAL FIXED_LEN_BYTE_ARRAY (7) optional_decimal5_leaf (DECIMAL(15,2));
+            OPTIONAL GROUP optional_struct_mandatory_int32_leaf {
+                REQUIRED INT32 element;
+            }
         }
         ";
     parse_message_type(message_type)
@@ -1920,6 +1923,43 @@ fn bench_struct_primitive<T>(
     );
 }
 
+/// Skips records of a column whose only definition level is its struct's. Such a
+/// column can't use the packed null mask, so with NULLs, skipping counts the set
+/// bits of each bit-packed definition level run with `BitReader::skip_and_count_ones`.
+fn bench_struct_mandatory_data_skip(
+    group: &mut BenchmarkGroup<WallTime>,
+    column_desc: &ColumnDescPtr,
+) {
+    let mut count: usize = 0;
+    let data = build_encoded_primitive_page_iterator::<Int32Type>(
+        column_desc.clone(),
+        0.5,
+        Encoding::PLAIN,
+        0,
+        1000,
+    );
+    group.bench_function("optional struct, mandatory data, half NULLs, skip", |b| {
+        b.iter(|| {
+            let array_reader = create_primitive_array_reader(data.clone(), column_desc.clone());
+            count = bench_array_reader_skip(array_reader);
+        });
+        assert_eq!(count, EXPECTED_VALUE_COUNT);
+    });
+    for run_len in [1, 7, 64] {
+        group.bench_function(
+            format!("optional struct, mandatory data, half NULLs, runs of {run_len}"),
+            |b| {
+                b.iter(|| {
+                    let array_reader =
+                        create_primitive_array_reader(data.clone(), column_desc.clone());
+                    count = bench_array_reader_runs(array_reader, run_len);
+                });
+                assert_eq!(count, EXPECTED_VALUE_COUNT);
+            },
+        );
+    }
+}
+
 fn float16_benches(c: &mut Criterion) {
     let schema = build_test_schema();
 
@@ -2088,6 +2128,7 @@ fn add_benches(c: &mut Criterion) {
     let fixed32_list_desc = schema.column(42);
     let mandatory_bool_column_desc = schema.column(43);
     let optional_bool_column_desc = schema.column(44);
+    let optional_struct_mandatory_int32_column_desc = schema.column(47);
 
     // primitive / int32 benchmarks
     // =============================
@@ -2198,6 +2239,7 @@ fn add_benches(c: &mut Criterion) {
         0,
         1000,
     );
+    bench_struct_mandatory_data_skip(&mut group, &optional_struct_mandatory_int32_column_desc);
     group.finish();
 
     // string benchmarks
