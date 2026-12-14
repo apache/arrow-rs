@@ -714,7 +714,7 @@ fn interleave_map(
     let interleaved_entries = interleave(&entries_arrays, &child_indices)?;
 
     let offsets = OffsetBuffer::new(offsets.into());
-    let entries = interleaved_entries.as_struct().clone();
+    let entries = crate::into_map_entries(interleaved_entries);
     let array = MapArray::new(field.clone(), offsets, entries, interleaved.nulls, ordered);
     Ok(Arc::new(array))
 }

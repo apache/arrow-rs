@@ -29,3 +29,12 @@ pub mod take;
 pub mod union_extract;
 pub mod window;
 pub mod zip;
+
+fn into_map_entries(array: arrow_array::ArrayRef) -> arrow_array::StructArray {
+    std::sync::Arc::unwrap_or_clone(
+        array
+            .into_any_arc()
+            .downcast()
+            .expect("map entries must be a StructArray"),
+    )
+}
