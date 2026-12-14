@@ -314,6 +314,12 @@ mod tests {
                 decryptor.decrypt(&tampered, b"some aad"),
                 Err(ParquetError::External(_))
             ));
+
+            let truncated = &ciphertext[..SIZE_LEN + NONCE_LEN + TAG_LEN - 1];
+            assert!(matches!(
+                decryptor.decrypt(truncated, b"some aad"),
+                Err(ParquetError::General(msg)) if msg == "Truncated GCM tag"
+            ));
         }
     }
 

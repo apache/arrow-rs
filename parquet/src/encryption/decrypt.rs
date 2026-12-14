@@ -668,3 +668,27 @@ impl FileDecryptor {
         &self.file_aad
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_plaintext_footer_signature_truncated() {
+        let properties = FileDecryptionProperties::builder(vec![0; 16])
+            .build()
+            .unwrap();
+        let decryptor = FileDecryptor::new(
+            &properties,
+            None,
+            vec![1; 8],
+            vec![],
+            ParquetCipher::AesGcmV1,
+        )
+        .unwrap();
+        let err = decryptor
+            .verify_plaintext_footer_signature(&[0; NONCE_LEN + TAG_LEN - 1])
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Parquet error: Truncated footer signature");
+    }
+}
