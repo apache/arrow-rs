@@ -13,10 +13,10 @@ use arrow::{
     error::Result,
 };
 use arrow_schema::{ArrowError, DataType, FieldRef};
-use parquet_variant::{VariantPath, VariantPathElement};
+use parquet_variant::{Variant, VariantMetadataView, VariantPath, VariantPathElement, VariantView};
 
 use crate::ShreddingState;
-use crate::variant_array::all_null_value_column;
+use crate::variant_array::{BinaryColumn, all_null_value_column};
 use crate::variant_to_arrow::make_variant_to_arrow_row_builder;
 use crate::{VariantArray, VariantType, unshred_variant};
 
@@ -198,6 +198,61 @@ pub(crate) fn follow_shredded_path_element(
     }
 }
 
+/// Extracts `path` from an unshredded variant column, reading each row's encoded bytes directly.
+///
+/// A row reads only the headers and field names along `path`, and decodes only the value it finds.
+fn get_path_from_bytes(
+    target: &VariantArray,
+    path: &[VariantPathElement<'_>],
+    as_type: Option<&DataType>,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef> {
+    let mut builder = make_variant_to_arrow_row_builder(
+        target.metadata_column(),
+        as_type,
+        cast_options,
+        target.len(),
+    )?;
+    let metadata = BinaryColumn::new(target.metadata_column());
+    let value = BinaryColumn::new(target.value_column());
+
+    for i in 0..target.len() {
+        if target.is_null(i) {
+            builder.append_null()?;
+            continue;
+        }
+        // A row with neither `value` nor `typed_value` is `Variant::Null`, which has no fields.
+        let Some(value) = value.value(i) else {
+            if path.is_empty() {
+                builder.append_value(Variant::Null)?;
+            } else {
+                builder.append_null()?;
+            }
+            continue;
+        };
+        let found = row_value(metadata.value(i), value)
+            .and_then(|row| row.get_path(path))
+            .and_then(|found| found.map(|found| found.try_to_variant()).transpose());
+        match found {
+            Ok(Some(found)) => {
+                builder.append_value(found)?;
+            }
+            Ok(None) => builder.append_null()?,
+            Err(_) if cast_options.safe => builder.append_null()?,
+            Err(e) => return Err(e),
+        }
+    }
+    builder.finish()
+}
+
+/// Views a row of an unshredded variant column.
+fn row_value<'a>(metadata: Option<&'a [u8]>, value: &'a [u8]) -> Result<VariantView<'a, 'a>> {
+    let metadata = metadata.ok_or_else(|| {
+        ArrowError::InvalidArgumentError("Variant metadata is null in a non-null row".to_string())
+    })?;
+    VariantView::try_new(VariantMetadataView::try_new(metadata)?, value)
+}
+
 /// Follows the given path as far as possible through shredded variant fields. If the path ends on a
 /// shredded field, return it directly. Otherwise, use a row shredder to follow the rest of the path
 /// and extract the requested value on a per-row basis.
@@ -218,7 +273,7 @@ fn shredded_get_path(
     // Helper that extracts the value at `path` and casts it to the requested type, or returns it as
     // an unshredded binary variant when `Variant` output is requested.
     let shred_basic_variant =
-        |target: VariantArray, path: VariantPath<'_>, as_field: Option<&Field>| {
+        |target: VariantArray, path: &[VariantPathElement<'_>], as_field: Option<&Field>| {
             // A `VariantType` extension on `as_field` requests `Variant` output: return an
             // unshredded binary variant instead of casting to a concrete Arrow type.
             let requested_variant =
@@ -234,20 +289,8 @@ fn shredded_get_path(
                 ));
             }
 
-            // Collapse any shredding back to binary. Only the `NotShredded` step below passes a
-            // non-empty `path`, and there `target` is already a plain `value` column (no
-            // `typed_value`) -- so `unshred_variant` hits its clone fast-path, with nothing deeper
-            // to shred. The builder then walks any remaining path per-row, emitting variant output
-            // because `as_type` is `None`.
-            let target = if requested_variant {
-                unshred_variant(&target)?
-            } else {
-                target
-            };
-
-            // Path exhausted, variant requested: return the target directly.
             if requested_variant && path.is_empty() {
-                return Ok(ArrayRef::from(target));
+                return Ok(ArrayRef::from(unshred_variant(&target)?));
             }
 
             let as_type = if requested_variant {
@@ -255,9 +298,14 @@ fn shredded_get_path(
             } else {
                 as_field.map(|f| f.data_type())
             };
+            if target.typed_value_column().is_none() {
+                return get_path_from_bytes(&target, path, as_type, cast_options);
+            }
+            // Only the `NotShredded` step passes a non-empty `path`, and its target has no
+            // `typed_value`.
+            debug_assert!(path.is_empty() && !requested_variant);
             let mut builder = make_variant_to_arrow_row_builder(
                 target.metadata_column(),
-                path,
                 as_type,
                 cast_options,
                 target.len(),
@@ -328,7 +376,7 @@ fn shredded_get_path(
                     None,
                     accumulated_nulls,
                 );
-                return shred_basic_variant(target, path[path_index..].into(), as_field);
+                return shred_basic_variant(target, &path[path_index..], as_field);
             }
         }
     }
@@ -363,7 +411,7 @@ fn shredded_get_path(
         && let DataType::Struct(fields) = as_field.data_type()
     {
         if target.typed_value_column().is_none() {
-            return shred_basic_variant(target, VariantPath::default(), Some(as_field));
+            return shred_basic_variant(target, &[], Some(as_field));
         }
 
         let children = fields
@@ -382,7 +430,7 @@ fn shredded_get_path(
     }
 
     // Not a struct, so directly shred the variant as the requested type
-    shred_basic_variant(target, VariantPath::default(), Some(as_field))
+    shred_basic_variant(target, &[], Some(as_field))
 }
 
 /// Returns true if `as_field` requests *shredded* `Variant` output.

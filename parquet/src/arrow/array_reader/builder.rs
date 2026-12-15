@@ -204,6 +204,7 @@ impl<'a> ArrayReaderBuilder<'a> {
                         reader,
                         Arc::clone(cache_options.cache),
                         col_idx,
+                        self.row_groups.num_rows(),
                         cache_options.role,
                         self.metrics.clone(), // cheap clone
                     ))))
