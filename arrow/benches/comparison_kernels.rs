@@ -418,11 +418,17 @@ fn add_benchmark(c: &mut Criterion) {
     // LIKE benchmarks for patterns with multiple literals separated by `%`,
     // such as `o_comment NOT LIKE '%special%requests%'` in TPC-H Q13
     //
+    // About 38% of the rows contain `special`, so the search for the second
+    // literal runs on a meaningful fraction of the rows. The percentage of
+    // rows matching each pattern is noted below.
+    //
     // Uses a separate rng so the data for the benchmarks below does not change
     let comments = make_comment_array(SIZE, &mut seedable_rng());
     let comments_view = StringViewArray::from_iter(comments.iter());
     for (name, pattern) in [
+        // matches 7.9% of rows
         ("multi contains", "%special%requests%"),
+        // matches 1.0% of rows
         ("multi contains 3 literals", "%special%pending%requests%"),
     ] {
         c.bench_function(&format!("like_utf8 scalar {name}"), |b| {
