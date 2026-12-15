@@ -17,7 +17,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchWriter, new_empty_array};
 use arrow_array::{PrimitiveArray, types::*};
 use arrow_schema::{
-    ArrowError, DataType as ArrowDataType, Field, FieldRef, IntervalUnit, SchemaRef, TimeUnit,
+    ArrowError, DataType as ArrowDataType, Field, FieldRef, IntervalUnit, Schema, SchemaRef,
+    TimeUnit,
 };
 
 use super::schema::{
@@ -26,7 +27,7 @@ use super::schema::{
 
 use crate::arrow::ArrowSchemaConverter;
 use crate::arrow::arrow_writer::byte_array::ByteArrayEncoder;
-use crate::basic::PageType;
+use crate::basic::{LogicalType, PageType, Type as PhysicalType};
 use crate::column::page::{CompressedPage, PageWriteSpec, PageWriter};
 use crate::column::page_encryption::PageEncryptor;
 use crate::column::writer::encoder::ColumnValueEncoder;
@@ -43,7 +44,7 @@ use crate::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
 use crate::file::properties::{WriterProperties, WriterPropertiesPtr};
 use crate::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use crate::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
-use crate::schema::types::{ColumnDescPtr, SchemaDescriptor};
+use crate::schema::types::{ColumnDescPtr, SchemaDescriptor, Type};
 pub(crate) use levels::{ArrayLevels, calculate_array_levels};
 
 mod byte_array;
@@ -243,7 +244,9 @@ impl<W: Write + Send> ArrowWriter<W> {
         let schema = if let Some(parquet_schema) = options.schema_descr {
             parquet_schema.clone()
         } else {
-            let mut converter = ArrowSchemaConverter::new().with_coerce_types(props.coerce_types());
+            let mut converter = ArrowSchemaConverter::new()
+                .with_coerce_types(props.coerce_types())
+                .with_finite_vectors(options.finite_vectors);
             if let Some(schema_root) = &options.schema_root {
                 converter = converter.schema_root(schema_root);
             }
@@ -553,6 +556,7 @@ impl<W: Write + Send> RecordBatchWriter for ArrowWriter<W> {
 pub struct ArrowWriterOptions {
     properties: WriterProperties,
     skip_arrow_metadata: bool,
+    finite_vectors: bool,
     schema_root: Option<String>,
     schema_descr: Option<SchemaDescriptor>,
     page_store_factory: Option<Arc<dyn PageStoreFactory>>,
@@ -678,6 +682,22 @@ impl ArrowWriterOptions {
     pub fn with_schema_root(self, schema_root: String) -> Self {
         Self {
             schema_root: Some(schema_root),
+            ..self
+        }
+    }
+
+    /// Write fixed-size lists as `FINITE_VECTOR` instead of `LIST` (default `false`).
+    ///
+    /// Every fixed-size list must have a positive length and a non-nullable,
+    /// supported primitive element type. Writes reject non-finite elements in
+    /// non-null vectors. Elements hidden by null vectors or ancestors are ignored.
+    ///
+    /// This option does not modify an explicit [`Self::with_parquet_schema`].
+    /// An explicit `FINITE_VECTOR` schema receives the same validation regardless
+    /// of this option. See [`ArrowSchemaConverter::with_finite_vectors`].
+    pub fn with_finite_vectors(self, finite_vectors: bool) -> Self {
+        Self {
+            finite_vectors,
             ..self
         }
     }
@@ -1088,6 +1108,7 @@ pub struct ArrowColumnWriter {
     /// Non-null value hashes accumulated across all writes for this column's row group.
     /// `None` when tracking is disabled via [`WriterProperties::write_row_group_number_distinct_values`].
     distinct_values_seen: Option<DistinctValuesSet>,
+    finite_vector: Option<ColumnDescPtr>,
 }
 
 impl std::fmt::Debug for ArrowColumnWriter {
@@ -1102,9 +1123,12 @@ enum ArrowColumnWriterImpl {
 }
 
 impl ArrowColumnWriter {
-    /// Write an [`ArrowLeafColumn`]
+    /// Write an [`ArrowLeafColumn`].
+    ///
+    /// Compute leaves using the factory's Arrow schema. A `FINITE_VECTOR` column
+    /// rejects reachable null or non-finite elements.
     pub fn write(&mut self, col: &ArrowLeafColumn) -> Result<()> {
-        col.0.validate()?;
+        self.validate(&col.0)?;
         self.write_internal(&col.0)
     }
 
@@ -1115,7 +1139,7 @@ impl ArrowColumnWriter {
         chunker: &mut ContentDefinedChunker,
     ) -> Result<()> {
         let levels = &col.0;
-        levels.validate()?;
+        self.validate(levels)?;
         let chunks = chunker.get_arrow_chunks(levels)?;
 
         let num_chunks = chunks.len();
@@ -1130,6 +1154,42 @@ impl ArrowColumnWriter {
                     ArrowColumnWriterImpl::ByteArray(c) => c.add_data_page()?,
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn validate(&self, levels: &ArrayLevels) -> Result<()> {
+        levels.validate()?;
+        let Some(descriptor) = &self.finite_vector else {
+            return Ok(());
+        };
+        levels.validate_finite_vector(descriptor)?;
+        let array = levels.array();
+        let dictionary = array.as_any_dictionary_opt();
+        let values = dictionary.map_or_else(|| array.as_ref(), |dict| dict.values().as_ref());
+        let keys = dictionary.map(|dict| dict.normalized_keys());
+        let index = |position| keys.as_ref().map_or(position, |keys| keys[position]);
+        macro_rules! non_finite {
+            ($ty:ty) => {{
+                let values = values.as_primitive::<$ty>();
+                levels
+                    .non_null_indices()
+                    .iter()
+                    .copied()
+                    .find(|&position| !values.value(index(position)).is_finite())
+            }};
+        }
+        let invalid = match values.data_type() {
+            ArrowDataType::Float16 => non_finite!(Float16Type),
+            ArrowDataType::Float32 => non_finite!(Float32Type),
+            ArrowDataType::Float64 => non_finite!(Float64Type),
+            _ => None,
+        };
+        if let Some(position) = invalid {
+            return Err(arrow_err!(
+                "Non-finite FINITE_VECTOR element at index {position} in column '{}'",
+                descriptor.path()
+            ));
         }
         Ok(())
     }
@@ -1290,6 +1350,7 @@ impl ArrowWriteSchemaPlanError {
 struct ArrowWriteSchemaPlan {
     fields: Box<[ArrowTopLevelWriterSpec]>,
     leaves: Box<[ColumnDescPtr]>,
+    finite_vectors: Box<[bool]>,
 }
 
 impl ArrowWriteSchemaPlan {
@@ -1316,11 +1377,128 @@ impl ArrowWriteSchemaPlan {
             )));
         }
 
+        let mut finite_vectors = Vec::with_capacity(leaf_count);
+        let arrow_type = ArrowDataType::Struct(arrow.fields().clone());
+        collect_finite_vector_columns(parquet.root_schema(), &arrow_type, &mut finite_vectors)?;
+        debug_assert_eq!(finite_vectors.len(), leaf_count);
+
         Ok(Self {
             fields: fields.into_boxed_slice(),
             leaves: parquet_leaves.to_vec().into_boxed_slice(),
+            finite_vectors: finite_vectors.into_boxed_slice(),
         })
     }
+}
+
+fn contains_finite_vector(parquet: &Type) -> bool {
+    matches!(
+        parquet.get_basic_info().logical_type_ref(),
+        Some(LogicalType::FiniteVector(_))
+    ) || parquet.is_group()
+        && parquet
+            .get_fields()
+            .iter()
+            .any(|field| contains_finite_vector(field))
+}
+
+fn collect_finite_vector_columns(
+    parquet: &Type,
+    arrow_type: &ArrowDataType,
+    columns: &mut Vec<bool>,
+) -> Result<()> {
+    if !contains_finite_vector(parquet) {
+        fn append_leaves(parquet: &Type, columns: &mut Vec<bool>) {
+            if parquet.is_primitive() {
+                columns.push(false);
+            } else {
+                for field in parquet.get_fields() {
+                    append_leaves(field, columns);
+                }
+            }
+        }
+        append_leaves(parquet, columns);
+        return Ok(());
+    }
+
+    match arrow_type {
+        ArrowDataType::Dictionary(_, value) => {
+            return collect_finite_vector_columns(parquet, value, columns);
+        }
+        ArrowDataType::RunEndEncoded(_, value) => {
+            return collect_finite_vector_columns(parquet, value.data_type(), columns);
+        }
+        _ => {}
+    }
+    if let Some(LogicalType::FiniteVector(vector)) = parquet.get_basic_info().logical_type_ref() {
+        let ArrowDataType::FixedSizeList(_, size) = arrow_type else {
+            return Err(arrow_err!(
+                "FINITE_VECTOR field '{}' requires an Arrow fixed-size list, got {arrow_type}",
+                parquet.name()
+            ));
+        };
+        if *size != vector.num_elements {
+            return Err(arrow_err!(
+                "FINITE_VECTOR length {} does not match Arrow fixed-size list length {size}",
+                vector.num_elements
+            ));
+        }
+        // Reuse conversion and the group builder's validation, including effective
+        // nullability of dictionary and run-end value types.
+        let field = Field::new(parquet.name(), arrow_type.clone(), true);
+        let converted = ArrowSchemaConverter::new()
+            .with_finite_vectors(true)
+            .convert(&Schema::new(vec![field]))?;
+        let expected = converted.column(0);
+        let element = &parquet.get_fields()[0].get_fields()[0];
+        let Type::PrimitiveType { type_length, .. } = element.as_ref() else {
+            unreachable!("FINITE_VECTOR elements are validated by the group builder")
+        };
+        if element.get_physical_type() != expected.physical_type()
+            || element.get_physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+                && *type_length != expected.type_length()
+        {
+            return Err(arrow_err!(
+                "Incompatible element representation for FINITE_VECTOR field '{}'",
+                parquet.name()
+            ));
+        }
+        columns.push(true);
+        return Ok(());
+    }
+
+    match arrow_type {
+        ArrowDataType::Struct(fields) if fields.len() == parquet.get_fields().len() => {
+            for (parquet, arrow) in parquet.get_fields().iter().zip(fields) {
+                collect_finite_vector_columns(parquet, arrow.data_type(), columns)?;
+            }
+        }
+        ArrowDataType::List(element)
+        | ArrowDataType::LargeList(element)
+        | ArrowDataType::FixedSizeList(element, _)
+        | ArrowDataType::ListView(element)
+        | ArrowDataType::LargeListView(element) => {
+            let [repeated] = parquet.get_fields() else {
+                return Err(arrow_err!("Invalid list containing FINITE_VECTOR"));
+            };
+            let [child] = repeated.get_fields() else {
+                return Err(arrow_err!("Invalid list element containing FINITE_VECTOR"));
+            };
+            collect_finite_vector_columns(child, element.data_type(), columns)?;
+        }
+        ArrowDataType::Map(element, _) => {
+            let [entries] = parquet.get_fields() else {
+                return Err(arrow_err!("Invalid map containing FINITE_VECTOR"));
+            };
+            collect_finite_vector_columns(entries, element.data_type(), columns)?;
+        }
+        _ => {
+            return Err(arrow_err!(
+                "Incompatible Arrow type {arrow_type} for field '{}' containing FINITE_VECTOR",
+                parquet.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Encodes [`RecordBatch`] to a parquet row group
@@ -1552,6 +1730,13 @@ impl ArrowRowGroupWriterFactory {
                 &mut writers,
             )?;
         }
+        for ((writer, &finite_vector), descriptor) in writers
+            .iter_mut()
+            .zip(&schema_plan.finite_vectors)
+            .zip(&schema_plan.leaves)
+        {
+            writer.finite_vector = finite_vector.then(|| Arc::clone(descriptor));
+        }
         Ok(writers)
     }
 
@@ -1660,6 +1845,7 @@ impl ArrowColumnWriterFactory {
                 chunk,
                 writer: ArrowColumnWriterImpl::Column(writer),
                 distinct_values_seen: write_distinct_values.then(HashSet::new),
+                finite_vector: None,
             })
         };
 
@@ -1672,6 +1858,7 @@ impl ArrowColumnWriterFactory {
                 chunk,
                 writer: ArrowColumnWriterImpl::ByteArray(writer),
                 distinct_values_seen: write_distinct_values.then(HashSet::new),
+                finite_vector: None,
             })
         };
 

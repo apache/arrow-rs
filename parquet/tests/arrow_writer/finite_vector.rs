@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeListArray,
+    Float16Array, Float32Array, Float64Array, Int8Array, Int32Array, Int32RunArray, ListArray,
+    RecordBatch, StructArray,
+};
+use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use bytes::Bytes;
+use half::f16;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_writer::{ArrowWriterOptions, compute_leaves};
+use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
+use parquet::basic::LogicalType;
+use parquet::errors::Result;
+use parquet::file::properties::{WriterProperties, WriterVersion};
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::SchemaDescriptor;
+
+fn vector(values: ArrayRef, nulls: Option<NullBuffer>, nullable_elements: bool) -> ArrayRef {
+    Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new(
+            "element",
+            values.data_type().clone(),
+            nullable_elements,
+        )),
+        2,
+        values,
+        nulls,
+    ))
+}
+
+fn make_batch(array: ArrayRef) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "v",
+            array.data_type().clone(),
+            true,
+        )])),
+        vec![array],
+    )
+    .unwrap()
+}
+
+fn write(batch: &RecordBatch, schema: SchemaRef, options: ArrowWriterOptions) -> Result<Bytes> {
+    let mut writer = ArrowWriter::try_new_with_options(Vec::new(), schema, options)?;
+    writer.write(batch)?;
+    Ok(Bytes::from(writer.into_inner()?))
+}
+
+#[test]
+fn finite_vector_opt_in_roundtrip_and_default_list() {
+    let arrays: Vec<ArrayRef> = vec![
+        Arc::new(BooleanArray::from(vec![
+            true, false, false, true, true, true,
+        ])),
+        Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+        Arc::new(Float16Array::from(vec![f16::ONE; 6])),
+        Arc::new(Float32Array::from(vec![1., 2., 3., 4., 5., 6.])),
+        Arc::new(Float64Array::from(vec![1., 2., 3., 4., 5., 6.])),
+        Arc::new(
+            Decimal128Array::from(vec![1, 2, 3, 4, 5, 6])
+                .with_precision_and_scale(20, 2)
+                .unwrap(),
+        ),
+    ];
+    for values in arrays {
+        let batch = make_batch(vector(
+            values,
+            Some(NullBuffer::from(vec![true, false, true])),
+            false,
+        ));
+        for finite_vectors in [false, true] {
+            for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+                let properties = WriterProperties::builder()
+                    .set_writer_version(version)
+                    .set_max_row_group_row_count(Some(1))
+                    .build();
+                // Skip Arrow metadata: the annotation alone must reconstruct the width.
+                let options = ArrowWriterOptions::new()
+                    .with_properties(properties)
+                    .with_skip_arrow_metadata(finite_vectors)
+                    .with_finite_vectors(finite_vectors);
+                let file = write(&batch, batch.schema(), options).unwrap();
+                let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+                    .unwrap()
+                    .with_batch_size(1);
+                let logical = builder.parquet_schema().root_schema().get_fields()[0]
+                    .get_basic_info()
+                    .logical_type_ref()
+                    .unwrap();
+                let expected = if finite_vectors {
+                    LogicalType::finite_vector(2)
+                } else {
+                    LogicalType::List
+                };
+                assert_eq!(logical, &expected);
+                assert_eq!(builder.schema().fields(), batch.schema().fields());
+                let batches: Vec<_> = builder.build().unwrap().map(|b| b.unwrap()).collect();
+                assert_eq!(batches.len(), 3);
+                for (row, actual) in batches.iter().enumerate() {
+                    assert_eq!(actual, &batch.slice(row, 1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_vector_schema_rejects_ineligible_fixed_size_lists() {
+    let cases = [
+        (DataType::Float32, false, 0, "positive and non-zero"),
+        (DataType::Float32, true, 2, "required primitive element"),
+        (
+            DataType::Utf8,
+            false,
+            2,
+            "Unsupported FINITE_VECTOR element type",
+        ),
+    ];
+    for (element, nullable, size, expected) in cases {
+        let schema = Schema::new(vec![Field::new(
+            "v",
+            DataType::FixedSizeList(Arc::new(Field::new("item", element, nullable)), size),
+            true,
+        )]);
+        assert!(ArrowSchemaConverter::new().convert(&schema).is_ok());
+        let error = ArrowSchemaConverter::new()
+            .with_finite_vectors(true)
+            .convert(&schema)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        let error = ArrowWriter::try_new_with_options(
+            Vec::new(),
+            Arc::new(schema),
+            ArrowWriterOptions::new().with_finite_vectors(true),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn finite_vector_rejects_visible_non_finite_floats_but_default_list_accepts_them() {
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Float16Array::from(vec![f16::ONE, f16::from_f64(invalid)])),
+            Arc::new(Float32Array::from(vec![1., invalid as f32])),
+            Arc::new(Float64Array::from(vec![1., invalid])),
+        ];
+        for values in arrays {
+            let batch = make_batch(vector(values, None, false));
+            assert!(write(&batch, batch.schema(), ArrowWriterOptions::new()).is_ok());
+            for cdc in [false, true] {
+                let properties = WriterProperties::builder()
+                    .set_content_defined_chunking(cdc.then(Default::default))
+                    .build();
+                let error = write(
+                    &batch,
+                    batch.schema(),
+                    ArrowWriterOptions::new()
+                        .with_properties(properties)
+                        .with_finite_vectors(true),
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("Non-finite FINITE_VECTOR element at index 1"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_vector_validates_only_reachable_elements_and_slices() {
+    // Row 0's infinity is outside the slice, row 1 is a null vector,
+    // row 2 is hidden by the struct, and row 3 is the only visible vector.
+    let values: ArrayRef = Arc::new(Float32Array::from(vec![
+        Some(f32::INFINITY),
+        Some(0.),
+        None,
+        Some(f32::NAN),
+        None,
+        Some(f32::NEG_INFINITY),
+        Some(7.),
+        Some(8.),
+    ]));
+    let vectors = vector(
+        values,
+        Some(NullBuffer::from(vec![true, false, true, true])),
+        true,
+    );
+    let source = Arc::new(Field::new("v", vectors.data_type().clone(), true));
+    let array: ArrayRef = Arc::new(StructArray::new(
+        vec![source].into(),
+        vec![vectors],
+        Some(NullBuffer::from(vec![true, true, false, true])),
+    ));
+    let batch = make_batch(array.slice(1, 3));
+    let element = Arc::new(Field::new("item", DataType::Float32, false));
+    let vector_field = Field::new("v", DataType::FixedSizeList(element, 2), true);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::Struct(vec![vector_field].into()),
+        true,
+    )]));
+    let file = write(
+        &batch,
+        schema,
+        ArrowWriterOptions::new().with_finite_vectors(true),
+    )
+    .unwrap();
+    let actual = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let structs = actual.column(0).as_struct();
+    assert!(structs.column(0).is_null(0));
+    assert!(structs.is_null(1));
+    let vectors = structs.column(0).as_fixed_size_list();
+    assert_eq!(
+        vectors
+            .value(2)
+            .as_primitive::<arrow_array::types::Float32Type>()
+            .values(),
+        &[7., 8.]
+    );
+
+    let invalid = make_batch(vector(
+        Arc::new(Float32Array::from(vec![Some(1.), None])),
+        None,
+        true,
+    ));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 2),
+        true,
+    )]));
+    let error = write(
+        &invalid,
+        schema,
+        ArrowWriterOptions::new().with_finite_vectors(true),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("Found null") && error.contains("required field 'item'"),
+        "{error}"
+    );
+}
+
+fn explicit_schema(annotation: &str, element: &str) -> SchemaDescriptor {
+    let schema = format!(
+        "message schema {{ optional group v ({annotation}) {{
+        repeated group list {{ required {element} element; }} }} }}"
+    );
+    SchemaDescriptor::new(Arc::new(parse_message_type(&schema).unwrap()))
+}
+
+#[test]
+fn finite_vector_explicit_schema_precedence_and_constructor_guards() {
+    let batch = make_batch(vector(
+        Arc::new(Float32Array::from(vec![1., f32::INFINITY])),
+        None,
+        false,
+    ));
+    // Explicit LIST is authoritative even when the automatic conversion option is on.
+    let file = write(
+        &batch,
+        batch.schema(),
+        ArrowWriterOptions::new()
+            .with_finite_vectors(true)
+            .with_parquet_schema(explicit_schema("LIST", "float")),
+    )
+    .unwrap();
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    assert_eq!(
+        builder.parquet_schema().root_schema().get_fields()[0]
+            .get_basic_info()
+            .logical_type_ref(),
+        Some(&LogicalType::List)
+    );
+    // Explicit FINITE_VECTOR is validated even when the automatic option is off.
+    let error = write(
+        &batch,
+        batch.schema(),
+        ArrowWriterOptions::new().with_parquet_schema(explicit_schema("FINITE_VECTOR(2)", "float")),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("Non-finite FINITE_VECTOR element"),
+        "{error}"
+    );
+
+    for (schema, expected) in [
+        (
+            explicit_schema("FINITE_VECTOR(3)", "float"),
+            "does not match Arrow fixed-size list length",
+        ),
+        (
+            explicit_schema("FINITE_VECTOR(2)", "double"),
+            "Incompatible element representation",
+        ),
+    ] {
+        let error = ArrowWriter::try_new_with_options(
+            Vec::new(),
+            batch.schema(),
+            ArrowWriterOptions::new().with_parquet_schema(schema),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+    let variable = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::List(Arc::new(Field::new("element", DataType::Float32, false))),
+        true,
+    )]));
+    let error = ArrowWriter::try_new_with_options(
+        Vec::new(),
+        variable,
+        ArrowWriterOptions::new().with_parquet_schema(explicit_schema("FINITE_VECTOR(2)", "float")),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("requires an Arrow fixed-size list"),
+        "{error}"
+    );
+
+    let writer = ArrowWriter::try_new_with_options(
+        Vec::new(),
+        batch.schema(),
+        ArrowWriterOptions::new().with_finite_vectors(true),
+    )
+    .unwrap();
+    let (_file, factory) = writer.into_serialized_writer().unwrap();
+    let mut columns = factory.create_column_writers(0).unwrap();
+    let leaves = compute_leaves(batch.schema().field(0), batch.column(0)).unwrap();
+    let error = columns[0].write(&leaves[0]).unwrap_err().to_string();
+    assert!(
+        error.contains("Non-finite FINITE_VECTOR element"),
+        "{error}"
+    );
+}
+
+#[test]
+fn finite_vector_dictionary_and_run_end_values_use_logical_reachability() {
+    let values: ArrayRef = Arc::new(Float32Array::from(vec![1., f32::INFINITY]));
+    for (keys, valid) in [(vec![0, 0], true), (vec![0, 1], false)] {
+        let dictionary: ArrayRef =
+            Arc::new(DictionaryArray::new(Int8Array::from(keys), values.clone()));
+        let batch = make_batch(vector(dictionary, None, false));
+        let result = write(
+            &batch,
+            batch.schema(),
+            ArrowWriterOptions::new().with_finite_vectors(true),
+        );
+        if valid {
+            let builder = ParquetRecordBatchReaderBuilder::try_new(result.unwrap()).unwrap();
+            let actual = builder.build().unwrap().next().unwrap().unwrap();
+            assert_eq!(actual, batch);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Non-finite FINITE_VECTOR element")
+            );
+        }
+    }
+    let runs: ArrayRef = Arc::new(
+        Int32RunArray::try_new(
+            &Int32Array::from(vec![2, 4]),
+            &Float32Array::from(vec![f32::INFINITY, 7.]),
+        )
+        .unwrap(),
+    );
+    let batch = make_batch(vector(runs.slice(2, 2), None, false));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 2),
+        true,
+    )]));
+    let file = write(
+        &batch,
+        schema,
+        ArrowWriterOptions::new().with_finite_vectors(true),
+    )
+    .unwrap();
+    let actual = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        actual
+            .column(0)
+            .as_fixed_size_list()
+            .value(0)
+            .as_primitive::<arrow_array::types::Float32Type>()
+            .values(),
+        &[7., 7.]
+    );
+}
+
+#[test]
+fn finite_vector_nested_in_list_roundtrips() {
+    let vectors = vector(
+        Arc::new(Float32Array::from(vec![1., 2., 3., 4.])),
+        None,
+        false,
+    );
+    let lists: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", vectors.data_type().clone(), false)),
+        OffsetBuffer::new(vec![0_i32, 2].into()),
+        vectors,
+        None,
+    ));
+    let batch = make_batch(lists);
+    let file = write(
+        &batch,
+        batch.schema(),
+        ArrowWriterOptions::new()
+            .with_skip_arrow_metadata(true)
+            .with_finite_vectors(true),
+    )
+    .unwrap();
+    let actual = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    // Canonical FINITE_VECTOR element naming does not change outer LIST names.
+    let expected = batch
+        .column(0)
+        .as_list::<i32>()
+        .values()
+        .as_fixed_size_list();
+    let actual = actual
+        .column(0)
+        .as_list::<i32>()
+        .values()
+        .as_fixed_size_list();
+    assert_eq!(actual.values(), expected.values());
+    assert_eq!(actual.value_length(), 2);
+}
