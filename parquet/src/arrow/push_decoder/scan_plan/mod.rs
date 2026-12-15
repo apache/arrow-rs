@@ -24,6 +24,7 @@ mod budget;
 mod frontier;
 
 pub(crate) use budget::{BudgetedReadPlan, RowBudget};
+pub use frontier::QueuedRowGroup;
 pub(crate) use frontier::{NextRowGroup, RowGroupFrontier};
 
 /// One item of a [`ScanPlan`].
@@ -132,6 +133,9 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 ///   and one range for the entire column chunk if not.
 /// * The plan does not change decoding, does no I/O and does not depend
 ///   on pushed data.
+/// * The plan is a snapshot of the queued row groups. After
+///   [`ParquetPushDecoder::retain_row_groups`] drops row groups, an old plan
+///   still lists their ranges. Call `scan_plan` again.
 /// * Without a row selection, the state of the plan does not grow with the
 ///   number of pages. With a row selection, the plan keeps the indexes of
 ///   the selected pages of each column chunk in the current decoding stage
@@ -219,6 +223,7 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 /// [`DecodeResult::NeedsData`]: crate::DecodeResult::NeedsData
 /// [`ParquetPushDecoder::scan_plan`]: super::ParquetPushDecoder::scan_plan
 /// [`ParquetPushDecoder::into_builder`]: super::ParquetPushDecoder::into_builder
+/// [`ParquetPushDecoder::retain_row_groups`]: super::ParquetPushDecoder::retain_row_groups
 /// [`ParquetPushDecoder::try_decode`]: super::ParquetPushDecoder::try_decode
 /// [`ParquetPushDecoder::push_ranges`]: super::ParquetPushDecoder::push_ranges
 /// [`ParquetPushDecoderBuilder::build`]: super::ParquetPushDecoderBuilder::build
