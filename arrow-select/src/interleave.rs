@@ -19,9 +19,10 @@ use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, Buffer, MutableBuffer, NullBuffer, OffsetBuffer,
 };
 use arrow_data::ByteView;
-use arrow_data::transform::MutableArrayData;
+use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{ArrowError, DataType, FieldRef, Fields};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 macro_rules! primitive_helper {
@@ -33,6 +34,20 @@ macro_rules! primitive_helper {
 macro_rules! dict_helper {
     ($t:ty, $values:expr, $indices:expr) => {
         interleave_dictionaries::<$t>($values, $indices)
+    };
+}
+
+macro_rules! dict_ranges_helper {
+    ($t:ty, $values:expr, $ranges:expr, $len:expr) => {
+        interleave_dictionary_ranges::<$t>($values, $ranges, $len)
+    };
+}
+
+macro_rules! primitive_ranges_helper {
+    ($t:ty, $values:expr, $ranges:expr, $len:expr) => {
+        Ok(Arc::new(copy_primitive_ranges::<$t>(
+            $values, $ranges, $len,
+        )))
     };
 }
 
@@ -274,19 +289,7 @@ fn interleave_dictionaries<K: ArrowDictionaryKeyType>(
     indices: &[(usize, usize)],
 ) -> Result<ArrayRef, ArrowError> {
     let dictionaries: Vec<_> = arrays.iter().map(|x| x.as_dictionary::<K>()).collect();
-    let (should_merge, has_overflow, shared_values) =
-        should_merge_dictionary_values::<K>(&dictionaries, indices.len());
-    let strategy = if shared_values {
-        DictionaryInterleaveStrategy::SharedDictionary
-    } else if should_merge {
-        DictionaryInterleaveStrategy::MergeDictionaries
-    } else if has_overflow {
-        DictionaryInterleaveStrategy::Fallback
-    } else {
-        DictionaryInterleaveStrategy::FallbackDictionary
-    };
-
-    match strategy {
+    match DictionaryInterleaveStrategy::new(&dictionaries, indices.len()) {
         DictionaryInterleaveStrategy::SharedDictionary => {
             // SAFETY: `should_merge_dictionary_values` verified that every dictionary's values
             // array has the same length and buffers as `dictionaries[0].values()`.
@@ -309,6 +312,23 @@ enum DictionaryInterleaveStrategy {
     MergeDictionaries,
     Fallback,
     FallbackDictionary,
+}
+
+impl DictionaryInterleaveStrategy {
+    /// The strategy for interleaving `len` rows of `dictionaries`
+    fn new<K: ArrowDictionaryKeyType>(dictionaries: &[&DictionaryArray<K>], len: usize) -> Self {
+        let (should_merge, has_overflow, shared_values) =
+            should_merge_dictionary_values::<K>(dictionaries, len);
+        if shared_values {
+            Self::SharedDictionary
+        } else if should_merge {
+            Self::MergeDictionaries
+        } else if has_overflow {
+            Self::Fallback
+        } else {
+            Self::FallbackDictionary
+        }
+    }
 }
 
 // Keep merge-path code generation independent of shared-mapping detection.
@@ -576,18 +596,40 @@ fn interleave_list_like_child<L: ListLikeArray>(
     indices: &[(usize, usize)],
     capacity: usize,
 ) -> Result<ArrayRef, ArrowError> {
-    let mut child_indices = Vec::with_capacity(capacity);
-    for &(array, row) in indices {
-        let range = interleaved.arrays[array].element_range(row);
-        child_indices.extend(range.map(|i| (array, i)));
-    }
-
     let child_arrays: Vec<&dyn Array> = interleaved
         .arrays
         .iter()
         .map(|list| list.values().as_ref())
         .collect();
-    interleave(&child_arrays, &child_indices)
+    interleave_list_values(&child_arrays, indices, capacity, |array, row| {
+        interleaved.arrays[array].element_range(row)
+    })
+}
+
+/// Below this many values per row on average, a nested child is gathered by index, which
+/// costs less than a copy per row.
+pub(crate) const MIN_VALUES_PER_ROW: usize = 4;
+
+/// Interleaves the values of the rows `indices` of lists, `capacity` in all, where the values
+/// of `row` of the list at `array` are the range `values_of(array, row)` of `children[array]`.
+fn interleave_list_values(
+    children: &[&dyn Array],
+    indices: &[(usize, usize)],
+    capacity: usize,
+    values_of: impl Fn(usize, usize) -> Range<usize>,
+) -> Result<ArrayRef, ArrowError> {
+    if capacity < MIN_VALUES_PER_ROW * indices.len() {
+        let mut child_indices = Vec::with_capacity(capacity);
+        for &(array, row) in indices {
+            child_indices.extend(values_of(array, row).map(|i| (array, i)));
+        }
+        return interleave(children, &child_indices);
+    }
+    let mut child_ranges = Vec::with_capacity(indices.len());
+    for &(array, row) in indices {
+        push_range(&mut child_ranges, array, values_of(array, row));
+    }
+    interleave_ranges(children, &child_ranges, capacity)
 }
 
 fn interleave_list<O: OffsetSizeTrait>(
@@ -698,20 +740,16 @@ fn interleave_map(
             .push(i32::try_from(capacity).map_err(|_| ArrowError::OffsetOverflowError(capacity))?);
     }
 
-    let mut child_indices = Vec::with_capacity(capacity);
-    for &(array, row) in indices {
-        let o = interleaved.arrays[array].value_offsets();
-        let start = o[row] as usize;
-        let end = o[row + 1] as usize;
-        child_indices.extend((start..end).map(|i| (array, i)));
-    }
-
     let entries_arrays: Vec<&dyn Array> = interleaved
         .arrays
         .iter()
         .map(|m| m.entries() as &dyn Array)
         .collect();
-    let interleaved_entries = interleave(&entries_arrays, &child_indices)?;
+    let interleaved_entries =
+        interleave_list_values(&entries_arrays, indices, capacity, |array, row| {
+            let o = interleaved.arrays[array].value_offsets();
+            o[row] as usize..o[row + 1] as usize
+        })?;
 
     let offsets = OffsetBuffer::new(offsets.into());
     let entries = interleaved_entries.as_struct().clone();
@@ -827,27 +865,22 @@ fn interleave_list_view_copy<O: OffsetSizeTrait>(
         capacity += size;
     }
 
-    let child_data: Vec<_> = interleaved
+    let child_arrays: Vec<&dyn Array> = interleaved
         .arrays
         .iter()
-        .map(|list| list.values().to_data())
+        .map(|list| list.values().as_ref())
         .collect();
-    let child_data_refs: Vec<_> = child_data.iter().collect();
-    let mut mutable_child = MutableArrayData::try_new(child_data_refs, false, capacity)?;
-    for &(array_idx, row_idx) in indices {
-        let list = interleaved.arrays[array_idx];
-        let start = list.offsets()[row_idx].as_usize();
-        let size = list.sizes()[row_idx].as_usize();
-        if size > 0 {
-            mutable_child.try_extend(array_idx, start, start + size)?;
-        }
-    }
+    let values = interleave_list_values(&child_arrays, indices, capacity, |array, row| {
+        let list = interleaved.arrays[array];
+        let start = list.offsets()[row].as_usize();
+        start..start + list.sizes()[row].as_usize()
+    })?;
 
     Ok(Arc::new(GenericListViewArray::<O>::new(
         field.clone(),
         offsets.into(),
         sizes.into(),
-        make_array(mutable_child.freeze()),
+        values,
         interleaved.nulls.clone(),
     )))
 }
@@ -890,6 +923,416 @@ fn interleave_list_view_concat<O: OffsetSizeTrait>(
         combined_values,
         interleaved.nulls.clone(),
     )))
+}
+
+/// Appends the rows `range` of the array at `array` to `ranges`, extending the last range
+/// when it ends where `range` starts in the same array.
+pub(crate) fn push_range(
+    ranges: &mut Vec<(usize, Range<usize>)>,
+    array: usize,
+    range: Range<usize>,
+) {
+    match ranges.last_mut() {
+        Some((last_array, last)) if *last_array == array && last.end == range.start => {
+            last.end = range.end
+        }
+        _ if range.is_empty() => {}
+        _ => ranges.push((array, range)),
+    }
+}
+
+/// Interleaves the row ranges `ranges` of `values`, `len` rows in all.
+///
+/// Unlike [`interleave`], which takes an index for every row, this copies each range whole,
+/// the values of nested lists included, so it allocates for the rows it copies rather than
+/// for an index per nested value. Dictionaries are shared, merged or concatenated as
+/// [`interleave`] would.
+pub(crate) fn interleave_ranges(
+    values: &[&dyn Array],
+    ranges: &[(usize, Range<usize>)],
+    len: usize,
+) -> Result<ArrayRef, ArrowError> {
+    let data_type = values[0].data_type();
+    if len == 0 {
+        return Ok(new_empty_array(data_type));
+    }
+    downcast_primitive! {
+        data_type => (primitive_ranges_helper, values, ranges, len),
+        DataType::Utf8 => copy_byte_ranges::<Utf8Type>(values, ranges, len),
+        DataType::LargeUtf8 => copy_byte_ranges::<LargeUtf8Type>(values, ranges, len),
+        DataType::Binary => copy_byte_ranges::<BinaryType>(values, ranges, len),
+        DataType::LargeBinary => copy_byte_ranges::<LargeBinaryType>(values, ranges, len),
+        DataType::Dictionary(k, _) => downcast_integer! {
+            k.as_ref() => (dict_ranges_helper, values, ranges, len),
+            _ => unreachable!("illegal dictionary key type {k}")
+        },
+        DataType::Struct(fields) => {
+            let structs: Vec<&StructArray> = values.iter().map(|array| array.as_struct()).collect();
+            let columns = (0..fields.len())
+                .map(|i| {
+                    let columns: Vec<&dyn Array> =
+                        structs.iter().map(|array| array.column(i).as_ref()).collect();
+                    interleave_ranges(&columns, ranges, len)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let nulls = range_nulls(values, ranges, len);
+            Ok(Arc::new(StructArray::try_new_with_length(fields.clone(), columns, nulls, len)?))
+        }
+        DataType::List(field) => {
+            let lists: Vec<&ListArray> = values.iter().map(|array| array.as_list()).collect();
+            Ok(Arc::new(interleave_list_ranges(&lists, ranges, len, field)?))
+        }
+        DataType::LargeList(field) => {
+            let lists: Vec<&LargeListArray> = values.iter().map(|array| array.as_list()).collect();
+            Ok(Arc::new(interleave_list_ranges(&lists, ranges, len, field)?))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let size = *size as usize;
+            let children: Vec<&dyn Array> = values
+                .iter()
+                .map(|array| array.as_fixed_size_list().values().as_ref())
+                .collect();
+            let child_ranges: Vec<_> = ranges
+                .iter()
+                .map(|(array, range)| (*array, range.start * size..range.end * size))
+                .collect();
+            let child = interleave_ranges(&children, &child_ranges, len * size)?;
+            let nulls = range_nulls(values, ranges, len);
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                field.clone(),
+                size as i32,
+                child,
+                nulls,
+                len,
+            )?))
+        }
+        DataType::Map(field, ordered) => {
+            let lists: Vec<ListArray> = values
+                .iter()
+                .map(|array| ListArray::from(array.as_map().clone()))
+                .collect();
+            let lists: Vec<&ListArray> = lists.iter().collect();
+            let (_, offsets, entries, nulls) =
+                interleave_list_ranges(&lists, ranges, len, field)?.into_parts();
+            Ok(Arc::new(MapArray::try_new(
+                field.clone(),
+                offsets,
+                entries.as_struct().clone(),
+                nulls,
+                *ordered,
+            )?))
+        }
+        DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
+            DataType::Int16 => interleave_run_ranges::<Int16Type>(values, ranges, len),
+            DataType::Int32 => interleave_run_ranges::<Int32Type>(values, ranges, len),
+            DataType::Int64 => interleave_run_ranges::<Int64Type>(values, ranges, len),
+            t => unreachable!("illegal run-end type {t}"),
+        },
+        // Taken by row, these keep only the buffers and shared values their rows reference,
+        // which `MutableArrayData` would keep or copy whole
+        DataType::Utf8View | DataType::BinaryView | DataType::ListView(_) | DataType::LargeListView(_) => {
+            let indices: Vec<_> = ranges
+                .iter()
+                .flat_map(|(array, range)| range.clone().map(move |row| (*array, row)))
+                .collect();
+            interleave(values, &indices)
+        }
+        _ => copy_ranges(values, ranges, Capacities::Array(len))
+    }
+}
+
+fn interleave_list_ranges<O: OffsetSizeTrait>(
+    lists: &[&GenericListArray<O>],
+    ranges: &[(usize, Range<usize>)],
+    len: usize,
+    field: &FieldRef,
+) -> Result<GenericListArray<O>, ArrowError> {
+    let mut offsets = Vec::with_capacity(len + 1);
+    offsets.push(O::usize_as(0));
+    let mut child_ranges = Vec::with_capacity(ranges.len());
+    let mut child_len = 0;
+    for (array, range) in ranges {
+        let list_offsets = lists[*array].value_offsets();
+        let start = list_offsets[range.start].as_usize();
+        for offset in &list_offsets[range.start + 1..=range.end] {
+            let end = child_len + offset.as_usize() - start;
+            offsets.push(O::from_usize(end).ok_or(ArrowError::OffsetOverflowError(end))?);
+        }
+        let end = list_offsets[range.end].as_usize();
+        push_range(&mut child_ranges, *array, start..end);
+        child_len += end - start;
+    }
+    let children: Vec<&dyn Array> = lists.iter().map(|list| list.values().as_ref()).collect();
+    let child = interleave_ranges(&children, &child_ranges, child_len)?;
+    GenericListArray::try_new(
+        field.clone(),
+        OffsetBuffer::new(offsets.into()),
+        child,
+        range_nulls(lists, ranges, len),
+    )
+}
+
+fn interleave_dictionary_ranges<K: ArrowDictionaryKeyType>(
+    values: &[&dyn Array],
+    ranges: &[(usize, Range<usize>)],
+    len: usize,
+) -> Result<ArrayRef, ArrowError> {
+    let dictionaries: Vec<_> = values.iter().map(|x| x.as_dictionary::<K>()).collect();
+    match DictionaryInterleaveStrategy::new(&dictionaries, len) {
+        DictionaryInterleaveStrategy::SharedDictionary => {
+            let keys: Vec<&dyn Array> = dictionaries
+                .iter()
+                .map(|dictionary| dictionary.keys() as &dyn Array)
+                .collect();
+            let keys = copy_primitive_ranges::<K>(&keys, ranges, len);
+            let array = DictionaryArray::try_new(keys, Arc::clone(dictionaries[0].values()))?;
+            Ok(Arc::new(array))
+        }
+        DictionaryInterleaveStrategy::MergeDictionaries => {
+            let mut masks = dictionaries
+                .iter()
+                .map(|dictionary| {
+                    let buffer =
+                        MutableBuffer::try_from_len_zeroed(bit_util::ceil(dictionary.len(), 8))
+                            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                    Ok(BooleanBufferBuilder::new_from_buffer(
+                        buffer,
+                        dictionary.len(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, ArrowError>>()?;
+            let mut key_lookups = vec![0; dictionaries.len()];
+            for (array, range) in ranges {
+                range
+                    .clone()
+                    .for_each(|row| masks[*array].set_bit(row, true));
+                key_lookups[*array] += range.len();
+            }
+            let masks: Vec<_> = masks.iter_mut().map(|mask| mask.finish()).collect();
+            let merged = merge_dictionary_values(&dictionaries, Some(&masks), Some(&key_lookups))?;
+            let keys = remap_key_ranges(&dictionaries, ranges, len, |array, key| {
+                merged.key_mappings[array]
+                    .get(key.as_usize())
+                    .expect("referenced dictionary key should be mapped")
+            });
+            let array = DictionaryArray::try_new(keys, merged.values)?;
+            Ok(Arc::new(array))
+        }
+        DictionaryInterleaveStrategy::Fallback => {
+            copy_ranges(values, ranges, Capacities::Array(len))
+        }
+        DictionaryInterleaveStrategy::FallbackDictionary => {
+            let mut bases = Vec::with_capacity(dictionaries.len());
+            let mut base = 0;
+            for dictionary in &dictionaries {
+                bases.push(base);
+                base += dictionary.values().len();
+            }
+            let keys = remap_key_ranges(&dictionaries, ranges, len, |array, key| {
+                K::Native::from_usize(bases[array] + key.as_usize())
+                    .expect("key overflow should be checked by caller")
+            });
+            let all_values: Vec<&dyn Array> = dictionaries
+                .iter()
+                .map(|dictionary| dictionary.values().as_ref())
+                .collect();
+            let array = DictionaryArray::try_new(keys, concat(&all_values)?)?;
+            Ok(Arc::new(array))
+        }
+    }
+}
+
+/// Copies the keys of the row ranges `ranges` of `dictionaries`, replacing each non-null key
+/// with `remap` of its array and key
+fn remap_key_ranges<K: ArrowDictionaryKeyType>(
+    dictionaries: &[&DictionaryArray<K>],
+    ranges: &[(usize, Range<usize>)],
+    len: usize,
+    remap: impl Fn(usize, K::Native) -> K::Native,
+) -> PrimitiveArray<K> {
+    let mut remapped = Vec::with_capacity(len);
+    for (array, range) in ranges {
+        let keys = dictionaries[*array].keys();
+        let values = &keys.values()[range.clone()];
+        match keys.nulls() {
+            // A null key can hold any value, including one out of bounds
+            Some(nulls) => remapped.extend(range.clone().zip(values).map(|(row, &key)| {
+                if nulls.is_valid(row) {
+                    remap(*array, key)
+                } else {
+                    K::Native::ZERO
+                }
+            })),
+            None => remapped.extend(values.iter().map(|&key| remap(*array, key))),
+        }
+    }
+    let keys: Vec<_> = dictionaries
+        .iter()
+        .map(|dictionary| dictionary.keys())
+        .collect();
+    PrimitiveArray::new(remapped.into(), range_nulls(&keys, ranges, len))
+}
+
+/// Interleaves the row ranges `ranges` of the run-end encoded arrays `values` as the parts
+/// of the runs each range crosses, in one run where consecutive parts are of the same run.
+fn interleave_run_ranges<R: RunEndIndexType>(
+    values: &[&dyn Array],
+    ranges: &[(usize, Range<usize>)],
+    len: usize,
+) -> Result<ArrayRef, ArrowError> {
+    let runs: Vec<&RunArray<R>> = values.iter().map(|array| array.as_run::<R>()).collect();
+    let mut starts = vec![Vec::new(); runs.len()];
+    for (array, range) in ranges {
+        starts[*array].push(R::Native::usize_as(range.start));
+    }
+    let mut physical_starts = runs
+        .iter()
+        .zip(&starts)
+        .map(|(run, starts)| Ok(run.get_physical_indices(starts)?.into_iter()))
+        .collect::<Result<Vec<_>, ArrowError>>()?;
+    let mut run_ends = Vec::new();
+    let mut run_ranges = Vec::with_capacity(ranges.len());
+    let mut output_len = 0;
+    let mut last_run = None;
+    for (array, range) in ranges {
+        let ends = runs[*array].run_ends();
+        let mut physical = physical_starts[*array]
+            .next()
+            .expect("a physical index for each range");
+        let mut start = range.start;
+        while start < range.end {
+            let end = (ends.values()[physical].as_usize() - ends.offset()).min(range.end);
+            output_len += end - start;
+            let run_end =
+                R::Native::from_usize(output_len).ok_or(ArrowError::RunEndIndexOverflowError)?;
+            match run_ends.last_mut() {
+                Some(last) if last_run == Some((*array, physical)) => *last = run_end,
+                _ => {
+                    run_ends.push(run_end);
+                    push_range(&mut run_ranges, *array, physical..physical + 1);
+                    last_run = Some((*array, physical));
+                }
+            }
+            start = end;
+            physical += 1;
+        }
+    }
+    debug_assert_eq!(output_len, len);
+    let run_values: Vec<&dyn Array> = runs.iter().map(|run| run.values().as_ref()).collect();
+    let run_values = interleave_ranges(&run_values, &run_ranges, run_ends.len())?;
+    let run_ends = PrimitiveArray::<R>::from_iter_values(run_ends);
+    Ok(Arc::new(RunArray::<R>::try_new(
+        &run_ends,
+        run_values.as_ref(),
+    )?))
+}
+
+/// Copies the row ranges `ranges` of the primitive arrays `values`, `len` rows in all.
+fn copy_primitive_ranges<T: ArrowPrimitiveType>(
+    values: &[&dyn Array],
+    ranges: &[(usize, Range<usize>)],
+    len: usize,
+) -> PrimitiveArray<T> {
+    let arrays: Vec<&PrimitiveArray<T>> = values.iter().map(|array| array.as_primitive()).collect();
+    let mut copied = Vec::with_capacity(len);
+    for (array, range) in ranges {
+        let source = arrays[*array].values();
+        if range.len() == 1 {
+            copied.push(source[range.start]);
+        } else {
+            copied.extend_from_slice(&source[range.clone()]);
+        }
+    }
+    PrimitiveArray::<T>::new(copied.into(), range_nulls(values, ranges, len))
+        .with_data_type(values[0].data_type().clone())
+}
+
+/// Copies the row ranges `ranges` of the byte arrays `values`, `len` rows in all, after
+/// checking that their bytes fit the offset type.
+fn copy_byte_ranges<T: ByteArrayType>(
+    values: &[&dyn Array],
+    ranges: &[(usize, Range<usize>)],
+    len: usize,
+) -> Result<ArrayRef, ArrowError> {
+    let arrays: Vec<&GenericByteArray<T>> = values.iter().map(|array| array.as_bytes()).collect();
+    let bytes = ranges
+        .iter()
+        .map(|(array, range)| {
+            let offsets = arrays[*array].value_offsets();
+            offsets[range.end].as_usize() - offsets[range.start].as_usize()
+        })
+        .sum();
+    if T::Offset::from_usize(bytes).is_none() {
+        return Err(ArrowError::OffsetOverflowError(bytes));
+    }
+
+    let mut offsets = Vec::with_capacity(len + 1);
+    offsets.push(T::Offset::usize_as(0));
+    let mut data = Vec::with_capacity(bytes);
+    for (array, range) in ranges {
+        let source = arrays[*array].value_offsets();
+        let start = source[range.start].as_usize();
+        let shift = data.len();
+        offsets.extend(
+            source[range.start + 1..=range.end]
+                .iter()
+                .map(|end| T::Offset::usize_as(shift + end.as_usize() - start)),
+        );
+        data.extend_from_slice(&arrays[*array].value_data()[start..source[range.end].as_usize()]);
+    }
+
+    let data = Buffer::from(data);
+    let nulls = range_nulls(values, ranges, len);
+    debug_assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
+    debug_assert_eq!(data.len(), bytes);
+    debug_assert!(nulls.as_ref().is_none_or(|n| n.len() + 1 == offsets.len()));
+    // SAFETY: the offsets increase from 0 to `bytes`, which fits `T::Offset`, and delimit
+    // values copied whole from valid arrays of the same type, one per row of `nulls`
+    let offsets = unsafe { OffsetBuffer::new_unchecked(offsets.into()) };
+    debug_assert!(T::validate(&offsets, &data).is_ok());
+    // SAFETY: as above
+    let array = unsafe { GenericByteArray::<T>::new_unchecked(offsets, data, nulls) };
+    Ok(Arc::new(array))
+}
+
+/// Copies the row ranges `ranges` of `values` with [`MutableArrayData`].
+fn copy_ranges(
+    values: &[&dyn Array],
+    ranges: &[(usize, Range<usize>)],
+    capacities: Capacities,
+) -> Result<ArrayRef, ArrowError> {
+    let data: Vec<_> = values.iter().map(|array| array.to_data()).collect();
+    let mut copied =
+        MutableArrayData::try_with_capacities(data.iter().collect(), false, capacities)?;
+    for (array, range) in ranges {
+        copied.try_extend(*array, range.start, range.end)?;
+    }
+    Ok(make_array(copied.freeze()))
+}
+
+/// The validity of the row ranges `ranges` of `values`, `len` rows in all.
+fn range_nulls<A: Array + ?Sized>(
+    values: &[&A],
+    ranges: &[(usize, Range<usize>)],
+    len: usize,
+) -> Option<NullBuffer> {
+    if values.iter().all(|array| array.null_count() == 0) {
+        return None;
+    }
+    let sources: Vec<Option<(&[u8], usize)>> = values
+        .iter()
+        .map(|array| array.nulls().map(|n| (n.validity(), n.offset())))
+        .collect();
+    let mut validity = BooleanBufferBuilder::new(len);
+    for (array, range) in ranges {
+        match sources[*array] {
+            Some((bytes, offset)) => {
+                validity.append_packed_range(offset + range.start..offset + range.end, bytes)
+            }
+            None => validity.append_n(range.len(), true),
+        }
+    }
+    Some(NullBuffer::new(validity.finish()))
 }
 
 /// Fallback implementation of interleave using [`MutableArrayData`]
@@ -1073,7 +1516,8 @@ mod tests {
     use super::*;
     use arrow_array::Int32RunArray;
     use arrow_array::builder::{
-        GenericListBuilder, Int32Builder, PrimitiveBuilder, PrimitiveRunBuilder,
+        BooleanBuilder, GenericListBuilder, Int32Builder, PrimitiveBuilder, PrimitiveRunBuilder,
+        StringViewBuilder,
     };
     use arrow_array::types::{Decimal128Type, Int8Type, TimestampMicrosecondType};
     use arrow_buffer::ScalarBuffer;
@@ -2822,5 +3266,404 @@ mod tests {
         let result = interleave_record_batch(&[&batch], &[(0, 0), (0, 2)]).unwrap();
         assert_eq!(result.num_columns(), 0);
         assert_eq!(result.num_rows(), 2);
+    }
+
+    /// Returns a list array of the rows of booleans `rows`.
+    fn boolean_lists(rows: &[Option<&[Option<bool>]>]) -> ListArray {
+        let mut builder = GenericListBuilder::<i32, _>::new(BooleanBuilder::new());
+        for row in rows {
+            match row {
+                Some(values) => {
+                    builder.values().extend(values.iter().copied());
+                    builder.append(true)
+                }
+                None => builder.append(false),
+            }
+        }
+        builder.finish()
+    }
+
+    /// Returns a list array of 10 rows of 10 labels, in a dictionary of the 100 labels
+    /// `{prefix}0` to `{prefix}99`.
+    fn label_lists(prefix: &str) -> ListArray {
+        let labels: Vec<String> = (0..100).map(|i| format!("{prefix}{i}")).collect();
+        let labels: DictionaryArray<Int8Type> = labels.iter().map(String::as_str).collect();
+        list_of(Arc::new(labels), &[10; 10])
+    }
+
+    /// Returns the labels of an Int8 dictionary array.
+    fn decode_labels(array: &dyn Array) -> Vec<Option<String>> {
+        let dictionary = array.as_dictionary::<Int8Type>();
+        let values = dictionary.values().as_string::<i32>();
+        dictionary
+            .keys()
+            .iter()
+            .map(|key| key.map(|key| values.value(key as usize).to_string()))
+            .collect()
+    }
+
+    /// Returns a list array of `values` in rows of `lengths`.
+    fn list_of(values: ArrayRef, lengths: &[usize]) -> ListArray {
+        ListArray::new(
+            Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+            OffsetBuffer::from_lengths(lengths.iter().copied()),
+            values,
+            None,
+        )
+    }
+
+    #[test]
+    fn test_interleave_list_of_booleans_copies_ranges_of_values() {
+        let a = boolean_lists(&[
+            Some(&[Some(true), None, Some(false), Some(true), None]),
+            None,
+            Some(&[]),
+            Some(&[
+                Some(false),
+                Some(true),
+                None,
+                Some(true),
+                Some(false),
+                Some(false),
+            ]),
+        ]);
+        let b = boolean_lists(&[
+            Some(&[Some(true)]),
+            Some(&[Some(false), Some(true), Some(true), None, Some(false)]),
+            Some(&[None, Some(true), Some(true), Some(false), None, Some(true)]),
+        ]);
+        let b = b.slice(1, 2);
+        let indices = [
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (0, 2),
+            (0, 3),
+            (1, 1),
+            (0, 3),
+            (0, 0),
+        ];
+
+        let result = interleave(&[&a, &b], &indices).unwrap();
+
+        let expected = interleave_fallback(&[&a, &b], &indices).unwrap();
+        assert_eq!(result.as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn test_interleave_list_of_structs_of_lists_copies_ranges_of_values() {
+        let inner = boolean_lists(
+            &[
+                Some(&[Some(true)][..]),
+                None,
+                Some(&[Some(false), Some(true)]),
+                Some(&[]),
+                Some(&[None, Some(true)]),
+                Some(&[Some(true), Some(true), Some(false)]),
+            ]
+            .repeat(2),
+        );
+        let names = StringArray::from_iter((0..12).map(|i| (i % 5 != 2).then(|| format!("n{i}"))));
+        let structs = StructArray::new(
+            Fields::from(vec![
+                Field::new("inner", inner.data_type().clone(), true),
+                Field::new("name", DataType::Utf8, true),
+            ]),
+            vec![Arc::new(inner), Arc::new(names)],
+            Some(NullBuffer::from_iter((0..12).map(|i| i % 7 != 2))),
+        );
+        let lists = ListArray::new(
+            Arc::new(Field::new_list_field(structs.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([5, 0, 7]),
+            Arc::new(structs),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let other = lists.slice(2, 1);
+        let indices = [(0, 2), (1, 0), (0, 0), (0, 1), (0, 2)];
+
+        let result = interleave(&[&lists, &other], &indices).unwrap();
+
+        let expected = interleave_fallback(&[&lists, &other], &indices).unwrap();
+        assert_eq!(result.as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn test_interleave_lists_of_maps_copies_ranges_of_entries() {
+        let entries = StructArray::new(
+            Fields::from(vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::new_list(DataType::Boolean, true), true),
+            ]),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..12).map(|i| format!("k{i}")),
+                )),
+                Arc::new(boolean_lists(
+                    &[
+                        Some(&[Some(true)][..]),
+                        None,
+                        Some(&[Some(false), None]),
+                        Some(&[]),
+                    ]
+                    .repeat(3),
+                )),
+            ],
+            None,
+        );
+        let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let maps = MapArray::new(
+            field,
+            OffsetBuffer::from_lengths([1, 2, 0, 1].repeat(3)),
+            entries,
+            Some(NullBuffer::from_iter((0..12).map(|i| i % 5 != 2))),
+            false,
+        );
+        let a = list_of(Arc::new(maps.clone()), &[5, 0, 7]);
+        let b = list_of(Arc::new(maps.slice(1, 11)), &[4, 7]);
+        let indices = [(1, 1), (0, 0), (0, 2), (1, 0), (0, 1), (0, 0)];
+
+        let result = interleave(&[&a, &b], &indices).unwrap();
+
+        let expected = interleave_fallback(&[&a, &b], &indices).unwrap();
+        assert_eq!(result.as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn test_interleave_lists_of_dictionaries_merges_their_values() {
+        // 200 labels in all, of which the rows taken reference the 60 that Int8 keys fit
+        let a = label_lists("a");
+        let b = label_lists("b");
+        let indices = [(0, 1), (1, 0), (1, 1), (0, 3), (1, 4), (0, 5)];
+
+        let result = interleave(&[&a, &b], &indices).unwrap();
+
+        let result = result.as_list::<i32>();
+        let expected: Vec<_> = indices
+            .iter()
+            .flat_map(|&(array, row)| decode_labels([&a, &b][array].value(row).as_ref()))
+            .collect();
+        assert_eq!(decode_labels(result.values().as_ref()), expected);
+    }
+
+    #[test]
+    fn test_interleave_lists_of_a_shared_dictionary_keeps_it() {
+        // Two lists of the same 100 labels, which count twice towards Int8 keys
+        let a = label_lists("a");
+        let b = a.slice(2, 8);
+        let indices = [(0, 9), (1, 0), (0, 0), (1, 7)];
+
+        let result = interleave(&[&a, &b], &indices).unwrap();
+
+        let result = result.as_list::<i32>();
+        let labels = result.values().as_dictionary::<Int8Type>();
+        let shared = a.values().as_dictionary::<Int8Type>().values();
+        assert!(labels.values().to_data().ptr_eq(&shared.to_data()));
+        let expected: Vec<_> = indices
+            .iter()
+            .flat_map(|&(array, row)| decode_labels([&a, &b][array].value(row).as_ref()))
+            .collect();
+        assert_eq!(decode_labels(result.values().as_ref()), expected);
+    }
+
+    #[test]
+    fn test_interleave_list_views_of_dictionaries_merges_their_values() {
+        let view = |prefix: &str| {
+            let list = label_lists(prefix);
+            ListViewArray::new(
+                Arc::new(Field::new_list_field(
+                    list.values().data_type().clone(),
+                    true,
+                )),
+                ScalarBuffer::from(vec![90, 0, 40]),
+                ScalarBuffer::from(vec![10, 10, 10]),
+                Arc::clone(list.values()),
+                None,
+            )
+        };
+        let a = view("a");
+        let b = view("b");
+        let indices = [(0, 1), (1, 0), (1, 2), (0, 0), (0, 2)];
+
+        let result = interleave(&[&a, &b], &indices).unwrap();
+
+        let result = result.as_list_view::<i32>();
+        let decoded: Vec<_> = (0..result.len())
+            .flat_map(|row| decode_labels(result.value(row).as_ref()))
+            .collect();
+        let expected: Vec<_> = indices
+            .iter()
+            .flat_map(|&(array, row)| decode_labels([&a, &b][array].value(row).as_ref()))
+            .collect();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn test_interleave_lists_of_views_keeps_only_the_buffers_of_their_rows() {
+        let views = |letter: u8| {
+            let mut builder = StringViewBuilder::new();
+            let used = builder.append_block(Buffer::from_vec(vec![letter; 16]));
+            let unused = builder.append_block(Buffer::from_vec(vec![letter; 1024 * 1024]));
+            for _ in 0..4 {
+                builder.try_append_view(used, 0, 16).unwrap();
+            }
+            builder.try_append_view(unused, 0, 16).unwrap();
+            list_of(Arc::new(builder.finish()), &[4, 1])
+        };
+        let (a, b) = (views(b'a'), views(b'b'));
+
+        let result = interleave(&[&a, &b], &[(0, 0), (1, 0)]).unwrap();
+
+        let views = result.as_list::<i32>().values().as_string_view();
+        assert_eq!(views.value(0), "a".repeat(16));
+        assert_eq!(views.value(4), "b".repeat(16));
+        let held: usize = views.data_buffers().iter().map(|buffer| buffer.len()).sum();
+        assert_eq!(held, 32);
+    }
+
+    #[test]
+    fn test_interleave_lists_of_list_views_keeps_their_shared_elements() {
+        let views = ListViewArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            vec![0; 64].into(),
+            vec![4096; 64].into(),
+            Arc::new(Int32Array::from_iter_values(0..4096)),
+            None,
+        );
+        let lists = list_of(Arc::new(views), &[64]);
+
+        let result = interleave(&[&lists], &[(0, 0)]).unwrap();
+
+        let views = result.as_list::<i32>().values().as_list_view::<i32>();
+        assert_eq!(views.len(), 64);
+        assert_eq!(
+            views.value(63).as_primitive::<Int32Type>().value(4095),
+            4095
+        );
+        assert_eq!(views.values().len(), 4096);
+    }
+
+    #[test]
+    fn test_interleave_lists_of_run_end_encoded_values_gathers_their_runs() {
+        let runs = |ends: Vec<i32>, labels: Vec<&str>| -> ArrayRef {
+            Arc::new(
+                RunArray::<Int32Type>::try_new(&Int32Array::from(ends), &StringArray::from(labels))
+                    .unwrap(),
+            )
+        };
+        // a a b b b c c c c, and x x x x x y y from a slice of x x x x x x y y
+        let a = list_of(runs(vec![2, 5, 9], vec!["a", "b", "c"]), &[4, 5]);
+        let b = list_of(runs(vec![6, 8], vec!["x", "y"]).slice(1, 7), &[3, 4]);
+
+        let result = interleave(&[&a, &b], &[(1, 1), (0, 0), (1, 0), (0, 1)]).unwrap();
+
+        let result = result.as_list::<i32>();
+        assert_eq!(result.value_offsets(), &[0, 4, 8, 11, 16]);
+        let runs = result.values().as_run::<Int32Type>();
+        let labels = runs.values().as_string::<i32>();
+        let decoded: String = (0..runs.len())
+            .map(|i| labels.value(runs.get_physical_index(i)))
+            .collect();
+        assert_eq!(decoded, "xxyyaabbxxxbcccc");
+        assert_eq!(runs.run_ends().values(), &[2, 4, 6, 8, 11, 12, 16]);
+    }
+
+    #[test]
+    fn test_interleave_rows_sharing_a_run_one_after_another_share_its_value() {
+        let runs = |len: i32, label: &str| -> FixedSizeListArray {
+            let runs = RunArray::<Int32Type>::try_new(
+                &Int32Array::from(vec![len]),
+                &StringArray::from(vec![label]),
+            )
+            .unwrap();
+            let field = Arc::new(Field::new_list_field(runs.data_type().clone(), true));
+            FixedSizeListArray::new(field, 4, Arc::new(runs), None)
+        };
+        let (p, q) = (runs(8, "p"), runs(4, "q"));
+
+        let result = interleave(&[&p, &q], &[(0, 1), (0, 0), (1, 0), (0, 0)]).unwrap();
+
+        let runs = result.as_fixed_size_list().values().as_run::<Int32Type>();
+        assert_eq!(runs.run_ends().values(), &[8, 12, 16]);
+        let labels: Vec<_> = runs.values().as_string::<i32>().iter().flatten().collect();
+        assert_eq!(labels, ["p", "q", "p"]);
+    }
+
+    #[test]
+    fn test_interleave_lists_of_empty_lists_of_dictionaries() {
+        // Boolean values, which are not merged, too many for Int8 keys side by side
+        let lists = || {
+            let flags = DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from_iter_values(0..100),
+                Arc::new(BooleanArray::from_iter((0..100).map(|i| Some(i % 2 == 0)))),
+            )
+            .unwrap();
+            list_of(
+                Arc::new(list_of(Arc::new(flags), &[0, 0, 0, 0, 100])),
+                &[4, 1],
+            )
+        };
+        let (a, b) = (lists(), lists());
+
+        let result = interleave(&[&a, &b], &[(0, 0), (1, 0)]).unwrap();
+
+        let empty = result.as_list::<i32>().values().as_list::<i32>();
+        assert_eq!(empty.len(), 8);
+        assert_eq!(empty.values().len(), 0);
+    }
+
+    #[test]
+    fn test_interleave_lists_of_dictionaries_with_arbitrary_null_keys() {
+        let lists = |value: bool| {
+            let keys = Int8Array::new(
+                vec![0, -1, 0, 0, 5, 0, 0, 0].into(),
+                Some(NullBuffer::from(vec![
+                    true, false, true, true, false, true, true, true,
+                ])),
+            );
+            let flags = DictionaryArray::<Int8Type>::try_new(
+                keys,
+                Arc::new(BooleanArray::from(vec![value])),
+            )
+            .unwrap();
+            list_of(Arc::new(flags), &[4, 4])
+        };
+        let (a, b) = (lists(false), lists(true));
+
+        let result = interleave(&[&a, &b], &[(0, 0), (1, 1)]).unwrap();
+
+        let flags = result.as_list::<i32>().values().as_dictionary::<Int8Type>();
+        let decoded: Vec<_> = flags
+            .keys()
+            .iter()
+            .map(|key| key.map(|key| flags.values().as_boolean().value(key as usize)))
+            .collect();
+        let (f, t) = (Some(false), Some(true));
+        assert_eq!(decoded, [f, None, f, f, None, t, t, t]);
+    }
+
+    #[test]
+    fn test_interleave_list_views_of_zero_width_fixed_size_lists() {
+        let lists = FixedSizeListArray::try_new_with_length(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            0,
+            Arc::new(Int32Array::from(Vec::<i32>::new())),
+            None,
+            8,
+        )
+        .unwrap();
+        let views = ListViewArray::try_new(
+            Arc::new(Field::new_list_field(lists.data_type().clone(), true)),
+            vec![0, 1].into(),
+            vec![1, 6].into(),
+            Arc::new(lists),
+            None,
+        )
+        .unwrap();
+
+        let result = interleave(&[&views], &[(0, 1)]).unwrap();
+
+        let result = result.as_list_view::<i32>();
+        assert_eq!(result.value(0).len(), 6);
+        assert_eq!(result.value(0).as_fixed_size_list().value_length(), 0);
     }
 }
