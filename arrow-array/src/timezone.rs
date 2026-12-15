@@ -53,25 +53,32 @@ pub fn tzdb_version() -> Option<&'static str> {
     }
 }
 
-/// Parses a fixed offset of the form "+09:00", "-09" or "+0930"
+/// Parses a fixed offset of the form "+09:00", "-09", "+0930", "-07:52:58" or "-075258"
 fn parse_fixed_offset(tz: &str) -> Option<FixedOffset> {
     let bytes = tz.as_bytes();
 
     let mut values = match bytes.len() {
+        // [+-]XX:XX:XX
+        9 if bytes[3] == b':' && bytes[6] == b':' => {
+            [bytes[1], bytes[2], bytes[4], bytes[5], bytes[7], bytes[8]]
+        }
+        // [+-]XXXXXX
+        7 => [bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6]],
         // [+-]XX:XX
-        6 if bytes[3] == b':' => [bytes[1], bytes[2], bytes[4], bytes[5]],
+        6 if bytes[3] == b':' => [bytes[1], bytes[2], bytes[4], bytes[5], b'0', b'0'],
         // [+-]XXXX
-        5 => [bytes[1], bytes[2], bytes[3], bytes[4]],
+        5 => [bytes[1], bytes[2], bytes[3], bytes[4], b'0', b'0'],
         // [+-]XX
-        3 => [bytes[1], bytes[2], b'0', b'0'],
+        3 => [bytes[1], bytes[2], b'0', b'0', b'0', b'0'],
         _ => return None,
     };
     values.iter_mut().for_each(|x| *x = x.wrapping_sub(b'0'));
     if values.iter().any(|x| *x > 9) {
         return None;
     }
-    let secs =
-        (values[0] * 10 + values[1]) as i32 * 60 * 60 + (values[2] * 10 + values[3]) as i32 * 60;
+    let secs = (values[0] * 10 + values[1]) as i32 * 60 * 60
+        + (values[2] * 10 + values[3]) as i32 * 60
+        + (values[4] * 10 + values[5]) as i32;
 
     match bytes[0] {
         b'+' => FixedOffset::east_opt(secs),
@@ -1163,6 +1170,24 @@ mod tests {
             tz.offset_from_utc_date(&t).fix().local_minus_utc(),
             9 * 60 * 60
         );
+
+        let tz = "-07:52:58".parse::<Tz>().unwrap();
+        assert_eq!(
+            tz.offset_from_utc_date(&t).fix().local_minus_utc(),
+            -(7 * 60 * 60 + 52 * 60 + 58)
+        );
+
+        let tz = "+005328".parse::<Tz>().unwrap();
+        assert_eq!(
+            tz.offset_from_utc_date(&t).fix().local_minus_utc(),
+            53 * 60 + 28
+        );
+
+        let err = "+09:00:0".parse::<Tz>().unwrap_err().to_string();
+        assert!(err.contains("Invalid timezone"), "{}", err);
+
+        let err = "+0900:00".parse::<Tz>().unwrap_err().to_string();
+        assert!(err.contains("Invalid timezone"), "{}", err);
 
         let err = "+9:00".parse::<Tz>().unwrap_err().to_string();
         assert!(err.contains("Invalid timezone"), "{}", err);
