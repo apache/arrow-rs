@@ -3388,6 +3388,40 @@ mod tests {
     }
 
     #[test]
+    fn test_interleave_maps_copies_ranges_of_entries() {
+        let entries = StructArray::new(
+            Fields::from(vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::Boolean, true),
+            ]),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..24).map(|i| format!("k{i}")),
+                )),
+                Arc::new(BooleanArray::from_iter(
+                    (0..24).map(|i| (i % 3 != 1).then_some(i % 2 == 0)),
+                )),
+            ],
+            None,
+        );
+        let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let a = MapArray::new(
+            field,
+            OffsetBuffer::from_lengths([5, 0, 7, 4, 8]),
+            entries,
+            Some(NullBuffer::from(vec![true, false, true, true, true])),
+            false,
+        );
+        let b = a.slice(1, 4);
+        let indices = [(1, 1), (0, 0), (0, 2), (1, 3), (0, 4), (0, 0)];
+
+        let result = interleave(&[&a, &b], &indices).unwrap();
+
+        let expected = interleave_fallback(&[&a, &b], &indices).unwrap();
+        assert_eq!(result.as_ref(), expected.as_ref());
+    }
+
+    #[test]
     fn test_interleave_lists_of_maps_copies_ranges_of_entries() {
         let entries = StructArray::new(
             Fields::from(vec![
