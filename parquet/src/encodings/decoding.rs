@@ -976,7 +976,15 @@ impl<T: DataType> Decoder<T> for DeltaLengthByteArrayDecoder<T> {
                 self.lengths.resize(num_lengths, 0);
                 len_decoder.get(&mut self.lengths[..])?;
 
-                let data = data.slice(len_decoder.get_offset()..);
+                let lengths_end = len_decoder.get_offset();
+                if lengths_end > data.len() {
+                    return Err(general_err!(
+                        "Insufficient DELTA_LENGTH_BYTE_ARRAY data: lengths end at byte {}, page has {}",
+                        lengths_end,
+                        data.len()
+                    ));
+                }
+                let data = data.slice(lengths_end..);
                 let mut total_bytes = 0usize;
                 for l in &self.lengths {
                     let len = usize::try_from(*l)
@@ -1125,9 +1133,17 @@ impl<T: DataType> Decoder<T> for DeltaByteArrayDecoder<T> {
                 self.prefix_lengths.resize(num_prefixes, 0);
                 prefix_len_decoder.get(&mut self.prefix_lengths[..])?;
 
+                let prefix_end = prefix_len_decoder.get_offset();
+                if prefix_end > data.len() {
+                    return Err(general_err!(
+                        "Insufficient DELTA_BYTE_ARRAY data: prefix lengths end at byte {}, page has {}",
+                        prefix_end,
+                        data.len()
+                    ));
+                }
+
                 let mut suffix_decoder = DeltaLengthByteArrayDecoder::new();
-                suffix_decoder
-                    .set_data(data.slice(prefix_len_decoder.get_offset()..), num_values)?;
+                suffix_decoder.set_data(data.slice(prefix_end..), num_values)?;
                 self.suffix_decoder = Some(suffix_decoder);
                 self.num_values = num_prefixes;
                 self.current_idx = 0;
@@ -1334,6 +1350,33 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Insufficient DELTA_LENGTH_BYTE_ARRAY"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_delta_lengths_truncated() {
+        // The two deltas take 10 bits each, in a miniblock padded to 32 values.
+        // Cutting most of the padding leaves both decodable.
+        let mut page = encode_delta_binary_packed(&[0, 300, 0]);
+        page.truncate(page.len() - 34);
+        let page = Bytes::from(page);
+
+        let mut decoder = DeltaLengthByteArrayDecoder::<ByteArrayType>::new();
+        let err = decoder.set_data(page.clone(), 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Insufficient DELTA_LENGTH_BYTE_ARRAY data: lengths end at byte"),
+            "{}",
+            err
+        );
+
+        let mut decoder = DeltaByteArrayDecoder::<ByteArrayType>::new();
+        let err = decoder.set_data(page, 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Insufficient DELTA_BYTE_ARRAY data: prefix lengths end at byte"),
             "{}",
             err
         );
