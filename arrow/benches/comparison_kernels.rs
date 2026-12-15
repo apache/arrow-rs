@@ -67,6 +67,40 @@ fn make_inlined_string_array(
     })
 }
 
+/// Vocabulary for [`make_comment_array`]
+const COMMENT_WORDS: [&str; 16] = [
+    "special",
+    "requests",
+    "pending",
+    "deposits",
+    "accounts",
+    "packages",
+    "carefully",
+    "furiously",
+    "quickly",
+    "regular",
+    "express",
+    "final",
+    "ironic",
+    "bold",
+    "above",
+    "the",
+];
+
+/// Creates strings of 4 to 11 space separated words drawn from
+/// [`COMMENT_WORDS`], similar to the TPC-H `o_comment` column
+fn make_comment_array(size: usize, rng: &mut StdRng) -> StringArray {
+    (0..size)
+        .map(|_| {
+            let num_words = rng.random_range(4..12);
+            let words: Vec<_> = (0..num_words)
+                .map(|_| COMMENT_WORDS[rng.random_range(0..COMMENT_WORDS.len())])
+                .collect();
+            Some(words.join(" "))
+        })
+        .collect()
+}
+
 fn add_benchmark(c: &mut Criterion) {
     let arr_a = create_primitive_array_with_seed::<Float32Type>(SIZE, 0.0, 42);
     let arr_b = create_primitive_array_with_seed::<Float32Type>(SIZE, 0.0, 43);
@@ -380,6 +414,27 @@ fn add_benchmark(c: &mut Criterion) {
     c.bench_function("like_utf8view scalar complex", |b| {
         b.iter(|| bench_like_utf8view_scalar(&string_view_left, "%xx_xx%xxx"))
     });
+
+    // LIKE benchmarks for patterns with multiple literals separated by `%`,
+    // such as `o_comment NOT LIKE '%special%requests%'` in TPC-H Q13
+    //
+    // Uses a separate rng so the data for the benchmarks below does not change
+    let comments = make_comment_array(SIZE, &mut seedable_rng());
+    let comments_view = StringViewArray::from_iter(comments.iter());
+    for (name, pattern) in [
+        ("multi contains", "%special%requests%"),
+        ("multi contains 3 literals", "%special%pending%requests%"),
+        ("multi starts with", "special%requests%"),
+        ("multi ends with", "%special%requests"),
+        ("multi starts and ends with", "special%requests"),
+    ] {
+        c.bench_function(&format!("like_utf8 scalar {name}"), |b| {
+            b.iter(|| bench_like_utf8_scalar(&comments, pattern))
+        });
+        c.bench_function(&format!("like_utf8view scalar {name}"), |b| {
+            b.iter(|| bench_like_utf8view_scalar(&comments_view, pattern))
+        });
+    }
 
     // StringArray: NOT LIKE benchmarks
 
