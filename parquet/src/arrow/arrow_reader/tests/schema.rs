@@ -1290,3 +1290,72 @@ fn test_raw_repetition() {
         assert_eq!(full.column(idx), projected.column(0));
     }
 }
+
+/// Writes `structs` nested struct columns around an Int32 leaf, without the
+/// embedded arrow schema, so the parquet schema has a depth of `structs + 1`
+fn write_nested_structs(structs: usize) -> Bytes {
+    std::thread::Builder::new()
+        // The writer recurses over the arrow schema; give it room in debug builds
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            let mut array: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
+            let mut field = Field::new("leaf", ArrowDataType::Int32, true);
+            for _ in 0..structs {
+                let fields = Fields::from(vec![field]);
+                array = Arc::new(StructArray::new(fields.clone(), vec![array], None));
+                field = Field::new("s", ArrowDataType::Struct(fields), true);
+            }
+            let batch = RecordBatch::try_from_iter([("s", array)]).unwrap();
+
+            let options = ArrowWriterOptions::new().with_skip_arrow_metadata(true);
+            let mut buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new_with_options(&mut buf, batch.schema(), options).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            Bytes::from(buf)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// Opens and reads `data` with the arrow reader on a 2 MiB stack, the default
+/// size for a spawned thread
+fn read_on_small_stack(data: Bytes) -> Result<Vec<RecordBatch>> {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            ParquetRecordBatchReaderBuilder::try_new(data)?
+                .build()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn test_read_schema_at_max_depth_on_small_stack() {
+    // 127 structs plus the leaf: the deepest schema the footer decoder accepts
+    let batches = read_on_small_stack(write_nested_structs(127)).unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+
+    let mut array: &dyn Array = batches[0].column(0).as_ref();
+    while let Some(s) = array.as_struct_opt() {
+        array = s.column(0).as_ref();
+    }
+    let leaf = array.as_primitive::<arrow_array::types::Int32Type>();
+    assert_eq!(leaf, &Int32Array::from(vec![Some(1), None, Some(3)]));
+}
+
+#[test]
+fn test_read_schema_past_max_depth_on_small_stack() {
+    let err = read_on_small_stack(write_nested_structs(128)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Schema nesting depth exceeds the maximum of 128"),
+        "{err}"
+    );
+}
