@@ -186,8 +186,8 @@ fn decimal_scalar_division(c: &mut Criterion) {
     );
 }
 
-/// Benchmarks `multiply_fixed_point` and `multiply_fixed_point_checked`, which compute each
-/// product in `i256` and divide it by 10^(product scale - required scale)
+/// Benchmarks `multiply_fixed_point` and `multiply_fixed_point_checked`, which divide each product
+/// by 10^(product scale - required scale)
 fn decimal_multiply_fixed_point(c: &mut Criterion) {
     type FixedPoint = fn(
         &PrimitiveArray<Decimal128Type>,

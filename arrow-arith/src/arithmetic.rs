@@ -10,7 +10,7 @@
 //! [here](https://doc.rust-lang.org/stable/core/arch/) for more information.
 
 use crate::arity::*;
-use crate::numeric::round_half_away;
+use crate::numeric::{neg_abs, round_half_away};
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{DivisorI128, DivisorI256, i256};
@@ -50,8 +50,8 @@ fn get_fixed_point_info(
 /// every `|v|` is at most `2^b` for the bit length `b` of the result. Products are then at most
 /// `2^(b_left + b_right)`, which fits when the bit lengths add up to at most 126. The OR can
 /// exceed the largest value by up to 2x, so arrays close to the bound take the `i256` divisor.
-/// It reads null slots too, so it doesn't read the null buffer. Every operation on the `i128`
-/// path wraps, so a large value in a null slot only sends the batch to the `i256` path
+/// It includes null slots, which keeps the pass free of the null buffer, so a large value in a
+/// null slot sends the batch to the `i256` path
 fn products_fit_i128(left: &[i128], right: &[i128]) -> bool {
     let bits = |values: &[i128]| {
         let magnitude = values.iter().fold(0, |acc, &v| acc | (v ^ (v >> 127)));
@@ -73,8 +73,7 @@ macro_rules! with_fixed_point_round {
             .to_i128()
             .filter(|_| products_fit_i128($left.values(), $right.values()));
         if let Some(d) = narrow {
-            // `d` is positive, so `-d` doesn't overflow
-            let neg_abs_d = d.wrapping_neg();
+            let neg_abs_d = neg_abs(d);
             match DivisorI128::new(d) {
                 Some(DivisorI128::AddIndicator(div)) => {
                     let $round = move |a: i128, b: i128| {
@@ -96,7 +95,7 @@ macro_rules! with_fixed_point_round {
                 }
             }
         } else {
-            let neg_abs_d = divisor.wrapping_neg();
+            let neg_abs_d = neg_abs(divisor);
             let product = |a: i128, b: i128| i256::from_i128(a).wrapping_mul(i256::from_i128(b));
             match DivisorI256::new(divisor) {
                 Some(DivisorI256::AddIndicator(div)) => {
@@ -209,7 +208,8 @@ pub fn multiply_fixed_point_checked(
         try_binary::<_, _, _, Decimal128Type>(
             left,
             right,
-            // With the `i256` division inlined, LLVM keeps this out of line for each value
+            // Without the attribute, LLVM keeps this closure out of line once the `i256` division
+            // is inlined into it, which costs a call for each value
             #[inline(always)]
             move |a, b| round(a, b).to_i128().ok_or_else(|| overflow(a, b)),
         )?
@@ -544,8 +544,9 @@ mod tests {
     /// scale 38 times scale 0 to scale `38 - exponent`, so the product is divided by
     /// `10^exponent`, and checks each result against the product computed in `i256` and rounded
     /// half away from zero. It multiplies `pairs` as two arrays, sliced by one value at each end,
-    /// with null slots holding `i128::MIN` and `i128::MAX` on each side, and one pair at a time,
-    /// because the kernels pick their division per array
+    /// with null slots holding `i128::MIN` and `i128::MAX`, which send the array to the `i256`
+    /// path, and with null slots holding 0, which keep it on the `i128` path when the pairs fit,
+    /// and one pair at a time, because the kernels pick their division per array
     fn check_fixed_point(pairs: &[(i128, i128)], exponent: u32) {
         let d = i256::from_i128(10).pow_wrapping(exponent);
         let expected = |a: i128, b: i128| {
@@ -618,7 +619,7 @@ mod tests {
         let mut pairs = vec![(0, 0), (1, 1), (-1, 1)];
         for (x, y) in [(a, b), (5 * ha, hb)] {
             for (x, y) in [(x, y), (-x, y)] {
-                // The product, and the product moved by one in each direction
+                // The product, and the product moved by `y` in each direction
                 pairs.extend([(x, y), (x - 1, y), (x + 1, y)]);
                 if y == 1 {
                     continue;
@@ -660,6 +661,9 @@ mod tests {
             let fits = |&(a, b): &(i128, i128)| a.checked_mul(b).is_some();
             let mut all = rounding.clone();
             all.extend(narrow.iter().chain(&wide).chain(&huge));
+            // The kernels bound each side separately
+            let swapped: Vec<_> = all.iter().map(|&(a, b)| (b, a)).collect();
+            all.extend(swapped);
             let narrow: Vec<_> = all.iter().copied().filter(fits).collect();
             check_fixed_point(&all, exponent);
             check_fixed_point(&narrow, exponent);

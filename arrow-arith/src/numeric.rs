@@ -1431,7 +1431,7 @@ impl<T> SignBits for T where T: ArrowNativeTypeOp + Shr<u8, Output = T> + BitXor
 /// [Granlund and Montgomery, "Division by Invariant Integers using Multiplication" (1994)](https://gmplib.org/~tege/divcnst-pldi94.pdf),
 /// and the shift that sections 2-4 and 2-10 of Warren, "Hacker's Delight", 2nd edition, start from
 #[inline]
-pub(crate) fn sign_mask<T: SignBits>(v: T) -> T {
+fn sign_mask<T: SignBits>(v: T) -> T {
     // Below 256, so it fits the `u8` that `i256` shifts by
     v >> (size_of::<T>() * 8 - 1) as u8
 }
