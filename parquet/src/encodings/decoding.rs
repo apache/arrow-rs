@@ -421,6 +421,20 @@ impl<T: DataType> Decoder<T> for DictDecoder<T> {
 // ----------------------------------------------------------------------
 // RLE Decoding
 
+/// Returns the RLE/bit-packed hybrid data of an RLE values page, without its
+/// 4-byte length prefix.
+pub(crate) fn rle_value_data(data: Bytes) -> Result<Bytes> {
+    const I32_SIZE: usize = mem::size_of::<i32>();
+    if data.len() < I32_SIZE {
+        return Err(eof_err!("Not enough bytes to decode"));
+    }
+    let data_size = bit_util::read_num_bytes::<i32>(I32_SIZE, data.as_ref()) as usize;
+    if data.len() - I32_SIZE < data_size {
+        return Err(eof_err!("Not enough bytes to decode"));
+    }
+    Ok(data.slice(I32_SIZE..I32_SIZE + data_size))
+}
+
 /// RLE/Bit-Packing hybrid decoding for values.
 /// Currently is used only for data pages v2 and supports boolean types.
 /// See [`RleValueEncoder`](crate::encoding::RleValueEncoder) for more information.
@@ -446,21 +460,6 @@ impl<T: DataType> RleValueDecoder<T> {
     }
 }
 
-#[cfg(feature = "arrow")]
-impl RleValueDecoder<BoolType> {
-    /// Appends up to `num_values` booleans to `out`, returning the number read
-    pub(crate) fn get_bitmap(
-        &mut self,
-        out: &mut arrow_buffer::BooleanBufferBuilder,
-        num_values: usize,
-    ) -> Result<usize> {
-        let num_values = cmp::min(num_values, self.values_left);
-        let values_read = self.decoder.get_bitmap(out, num_values)?;
-        self.values_left -= values_read;
-        Ok(values_read)
-    }
-}
-
 impl<T: DataType> Decoder<T> for RleValueDecoder<T>
 where
     T::T: BitPacking,
@@ -470,19 +469,8 @@ where
         // Only support RLE value reader for boolean values with bit width of 1.
         ensure_phys_ty!(Type::BOOLEAN, "RleValueDecoder only supports BoolType");
 
-        // We still need to remove prefix of i32 from the stream.
-        const I32_SIZE: usize = mem::size_of::<i32>();
-        if data.len() < I32_SIZE {
-            return Err(eof_err!("Not enough bytes to decode"));
-        }
-        let data_size = bit_util::read_num_bytes::<i32>(I32_SIZE, data.as_ref()) as usize;
-        if data.len() - I32_SIZE < data_size {
-            return Err(eof_err!("Not enough bytes to decode"));
-        }
-
         self.decoder = RleDecoder::new(1);
-        self.decoder
-            .set_data(data.slice(I32_SIZE..I32_SIZE + data_size))?;
+        self.decoder.set_data(rle_value_data(data)?)?;
         self.values_left = num_values;
         Ok(())
     }

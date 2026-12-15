@@ -306,7 +306,7 @@ impl DefinitionLevelDecoder for DefinitionLevelBufferDecoder {
 ///
 /// [RLE]: https://github.com/apache/parquet-format/blob/master/Encodings.md#run-length-encoding--bit-packing-hybrid-rle--3
 /// [BIT_PACKED]: https://github.com/apache/parquet-format/blob/master/Encodings.md#bit-packed-deprecated-bit_packed--4
-struct PackedDecoder {
+pub(crate) struct PackedDecoder {
     data: Bytes,
     data_offset: usize,
     rle_left: usize,
@@ -326,7 +326,7 @@ impl PackedDecoder {
             let remaining = self.data.len().saturating_sub(self.data_offset);
             if packed_bytes > remaining {
                 return Err(ParquetError::EOF(format!(
-                    "unexpected end of file whilst decoding definition levels bit-packed run: expected {packed_bytes} bytes, found {remaining}"
+                    "unexpected end of file whilst decoding bit-packed run: expected {packed_bytes} bytes, found {remaining}"
                 )));
             }
             self.packed_count = num_values;
@@ -334,13 +334,16 @@ impl PackedDecoder {
         } else {
             self.rle_left = num_values;
             let byte = *self.data.as_ref().get(self.data_offset).ok_or_else(|| {
-                ParquetError::EOF(
-                    "unexpected end of file whilst decoding definition levels rle value".into(),
-                )
+                ParquetError::EOF("unexpected end of file whilst decoding rle value".into())
             })?;
 
+            if byte > 1 {
+                return Err(general_err!(
+                    "Invalid or corrupted RLE value {byte} exceeds bit width 1"
+                ));
+            }
             self.data_offset += 1;
-            self.rle_value = byte != 0;
+            self.rle_value = byte == 1;
         }
         Ok(())
     }
@@ -355,10 +358,7 @@ impl PackedDecoder {
                 .as_ref()
                 .get(self.data_offset + offset)
                 .ok_or_else(|| {
-                    ParquetError::EOF(
-                        "unexpected end of file whilst decoding definition levels rle header"
-                            .into(),
-                    )
+                    ParquetError::EOF("unexpected end of file whilst decoding rle header".into())
                 })?;
 
             v |= ((byte & 0x7F) as i64) << (offset * 7);
@@ -373,7 +373,7 @@ impl PackedDecoder {
 }
 
 impl PackedDecoder {
-    fn new(max_level: i16) -> Self {
+    pub(crate) fn new(max_level: i16) -> Self {
         assert_eq!(
             max_level, 1,
             "packed definition-level decoding requires max level 1"
@@ -389,7 +389,7 @@ impl PackedDecoder {
         }
     }
 
-    fn set_data(&mut self, encoding: Encoding, data: Bytes) {
+    pub(crate) fn set_data(&mut self, encoding: Encoding, data: Bytes) {
         self.rle_left = 0;
         self.rle_value = false;
         self.packed_offset = 0;
@@ -434,7 +434,7 @@ impl PackedDecoder {
         Ok(None)
     }
 
-    fn read(&mut self, buffer: &mut BooleanBufferBuilder, len: usize) -> Result<usize> {
+    pub(crate) fn read(&mut self, buffer: &mut BooleanBufferBuilder, len: usize) -> Result<usize> {
         let mut read = 0;
         while read != len {
             if self.rle_left != 0 {
@@ -464,7 +464,7 @@ impl PackedDecoder {
     /// Skips `level_num` definition levels
     ///
     /// Returns the number of values skipped and the number of levels skipped
-    fn skip(&mut self, level_num: usize) -> Result<(usize, usize)> {
+    pub(crate) fn skip(&mut self, level_num: usize) -> Result<(usize, usize)> {
         let mut skipped_value = 0;
         let mut skipped_level = 0;
         while skipped_level != level_num {
@@ -665,6 +665,21 @@ mod tests {
         let result = decoder.skip(504);
 
         assert!(matches!(result, Err(ParquetError::EOF(_))));
+    }
+
+    #[test]
+    fn test_packed_decoder_rle_value_above_one_returns_error() {
+        // An RLE run of 8 whose value byte is 2
+        let mut decoder = PackedDecoder::new(1);
+        decoder.set_data(Encoding::RLE, Bytes::from_static(&[8 << 1, 2]));
+
+        let mut decoded = BooleanBufferBuilder::new(8);
+        let err = decoder.read(&mut decoded, 8).unwrap_err();
+
+        assert!(
+            err.to_string().contains("RLE value 2 exceeds bit width 1"),
+            "{err}"
+        );
     }
 
     #[test]

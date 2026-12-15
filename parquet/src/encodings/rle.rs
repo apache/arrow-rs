@@ -527,43 +527,6 @@ impl RleDecoder {
         Ok(values_read)
     }
 
-    /// [`Self::get_batch`] for bit width 1, appending to a bitmap: RLE runs are
-    /// filled and bit-packed runs are copied without unpacking.
-    #[cfg(feature = "arrow")]
-    pub(crate) fn get_bitmap(
-        &mut self,
-        out: &mut arrow_buffer::BooleanBufferBuilder,
-        max_values: usize,
-    ) -> Result<usize> {
-        debug_assert_eq!(self.bit_width, 1);
-        let mut values_read = 0;
-        while values_read < max_values {
-            if self.rle_left > 0 {
-                let num_values = cmp::min(max_values - values_read, self.rle_left as usize);
-                out.append_n(num_values, self.current_value.unwrap() != 0);
-                self.rle_left -= num_values as u32;
-                values_read += num_values;
-            } else if self.bit_packed_left > 0 {
-                let num_values = cmp::min(max_values - values_read, self.bit_packed_left as usize);
-                let bit_reader = self
-                    .bit_reader
-                    .as_mut()
-                    .ok_or_else(|| general_err!("bit_reader should be set"))?;
-                let num_values = bit_reader.append_bits(out, num_values);
-                if num_values == 0 {
-                    // Handle writers which truncate the final block
-                    self.bit_packed_left = 0;
-                    continue;
-                }
-                self.bit_packed_left -= num_values as u32;
-                values_read += num_values;
-            } else if !self.reload()? {
-                break;
-            }
-        }
-        Ok(values_read)
-    }
-
     #[inline(never)]
     pub fn skip(&mut self, num_values: usize) -> Result<usize> {
         let mut values_skipped = 0;
@@ -1346,25 +1309,6 @@ mod tests {
 
         assert_eq!(read, 20);
         assert!(output.iter().take(20).all(|x| *x == 255));
-    }
-
-    #[test]
-    #[cfg(feature = "arrow")]
-    fn test_get_bitmap_matches_get_batch() {
-        // An RLE run of 13 trues, then a bit-packed run of 3 * 8 values that the
-        // page truncates to 16, read in chunks that start and end mid-byte
-        let data = Bytes::from_static(&[13 << 1, 1, (3 << 1) | 1, 0b1011_0010, 0b0110_1101]);
-        let mut decoder = RleDecoder::new(1);
-        decoder.set_data(data.clone()).unwrap();
-        let mut expected = vec![false; 64];
-        let read = decoder.get_batch(&mut expected).unwrap();
-        assert_eq!(read, 29);
-        expected.truncate(read);
-
-        decoder.set_data(data).unwrap();
-        let mut out = arrow_buffer::BooleanBufferBuilder::new(0);
-        while decoder.get_bitmap(&mut out, 5).unwrap() > 0 {}
-        assert_eq!(out.finish().iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]
