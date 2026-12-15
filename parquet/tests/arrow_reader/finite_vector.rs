@@ -230,7 +230,7 @@ fn finite_vector_selection_skips_and_resumes_across_pages() {
 }
 
 //////////////////////////////////////////////////////////////////////
-/// helpers
+// helpers
 
 fn vector(values: ArrayRef, size: i32) -> ArrayRef {
     Arc::new(FixedSizeListArray::new(
