@@ -506,7 +506,18 @@ fn try_perfect_shredding(variant_array: &VariantArray, as_field: &Field) -> Opti
 /// - Getting decimals such as `DataType::Decimal32`, `DataType::Decimal64`, `DataType::Decimal128`,
 ///   `DataType::Decimal256` accept compatible decimal variants, integer variants,
 ///   float variants and string variants.
-///   They return `None` when conversion is not possible.
+/// - Getting string datatypes such as `DataType::Utf8`, `DataType::LargeUtf8`, and
+///   `DataType::Utf8View` accepts boolean, numeric (integer, floating-point, decimal),
+///   date, time, timestamp, string, and UUID variants.
+///   String variants are returned as-is. Boolean, integer, and floating-point formatting
+///   follows Arrow cast behavior; date, time, and timestamp formatting is controlled by
+///   `CastOptions::format_options` and defaults to Arrow cast formatting. Decimal
+///   formatting strips trailing zeros, so equal exact numeric values produce the same string.
+///   UUID variants are formatted as canonical hyphenated strings as a Variant extension.
+///   `Null` variants produce null. Unsupported variants produce null when
+///   `CastOptions::safe` is true and an error when it is false. Formatting errors from
+///   `FormatOptions`, such as an invalid or type-incompatible `strftime` pattern, are
+///   always returned as errors even when `CastOptions::safe` is true.
 ///
 /// TODO: How would a caller request a struct or list type where the fields/elements can be any
 /// variant? Caller can pass None as the requested type to fetch a specific path, but it would
