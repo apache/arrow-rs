@@ -13,6 +13,7 @@ static BENCH_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use arrow_array::builder::StringDictionaryBuilder;
 use criterion::{Bencher, Criterion, Throughput};
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use rand::{RngExt, distr::Alphanumeric};
 
@@ -28,8 +29,8 @@ use arrow::{record_batch::RecordBatch, util::data_gen::*};
 use arrow_array::builder::{FixedSizeBinaryBuilder, Int32Builder, ListBuilder, StringBuilder};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
-    Float64Array, Int8Array, Int32Array, Int64Array, LargeBinaryArray, ListArray,
-    RecordBatchOptions, RunArray, StringArray, StringViewArray, StructArray,
+    FixedSizeListArray, Float64Array, Int8Array, Int32Array, Int64Array, LargeBinaryArray,
+    ListArray, RecordBatchOptions, RunArray, StringArray, StringViewArray, StructArray,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use parquet::errors::Result;
@@ -1650,6 +1651,61 @@ fn create_writer_props() -> Vec<(&'static str, WriterProperties)> {
     props
 }
 
+/// Compares LIST and FINITE_VECTOR on the same 8192 non-nullable Float32 vectors
+/// of width 128, using seeded, finite values.
+///
+/// Input construction is excluded; writer construction, write, and close are timed.
+/// Plain, uncompressed encoding avoids masking validation costs with dictionary
+/// encoding or compression. Both cases omit Arrow metadata.
+fn bench_finite_vector_writers(c: &mut Criterion) {
+    const ROWS: usize = 8192;
+    const WIDTH: i32 = 128;
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::PLAIN)
+        .set_compression(Compression::UNCOMPRESSED)
+        .build();
+    let mut group = c.benchmark_group("fixed_size_list_f32_non_null_128");
+    group.throughput(Throughput::Bytes(
+        (ROWS * WIDTH as usize * size_of::<f32>()) as u64,
+    ));
+    let batch = OnceCell::new();
+    for (name, finite_vectors) in [("list", false), ("finite_vector", true)] {
+        let options = ArrowWriterOptions::new()
+            .with_properties(props.clone())
+            .with_skip_arrow_metadata(true)
+            .with_finite_vectors(finite_vectors);
+        group.bench_function(name, |b| {
+            let batch = batch.get_or_init(|| {
+                let vectors = Arc::new(FixedSizeListArray::new(
+                    Arc::new(Field::new("element", DataType::Float32, false)),
+                    WIDTH,
+                    Arc::new(create_f32_array(ROWS * WIDTH as usize, 0.0)),
+                    None,
+                ));
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "v",
+                    vectors.data_type().clone(),
+                    false,
+                )]));
+                RecordBatch::try_new(schema, vec![vectors]).unwrap()
+            });
+            b.iter(|| {
+                let mut writer = ArrowWriter::try_new_with_options(
+                    Empty::default(),
+                    batch.schema(),
+                    options.clone(),
+                )
+                .unwrap();
+                writer.write(black_box(batch)).unwrap();
+                black_box(writer.close()).unwrap();
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_all_writers(c: &mut Criterion) {
     let batches = create_batches();
     let props = create_writer_props();
@@ -2211,6 +2267,7 @@ fn bench_shared_dictionary_writer(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_all_writers,
+    bench_finite_vector_writers,
     bench_small_delta_byte_array_writers,
     bench_delta_byte_array_writers,
     bench_ndv,
