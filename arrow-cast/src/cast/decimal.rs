@@ -247,8 +247,9 @@ macro_rules! impl_scalar_div_rem {
                 visitor: V,
             ) -> V::Output {
                 let max = $from_narrow(<$narrow>::MAX);
-                // ORs `v ^ (v >> sign)` over every value, null or not, because `unary` divides
-                // null slots as well. Every `v` is then between `-magnitude - 1` and `magnitude`,
+                // ORs `v ^ (v >> sign)` over every value, null slots included, so it doesn't read
+                // the null buffer. A large value in a null slot only sends the array to the wider
+                // divisor. Every `v` is then between `-magnitude - 1` and `magnitude`,
                 // so `magnitude <= max` puts every `v` in `$narrow`. An OR needs no comparison per
                 // value, but can exceed the largest value by up to 2x, so an array close to the
                 // bound takes the wider divisor. The pass runs only for a divisor that fits. A

@@ -638,7 +638,8 @@ divisor_enum!(
         /// it out of line when a loop calls that closure, which costs a call for each value and
         /// passes `i256` values through memory. Check that the loop's generated code makes no
         /// call, and if it does, mark the closure `#[inline(always)]`. Stable Rust accepts the
-        /// attribute on a closure passed as an argument, but not on one bound with `let`.
+        /// attribute on a closure passed as an argument or at the end of a block, but not on one
+        /// bound directly with `let`, so write `let f = { #[inline(always)] move |n| ... };`.
     ],
     /// A divisor whose magnitude is a power of two
     PowerOfTwo(PowerOfTwoDivisorI256),
