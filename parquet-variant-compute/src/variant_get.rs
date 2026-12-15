@@ -5510,6 +5510,107 @@ mod test {
     }
 
     #[test]
+    fn get_variant_as_union_narrows_signed_integers() {
+        let cases: [(Vec<Variant>, ArrayRef); 3] = [
+            (
+                vec![
+                    Variant::Int16(-128),
+                    Variant::Int32(0),
+                    Variant::Int64(127),
+                    Variant::Int16(-129),
+                    Variant::Int64(128),
+                    Variant::Decimal4(VariantDecimal4::try_new(1, 0).unwrap()),
+                ],
+                Arc::new(Int8Array::from(vec![
+                    Some(-128),
+                    Some(0),
+                    Some(127),
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                vec![
+                    Variant::Int32(-32_768),
+                    Variant::Int64(32_767),
+                    Variant::Int32(-32_769),
+                    Variant::Int64(32_768),
+                ],
+                Arc::new(Int16Array::from(vec![
+                    Some(-32_768),
+                    Some(32_767),
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                vec![
+                    Variant::Int64(i64::from(i32::MIN)),
+                    Variant::Int64(i64::from(i32::MAX)),
+                    Variant::Int64(i64::from(i32::MIN) - 1),
+                    Variant::Int64(i64::from(i32::MAX) + 1),
+                ],
+                Arc::new(Int32Array::from(vec![
+                    Some(i32::MIN),
+                    Some(i32::MAX),
+                    None,
+                    None,
+                ])),
+            ),
+        ];
+
+        for (values, expected) in cases {
+            let array = ArrayRef::from(VariantArray::from_iter(values.into_iter().map(Some)));
+            let fields =
+                UnionFields::try_new([0], [Field::new("int", expected.data_type().clone(), true)])
+                    .unwrap();
+            for mode in [UnionMode::Dense, UnionMode::Sparse] {
+                let options = union_get_options(&fields, mode);
+                let result = variant_get(&array, options.clone()).unwrap();
+                let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
+                assert_eq!(union.child(0), &expected);
+
+                let strict = options.with_cast_options(CastOptions {
+                    safe: false,
+                    ..Default::default()
+                });
+                let err = variant_get(&array, strict).unwrap_err();
+                assert!(
+                    matches!(err, ArrowError::CastError(message) if message.contains("no field can represent it"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn get_variant_as_union_ranks_signed_integer_narrowings() {
+        let fields = UnionFields::try_new(
+            [2, 4, 6],
+            [
+                Field::new("small", Int8, true),
+                Field::new("first", Int32, true),
+                Field::new("second", Int32, true),
+            ],
+        )
+        .unwrap();
+        let array = ArrayRef::from(VariantArray::from_iter([
+            Some(Variant::Int16(1)),
+            Some(Variant::Int64(2)),
+            Some(Variant::Int8(3)),
+        ]));
+        let options = union_get_options(&fields, UnionMode::Dense).with_cast_options(CastOptions {
+            safe: false,
+            ..Default::default()
+        });
+
+        let result = variant_get(&array, options).unwrap();
+        let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(union.type_ids(), &[4i8, 4, 2]);
+        assert_eq!(union.child(4).as_ref(), &Int32Array::from(vec![1, 2]));
+    }
+
+    #[test]
     fn get_variant_as_union_prefers_most_exact_field() {
         // Int8 picks the later-declared Int32 over Int64: exactness wins over declaration order
         let fields = UnionFields::try_new(
@@ -5545,43 +5646,54 @@ mod test {
 
     #[test]
     fn get_variant_as_union_with_encoded_children() {
-        let encoded_types = [
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-            DataType::RunEndEncoded(
-                Arc::new(Field::new(
-                    Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
-                    DataType::Int32,
-                    false,
-                )),
-                Arc::new(Field::new(
-                    Field::REE_VALUES_FIELD_DEFAULT_NAME,
-                    DataType::Utf8,
-                    true,
-                )),
+        let cases: [(VariantArray, ArrayRef); 2] = [
+            (
+                VariantArray::from_iter([Some("apple"), Some("banana")]),
+                Arc::new(StringArray::from(vec!["apple", "banana"])),
+            ),
+            (
+                VariantArray::from_iter([Some(Variant::Int64(127)), Some(Variant::Int64(-128))]),
+                Arc::new(Int8Array::from(vec![127, -128])),
             ),
         ];
 
-        for data_type in encoded_types {
-            let fields = UnionFields::try_new(
-                vec![0],
-                vec![Field::new("encoded", data_type.clone(), true)],
-            )
-            .unwrap();
-            let array = ArrayRef::from(VariantArray::from_iter([Some("apple"), Some("banana")]));
-            let options =
-                union_get_options(&fields, UnionMode::Dense).with_cast_options(CastOptions {
-                    safe: false,
-                    ..Default::default()
-                });
+        for (array, expected) in cases {
+            let array = ArrayRef::from(array);
+            let value_type = expected.data_type();
+            let encoded_types = [
+                DataType::Dictionary(Box::new(Int32), Box::new(value_type.clone())),
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new(
+                        Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
+                        Int32,
+                        false,
+                    )),
+                    Arc::new(Field::new(
+                        Field::REE_VALUES_FIELD_DEFAULT_NAME,
+                        value_type.clone(),
+                        true,
+                    )),
+                ),
+            ];
 
-            let result = variant_get(&array, options).unwrap();
-            let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
-            assert_eq!(union.type_ids(), &[0i8, 0]);
-            assert_eq!(union.child(0).data_type(), &data_type);
+            for data_type in encoded_types {
+                let fields =
+                    UnionFields::try_new([0], [Field::new("encoded", data_type.clone(), true)])
+                        .unwrap();
+                let options =
+                    union_get_options(&fields, UnionMode::Dense).with_cast_options(CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    });
 
-            let decoded = cast(union.child(0).as_ref(), &DataType::Utf8).unwrap();
-            let expected = StringArray::from(vec!["apple", "banana"]);
-            assert_eq!(decoded.as_ref(), &expected);
+                let result = variant_get(&array, options).unwrap();
+                let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
+                assert_eq!(union.type_ids(), &[0i8, 0]);
+                assert_eq!(union.child(0).data_type(), &data_type);
+
+                let decoded = cast(union.child(0).as_ref(), value_type).unwrap();
+                assert_eq!(&decoded, &expected);
+            }
         }
     }
 

@@ -857,9 +857,10 @@ impl<'a> UnionVariantToArrowRowBuilder<'a> {
 }
 
 /// Ranks how exactly a union child of type `data_type` can represent a variant value's runtime
-/// type: 0 is the value's natural Arrow type, higher ranks are lossless widenings, and `None`
-/// means the child cannot represent the value losslessly. Every pair admitted here must be
-/// convertible by the corresponding row builder.
+/// type: 0 is the value's natural Arrow type and higher ranks allow lossless conversions.
+/// For signed integers, widenings (1–3) precede checked narrowings (4–6), with closer widths
+/// ranked first within each group. Every pair admitted here must be convertible by the
+/// corresponding row builder.
 fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8> {
     use DataType::*;
     let rank = match (value, data_type) {
@@ -878,6 +879,12 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
         (Variant::Int32(_), Int32) => 0,
         (Variant::Int32(_), Int64) => 1,
         (Variant::Int64(_), Int64) => 0,
+        (Variant::Int16(_), Int8) if value.as_int8().is_some() => 4,
+        (Variant::Int32(_), Int16) if value.as_int16().is_some() => 4,
+        (Variant::Int32(_), Int8) if value.as_int8().is_some() => 5,
+        (Variant::Int64(_), Int32) if value.as_int32().is_some() => 4,
+        (Variant::Int64(_), Int16) if value.as_int16().is_some() => 5,
+        (Variant::Int64(_), Int8) if value.as_int8().is_some() => 6,
         (Variant::Float(_), Float32) => 0,
         (Variant::Float(_), Float64) => 1,
         (Variant::Double(_), Float64) => 0,
