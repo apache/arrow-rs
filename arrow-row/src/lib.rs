@@ -2951,6 +2951,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_zero_width_fixed_size_list_of_empty_union_roundtrip() {
+        for mode in [UnionMode::Sparse, UnionMode::Dense] {
+            let union_type = DataType::Union(UnionFields::empty(), mode);
+            for sort_option in all_sort_options() {
+                let col: ArrayRef = Arc::new(
+                    FixedSizeListArray::try_new_with_length(
+                        Arc::new(Field::new("item", union_type.clone(), true)),
+                        0,
+                        new_empty_array(&union_type),
+                        Some(NullBuffer::from(vec![true, false, true])),
+                        3,
+                    )
+                    .unwrap(),
+                );
+
+                test_roundtrip(sort_option, col);
+            }
+        }
+    }
+
     #[rstest]
     #[case::decimal32(Decimal32Array::from_iter([
         None,
