@@ -3037,6 +3037,7 @@ mod tests {
                 .build()
                 .unwrap(),
         );
+        // The LIST converted type is inferred when omitted and accepted when explicit.
         for converted in [ConvertedType::NONE, ConvertedType::LIST] {
             let vector = Type::group_type_builder("v")
                 .with_repetition(Repetition::OPTIONAL)
@@ -3051,6 +3052,7 @@ mod tests {
                 ConvertedType::LIST
             );
         }
+        // MAP is incompatible with FINITE_VECTOR's LIST representation.
         assert!(
             Type::group_type_builder("v")
                 .with_repetition(Repetition::REQUIRED)
@@ -3060,6 +3062,7 @@ mod tests {
                 .build()
                 .is_err()
         );
+        // FINITE_VECTOR must contain exactly one repeated group list, not two.
         assert!(
             Type::group_type_builder("v")
                 .with_repetition(Repetition::REQUIRED)
@@ -3068,6 +3071,7 @@ mod tests {
                 .build()
                 .is_err()
         );
+        // FINITE_VECTOR cannot annotate a root group, which has no repetition.
         assert!(
             Type::group_type_builder("v")
                 .with_logical_type(Some(LogicalType::finite_vector(3)))
@@ -3075,6 +3079,7 @@ mod tests {
                 .build()
                 .is_err()
         );
+        // A LIST-only schema remains valid without a FINITE_VECTOR annotation.
         let fallback = Type::group_type_builder("v")
             .with_repetition(Repetition::OPTIONAL)
             .with_converted_type(ConvertedType::LIST)
