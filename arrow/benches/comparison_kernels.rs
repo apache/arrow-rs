@@ -424,9 +424,6 @@ fn add_benchmark(c: &mut Criterion) {
     for (name, pattern) in [
         ("multi contains", "%special%requests%"),
         ("multi contains 3 literals", "%special%pending%requests%"),
-        ("multi starts with", "special%requests%"),
-        ("multi ends with", "%special%requests"),
-        ("multi starts and ends with", "special%requests"),
     ] {
         c.bench_function(&format!("like_utf8 scalar {name}"), |b| {
             b.iter(|| bench_like_utf8_scalar(&comments, pattern))
