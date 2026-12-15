@@ -413,18 +413,17 @@ impl VariantArray {
     ///
     /// # Shredded structs and lists
     ///
-    /// The reason shredded arrays with non-null struct or list return errors is
+    /// Rows with a non-null struct or list `typed_value` return an error
     /// because the returned [`Variant`] borrows its bytes from this array.
     ///
-    ///
-    /// [`Variant::Object`] or [`Variant::List`] are implemented as views over a
-    /// contiguous section of bytes, but a shredded struct or list has no
-    /// variant encoded bytes (they are stored in Arrow struct format). Given
-    /// the current implementation of  [`Variant`], reading such a row would
-    /// require encoding the row back into variant formatted bytes, and there is
-    /// nowhere to put those bytes. Note that `typed_value` with primitive
-    /// values do not have the same problem, because the [`Variant`] holds those
-    /// values inline or borrows a string or binary slice directly.
+    /// [`Variant::Object`] and [`Variant::List`] are implemented as views over
+    /// a contiguous section of bytes, but a shredded struct or list has no
+    /// variant-encoded bytes (its values are stored as Arrow arrays). Given
+    /// the current implementation of [`Variant`], reading such a row would
+    /// require encoding the row back into variant-formatted bytes, and there
+    /// is nowhere to put those bytes. Note that a `typed_value` with primitive
+    /// values does not have the same problem, because the [`Variant`] holds
+    /// those values inline or borrows a string or binary slice directly.
     ///
     /// To read these rows, call [`unshred_variant`](crate::unshred_variant())
     /// once and read from the result.
