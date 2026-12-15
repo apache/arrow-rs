@@ -1391,14 +1391,18 @@ impl ArrowWriteSchemaPlan {
 }
 
 fn contains_finite_vector(parquet: &Type) -> bool {
+    // FINITE_VECTOR must annotate a group
+    if parquet.is_primitive() {
+        return false;
+    }
+    // check this group and its children
     matches!(
         parquet.get_basic_info().logical_type_ref(),
         Some(LogicalType::FiniteVector(_))
-    ) || parquet.is_group()
-        && parquet
-            .get_fields()
-            .iter()
-            .any(|field| contains_finite_vector(field))
+    ) || parquet
+        .get_fields()
+        .iter()
+        .any(|field| contains_finite_vector(field))
 }
 
 fn collect_finite_vector_columns(
