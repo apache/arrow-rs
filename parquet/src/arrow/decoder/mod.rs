@@ -6,6 +6,8 @@
 
 mod delta_byte_array;
 mod dictionary_index;
+mod packed;
 
 pub use delta_byte_array::DeltaByteArrayDecoder;
 pub use dictionary_index::DictIndexDecoder;
+pub use packed::PackedDecoder;
