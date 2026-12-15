@@ -24,7 +24,7 @@ use crate::errors::{ParquetError, Result};
 ///
 /// [RLE]: https://github.com/apache/parquet-format/blob/master/Encodings.md#run-length-encoding--bit-packing-hybrid-rle--3
 /// [BIT_PACKED]: https://github.com/apache/parquet-format/blob/master/Encodings.md#bit-packed-deprecated-bit_packed--4
-pub struct PackedDecoder {
+pub(crate) struct PackedDecoder {
     data: Bytes,
     data_offset: usize,
     rle_left: usize,
@@ -91,7 +91,7 @@ impl PackedDecoder {
 }
 
 impl PackedDecoder {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             data: Bytes::from(vec![]),
             data_offset: 0,
@@ -102,7 +102,7 @@ impl PackedDecoder {
         }
     }
 
-    pub fn set_data(&mut self, encoding: Encoding, data: Bytes) {
+    pub(crate) fn set_data(&mut self, encoding: Encoding, data: Bytes) {
         self.rle_left = 0;
         self.rle_value = false;
         self.packed_offset = 0;
@@ -124,7 +124,7 @@ impl PackedDecoder {
     /// Note: On `None`, the decoder state may have advanced to the next RLE block,
     /// but only if `rle_left` was zero (i.e., the block would have been loaded
     /// on the next read anyway).
-    pub fn try_consume_all_valid(&mut self, len: usize) -> Result<Option<usize>> {
+    pub(crate) fn try_consume_all_valid(&mut self, len: usize) -> Result<Option<usize>> {
         // If no active run and no packed data pending, try to parse the next RLE block
         if self.rle_left == 0 && self.packed_count == self.packed_offset {
             if self.data_offset < self.data.len() {
@@ -147,7 +147,7 @@ impl PackedDecoder {
         Ok(None)
     }
 
-    pub fn read(&mut self, buffer: &mut BooleanBufferBuilder, len: usize) -> Result<usize> {
+    pub(crate) fn read(&mut self, buffer: &mut BooleanBufferBuilder, len: usize) -> Result<usize> {
         let mut read = 0;
         while read != len {
             if self.rle_left != 0 {
@@ -177,7 +177,7 @@ impl PackedDecoder {
     /// Skips `level_num` definition levels
     ///
     /// Returns the number of values skipped and the number of levels skipped
-    pub fn skip(&mut self, level_num: usize) -> Result<(usize, usize)> {
+    pub(crate) fn skip(&mut self, level_num: usize) -> Result<(usize, usize)> {
         let mut skipped_value = 0;
         let mut skipped_level = 0;
         while skipped_level != level_num {
