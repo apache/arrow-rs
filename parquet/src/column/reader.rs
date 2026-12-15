@@ -361,6 +361,12 @@ where
                     let (mut records_read, levels_read) =
                         decoder.skip_rep_levels(remaining_records, remaining_levels)?;
 
+                    if records_read == 0 && levels_read == 0 {
+                        // The fact that we're still looping implies there must be some levels to skip.
+                        return Err(general_err!(
+                            "Insufficient repetition levels read from column"
+                        ));
+                    }
                     if levels_read == remaining_levels && self.has_record_delimiter {
                         check_partial_record_fits(records_read, remaining_records)?;
                         records_read += decoder.flush_partial() as usize;
@@ -2093,5 +2099,63 @@ mod tests {
         assert_eq!(values, vec![70, 80], "should contain 4th record's values");
         assert_eq!(rep_levels, vec![0, 1], "rep levels for a 2-element list");
         assert_eq!(def_levels, vec![1, 1], "def levels (all non-null)");
+    }
+
+    /// A page that declares more values than it has repetition levels must
+    /// fail a skip the same way it fails a read, instead of looping forever.
+    #[test]
+    fn test_skip_records_insufficient_rep_levels() {
+        let primitive_type = SchemaType::primitive_type_builder("element", PhysicalType::INT32)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap();
+        let desc = Arc::new(ColumnDescriptor::new(
+            Arc::new(primitive_type),
+            1,
+            1,
+            ColumnPath::new(vec!["list".to_string(), "element".to_string()]),
+        ));
+
+        // RLE runs of two repetition levels and four definition levels, in a
+        // page that declares and otherwise holds four values.
+        let make_pages = || {
+            let rep_bytes = [2 << 1, 0];
+            let def_bytes = [4 << 1, 1];
+
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&rep_bytes);
+            buf.extend_from_slice(&def_bytes);
+            buf.extend([10_i32, 20, 30, 40].iter().flat_map(|v| v.to_le_bytes()));
+
+            VecDeque::from(vec![Page::DataPageV2 {
+                buf: Bytes::from(buf),
+                num_values: 4,
+                encoding: Encoding::PLAIN,
+                num_nulls: 0,
+                num_rows: 4,
+                def_levels_byte_len: def_bytes.len() as u32,
+                rep_levels_byte_len: rep_bytes.len() as u32,
+                is_compressed: false,
+                statistics: None,
+            }])
+        };
+        let make_reader = || {
+            let page_reader = InMemoryPageReader::new(make_pages());
+            get_typed_column_reader::<Int32Type>(get_column_reader(
+                desc.clone(),
+                Box::new(page_reader),
+            ))
+        };
+
+        let expected = "Parquet error: Insufficient repetition levels read from column";
+
+        let (mut values, mut def_levels, mut rep_levels) = (Vec::new(), Vec::new(), Vec::new());
+        let err = make_reader()
+            .read_records(3, Some(&mut def_levels), Some(&mut rep_levels), &mut values)
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+
+        let err = make_reader().skip_records(3).unwrap_err();
+        assert_eq!(err.to_string(), expected);
     }
 }
