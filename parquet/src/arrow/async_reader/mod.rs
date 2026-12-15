@@ -627,11 +627,12 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
         row_group_idx: usize,
         column_idx: usize,
     ) -> Result<Option<ArrayRef>> {
-        ParquetMetaDataReader::read_column_dictionary_async(
+        ParquetMetaDataReader::read_column_dictionary_async_with_crc(
             &mut self.input.0,
             &self.metadata,
             row_group_idx,
             column_idx,
+            self.require_page_crc,
         )
         .await
     }

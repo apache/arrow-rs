@@ -1647,7 +1647,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         };
 
         let compressed_page = if self.column_props.write_page_crc {
-            compressed_page.with_computed_crc()?
+            compressed_page.with_write_crc()?
         } else {
             compressed_page
         };
@@ -1810,7 +1810,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         };
 
         let compressed_page = if self.column_props.write_page_crc {
-            compressed_page.with_computed_crc()?
+            compressed_page.with_write_crc()?
         } else {
             compressed_page
         };

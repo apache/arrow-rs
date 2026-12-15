@@ -1054,6 +1054,27 @@ fn page_crc_without_crc_feature_returns_clear_error() {
             async_err.contains("Cannot enforce required page CRC: `crc` feature is not enabled"),
             "unexpected async read error without `crc` feature: {async_err}"
         );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dict_err = rt
+            .block_on(async {
+                let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(
+                    tokio::io::BufReader::new(std::io::Cursor::new(plain_bytes.clone())),
+                    ArrowReaderOptions::new().with_require_page_crc(true),
+                )
+                .await
+                .unwrap();
+                builder.get_column_chunk_dictionary(0, 1).await
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dict_err.contains("Cannot enforce required page CRC: `crc` feature is not enabled"),
+            "unexpected get_column_chunk_dictionary error without `crc` feature: {dict_err}"
+        );
     }
 
     let low_level_err = read_serialized_file_pages(plain_bytes, true).unwrap_err();
@@ -1061,4 +1082,280 @@ fn page_crc_without_crc_feature_returns_clear_error() {
         low_level_err.contains("Cannot enforce required page CRC: `crc` feature is not enabled"),
         "unexpected SerializedFileReader error without `crc` feature: {low_level_err}"
     );
+}
+
+#[cfg(all(feature = "crc", feature = "async"))]
+#[test]
+fn page_crc_async_get_column_chunk_dictionary_enforces_require_page_crc() {
+    use arrow_array::BinaryArray;
+
+    let (_, batch) = build_test_batch(120);
+
+    let legacy_bytes = encode_parquet(
+        &batch,
+        WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .build(),
+    );
+    let crc_bytes = encode_parquet(
+        &batch,
+        WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .set_write_page_crc(true)
+            .build(),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // 1) Un-CRC'd file with require_page_crc=false succeeds.
+        let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(
+            tokio::io::BufReader::new(std::io::Cursor::new(legacy_bytes.clone())),
+            ArrowReaderOptions::new(),
+        )
+        .await
+        .unwrap();
+        let dict = builder
+            .get_column_chunk_dictionary(0, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let dict = dict.as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(dict.len(), 4);
+
+        // 2) Un-CRC'd file with ArrowReaderOptions::with_require_page_crc(true) fails closed.
+        let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(
+            tokio::io::BufReader::new(std::io::Cursor::new(legacy_bytes.clone())),
+            ArrowReaderOptions::new().with_require_page_crc(true),
+        )
+        .await
+        .unwrap();
+        let err = builder
+            .get_column_chunk_dictionary(0, 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Missing required page CRC checksum"),
+            "expected missing-CRC error from get_column_chunk_dictionary, got: {err}"
+        );
+
+        // 3) Builder-level override with_require_page_crc(true) also fails closed.
+        let mut builder = ParquetRecordBatchStreamBuilder::new(tokio::io::BufReader::new(
+            std::io::Cursor::new(legacy_bytes),
+        ))
+        .await
+        .unwrap()
+        .with_require_page_crc(true);
+        let err = builder
+            .get_column_chunk_dictionary(0, 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Missing required page CRC checksum"),
+            "expected missing-CRC error from builder override get_column_chunk_dictionary, got: {err}"
+        );
+
+        // 4) CRC'd file with require_page_crc=true succeeds.
+        let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(
+            tokio::io::BufReader::new(std::io::Cursor::new(crc_bytes.clone())),
+            ArrowReaderOptions::new().with_require_page_crc(true),
+        )
+        .await
+        .unwrap();
+        let dict = builder
+            .get_column_chunk_dictionary(0, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let dict = dict.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let values: Vec<&[u8]> = dict.iter().map(|v| v.unwrap()).collect();
+        assert_eq!(
+            values,
+            vec![
+                b"alpha".as_slice(),
+                b"beta".as_slice(),
+                b"gamma".as_slice(),
+                b"delta".as_slice(),
+            ]
+        );
+
+        // 5) Flipping 1 bit in the CRC'd dictionary page fails closed with CRC mismatch.
+        let tag_col = builder.metadata().row_group(0).column(1);
+        let data_start = tag_col.data_page_offset() as usize;
+        let mut corrupt = crc_bytes.to_vec();
+        corrupt[data_start - 1] ^= 0x01;
+        let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(
+            tokio::io::BufReader::new(std::io::Cursor::new(Bytes::from(corrupt))),
+            ArrowReaderOptions::new().with_require_page_crc(true),
+        )
+        .await
+        .unwrap();
+        let err = builder
+            .get_column_chunk_dictionary(0, 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Page CRC checksum mismatch"),
+            "expected CRC mismatch from get_column_chunk_dictionary, got: {err}"
+        );
+    });
+}
+
+#[cfg(all(feature = "crc", feature = "encryption"))]
+#[test]
+fn page_crc_with_modular_encryption_gcm_and_ctr() {
+    use parquet::encryption::decrypt::FileDecryptionProperties;
+    use parquet::encryption::encrypt::{FileEncryptionProperties, ParquetCipher};
+
+    let (schema, batch) = build_test_batch(240);
+    let footer_key = b"0123456789012345".to_vec();
+    let decryption = FileDecryptionProperties::builder(footer_key.clone())
+        .build()
+        .unwrap();
+
+    for cipher in [ParquetCipher::AesGcmV1, ParquetCipher::AesGcmCtrV1] {
+        for (version, compression) in supported_test_cases() {
+            let encryption = FileEncryptionProperties::builder(footer_key.clone())
+                .with_algorithm(cipher)
+                .build()
+                .unwrap();
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(compression)
+                .set_write_batch_size(16)
+                .set_data_page_row_count_limit(40)
+                .set_data_page_size_limit(2048)
+                .set_dictionary_enabled(true)
+                .set_write_page_crc(true)
+                .with_file_encryption_properties(encryption)
+                .build();
+            let bytes = encode_parquet(&batch, props);
+
+            let read_opts = || {
+                ArrowReaderOptions::new()
+                    .with_file_decryption_properties(Arc::clone(&decryption))
+                    .with_offset_index_policy(PageIndexPolicy::Required)
+                    .with_require_page_crc(true)
+            };
+
+            // Sync, push decoder, and async readers all round-trip with require_page_crc=true.
+            let sync_batches = read_sync(bytes.clone(), read_opts(), None).unwrap_or_else(|e| {
+                panic!("encrypted sync round-trip failed ({cipher:?}, {version:?}, {compression:?}): {e}")
+            });
+            assert_eq!(concat_batches(&schema, &sync_batches).unwrap(), batch);
+
+            let push_batches = read_push(&bytes, read_opts(), None).unwrap_or_else(|e| {
+                panic!("encrypted push round-trip failed ({cipher:?}, {version:?}, {compression:?}): {e}")
+            });
+            assert_eq!(concat_batches(&schema, &push_batches).unwrap(), batch);
+
+            #[cfg(feature = "async")]
+            {
+                let async_batches =
+                    read_async(bytes.clone(), read_opts(), None).unwrap_or_else(|e| {
+                        panic!(
+                            "encrypted async round-trip failed ({cipher:?}, {version:?}, {compression:?}): {e}"
+                        )
+                    });
+                assert_eq!(concat_batches(&schema, &async_batches).unwrap(), batch);
+
+                // Async get_column_chunk_dictionary also verifies encrypted dictionary page CRC.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let dict_len = rt.block_on(async {
+                    let mut b = ParquetRecordBatchStreamBuilder::new_with_options(
+                        tokio::io::BufReader::new(std::io::Cursor::new(bytes.clone())),
+                        read_opts(),
+                    )
+                    .await
+                    .unwrap();
+                    b.get_column_chunk_dictionary(0, 1)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .len()
+                });
+                assert_eq!(dict_len, 4);
+            }
+
+            // Flip 1 bit in an encrypted data page body: both AES_GCM_V1 and unauthenticated
+            // AES_GCM_CTR_V1 must fail closed with CRC mismatch before decryption.
+            let meta = ArrowReaderMetadata::load(&bytes, read_opts()).unwrap();
+            let text_locs = meta
+                .metadata()
+                .page_index()
+                .unwrap()
+                .page_locations(0, 2)
+                .unwrap();
+            let page0 = &text_locs[0];
+            let flip_pos = page0.offset as usize + page0.compressed_page_size as usize - 1;
+            let mut tampered_data = bytes.to_vec();
+            tampered_data[flip_pos] ^= 0x01;
+            let err = read_sync(Bytes::from(tampered_data), read_opts(), Some(&[2])).unwrap_err();
+            assert!(
+                err.contains("Page CRC checksum mismatch"),
+                "expected CRC mismatch on encrypted data page tamper ({cipher:?}, {version:?}, {compression:?}), got: {err}"
+            );
+
+            // Flip 1 bit in the encrypted dictionary page body of `tag` (col 1).
+            let first_tag_data = meta
+                .metadata()
+                .page_index()
+                .unwrap()
+                .page_locations(0, 1)
+                .unwrap()[0]
+                .offset as usize;
+            let mut tampered_dict = bytes.to_vec();
+            tampered_dict[first_tag_data - 1] ^= 0x01;
+            let err = read_sync(Bytes::from(tampered_dict), read_opts(), Some(&[1])).unwrap_err();
+            assert!(
+                err.contains("Page CRC checksum mismatch"),
+                "expected CRC mismatch on encrypted dictionary page tamper ({cipher:?}, {version:?}, {compression:?}), got: {err}"
+            );
+        }
+
+        // Encrypted file without write_page_crc fails closed under require_page_crc=true
+        // and reads cleanly under require_page_crc=false.
+        let encryption = FileEncryptionProperties::builder(footer_key.clone())
+            .with_algorithm(cipher)
+            .build()
+            .unwrap();
+        let un_crc_bytes = encode_parquet(
+            &batch,
+            WriterProperties::builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .with_file_encryption_properties(encryption)
+                .build(),
+        );
+        let ok = read_sync(
+            un_crc_bytes.clone(),
+            ArrowReaderOptions::new().with_file_decryption_properties(Arc::clone(&decryption)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(concat_batches(&schema, &ok).unwrap(), batch);
+
+        let err = read_sync(
+            un_crc_bytes,
+            ArrowReaderOptions::new()
+                .with_file_decryption_properties(Arc::clone(&decryption))
+                .with_require_page_crc(true),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Missing required page CRC checksum"),
+            "expected missing-CRC error on encrypted file without CRCs ({cipher:?}), got: {err}"
+        );
+    }
 }

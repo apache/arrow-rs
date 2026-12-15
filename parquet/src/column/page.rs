@@ -134,7 +134,8 @@ impl Page {
 pub struct CompressedPage {
     compressed_page: Page,
     uncompressed_size: usize,
-    crc: Option<i32>,
+    #[cfg(feature = "crc")]
+    write_crc: bool,
 }
 
 impl CompressedPage {
@@ -144,21 +145,21 @@ impl CompressedPage {
         Self {
             compressed_page,
             uncompressed_size,
-            crc: None,
+            #[cfg(feature = "crc")]
+            write_crc: false,
         }
     }
 
-    /// Computes the 32-bit IEEE CRC checksum over the serialized page payload bytes
-    /// (covering `DataPage`, `DataPageV2`, and `DictionaryPage`) and attaches it to
-    /// this [`CompressedPage`] for emission in `PageHeader.crc`.
+    /// Enables emitting a 32-bit IEEE CRC checksum (`PageHeader.crc`) over the final
+    /// serialized page payload bytes (after compression and any encryption) when
+    /// [`Self::to_thrift_header`] is called.
     ///
     /// Returns an error if the `crc` feature is not enabled.
-    pub(crate) fn with_computed_crc(self) -> Result<Self> {
+    pub(crate) fn with_write_crc(self) -> Result<Self> {
         #[cfg(feature = "crc")]
         {
-            let crc = crc32fast::hash(self.data()) as i32;
             Ok(Self {
-                crc: Some(crc),
+                write_crc: true,
                 ..self
             })
         }
@@ -237,11 +238,18 @@ impl CompressedPage {
         let encoding = self.encoding();
         let page_type = self.page_type();
 
+        // Compute PageHeader.crc over the exact serialized payload bytes written to disk
+        // (after compression and any modular encryption, per the Parquet specification).
+        #[cfg(feature = "crc")]
+        let crc = self.write_crc.then(|| crc32fast::hash(self.data()) as i32);
+        #[cfg(not(feature = "crc"))]
+        let crc = None;
+
         let mut page_header = PageHeader {
             r#type: page_type,
             uncompressed_page_size: uncompressed_size as i32,
             compressed_page_size: compressed_size as i32,
-            crc: self.crc,
+            crc,
             data_page_header: None,
             index_page_header: None,
             dictionary_page_header: None,
@@ -647,8 +655,22 @@ mod tests {
         #[cfg(feature = "crc")]
         {
             let expected = crc32fast::hash(b"data-page-v1-payload") as i32;
-            let with_crc = cpage.with_computed_crc().unwrap();
+            let with_crc = cpage.with_write_crc().unwrap();
             assert_eq!(with_crc.to_thrift_header().unwrap().crc, Some(expected));
+
+            // Replacing the compressed buffer (e.g. during modular encryption) must compute
+            // PageHeader.crc over the new on-disk payload bytes rather than the plaintext bytes.
+            #[cfg(feature = "encryption")]
+            {
+                let encrypted_payload = Bytes::from_static(b"encrypted-data-page-v1-payload");
+                let expected_encrypted = crc32fast::hash(&encrypted_payload) as i32;
+                assert_ne!(expected_encrypted, expected);
+                let encrypted = with_crc.with_new_compressed_buffer(encrypted_payload);
+                assert_eq!(
+                    encrypted.to_thrift_header().unwrap().crc,
+                    Some(expected_encrypted)
+                );
+            }
 
             let data_page_v2 = Page::DataPageV2 {
                 buf: Bytes::from_static(b"data-page-v2-payload"),
@@ -662,7 +684,7 @@ mod tests {
                 statistics: None,
             };
             let with_crc_v2 = CompressedPage::new(data_page_v2, 20)
-                .with_computed_crc()
+                .with_write_crc()
                 .unwrap();
             assert_eq!(
                 with_crc_v2.to_thrift_header().unwrap().crc,
@@ -675,9 +697,7 @@ mod tests {
                 encoding: Encoding::PLAIN,
                 is_sorted: false,
             };
-            let with_crc_dict = CompressedPage::new(dict_page, 17)
-                .with_computed_crc()
-                .unwrap();
+            let with_crc_dict = CompressedPage::new(dict_page, 17).with_write_crc().unwrap();
             assert_eq!(
                 with_crc_dict.to_thrift_header().unwrap().crc,
                 Some(crc32fast::hash(b"dict-page-payload") as i32)
@@ -686,7 +706,7 @@ mod tests {
 
         #[cfg(not(feature = "crc"))]
         {
-            let err = match cpage.with_computed_crc() {
+            let err = match cpage.with_write_crc() {
                 Ok(_) => panic!("expected error when `crc` feature is disabled"),
                 Err(err) => err.to_string(),
             };
