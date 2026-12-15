@@ -84,7 +84,8 @@ where
         let mut patterns = HashMap::new();
         for ((value, pattern), flag) in array.iter().zip(regex_array.iter()).zip(flags.iter()) {
             result.append(match (value, pattern, flag) {
-                // Only an empty *complete* expression can skip compilation.
+                // Required for Postgres compatibility:
+                // SELECT 'foobarbequebaz' ~ ''; = true
                 (Some(_), Some(""), None) => true,
                 (Some(value), Some(pattern), flag) => {
                     let re = match patterns.entry((pattern, flag)) {
@@ -103,6 +104,8 @@ where
         let mut patterns = HashMap::new();
         for (value, pattern) in array.iter().zip(regex_array.iter()) {
             result.append(match (value, pattern) {
+                // Required for Postgres compatibility:
+                // SELECT 'foobarbequebaz' ~ ''; = true
                 (Some(_), Some("")) => true,
                 (Some(value), Some(pattern)) => {
                     let re = match patterns.entry(pattern) {
