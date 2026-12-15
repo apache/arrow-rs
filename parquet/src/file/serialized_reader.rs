@@ -391,14 +391,27 @@ pub(crate) fn decode_page(
     buffer: Bytes,
     physical_type: Type,
     decompressor: Option<&mut Box<dyn Codec>>,
+    require_page_crc: bool,
 ) -> Result<Page> {
     // Verify the 32-bit CRC checksum of the page
     #[cfg(feature = "crc")]
-    if let Some(expected_crc) = page_header.crc {
-        let crc = crc32fast::hash(&buffer);
-        if crc != expected_crc as u32 {
-            return Err(general_err!("Page CRC checksum mismatch"));
+    match page_header.crc {
+        Some(expected_crc) => {
+            let crc = crc32fast::hash(&buffer);
+            if crc != expected_crc as u32 {
+                return Err(general_err!("Page CRC checksum mismatch"));
+            }
         }
+        None if require_page_crc => {
+            return Err(general_err!("Missing required page CRC checksum"));
+        }
+        None => {}
+    }
+    #[cfg(not(feature = "crc"))]
+    if require_page_crc {
+        return Err(general_err!(
+            "Cannot enforce required page CRC: `crc` feature is not enabled"
+        ));
     }
 
     // When processing data page v2, depending on enabled compression for the
@@ -588,6 +601,8 @@ enum SerializedPageReaderState {
 pub(crate) struct SerializedPageReaderContext {
     /// Controls decoding of page-level statistics
     pub(crate) read_stats: bool,
+    /// When true, fails closed if a decoded page has no `PageHeader.crc`
+    pub(crate) require_page_crc: bool,
     /// Crypto context carrying objects required for decryption
     #[cfg(feature = "encryption")]
     pub(crate) crypto_context: Option<Arc<CryptoContext>>,
@@ -707,6 +722,7 @@ impl<R: ChunkReader> SerializedPageReader<R> {
         if props.read_page_stats() {
             context.read_stats = true;
         }
+        context.require_page_crc = props.require_page_crc();
         Ok(Self {
             reader,
             deferred_dictionary: None,
@@ -715,6 +731,13 @@ impl<R: ChunkReader> SerializedPageReader<R> {
             physical_type: meta.column_type(),
             context,
         })
+    }
+
+    /// Configures whether every decoded page must carry a valid `PageHeader.crc` checksum.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn with_require_page_crc(mut self, require_page_crc: bool) -> Self {
+        self.context.require_page_crc = require_page_crc;
+        self
     }
 
     /// Similar to `peek_next_page`, but returns the offset of the next page instead of the page metadata.
@@ -1015,6 +1038,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         buffer,
                         self.physical_type,
                         self.decompressor.as_mut(),
+                        self.context.require_page_crc,
                     )?;
                     if page.is_data_page() {
                         *page_index += 1;
@@ -1059,6 +1083,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         bytes,
                         self.physical_type,
                         self.decompressor.as_mut(),
+                        self.context.require_page_crc,
                     )?
                 }
             };
@@ -1252,6 +1277,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     buffer,
                     self.physical_type,
                     self.decompressor.as_mut(),
+                    self.context.require_page_crc,
                 )?
             }
             DeferredDictionaryPage::Location(front) => {
@@ -1266,6 +1292,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     bytes,
                     self.physical_type,
                     self.decompressor.as_mut(),
+                    self.context.require_page_crc,
                 )?
             }
         };
@@ -1334,7 +1361,7 @@ mod tests {
         };
 
         let buffer = Bytes::new();
-        let err = decode_page(page_header, buffer, Type::INT32, None).unwrap_err();
+        let err = decode_page(page_header, buffer, Type::INT32, None, false).unwrap_err();
         assert!(
             err.to_string()
                 .contains("DataPage v2 header contains implausible values")
@@ -1354,7 +1381,14 @@ mod tests {
             data_page_header_v2: None,
         };
         let buffer = Bytes::new();
-        let err = decode_page(page_header.clone(), buffer.clone(), Type::INT32, None).unwrap_err();
+        let err = decode_page(
+            page_header.clone(),
+            buffer.clone(),
+            Type::INT32,
+            None,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "Parquet error: Page type INDEX_PAGE is not supported"
@@ -1370,10 +1404,70 @@ mod tests {
             is_compressed: None,
             statistics: None,
         });
-        let err = decode_page(page_header, buffer, Type::INT32, None).unwrap_err();
+        let err = decode_page(page_header, buffer, Type::INT32, None, false).unwrap_err();
         assert!(
             err.to_string()
                 .contains("DataPage v2 header contains implausible values")
+        );
+    }
+
+    #[test]
+    fn test_decode_page_require_page_crc() {
+        let payload = Bytes::from_static(&[1u8, 2, 3, 4]);
+        let make_header = |crc: Option<i32>| PageHeader {
+            r#type: PageType::DICTIONARY_PAGE,
+            uncompressed_page_size: payload.len() as i32,
+            compressed_page_size: payload.len() as i32,
+            crc,
+            data_page_header: None,
+            index_page_header: None,
+            dictionary_page_header: Some(crate::file::metadata::thrift::DictionaryPageHeader {
+                num_values: 1,
+                encoding: Encoding::PLAIN,
+                is_sorted: Some(false),
+            }),
+            data_page_header_v2: None,
+        };
+
+        // Missing CRC is accepted when require_page_crc is false.
+        assert!(decode_page(make_header(None), payload.clone(), Type::INT32, None, false).is_ok());
+
+        // Missing CRC fails closed when require_page_crc is true.
+        let err = decode_page(make_header(None), payload.clone(), Type::INT32, None, true)
+            .unwrap_err()
+            .to_string();
+        #[cfg(feature = "crc")]
+        {
+            assert!(
+                err.contains("Missing required page CRC checksum"),
+                "unexpected error: {err}"
+            );
+
+            let valid_crc = crc32fast::hash(&payload) as i32;
+            assert!(
+                decode_page(
+                    make_header(Some(valid_crc)),
+                    payload.clone(),
+                    Type::INT32,
+                    None,
+                    true,
+                )
+                .is_ok()
+            );
+
+            let bad_crc = valid_crc ^ 1;
+            let err = decode_page(make_header(Some(bad_crc)), payload, Type::INT32, None, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Page CRC checksum mismatch"),
+                "unexpected error: {err}"
+            );
+        }
+        #[cfg(not(feature = "crc"))]
+        assert!(
+            err.contains("Cannot enforce required page CRC: `crc` feature is not enabled"),
+            "unexpected error: {err}"
         );
     }
 

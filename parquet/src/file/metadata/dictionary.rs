@@ -72,6 +72,7 @@ pub(crate) fn decode_dictionary_page(
     // `SerializedPageReader` uses rather than parsing the header directly.
     let page_context = SerializedPageReaderContext {
         read_stats: true,
+        require_page_crc: false,
         #[cfg(feature = "encryption")]
         crypto_context: dictionary_page_crypto_context(
             parquet_meta_data,
@@ -109,6 +110,7 @@ pub(crate) fn decode_dictionary_page(
         page_buf,
         column_descriptor.physical_type(),
         decompressor.as_mut(),
+        false,
     )?;
     let Page::DictionaryPage {
         buf,
@@ -269,6 +271,7 @@ mod tests {
         let buffer = data.get_bytes(start, (end - start) as usize).unwrap();
         let context = SerializedPageReaderContext {
             read_stats: true,
+            require_page_crc: false,
             #[cfg(feature = "encryption")]
             crypto_context: None,
         };

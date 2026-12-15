@@ -134,6 +134,7 @@ impl Page {
 pub struct CompressedPage {
     compressed_page: Page,
     uncompressed_size: usize,
+    crc: Option<i32>,
 }
 
 impl CompressedPage {
@@ -143,6 +144,29 @@ impl CompressedPage {
         Self {
             compressed_page,
             uncompressed_size,
+            crc: None,
+        }
+    }
+
+    /// Computes the 32-bit IEEE CRC checksum over the serialized page payload bytes
+    /// (covering `DataPage`, `DataPageV2`, and `DictionaryPage`) and attaches it to
+    /// this [`CompressedPage`] for emission in `PageHeader.crc`.
+    ///
+    /// Returns an error if the `crc` feature is not enabled.
+    pub(crate) fn with_computed_crc(self) -> Result<Self> {
+        #[cfg(feature = "crc")]
+        {
+            let crc = crc32fast::hash(self.data()) as i32;
+            Ok(Self {
+                crc: Some(crc),
+                ..self
+            })
+        }
+        #[cfg(not(feature = "crc"))]
+        {
+            Err(general_err!(
+                "Cannot write page CRC: `crc` feature is not enabled"
+            ))
         }
     }
 
@@ -217,8 +241,7 @@ impl CompressedPage {
             r#type: page_type,
             uncompressed_page_size: uncompressed_size as i32,
             compressed_page_size: compressed_size as i32,
-            // TODO: Add support for crc checksum
-            crc: None,
+            crc: self.crc,
             data_page_header: None,
             index_page_header: None,
             dictionary_page_header: None,
@@ -606,5 +629,71 @@ mod tests {
 
         let error_msg = result.unwrap_err().to_string();
         assert!(error_msg.contains("Page uncompressed size overflow"));
+    }
+
+    #[test]
+    fn test_compressed_page_crc() {
+        let data_page = Page::DataPage {
+            buf: Bytes::from_static(b"data-page-v1-payload"),
+            num_values: 4,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        let cpage = CompressedPage::new(data_page, 20);
+        assert_eq!(cpage.to_thrift_header().unwrap().crc, None);
+
+        #[cfg(feature = "crc")]
+        {
+            let expected = crc32fast::hash(b"data-page-v1-payload") as i32;
+            let with_crc = cpage.with_computed_crc().unwrap();
+            assert_eq!(with_crc.to_thrift_header().unwrap().crc, Some(expected));
+
+            let data_page_v2 = Page::DataPageV2 {
+                buf: Bytes::from_static(b"data-page-v2-payload"),
+                num_values: 4,
+                encoding: Encoding::PLAIN,
+                num_nulls: 0,
+                num_rows: 4,
+                def_levels_byte_len: 0,
+                rep_levels_byte_len: 0,
+                is_compressed: false,
+                statistics: None,
+            };
+            let with_crc_v2 = CompressedPage::new(data_page_v2, 20)
+                .with_computed_crc()
+                .unwrap();
+            assert_eq!(
+                with_crc_v2.to_thrift_header().unwrap().crc,
+                Some(crc32fast::hash(b"data-page-v2-payload") as i32)
+            );
+
+            let dict_page = Page::DictionaryPage {
+                buf: Bytes::from_static(b"dict-page-payload"),
+                num_values: 2,
+                encoding: Encoding::PLAIN,
+                is_sorted: false,
+            };
+            let with_crc_dict = CompressedPage::new(dict_page, 17)
+                .with_computed_crc()
+                .unwrap();
+            assert_eq!(
+                with_crc_dict.to_thrift_header().unwrap().crc,
+                Some(crc32fast::hash(b"dict-page-payload") as i32)
+            );
+        }
+
+        #[cfg(not(feature = "crc"))]
+        {
+            let err = match cpage.with_computed_crc() {
+                Ok(_) => panic!("expected error when `crc` feature is disabled"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("Cannot write page CRC: `crc` feature is not enabled"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

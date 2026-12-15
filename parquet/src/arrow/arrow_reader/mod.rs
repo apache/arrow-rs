@@ -243,6 +243,8 @@ pub struct ArrowReaderBuilder<T> {
     pub(crate) metrics: ArrowReaderMetrics,
 
     pub(crate) max_predicate_cache_size: usize,
+
+    pub(crate) require_page_crc: bool,
 }
 
 impl<T: Debug> Debug for ArrowReaderBuilder<T> {
@@ -260,6 +262,7 @@ impl<T: Debug> Debug for ArrowReaderBuilder<T> {
             .field("limit", &self.limit)
             .field("offset", &self.offset)
             .field("metrics", &self.metrics)
+            .field("require_page_crc", &self.require_page_crc)
             .finish()
     }
 }
@@ -283,6 +286,17 @@ impl<T> ArrowReaderBuilder<T> {
             offset: None,
             metrics: ArrowReaderMetrics::Disabled,
             max_predicate_cache_size: 100 * 1024 * 1024, // 100MB default cache size
+            require_page_crc: metadata.require_page_crc,
+        }
+    }
+
+    /// Require every decoded page to carry a valid `PageHeader.crc` checksum.
+    ///
+    /// Overrides any value inherited from [`ArrowReaderOptions::with_require_page_crc`].
+    pub fn with_require_page_crc(self, require_page_crc: bool) -> Self {
+        Self {
+            require_page_crc,
+            ..self
         }
     }
 
@@ -589,12 +603,31 @@ pub struct ArrowReaderOptions {
     pub(crate) file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
 
     virtual_columns: Vec<FieldRef>,
+
+    require_page_crc: bool,
 }
 
 impl ArrowReaderOptions {
     /// Create a new [`ArrowReaderOptions`] with the default settings
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Require every decoded page to carry a valid `PageHeader.crc` checksum (defaults to `false`).
+    ///
+    /// When enabled, decoding a page whose `PageHeader.crc` is absent returns an error instead
+    /// of skipping CRC verification. Pages with a present `PageHeader.crc` are always verified
+    /// when the `crc` feature is enabled.
+    pub fn with_require_page_crc(self, require_page_crc: bool) -> Self {
+        Self {
+            require_page_crc,
+            ..self
+        }
+    }
+
+    /// Retrieve whether every decoded page must carry a valid `PageHeader.crc` checksum.
+    pub fn require_page_crc(&self) -> bool {
+        self.require_page_crc
     }
 
     /// Skip decoding the embedded arrow metadata (defaults to `false`)
@@ -1062,6 +1095,8 @@ pub struct ArrowReaderMetadata {
     pub(crate) schema: SchemaRef,
     /// The Parquet schema (root field)
     pub(crate) fields: Option<Arc<ParquetField>>,
+    /// Whether every decoded page must carry a valid `PageHeader.crc` checksum
+    pub(crate) require_page_crc: bool,
 }
 
 impl ArrowReaderMetadata {
@@ -1101,11 +1136,13 @@ impl ArrowReaderMetadata {
     /// This function will not attempt to load the PageIndex if not present in the metadata, regardless
     /// of the settings in `options`. See [`Self::load`] to load metadata including the page index if needed.
     pub fn try_new(metadata: Arc<ParquetMetaData>, options: ArrowReaderOptions) -> Result<Self> {
+        let require_page_crc = options.require_page_crc;
         match options.supplied_schema {
             Some(supplied_schema) => Self::with_supplied_schema(
                 metadata,
                 supplied_schema.clone(),
                 &options.virtual_columns,
+                require_page_crc,
             ),
             None => {
                 let kv_metadata = match options.skip_arrow_metadata {
@@ -1124,6 +1161,7 @@ impl ArrowReaderMetadata {
                     metadata,
                     schema: Arc::new(schema),
                     fields: fields.map(Arc::new),
+                    require_page_crc,
                 })
             }
         }
@@ -1133,6 +1171,7 @@ impl ArrowReaderMetadata {
         metadata: Arc<ParquetMetaData>,
         supplied_schema: SchemaRef,
         virtual_columns: &[FieldRef],
+        require_page_crc: bool,
     ) -> Result<Self> {
         let parquet_schema = metadata.file_metadata().schema_descr();
         let field_levels = parquet_to_arrow_field_levels_with_virtual(
@@ -1207,6 +1246,7 @@ impl ArrowReaderMetadata {
             metadata,
             schema,
             fields: field_levels.levels.map(Arc::new),
+            require_page_crc,
         })
     }
 
@@ -1365,6 +1405,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
             metrics,
             // Not used for the sync reader, see https://github.com/apache/arrow-rs/issues/8000
             max_predicate_cache_size: _,
+            require_page_crc,
         } = self;
 
         // Try to avoid allocate large buffer
@@ -1387,6 +1428,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
             reader: Arc::new(input.0),
             metadata,
             row_groups,
+            require_page_crc,
         };
 
         let mut plan_builder = ReadPlanBuilder::new(batch_size)
@@ -1435,6 +1477,7 @@ struct ReaderRowGroups<T: ChunkReader> {
     metadata: Arc<ParquetMetaData>,
     /// Optional list of row group indices to scan
     row_groups: Vec<usize>,
+    require_page_crc: bool,
 }
 
 impl<T: ChunkReader + 'static> RowGroups for ReaderRowGroups<T> {
@@ -1452,6 +1495,7 @@ impl<T: ChunkReader + 'static> RowGroups for ReaderRowGroups<T> {
             reader: self.reader.clone(),
             metadata: self.metadata.clone(),
             row_groups: self.row_groups.clone().into_iter(),
+            require_page_crc: self.require_page_crc,
         }))
     }
 
@@ -1473,6 +1517,7 @@ struct ReaderPageIterator<T: ChunkReader> {
     column_idx: usize,
     row_groups: std::vec::IntoIter<usize>,
     metadata: Arc<ParquetMetaData>,
+    require_page_crc: bool,
 }
 
 impl<T: ChunkReader + 'static> ReaderPageIterator<T> {
@@ -1489,6 +1534,7 @@ impl<T: ChunkReader + 'static> ReaderPageIterator<T> {
         let reader = self.reader.clone();
 
         SerializedPageReader::new(reader, column_chunk_metadata, total_rows, page_locations)?
+            .with_require_page_crc(self.require_page_crc)
             .add_crypto_context(
                 rg_idx,
                 self.column_idx,
