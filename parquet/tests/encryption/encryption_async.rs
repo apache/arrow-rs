@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! This module contains tests for reading encrypted Parquet files with the async Arrow API
 
@@ -127,11 +114,15 @@ async fn test_misspecified_encryption_keys() {
 
     // Too short footer key
     check_for_error(
-        format!("Parquet error: Invalid footer key. Error creating RingGcmBlockDecryptor with unsupported key length: {}", "bad_pwd".len()).as_str(),
+        format!(
+            "Parquet error: Invalid footer key. Unsupported AES key length: {}",
+            "bad_pwd".len()
+        )
+        .as_str(),
         b"bad_pwd",
         column_1_key,
         column_2_key,
-        empty_column_key
+        empty_column_key,
     )
     .await;
 
@@ -157,11 +148,7 @@ async fn test_misspecified_encryption_keys() {
 
     // Too short column key
     check_for_error(
-        format!(
-            "Parquet error: Error creating RingGcmBlockDecryptor with unsupported key length: {}",
-            "abc".len()
-        )
-        .as_str(),
+        format!("Parquet error: Unsupported AES key length: {}", "abc".len()).as_str(),
         footer_key,
         b"abc",
         column_2_key,
@@ -203,12 +190,17 @@ async fn test_misspecified_encryption_keys() {
 
     // Too short footer key
     check_for_error(
-        format!("Parquet error: Invalid footer key. Error creating RingGcmBlockDecryptor with unsupported key length: {}", "bad_pwd".len()).as_str(),
+        format!(
+            "Parquet error: Invalid footer key. Unsupported AES key length: {}",
+            "bad_pwd".len()
+        )
+        .as_str(),
         b"bad_pwd",
         aes256_column_1_key,
         aes256_column_2_key,
-        additional_column_keys
-    ).await;
+        additional_column_keys,
+    )
+    .await;
 
     // Wrong footer key
     check_for_error(
@@ -232,11 +224,7 @@ async fn test_misspecified_encryption_keys() {
 
     // Too short column key
     check_for_error(
-        format!(
-            "Parquet error: Error creating RingGcmBlockDecryptor with unsupported key length: {}",
-            "abc".len()
-        )
-        .as_str(),
+        format!("Parquet error: Unsupported AES key length: {}", "abc".len()).as_str(),
         aes256_footer_key,
         b"abc",
         aes256_column_2_key,
@@ -333,18 +321,9 @@ async fn test_aes_ctr_encryption() {
         }
         let decryption_properties = builder.build().unwrap();
 
-        let options =
-            ArrowReaderOptions::new().with_file_decryption_properties(decryption_properties);
-        let metadata = ArrowReaderMetadata::load_async(&mut file, options).await;
-
-        match metadata {
-            Err(ParquetError::NYI(s)) => {
-                assert!(s.contains("AES_GCM_CTR_V1"));
-            }
-            _ => {
-                panic!("Expected ParquetError::NYI");
-            }
-        }
+        verify_encryption_test_file_read_async(&mut file, decryption_properties)
+            .await
+            .unwrap();
     }
 
     aes_ctr_encryption(AES_128_FOOTER_KEY, AES_128_COLUMN_NAME_KEYS).await;
@@ -947,7 +926,8 @@ async fn test_concurrent_encrypted_writing_over_multiple_row_groups() {
 
     let writer =
         SerializedFileWriter::new(&temp_file, parquet_schema.root_schema_ptr(), props).unwrap();
-    let row_group_writer_factory = ArrowRowGroupWriterFactory::new(&writer, Arc::clone(schema));
+    let row_group_writer_factory =
+        ArrowRowGroupWriterFactory::try_new(&writer, Arc::clone(schema)).unwrap();
     let max_row_groups = 1;
 
     let (serialize_tx, serialize_rx) =
@@ -1012,7 +992,8 @@ async fn test_multi_threaded_encrypted_writing() {
     let temp_file = tempfile::tempfile().unwrap();
     let mut writer =
         SerializedFileWriter::new(&temp_file, parquet_schema.root_schema_ptr(), props).unwrap();
-    let row_group_writer_factory = ArrowRowGroupWriterFactory::new(&writer, Arc::clone(&schema));
+    let row_group_writer_factory =
+        ArrowRowGroupWriterFactory::try_new(&writer, Arc::clone(&schema)).unwrap();
 
     let (serialize_tx, mut serialize_rx) =
         tokio::sync::mpsc::channel::<JoinHandle<RBStreamSerializeResult>>(1);

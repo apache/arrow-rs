@@ -1,24 +1,13 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Interleave elements from multiple arrays
 
 use crate::concat::concat;
-use crate::dictionary::{merge_dictionary_values, should_merge_dictionary_values};
+use crate::dictionary::{
+    child_values_ptr_eq, merge_dictionary_values, should_merge_dictionary_values,
+};
 use arrow_array::ListLikeArray;
 use arrow_array::builder::{BooleanBufferBuilder, PrimitiveBuilder};
 use arrow_array::cast::AsArray;
@@ -150,19 +139,29 @@ impl<'a, T: Array + 'static> Interleave<'a, T> {
             })
             .collect();
 
-        let nulls = match has_nulls {
-            true => {
-                let nulls = BooleanBuffer::collect_bool(indices.len(), |i| {
-                    let (a, b) = indices[i];
-                    arrays[a].is_valid(b)
-                });
-                Some(nulls.into())
-            }
-            false => None,
-        };
+        let nulls = has_nulls.then(|| interleave_nulls(values, indices));
 
         Self { arrays, nulls }
     }
+}
+
+/// The validity of the rows at `indices` of `values`, at least one of which has nulls.
+///
+/// Each array's validity bytes and bit offset are looked up once, so a row costs one bit
+/// read rather than a walk from the array to its null buffer.
+fn interleave_nulls(values: &[&dyn Array], indices: &[(usize, usize)]) -> NullBuffer {
+    let validity: Vec<Option<(&[u8], usize)>> = values
+        .iter()
+        .map(|a| a.nulls().map(|n| (n.validity(), n.offset())))
+        .collect();
+    let nulls = BooleanBuffer::collect_bool(indices.len(), |i| {
+        let (a, b) = indices[i];
+        match validity[a] {
+            Some((bytes, offset)) => bit_util::get_bit(bytes, offset + b),
+            None => true,
+        }
+    });
+    nulls.into()
 }
 
 fn interleave_primitive<T: ArrowPrimitiveType>(
@@ -275,33 +274,71 @@ fn interleave_dictionaries<K: ArrowDictionaryKeyType>(
     indices: &[(usize, usize)],
 ) -> Result<ArrayRef, ArrowError> {
     let dictionaries: Vec<_> = arrays.iter().map(|x| x.as_dictionary::<K>()).collect();
-    let (should_merge, has_overflow) =
+    let (should_merge, has_overflow, shared_values) =
         should_merge_dictionary_values::<K>(&dictionaries, indices.len());
-    if !should_merge {
-        return if has_overflow {
-            interleave_fallback(arrays, indices)
-        } else {
-            interleave_fallback_dictionary::<K>(&dictionaries, indices)
-        };
-    }
+    let strategy = if shared_values {
+        DictionaryInterleaveStrategy::SharedDictionary
+    } else if should_merge {
+        DictionaryInterleaveStrategy::MergeDictionaries
+    } else if has_overflow {
+        DictionaryInterleaveStrategy::Fallback
+    } else {
+        DictionaryInterleaveStrategy::FallbackDictionary
+    };
 
-    let masks: Vec<_> = dictionaries
-        .iter()
-        .enumerate()
-        .map(|(a_idx, dictionary)| {
-            let mut key_mask = BooleanBufferBuilder::new_from_buffer(
-                MutableBuffer::new_null(dictionary.len()),
-                dictionary.len(),
-            );
-
-            for (_, key_idx) in indices.iter().filter(|(a, _)| *a == a_idx) {
-                key_mask.set_bit(*key_idx, true);
+    match strategy {
+        DictionaryInterleaveStrategy::SharedDictionary => {
+            // SAFETY: `should_merge_dictionary_values` verified that every dictionary's values
+            // array has the same length and buffers as `dictionaries[0].values()`.
+            unsafe {
+                interleave_shared_dictionary(&dictionaries, indices, dictionaries[0].values())
             }
-            key_mask.finish()
+        }
+        DictionaryInterleaveStrategy::MergeDictionaries => {
+            interleave_merged_dictionaries(&dictionaries, indices)
+        }
+        DictionaryInterleaveStrategy::Fallback => interleave_fallback(arrays, indices),
+        DictionaryInterleaveStrategy::FallbackDictionary => {
+            interleave_fallback_dictionary::<K>(&dictionaries, indices)
+        }
+    }
+}
+
+enum DictionaryInterleaveStrategy {
+    SharedDictionary,
+    MergeDictionaries,
+    Fallback,
+    FallbackDictionary,
+}
+
+// Keep merge-path code generation independent of shared-mapping detection.
+#[inline(never)]
+fn interleave_merged_dictionaries<K: ArrowDictionaryKeyType>(
+    dictionaries: &[&DictionaryArray<K>],
+    indices: &[(usize, usize)],
+) -> Result<ArrayRef, ArrowError> {
+    let masks_and_lookups: Result<Vec<_>, ArrowError> = dictionaries
+        .iter()
+        .map(|dictionary| {
+            let buffer = MutableBuffer::try_from_len_zeroed(bit_util::ceil(dictionary.len(), 8))
+                .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+            Ok((
+                BooleanBufferBuilder::new_from_buffer(buffer, dictionary.len()),
+                0,
+            ))
         })
         .collect();
+    let mut masks_and_lookups = masks_and_lookups?;
+    for &(array_idx, key_idx) in indices {
+        masks_and_lookups[array_idx].0.set_bit(key_idx, true);
+        masks_and_lookups[array_idx].1 += 1;
+    }
+    let (masks, key_lookups): (Vec<_>, Vec<_>) = masks_and_lookups
+        .into_iter()
+        .map(|(mut mask, lookups)| (mask.finish(), lookups))
+        .unzip();
 
-    let merged = merge_dictionary_values(&dictionaries, Some(&masks))?;
+    let merged = merge_dictionary_values(dictionaries, Some(&masks), Some(&key_lookups))?;
 
     // Recompute keys
     let mut keys = PrimitiveBuilder::<K>::with_capacity(indices.len());
@@ -310,12 +347,44 @@ fn interleave_dictionaries<K: ArrowDictionaryKeyType>(
         match old_keys.is_valid(*b) {
             true => {
                 let old_key = old_keys.values()[*b];
-                keys.append_value(merged.key_mappings[*a][old_key.as_usize()])
+                keys.append_value(
+                    merged.key_mappings[*a]
+                        .get(old_key.as_usize())
+                        .expect("referenced dictionary key should be mapped"),
+                )
             }
             false => keys.append_null(),
         }
     }
     let array = unsafe { DictionaryArray::new_unchecked(keys.finish(), merged.values) };
+    Ok(Arc::new(array))
+}
+
+/// Interleaves dictionary keys without copying their shared values array.
+///
+/// # Safety
+///
+/// Every dictionary's values array must have the same length and buffers as `shared_values`.
+unsafe fn interleave_shared_dictionary<K: ArrowDictionaryKeyType>(
+    dictionaries: &[&DictionaryArray<K>],
+    indices: &[(usize, usize)],
+    shared_values: &ArrayRef,
+) -> Result<ArrayRef, ArrowError> {
+    debug_assert!(
+        dictionaries
+            .iter()
+            .all(|dictionary| child_values_ptr_eq(dictionary.values(), shared_values))
+    );
+    let key_arrays: Vec<&dyn Array> = dictionaries
+        .iter()
+        .map(|dictionary| dictionary.keys() as &dyn Array)
+        .collect();
+    let keys = interleave_primitive::<K>(&key_arrays, indices, dictionaries[0].keys().data_type())?;
+    // SAFETY: every non-null key is in bounds for its own values array, which has the same length
+    // as `shared_values`.
+    let array = unsafe {
+        DictionaryArray::new_unchecked(keys.as_primitive::<K>().clone(), Arc::clone(shared_values))
+    };
     Ok(Arc::new(array))
 }
 
@@ -433,7 +502,7 @@ fn interleave_list_like_primitive_child<L: ListLikeArray, T: ArrowPrimitiveType>
     indices: &[(usize, usize)],
     capacity: usize,
     data_type: &DataType,
-) -> ArrayRef {
+) -> Result<ArrayRef, ArrowError> {
     let child_arrays: Vec<&PrimitiveArray<T>> = interleaved
         .arrays
         .iter()
@@ -456,7 +525,8 @@ fn interleave_list_like_primitive_child<L: ListLikeArray, T: ArrowPrimitiveType>
     // - Sources without nulls: set the bit range to all 1s directly.
     let nulls = if has_child_nulls {
         let null_byte_len = bit_util::ceil(capacity, 8);
-        let mut output_null_buf = MutableBuffer::from_len_zeroed(null_byte_len);
+        let mut output_null_buf = MutableBuffer::try_from_len_zeroed(null_byte_len)
+            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
 
         let mut offset_write = 0;
         let mut output_null_count = 0usize;
@@ -495,7 +565,9 @@ fn interleave_list_like_primitive_child<L: ListLikeArray, T: ArrowPrimitiveType>
         None
     };
 
-    Arc::new(PrimitiveArray::<T>::new(values.into(), nulls).with_data_type(data_type.clone()))
+    Ok(Arc::new(
+        PrimitiveArray::<T>::new(values.into(), nulls).with_data_type(data_type.clone()),
+    ))
 }
 
 /// Interleave child values for non-primitive child types, shared by List and FixedSizeList.
@@ -546,7 +618,7 @@ fn interleave_list<O: OffsetSizeTrait>(
                 indices,
                 capacity,
                 field.data_type(),
-            )
+            )?
         };
     }
 
@@ -574,7 +646,10 @@ fn interleave_fixed_size_list(
     size: i32,
 ) -> Result<ArrayRef, ArrowError> {
     let interleaved = Interleave::<'_, FixedSizeListArray>::new(values, indices);
-    let capacity = indices.len() * size as usize;
+    let capacity = indices
+        .len()
+        .checked_mul(size as usize)
+        .ok_or_else(|| ArrowError::MemoryError("interleave output size overflow".into()))?;
 
     macro_rules! fsl_primitive_helper {
         ($t:ty) => {
@@ -583,7 +658,7 @@ fn interleave_fixed_size_list(
                 indices,
                 capacity,
                 field.data_type(),
-            )
+            )?
         };
     }
 
@@ -758,7 +833,7 @@ fn interleave_list_view_copy<O: OffsetSizeTrait>(
         .map(|list| list.values().to_data())
         .collect();
     let child_data_refs: Vec<_> = child_data.iter().collect();
-    let mut mutable_child = MutableArrayData::new(child_data_refs, false, capacity);
+    let mut mutable_child = MutableArrayData::try_new(child_data_refs, false, capacity)?;
     for &(array_idx, row_idx) in indices {
         let list = interleaved.arrays[array_idx];
         let start = list.offsets()[row_idx].as_usize();
@@ -1024,6 +1099,17 @@ mod tests {
     }
 
     #[test]
+    fn test_primitive_nulls_sliced() {
+        // Offset 1 is not byte aligned; reading `a`'s validity without it would flip every bit.
+        let a = Int32Array::from(vec![Some(0), None, Some(2), None, Some(4)]).slice(1, 4);
+        let b = Int32Array::from_iter_values([5, 6]);
+        let values =
+            interleave(&[&a, &b], &[(0, 0), (1, 0), (0, 1), (0, 2), (1, 1), (0, 3)]).unwrap();
+        let v: Vec<_> = values.as_primitive::<Int32Type>().into_iter().collect();
+        assert_eq!(&v, &[None, Some(5), Some(2), None, Some(6), Some(4)]);
+    }
+
+    #[test]
     fn test_interleave_boolean() {
         let a = BooleanArray::from(vec![Some(true), Some(false), None, Some(true)]);
         let b = BooleanArray::from(vec![Some(false), Some(true), Some(true), None]);
@@ -1138,6 +1224,43 @@ mod tests {
     }
 
     #[test]
+    fn test_interleave_sparse_primitive_dictionaries_with_nulls() {
+        let values_len = 2 * crate::dictionary::MAX_DENSE_MAPPING_VALUES_PER_ROW + 1;
+        let last = values_len as i32 - 1;
+        let make_dictionary = |offset, null_value, keys| {
+            let values = Int32Array::from_iter(
+                (0..values_len).map(|idx| (idx != null_value).then_some(offset + idx as i32)),
+            );
+            DictionaryArray::<Int32Type>::new(Int32Array::from(keys), Arc::new(values))
+        };
+        let a = make_dictionary(0, 1, vec![Some(last), None, Some(1)]);
+        let b = make_dictionary(10_000, 2, vec![Some(2), Some(last - 1), None]);
+        let indices = [(0, 2), (1, 0), (0, 0), (1, 2)];
+        let masks = [
+            BooleanBuffer::from_iter([true, false, true]),
+            BooleanBuffer::from_iter([true, false, true]),
+        ];
+
+        let merged = merge_dictionary_values(&[&a, &b], Some(&masks), Some(&[2, 2])).unwrap();
+        assert!(
+            merged
+                .key_mappings
+                .iter()
+                .all(|mapping| matches!(mapping, crate::dictionary::KeyMapping::Sparse(_)))
+        );
+
+        let result = interleave(&[&a, &b], &indices).unwrap();
+        let actual = result
+            .as_dictionary::<Int32Type>()
+            .downcast_dict::<Int32Array>()
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+
+        assert_eq!(actual, [None, None, Some(last), None]);
+    }
+
+    #[test]
     fn test_interleave_dictionary_nulls() {
         let input_1_keys = Int32Array::from_iter_values([0, 2, 1, 3]);
         let input_1_values = StringArray::from(vec![Some("foo"), None, Some("bar"), Some("fiz")]);
@@ -1162,16 +1285,134 @@ mod tests {
     }
 
     #[test]
-    fn test_interleave_dictionary_overflow_same_values() {
+    fn test_interleave_dictionary_reuses_shared_values() {
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(["a", "b", "c"]));
+        let dict_a = DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), None, Some(2)]),
+            Arc::clone(&values),
+        );
+        let dict_b = DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(1), Some(0)]),
+            Arc::clone(&values),
+        );
+
+        let result = interleave(
+            &[&dict_a, &dict_b],
+            &[(0, 2), (1, 0), (0, 1), (1, 1), (0, 0)],
+        )
+        .unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+
+        assert!(Arc::ptr_eq(result.values(), &values));
+        assert_eq!(
+            result.keys(),
+            &Int32Array::from(vec![Some(2), Some(1), None, Some(0), Some(0)])
+        );
+    }
+
+    #[test]
+    fn test_interleave_dictionary_reuses_values_with_shared_buffers() {
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(["a", "b", "c"]));
+        let dictionary = DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), None, Some(2), Some(1)]),
+            values,
+        );
+        // An `ArrayData` round trip wraps the same values buffers in a new `Arc`.
+        let dict_a = make_array(dictionary.slice(0, 2).to_data());
+        let dict_b = make_array(dictionary.slice(2, 2).to_data());
+
+        let result = interleave(&[&dict_a, &dict_b], &[(0, 0), (1, 1), (0, 1), (1, 0)]).unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+
+        assert!(Arc::ptr_eq(
+            result.values(),
+            dict_a.as_dictionary::<Int32Type>().values()
+        ));
+        assert_eq!(
+            result.keys(),
+            &Int32Array::from(vec![Some(0), Some(1), None, Some(2)])
+        );
+    }
+
+    #[test]
+    fn test_interleave_dictionary_values_with_different_nulls_are_not_shared() {
+        let values = StringArray::from_iter_values(["a", "b", "c"]);
+        // Same offsets and data buffers as `values`, but "b" is null.
+        let values_with_null: ArrayRef = Arc::new(StringArray::new(
+            values.offsets().clone(),
+            values.values().clone(),
+            Some(NullBuffer::from(&[true, false, true])),
+        ));
+        let dict_a = DictionaryArray::<Int32Type>::new(Int32Array::from(vec![1]), values_with_null);
+        let dict_b = DictionaryArray::<Int32Type>::new(Int32Array::from(vec![1]), Arc::new(values));
+
+        let result = interleave(&[&dict_a, &dict_b], &[(0, 0), (1, 0)]).unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+        let strings: Vec<_> = result
+            .downcast_dict::<StringArray>()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(strings, vec![None, Some("b")]);
+    }
+
+    #[test]
+    fn test_interleave_dictionary_reuses_primitive_values_with_shared_buffers() {
+        let dictionary = DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![0, 2, 1]),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        );
+        let dict_a = make_array(dictionary.to_data());
+        let dict_b = make_array(dictionary.to_data());
+
+        let result = interleave(&[&dict_a, &dict_b], &[(1, 1), (0, 2)]).unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+
+        assert!(Arc::ptr_eq(
+            result.values(),
+            dict_a.as_dictionary::<Int32Type>().values()
+        ));
+        assert_eq!(result.keys(), &Int32Array::from(vec![2, 1]));
+    }
+
+    #[test]
+    fn test_interleave_dictionary_reuses_shared_view_values() {
+        let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(["a", "b", "c"]));
+        let dictionary =
+            DictionaryArray::<Int32Type>::new(Int32Array::from(vec![0, 2, 1]), Arc::clone(&values));
+
+        let result = interleave(
+            &[&dictionary.slice(0, 2), &dictionary.slice(1, 2)],
+            &[(1, 1), (0, 0)],
+        )
+        .unwrap();
+        let result = result.as_dictionary::<Int32Type>();
+
+        assert!(Arc::ptr_eq(result.values(), &values));
+        assert_eq!(result.keys(), &Int32Array::from(vec![1, 0]));
+    }
+
+    #[test]
+    fn test_interleave_dictionary_empty_values() {
+        let values: ArrayRef = Arc::new(StringArray::new_null(0));
+        let dictionary =
+            DictionaryArray::<Int8Type>::new(Int8Array::new_null(2), Arc::clone(&values));
+
+        let result = interleave(&[&dictionary], &[(0, 1), (0, 0)]).unwrap();
+        let result = result.as_dictionary::<Int8Type>();
+
+        assert!(Arc::ptr_eq(result.values(), &values));
+        assert_eq!(result.keys(), &Int8Array::new_null(2));
+    }
+
+    #[test]
+    fn test_interleave_dictionary_shared_values_avoid_key_overflow() {
         let values: ArrayRef = Arc::new(StringArray::from_iter_values(
             (0..50).map(|i| format!("v{i}")),
         ));
 
-        // With 3 dictionaries of 50 values each, relative_offsets = [0, 50, 100]
-        // Accessing key 49 from dict3 gives 100 + 49 = 149 which overflows Int8
-        // (max 127).
-        // This test case falls back to interleave_fallback because the
-        // dictionaries share the same underlying values slice.
+        // Concatenating the three mappings would overflow Int8, but the shared
+        // values mapping lets interleave keep the original keys.
         let dict1 = DictionaryArray::<Int8Type>::new(
             Int8Array::from_iter_values([0, 1, 2]),
             values.clone(),
@@ -1194,6 +1435,25 @@ mod tests {
             .map(|x| x.unwrap())
             .collect();
         assert_eq!(string_result, vec!["v0", "v0", "v49"]);
+        assert!(Arc::ptr_eq(dict_result.values(), &values));
+    }
+
+    #[test]
+    fn test_interleave_dictionary_distinct_values_overflow_returns_err() {
+        let values_a: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..200).map(|i| format!("a{i}")),
+        ));
+        let values_b: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..200).map(|i| format!("b{i}")),
+        ));
+        let dict_a =
+            DictionaryArray::<UInt8Type>::new(UInt8Array::from_iter_values(0..200), values_a);
+        let dict_b =
+            DictionaryArray::<UInt8Type>::new(UInt8Array::from_iter_values(0..200), values_b);
+        let indices: Vec<_> = (0..200).flat_map(|i| [(0, i), (1, i)]).collect();
+
+        let err = interleave(&[&dict_a, &dict_b], &indices).unwrap_err();
+        assert!(matches!(err, ArrowError::DictionaryKeyOverflowError));
     }
 
     fn test_interleave_lists<O: OffsetSizeTrait>() {

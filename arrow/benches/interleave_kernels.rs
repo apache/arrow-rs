@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #[macro_use]
 extern crate criterion;
@@ -220,6 +207,27 @@ fn add_benchmark(c: &mut Criterion) {
             &[&dict, &sparse_dict],
         );
     }
+
+    let shared_values: ArrayRef = Arc::new(create_string_array_with_len::<i32>(10, 0.0, 20));
+    let shared_dictionary = DictionaryArray::<Int32Type>::new(
+        Int32Array::from_iter_values((0..1024).map(|i| i % 10)),
+        shared_values,
+    );
+    let shared_a = shared_dictionary.slice(0, shared_dictionary.len());
+    let shared_b = shared_dictionary.slice(0, shared_dictionary.len());
+    let distinct_values: ArrayRef = Arc::new(create_string_array_with_len::<i32>(10, 0.0, 20));
+    let distinct_dictionary = DictionaryArray::<Int32Type>::new(
+        Int32Array::from_iter_values((0..1024).map(|i| i % 10)),
+        distinct_values,
+    );
+    let values: [&dyn Array; 3] = [&shared_a, &shared_b, &distinct_dictionary];
+    let indices: Vec<_> = (0..2040)
+        .map(|i| (i % 2, i % 1024))
+        .chain((0..8).map(|i| (2, i)))
+        .collect();
+    c.bench_function("interleave dict_shared_distinct_tail 2048", |b| {
+        b.iter(|| hint::black_box(interleave(&values, &indices).unwrap()))
+    });
 }
 
 // Alternate sources so parent rows cannot coalesce, while each selected list

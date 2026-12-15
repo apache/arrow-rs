@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! JSON
 //!
@@ -194,6 +181,7 @@ mod tests {
     fn valid() -> Result<(), ArrowError> {
         let mut field = Field::new("", DataType::Utf8, false);
         field.try_with_extension_type(Json::default())?;
+        assert!(field.has_valid_extension_type::<Json>());
         assert_eq!(
             field.metadata().get(EXTENSION_TYPE_METADATA_KEY),
             Some(&String::new())
@@ -205,6 +193,7 @@ mod tests {
 
         let mut field = Field::new("", DataType::LargeUtf8, false);
         field.try_with_extension_type(Json(JsonMetadata(Some(Empty {}))))?;
+        assert!(field.has_valid_extension_type::<Json>());
         assert_eq!(
             field.metadata().get(EXTENSION_TYPE_METADATA_KEY),
             Some(&"{}".to_owned())
@@ -216,6 +205,7 @@ mod tests {
 
         let mut field = Field::new("", DataType::Utf8View, false);
         field.try_with_extension_type(Json::default())?;
+        assert!(field.has_valid_extension_type::<Json>());
         field.try_extension_type::<Json>()?;
         #[cfg(feature = "canonical_extension_types")]
         assert_eq!(

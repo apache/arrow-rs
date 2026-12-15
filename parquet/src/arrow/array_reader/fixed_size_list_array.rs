@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
@@ -152,11 +139,17 @@ impl ArrayReader for FixedSizeListArrayReader {
             .iter()
             .filter(|&&d| d >= self.def_level)
             .count();
+        let expected_items = items_count
+            .checked_mul(self.fixed_size)
+            .ok_or_else(|| general_err!("Fixed-size list child length overflow"))?;
+        let output_items = list_len
+            .checked_mul(self.fixed_size)
+            .ok_or_else(|| general_err!("Fixed-size list child length overflow"))?;
 
-        if child_array.len() != items_count * self.fixed_size {
+        if child_array.len() != expected_items {
             return Err(general_err!(
                 "Fixed-size list child mismatch: expected {} entries but got {}",
-                items_count * self.fixed_size,
+                expected_items,
                 child_array.len()
             ));
         }
@@ -167,7 +160,8 @@ impl ArrayReader for FixedSizeListArrayReader {
             child_array.to_data()
         } else {
             let data = child_array.to_data();
-            let mut builder = MutableArrayData::new(vec![&data], true, list_len * self.fixed_size);
+            let mut builder = MutableArrayData::try_new(vec![&data], true, output_items)
+                .map_err(|e| general_err!("{}", e))?;
             let mut src_idx = 0;
             for &d in &boundary_defs {
                 if d >= self.def_level {
@@ -184,13 +178,16 @@ impl ArrayReader for FixedSizeListArrayReader {
             builder.freeze()
         };
 
-        debug_assert_eq!(child_data.len(), list_len * self.fixed_size);
+        debug_assert_eq!(child_data.len(), output_items);
 
         let mut list_builder = ArrayData::builder(self.get_data_type().clone())
             .len(list_len)
             .add_child_data(child_data);
 
-        if self.nullable {
+        // A required list still needs a validity bitmap when an ancestor is null for
+        // some rows: those rows hold `fixed_size` null items, which a required item field
+        // allows only where the list itself is null. The ancestor masks the list's nulls.
+        if self.nullable || items_count != list_len {
             let mut validity = BooleanBufferBuilder::new(list_len);
             build_filtered_validity_bitmap(
                 &boundary_defs,
@@ -202,6 +199,8 @@ impl ArrayReader for FixedSizeListArrayReader {
             list_builder = list_builder.null_bit_buffer(Some(validity.into()));
         }
 
+        // SAFETY: the child holds `fixed_size` values for every list, including null lists,
+        // and the null bitmap has one bit per list
         let list_data = unsafe { list_builder.build_unchecked() };
         Ok(Arc::new(FixedSizeListArray::from(list_data)))
     }
@@ -231,13 +230,13 @@ mod tests {
         array_reader::{ListArrayReader, test_util::make_int32_page_reader},
         arrow_reader::{ArrowReaderBuilder, ArrowReaderOptions, ParquetRecordBatchReader},
     };
-    use arrow::datatypes::{Field, Int32Type};
+    use arrow::datatypes::{Field, Fields, Int32Type, UInt32Type};
     use arrow_array::{
-        FixedSizeListArray, ListArray, PrimitiveArray, RecordBatch,
+        FixedSizeListArray, ListArray, PrimitiveArray, RecordBatch, StructArray, UInt32Array,
         builder::{FixedSizeListBuilder, Int32Builder, ListBuilder},
         cast::AsArray,
     };
-    use arrow_buffer::Buffer;
+    use arrow_buffer::{Buffer, NullBuffer};
     use arrow_data::ArrayDataBuilder;
     use arrow_schema::Schema;
     use bytes::Bytes;
@@ -627,5 +626,75 @@ mod tests {
             Some(vec![None, None, None, None]),
         ]);
         assert_eq!(col, &expected);
+    }
+
+    #[test]
+    fn test_required_list_under_nullable_struct() {
+        // A nullable struct holding a required fixed-size list of required items:
+        // [{l: [1, 2]}, null, null]. The list has no null of its own, but under the
+        // null structs the reader inserts null items, which the required item field
+        // only allows when the list masks them.
+        let item = Arc::new(Field::new("item", ArrowType::UInt32, false));
+        let list_type = ArrowType::FixedSizeList(Arc::clone(&item), 2);
+        let fields = Fields::from(vec![Field::new("l", list_type, false)]);
+        let list = FixedSizeListArray::new(
+            Arc::clone(&item),
+            2,
+            Arc::new(UInt32Array::from(vec![1, 2, 0, 0, 0, 0])),
+            None,
+        );
+        let structs = StructArray::new(
+            fields.clone(),
+            vec![Arc::new(list)],
+            Some(NullBuffer::from(vec![true, false, false])),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            ArrowType::Struct(fields),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(structs)]).unwrap();
+
+        let mut buffer = Vec::with_capacity(1024);
+        let mut writer = ArrowWriter::try_new(&mut buffer, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let mut reader = ParquetRecordBatchReader::try_new(Bytes::from(buffer), 1024).unwrap();
+        let actual = reader.next().unwrap().unwrap();
+        assert_eq!(actual.schema(), schema);
+
+        // What the reader builds passes the checks its constructors make
+        actual.column(0).to_data().validate_full().unwrap();
+        let read = actual.column(0).as_struct();
+        assert_eq!(
+            read.logical_nulls(),
+            Some(NullBuffer::from(vec![true, false, false]))
+        );
+        let read_list = read.column(0).as_fixed_size_list();
+        // The list is null where the struct is, which masks its null items
+        assert_eq!(
+            read_list.nulls(),
+            Some(&NullBuffer::from(vec![true, false, false]))
+        );
+        assert_eq!(read_list.values().as_primitive::<UInt32Type>().value(0), 1);
+        assert_eq!(read_list.values().as_primitive::<UInt32Type>().value(1), 2);
+        FixedSizeListArray::try_new(
+            Arc::clone(&item),
+            2,
+            Arc::clone(read_list.values()),
+            read_list.nulls().cloned(),
+        )
+        .unwrap();
+
+        // and so do the kernels that rebuild it
+        let column = actual.column(0).as_ref();
+        let taken = arrow_select::take::take(column, &UInt32Array::from(vec![2, 0]), None).unwrap();
+        assert_eq!(
+            taken.logical_nulls(),
+            Some(NullBuffer::from(vec![false, true]))
+        );
+        arrow_select::concat::concat(&[column, column]).unwrap();
+        arrow_select::interleave::interleave(&[column], &[(0, 2), (0, 0)]).unwrap();
     }
 }

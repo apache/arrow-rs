@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Parquet definition and repetition levels
 //!
@@ -383,15 +370,26 @@ impl LevelInfoBuilder {
     /// Finish this [`LevelInfoBuilder`] returning the [`ArrayLevels`] for the leaf columns
     /// as enumerated by a depth-first search
     fn finish(self) -> Vec<ArrayLevels> {
+        let mut leaves = Vec::with_capacity(1);
+        self.finish_into(&mut leaves);
+        leaves
+    }
+
+    /// Push the [`ArrayLevels`] of the leaf columns into `leaves` in depth-first order.
+    fn finish_into(self, leaves: &mut Vec<ArrayLevels>) {
         match self {
-            LevelInfoBuilder::Required(v, _, _) => v.finish(),
-            LevelInfoBuilder::Primitive(v) => vec![v],
+            LevelInfoBuilder::Required(v, _, _) => v.finish_into(leaves),
+            LevelInfoBuilder::Primitive(v) => leaves.push(v),
             LevelInfoBuilder::List(v, _, _, _, _)
             | LevelInfoBuilder::LargeList(v, _, _, _, _)
             | LevelInfoBuilder::FixedSizeList(v, _, _, _)
             | LevelInfoBuilder::ListView(v, _, _, _, _)
-            | LevelInfoBuilder::LargeListView(v, _, _, _, _) => v.finish(),
-            LevelInfoBuilder::Struct(v, _, _) => v.into_iter().flat_map(|l| l.finish()).collect(),
+            | LevelInfoBuilder::LargeListView(v, _, _, _, _) => v.finish_into(leaves),
+            LevelInfoBuilder::Struct(children, _, _) => {
+                for c in children {
+                    c.finish_into(leaves)
+                }
+            }
         }
     }
 
@@ -1292,8 +1290,10 @@ impl ArrayLevels {
         // When nni is empty (all-null chunk), start=0, end=0 → zero-length
         // array slice; write_batch_internal will process only the def/rep
         // levels and write no values.
-        let start = nni.first().copied().unwrap_or(0);
-        let end = nni.last().map_or(0, |&i| i + 1);
+        // Nested indices are in level order, not sorted: list views can list
+        // leaf slots backwards or repeat them, so span the full min..=max range.
+        let start = nni.iter().copied().min().unwrap_or(0);
+        let end = nni.iter().copied().max().map_or(0, |i| i + 1);
         // Shift indices to be relative to the sliced array.
         let non_null_indices = nni.iter().map(|&idx| idx - start).collect();
         // Slice the array to the computed range.
@@ -2823,6 +2823,49 @@ mod tests {
         assert_eq!(sliced.def_levels, LevelData::Materialized(vec![0, 0]));
         assert_eq!(sliced.non_null_indices, Vec::<usize>::new());
         assert_eq!(sliced.array.len(), 0);
+    }
+
+    #[test]
+    fn test_slice_for_chunk_unsorted_and_duplicate_indices() {
+        // Reversed and overlapping indices as produced by ListViewArray.
+        let array: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60]));
+        let logical_nulls = array.logical_nulls();
+        let levels = ArrayLevels {
+            def_levels: LevelData::Materialized(vec![2, 2, 2, 2, 2]),
+            rep_levels: LevelData::Materialized(vec![0, 1, 0, 1, 0]),
+            non_null_indices: vec![4, 2, 5, 2, 4],
+            max_def_level: 2,
+            max_rep_level: 1,
+            array,
+            logical_nulls,
+            validation_error: None,
+        };
+
+        // Chunk 0: indices [4, 2] -> min=2, max=4 -> array slice [2..5] = [30, 40, 50]
+        let chunk0 = levels.slice_for_chunk(&CdcChunk {
+            level_offset: 0,
+            num_levels: 2,
+            value_offset: 0,
+            num_values: 2,
+        });
+        assert_eq!(chunk0.non_null_indices, vec![2, 0]);
+        assert_eq!(
+            chunk0.array.as_primitive::<Int32Type>().values(),
+            &[30, 40, 50]
+        );
+
+        // Chunk 1: indices [5, 2, 4] -> min=2, max=5 -> array slice [2..6] = [30, 40, 50, 60]
+        let chunk1 = levels.slice_for_chunk(&CdcChunk {
+            level_offset: 2,
+            num_levels: 3,
+            value_offset: 2,
+            num_values: 3,
+        });
+        assert_eq!(chunk1.non_null_indices, vec![3, 0, 2]);
+        assert_eq!(
+            chunk1.array.as_primitive::<Int32Type>().values(),
+            &[30, 40, 50, 60]
+        );
     }
 
     #[test]
