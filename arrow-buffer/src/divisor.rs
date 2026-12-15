@@ -639,7 +639,10 @@ divisor_enum!(
         /// passes `i256` values through memory. Check that the loop's generated code makes no
         /// call, and if it does, mark the closure `#[inline(always)]`. Stable Rust accepts the
         /// attribute on a closure passed as an argument or at the end of a block, but not on one
-        /// bound directly with `let`, so write `let f = { #[inline(always)] move |n| ... };`.
+        /// bound directly with `let`, so write `let f = { #[inline(always)] move |n| ... };`. The
+        /// attribute doesn't always remove the call: in a loop that visits slots through a closure
+        /// of its own, such as `PrimitiveArray::try_unary`'s, LLVM can keep that closure out of
+        /// line instead.
     ],
     /// A divisor whose magnitude is a power of two
     PowerOfTwo(PowerOfTwoDivisorI256),

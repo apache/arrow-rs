@@ -249,11 +249,11 @@ macro_rules! impl_scalar_div_rem {
                 let max = $from_narrow(<$narrow>::MAX);
                 // ORs `v ^ (v >> sign)` over every value, null slots included, so it doesn't read
                 // the null buffer. A large value in a null slot only sends the array to the wider
-                // divisor. Every `v` is then between `-magnitude - 1` and `magnitude`,
-                // so `magnitude <= max` puts every `v` in `$narrow`. An OR needs no comparison per
+                // divisor. Every `v` is then between `-magnitude - 1` and `magnitude`, so
+                // `magnitude <= max` puts every `v` in `$narrow`. An OR needs no comparison per
                 // value, but can exceed the largest value by up to 2x, so an array close to the
-                // bound takes the wider divisor. The pass runs only for a divisor that fits. A
-                // divisor of -1 would overflow for `$narrow::MIN`, and isn't positive
+                // bound takes the wider divisor. A divisor of -1 would overflow for `$narrow::MIN`,
+                // and isn't positive
                 if Self::ZERO < divisor && divisor <= max {
                     let sign = (size_of::<$t>() * 8 - 1) as u8;
                     let magnitude = values
@@ -634,8 +634,9 @@ where
             self.input_scale,
             self.output_precision,
             self.output_scale,
-            // Each loop calls this once per value. Without the attribute, LLVM keeps the `i256`
-            // division out of line, which costs a call and passes `i256` values through memory
+            // Without the attribute, LLVM keeps the `i256` division out of line in the `unary`
+            // loop. The `unary_opt` and `try_unary` loops still call a closure for each `i256`
+            // value, which no attribute here removes
             #[inline(always)]
             move |x| {
                 let (q, r) = div_rem(x);
