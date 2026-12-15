@@ -22,7 +22,7 @@ bench = false
 # force_validate runs full data validation for all arrays that are created
 # this is not enabled by default as it is too computationally expensive
 # but is run as part of our CI checks
-force_validate = []
+force_validate = ["arrow-buffer/force_validate"]
 # Enable ffi support
 ffi = ["arrow-schema/ffi"]
 # Enable memory tracking support
@@ -41,6 +41,7 @@ num-traits = { version = "0.2.19", default-features = false, features = ["std"] 
 half = { version = "2.1", default-features = false }
 
 [dev-dependencies]
+rstest = { workspace = true }
 
 [build-dependencies]
 

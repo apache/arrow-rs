@@ -34,6 +34,7 @@ prost-types = { version = "0.14.1", default-features = false }
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt", "rt-multi-thread"], optional = true }
 tonic = { version = "=0.14.9", default-features = false, features = ["transport", "codegen", "router"] }
 tonic-prost = { version = "=0.14.9", default-features = false }
+tonic-reflection = { version = "0.14.9", default-features = false, features = ["server"], optional = true }
 
 # CLI-related dependencies
 anyhow = { version = "1.0", optional = true }
@@ -47,6 +48,7 @@ all-features = true
 [features]
 default = []
 flight-sql = ["dep:arrow-arith", "dep:arrow-ord", "dep:arrow-row", "dep:arrow-select", "dep:arrow-string"]
+reflection = ["dep:tonic-reflection"]
 tls-aws-lc= ["tonic/tls-aws-lc"]
 tls-native-roots = ["tonic/tls-native-roots"]
 tls-ring = ["tonic/tls-ring"]
@@ -65,6 +67,7 @@ http = "1.1.0"
 http-body = "1.0.0"
 hyper-util = "0.1"
 pin-project-lite = "0.2"
+rstest = { workspace = true }
 tempfile = "3.3"
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["net"] }
@@ -73,7 +76,7 @@ uuid = { version = "1.10.0", features = ["v4"] }
 
 [[example]]
 name = "flight_sql_server"
-required-features = ["flight-sql", "tls-ring"]
+required-features = ["flight-sql", "tls-ring", "reflection"]
 
 [[bin]]
 name = "flight_sql_client"
