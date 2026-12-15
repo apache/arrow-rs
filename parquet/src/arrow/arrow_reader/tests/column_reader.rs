@@ -282,7 +282,7 @@ fn test_interval_day_time_column_reader() {
     run_single_column_reader_tests::<FixedLenByteArrayType, _, RandFixedLenGen>(
         12,
         ConvertedType::INTERVAL,
-        Some(ArrowDataType::Interval(IntervalUnit::DayTime)),
+        None,
         |vals| {
             Arc::new(
                 vals.iter()

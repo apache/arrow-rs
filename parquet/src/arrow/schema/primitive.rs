@@ -314,8 +314,10 @@ fn from_fixed_len_byte_array(
                     "INTERVAL must be a Fixed Length Byte Array with length 12, got {type_length}"
                 )));
             }
-            // MonthDayNano is the only unit that holds all three fields
-            Ok(DataType::Interval(IntervalUnit::MonthDayNano))
+            // There is currently no reliable way of determining which IntervalUnit
+            // to return. Thus without the original Arrow schema, the results
+            // would be incorrect if all 12 bytes of the interval are populated
+            Ok(DataType::Interval(IntervalUnit::DayTime))
         }
         (Some(LogicalType::Float16), _) => {
             if type_length == 2 {
@@ -439,7 +441,7 @@ mod tests {
     fn interval_accepts_length_12() {
         assert_eq!(
             convert_primitive(&flba_interval(12), None).unwrap(),
-            DataType::Interval(IntervalUnit::MonthDayNano)
+            DataType::Interval(IntervalUnit::DayTime)
         );
     }
 }
