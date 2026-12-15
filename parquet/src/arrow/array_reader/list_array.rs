@@ -125,19 +125,6 @@ impl<OffsetSize: OffsetSizeTrait> ArrayReader for ListArrayReader<OffsetSize> {
         let mut list_offsets: Vec<OffsetSize> = Vec::with_capacity(levels_len + 1);
         let mut validity = self.nullable.then(|| BooleanBufferBuilder::new(levels_len));
 
-        // Count direct child values of this list.
-        //
-        // `d >= self.def_level` excludes null/empty parent lists: an empty
-        // list is encoded as `d == self.def_level - 1` (a null list lower
-        // still), so it carries no child value and must not advance the
-        // offset. Emptiness is handled by this definition-level guard, not
-        // by the repetition level.
-        //
-        // `r <= self.rep_level` (not `==`) keeps only direct children: the
-        // first element of each list has `r < self.rep_level` (it coincides
-        // with an outer/row boundary), so `==` would drop it; continuation
-        // entries of a nested child's own list have `r > self.rep_level` and
-        // are excluded.
         let cur_offset = count_list_children(
             def_levels,
             rep_levels,
@@ -205,6 +192,16 @@ impl<OffsetSize: OffsetSizeTrait> ArrayReader for ListArrayReader<OffsetSize> {
 }
 
 /// Pushes each list's start offset (and validity) and returns the number of child values.
+///
+/// `d >= def_level` excludes null/empty parent lists: an empty list is encoded
+/// as `d == def_level - 1` (a null list lower still), so it carries no child
+/// value and must not advance the offset. Emptiness is handled by this
+/// definition-level guard, not by the repetition level.
+///
+/// `r <= rep_level` (not `==`) keeps only direct children: the first element
+/// of each list has `r < rep_level` (it coincides with an outer/row boundary),
+/// so `==` would drop it; continuation entries of a nested child's own list
+/// have `r > rep_level` and are excluded.
 // Not inlined: inside `consume_batch` LLVM keeps the count or the level
 // thresholds on the stack and reloads them on every level.
 #[inline(never)]
