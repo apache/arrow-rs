@@ -632,6 +632,13 @@ divisor_enum!(
         /// in `i128` but not in `i256`. A divisor that doesn't fit in `i128` gives a quotient of 0
         /// and leaves the value as the remainder, except that `i128::MIN / 2^127` is -1 with a
         /// remainder of 0.
+        ///
+        /// A division by [`Self::AddIndicator`] is a few hundred instructions. Its
+        /// `wrapping_div_rem` is `#[inline(always)]`, but LLVM can still keep a closure that calls
+        /// it out of line when a loop calls that closure, which costs a call for each value and
+        /// passes `i256` values through memory. Check that the loop's generated code makes no
+        /// call, and if it does, mark the closure `#[inline(always)]`. Stable Rust accepts the
+        /// attribute on a closure passed as an argument, but not on one bound with `let`.
     ],
     /// A divisor whose magnitude is a power of two
     PowerOfTwo(PowerOfTwoDivisorI256),
