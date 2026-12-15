@@ -197,10 +197,13 @@ macro_rules! visit_divisor {
     ($visitor:expr, $d:expr, $divisor:ident, $to:expr, $from:expr) => {{
         let (to, from) = ($to, $from);
         match $divisor::new(to($d)) {
-            Some($divisor::AddIndicator(d)) => $visitor.visit(move |n| {
-                let (q, r) = d.wrapping_div_rem(to(n));
-                (from(q), from(r))
-            }),
+            Some($divisor::AddIndicator(d)) => $visitor.visit(
+                #[inline(always)]
+                move |n| {
+                    let (q, r) = d.wrapping_div_rem(to(n));
+                    (from(q), from(r))
+                },
+            ),
             d => {
                 let plain = $d;
                 $visitor.visit(move |n| match d {
@@ -630,6 +633,9 @@ where
             self.input_scale,
             self.output_precision,
             self.output_scale,
+            // Each loop calls this once per value. Without the attribute, LLVM keeps the `i256`
+            // division out of line, which costs a call and passes `i256` values through memory
+            #[inline(always)]
             move |x| {
                 let (q, r) = div_rem(x);
                 round_half_away(q, r, max_down)
