@@ -359,12 +359,14 @@ impl StreamDecoder {
 ///     vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
 /// ).unwrap();
 ///
+/// // write IPC directly to a single buffer
 /// let mut bytes = Vec::new();
 /// let mut w = StreamWriter::try_new(&mut bytes, schema.as_ref()).unwrap();
 /// w.write(&batch).unwrap();
 /// w.finish().unwrap();
 /// drop(w);
 ///
+/// // BufferStreamReader reads directly from the buffer, with zero-copy decoding where possible
 /// let mut reader = BufferStreamReader::try_new(Buffer::from(bytes)).unwrap();
 /// assert_eq!(reader.schema().as_ref(), schema.as_ref());
 /// let read = reader.next().unwrap().unwrap();

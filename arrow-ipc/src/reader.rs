@@ -4,6 +4,20 @@
 
 //! Arrow IPC File and Stream Readers
 //!
+//! # Available Readers
+//!
+//! | Reader                 | Format | Input                                   | Copies message bodies? | Use when                                         |
+//! | ---------------------- | ------ | --------------------------------------- | ---------------------- | ------------------------------------------------ |
+//! | [`StreamReader`]       | stream | any [`Read`]                            | Yes                    | Reading from a socket, pipe, or file             |
+//! | [`BufferStreamReader`] | stream | one complete [`Buffer`]                 | No (1)                 | The whole stream is already in memory            |
+//! | [`StreamDecoder`]      | stream | [`Buffer`] chunks, pushed by the caller | No (1) (2)             | Chunked or async sources, such as object storage |
+//! | [`FileReader`]         | file   | [`Read`] + [`Seek`]                     | Yes                    | Random access to a file                          |
+//! | [`FileDecoder`]        | file   | [`Buffer`]s located by the caller       | No (1)                 | Memory-mapped files or custom IO                 |
+//!
+//! (1) Assuming the data is uncompressed and properly aligned.
+//!
+//! (2) Assuming the message is within one chunk.
+//!
 //! # Notes
 //!
 //! The [`FileReader`] and [`StreamReader`] have similar interfaces,
