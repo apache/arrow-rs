@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Contains implementations of the reader traits FileReader, RowGroupReader and PageReader
 //! Also contains implementations of the ChunkReader for files (with buffering) and byte arrays (RAM)
@@ -888,10 +875,10 @@ impl SerializedPageReaderContext {
                 }
             }
             Some(page_crypto_context) => {
-                let data_decryptor = page_crypto_context.data_decryptor();
+                let metadata_decryptor = page_crypto_context.metadata_decryptor();
                 let aad = page_crypto_context.create_page_header_aad()?;
 
-                let buf = read_and_decrypt(data_decryptor, input, aad.as_ref()).map_err(|_| {
+                let buf = read_and_decrypt(metadata_decryptor, input, aad.as_ref()).map_err(|_| {
                     ParquetError::General(format!(
                         "Error decrypting page header for column {}, decryption key may be wrong",
                         page_crypto_context.column_ordinal
@@ -2233,6 +2220,29 @@ mod tests {
             ret.err().unwrap().to_string(),
             "Parquet error: Expected list element type of Struct but got List"
         );
+    }
+
+    #[test]
+    fn test_file_reader_empty_row_groups_with_zero_list_header() {
+        let schema = parse_message_type("message test_schema { OPTIONAL INT32 k; }").unwrap();
+        let mut out = Vec::new();
+        SerializedFileWriter::new(&mut out, Arc::new(schema), Default::default())
+            .unwrap()
+            .close()
+            .unwrap();
+
+        // fastparquet writes the empty row_groups list header as 0x00 instead
+        // of 0x0C (size 0, struct). Patch the footer to match: num_rows = 0
+        // (field 3, i64) followed by the row_groups field header and list header.
+        let pos = out
+            .windows(4)
+            .position(|w| w == [0x16, 0x00, 0x19, 0x0C])
+            .expect("empty row_groups list header not found in footer");
+        out[pos + 3] = 0x00;
+
+        let reader = SerializedFileReader::new(Bytes::from(out)).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 0);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 0);
     }
 
     #[test]

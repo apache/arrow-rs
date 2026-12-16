@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Set algebra backing [`RowSelection::and_then`], [`RowSelection::intersection`]
 //! and [`RowSelection::union`]
@@ -24,6 +11,7 @@
 
 use super::boolean::{MaskSelection, boolean_mask_from_selectors};
 use super::{MaskRunIter, RowSelection, RowSelectionInner, RowSelector};
+use crate::arrow::buffer::bit_util::and_then_dense_masks;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, MutableBuffer, bit_util};
 use std::cmp::Ordering;
 use std::iter::Peekable;
@@ -397,46 +385,6 @@ fn and_then_sparse_masks(mask: &BooleanBuffer, other: &BooleanBuffer) -> Boolean
     }
 
     builder.finish()
-}
-
-/// Scatters the next `mask_word.count_ones()` bits of `other` into each mask word.
-/// Requires `other.len() == mask.count_set_bits()`.
-#[inline(never)]
-fn and_then_dense_masks(mask: &BooleanBuffer, other: &BooleanBuffer) -> BooleanBuffer {
-    debug_assert_eq!(other.len(), mask.count_set_bits());
-
-    let mut other_chunks = other.bit_chunks().iter_padded();
-    let mut other_remaining = other.len();
-    let mut pending = 0_u128;
-    let mut pending_len = 0;
-    let mut output = MutableBuffer::with_capacity(mask.len().div_ceil(8));
-
-    for mask_word in mask
-        .bit_chunks()
-        .iter_padded()
-        .take(mask.len().div_ceil(64))
-    {
-        let selected = mask_word.count_ones() as usize;
-        while pending_len < selected {
-            let chunk = other_chunks
-                .next()
-                .expect("validated other length matches selected row count");
-            let chunk_len = other_remaining.min(64);
-            pending |= (chunk as u128) << pending_len;
-            pending_len += chunk_len;
-            other_remaining -= chunk_len;
-        }
-
-        let values = pending as u64;
-        output.extend_from_slice(&bit_util::expand(values, mask_word).to_le_bytes());
-        pending >>= selected;
-        pending_len -= selected;
-    }
-
-    debug_assert_eq!(other_remaining, 0);
-    debug_assert_eq!(pending_len, 0);
-    output.truncate(mask.len().div_ceil(8));
-    BooleanBuffer::new(output.into(), 0, mask.len())
 }
 
 #[cfg(test)]

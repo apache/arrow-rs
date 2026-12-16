@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::cast::*;
 use crate::parse::{DecimalParseError, parse_decimal_checked};
@@ -38,6 +25,17 @@ pub trait DecimalCast: Sized {
 
     /// Convert a decimal from a f64
     fn from_f64(n: f64) -> Option<Self>;
+
+    /// Multiply, returning `None` on overflow
+    ///
+    /// Unlike [`ArrowNativeTypeOp::mul_checked`], this does not build an error
+    /// message, which keeps per-value closures small enough to inline.
+    fn mul_checked_opt(self, rhs: Self) -> Option<Self>
+    where
+        Self: ArrowNativeTypeOp,
+    {
+        self.mul_checked(rhs).ok()
+    }
 }
 
 impl DecimalCast for i32 {
@@ -63,6 +61,11 @@ impl DecimalCast for i32 {
 
     fn from_f64(n: f64) -> Option<Self> {
         n.to_i32()
+    }
+
+    #[inline]
+    fn mul_checked_opt(self, rhs: Self) -> Option<Self> {
+        self.checked_mul(rhs)
     }
 }
 
@@ -92,6 +95,11 @@ impl DecimalCast for i64 {
         // in arrow-buffer that behaves differently.
         num_traits::ToPrimitive::to_i64(&n)
     }
+
+    #[inline]
+    fn mul_checked_opt(self, rhs: Self) -> Option<Self> {
+        self.checked_mul(rhs)
+    }
 }
 
 impl DecimalCast for i128 {
@@ -117,6 +125,11 @@ impl DecimalCast for i128 {
 
     fn from_f64(n: f64) -> Option<Self> {
         n.to_i128()
+    }
+
+    #[inline]
+    fn mul_checked_opt(self, rhs: Self) -> Option<Self> {
+        self.checked_mul(rhs)
     }
 }
 
@@ -144,6 +157,11 @@ impl DecimalCast for i256 {
     fn from_f64(n: f64) -> Option<Self> {
         i256::from_f64(n)
     }
+
+    #[inline]
+    fn mul_checked_opt(self, rhs: Self) -> Option<Self> {
+        self.checked_mul(rhs)
+    }
 }
 
 /// Construct closures to upscale decimals from `(input_precision, input_scale)` to
@@ -156,8 +174,7 @@ impl DecimalCast for i256 {
 ///
 /// Returns `None` if the required scale increase `delta_scale = output_scale - input_scale`
 /// exceeds the supported precomputed precision table `O::MAX_FOR_EACH_PRECISION`.
-/// In that case, the caller should treat this as an overflow for the output scale
-/// and handle it accordingly (e.g., return a cast error).
+/// In that case, non-zero values overflow the output scale while zero values remain representable.
 #[expect(clippy::type_complexity)]
 fn make_upscaler<I: DecimalType, O: DecimalType>(
     input_precision: u8,
@@ -180,7 +197,7 @@ where
     // handling, which is faster and simpler for scaling by 10^delta_scale.
     let max = O::MAX_FOR_EACH_PRECISION.get(delta_scale as usize)?;
     let mul = max.add_wrapping(O::Native::ONE);
-    let f_fallible = move |x| O::Native::from_decimal(x)?.mul_checked(mul).ok();
+    let f_fallible = move |x| O::Native::from_decimal(x)?.mul_checked_opt(mul);
 
     // if the gain in precision (digits) is greater than the multiplication due to scaling
     // every number will fit into the output type
@@ -239,11 +256,12 @@ where
         // div is >= 10 and so this cannot overflow
         let (d, r) = x.div_rem_wrapping(div);
 
-        // Round result
-        let adjusted = match x >= I::Native::ZERO {
-            true if r >= half => d.add_wrapping(I::Native::ONE),
-            false if r <= half_neg => d.sub_wrapping(I::Native::ONE),
-            _ => d,
+        // Round half away from zero. Whether a value rounds depends on the
+        // data, so select the result instead of branching on it.
+        let adjusted = if x >= I::Native::ZERO {
+            std::hint::select_unpredictable(r >= half, d.add_wrapping(I::Native::ONE), d)
+        } else {
+            std::hint::select_unpredictable(r <= half_neg, d.sub_wrapping(I::Native::ONE), d)
         };
         O::Native::from_decimal(adjusted)
     };
@@ -290,9 +308,9 @@ where
 /// The function first validates that the requested precision and scale are supported for
 /// both the source and destination decimal types. It then either upscales (multiplying
 /// by an appropriate power of ten) or downscales (dividing with rounding) the input value.
-/// When the scaling factor exceeds the precision table of the destination type, the value
-/// is treated as an overflow for upscaling, or rounded to zero for downscaling (as any
-/// possible result would be zero at the requested scale).
+/// When the scaling factor exceeds the precision table of the destination type, zero remains
+/// representable while non-zero values overflow for upscaling, or rounded to zero for downscaling
+/// (as any possible result would be zero at the requested scale).
 ///
 /// This mirrors the column-oriented helpers of decimal casting but operates on a single value
 /// (row-level) instead of an entire array.
@@ -313,9 +331,14 @@ where
     validate_decimal_precision_and_scale::<O>(output_precision, output_scale).ok()?;
 
     if input_scale <= output_scale {
-        let (f, f_infallible) =
-            make_upscaler::<I, O>(input_precision, input_scale, output_precision, output_scale)?;
-        apply_rescaler::<I, O>(value, output_precision, f, f_infallible)
+        if let Some((f, f_infallible)) =
+            make_upscaler::<I, O>(input_precision, input_scale, output_precision, output_scale)
+        {
+            apply_rescaler::<I, O>(value, output_precision, f, f_infallible)
+        } else {
+            // Scale increase exceeds supported precision table; zero remains representable, non-zero overflows
+            (value == I::Native::ZERO).then_some(O::Native::ZERO)
+        }
     } else {
         let Some((f, f_infallible)) =
             make_downscaler::<I, O>(input_precision, input_scale, output_precision, output_scale)
@@ -434,13 +457,17 @@ where
             cast_options,
         )
     } else {
-        // Scale increase exceeds supported precision; return overflow error
-        Err(ArrowError::CastError(format!(
-            "Cannot cast to {}({}, {}). Value overflows for output scale",
-            O::PREFIX,
+        // Scale increase exceeds supported precision table; non-zero values overflow
+        // while zero remains representable.
+        let f_fallible = move |x| (x == I::Native::ZERO).then_some(O::Native::ZERO);
+        apply_decimal_cast(
+            array,
             output_precision,
-            output_scale
-        )))
+            output_scale,
+            f_fallible,
+            None::<fn(I::Native) -> O::Native>,
+            cast_options,
+        )
     }
 }
 
@@ -653,11 +680,9 @@ pub(crate) fn cast_string_to_decimal<T: DecimalType, Offset: OffsetSizeTrait>(
             scale,
             cast_options,
         )?,
-        other => {
-            return Err(ArrowError::ComputeError(format!(
-                "Cannot cast {other:?} to decimal",
-            )));
-        }
+        _ => unreachable!(
+            "cast_to_decimal only calls cast_string_to_decimal for Utf8, LargeUtf8, or Utf8View"
+        ),
     };
 
     Ok(Arc::new(result))
@@ -894,23 +919,6 @@ where
     Ok(Arc::new(value_builder.finish()))
 }
 
-/// Cast a decimal array to a floating point array.
-///
-/// Conversion is lossy and follows standard floating point semantics. Values
-/// that exceed the representable range become `INFINITY` or `-INFINITY` without
-/// returning an error.
-pub(crate) fn cast_decimal_to_float<D: DecimalType, T: ArrowPrimitiveType, F>(
-    array: &dyn Array,
-    op: F,
-) -> Result<ArrayRef, ArrowError>
-where
-    F: Fn(D::Native) -> T::Native,
-{
-    let array = array.as_primitive::<D>();
-    let array = array.unary::<_, T>(op);
-    Ok(Arc::new(array))
-}
-
 /// Convert an integer to a decimal native value without wrapping.
 ///
 /// `AsPrimitive` / `as` silently truncates when the source is wider than `M`
@@ -1044,7 +1052,7 @@ where
         } else if cast_options.safe {
             array.unary_opt::<_, D>(|v| {
                 let v = integer_to_decimal_native::<_, M>(v)
-                    .and_then(|v| v.mul_checked(scale_factor).ok())?;
+                    .and_then(|v| v.mul_checked_opt(scale_factor))?;
                 (D::is_valid_decimal_precision(v, precision)).then_some(v)
             })
         } else {
@@ -1084,20 +1092,14 @@ where
         Int16 => cast_decimal_to_integer::<D, Int16Type>(array, *scale, cast_options),
         Int32 => cast_decimal_to_integer::<D, Int32Type>(array, *scale, cast_options),
         Int64 => cast_decimal_to_integer::<D, Int64Type>(array, *scale, cast_options),
-        Float16 => cast_decimal_to_float::<D, Float16Type, _>(array, |x| {
-            half::f16::from_f64(single_decimal_to_float_lossy::<D, F>(
-                &as_float,
-                x,
-                <i32 as From<i8>>::from(*scale),
-            ))
-        }),
+        Float16 => cast_decimal_to_f16::<D, F>(array, &as_float, *scale),
         Float32 => cast_decimal_to_f32::<D, F>(array, &as_float, *scale),
         Float64 => cast_decimal_to_f64::<D, F>(array, &as_float, *scale),
         Utf8View => value_to_string_view(array, cast_options),
         Utf8 => value_to_string::<i32>(array, cast_options),
         LargeUtf8 => value_to_string::<i64>(array, cast_options),
         Null => Ok(new_null_array(to_type, array.len())),
-        _ => Err(ArrowError::CastError(format!(
+        _ => Err(ArrowError::InvalidArgumentError(format!(
             "Casting from {from_type} to {to_type} not supported"
         ))),
     }
@@ -1189,7 +1191,7 @@ where
         }
         LargeUtf8 => cast_string_to_decimal::<D, i64>(array, *precision, *scale, cast_options),
         Null => Ok(new_null_array(to_type, array.len())),
-        _ => Err(ArrowError::CastError(format!(
+        _ => Err(ArrowError::InvalidArgumentError(format!(
             "Casting from {from_type} to {to_type} not supported"
         ))),
     }
@@ -1387,5 +1389,25 @@ mod tests {
     fn test_rescale_decimal_invalid_output_precision_scale_returns_none() {
         let result = rescale_decimal::<Decimal128Type, Decimal128Type>(123_i128, 38, 38, 39, 39);
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_rescale_decimal_upscale_large_delta() {
+        // Delta scale 40 exceeds Decimal128 table (38 max precision)
+        let zero = rescale_decimal::<Decimal128Type, Decimal128Type>(0_i128, 5, -2, 38, 38);
+        assert_eq!(zero, Some(0_i128));
+
+        let non_zero = rescale_decimal::<Decimal128Type, Decimal128Type>(1_i128, 5, -2, 38, 38);
+        assert_eq!(non_zero, None);
+
+        let negative = rescale_decimal::<Decimal128Type, Decimal128Type>(-1_i128, 5, -2, 38, 38);
+        assert_eq!(negative, None);
+
+        // Delta scale 19 exceeds Decimal32 table (9 max precision)
+        let zero_d32 = rescale_decimal::<Decimal32Type, Decimal32Type>(0_i32, 3, -10, 9, 9);
+        assert_eq!(zero_d32, Some(0_i32));
+
+        let non_zero_d32 = rescale_decimal::<Decimal32Type, Decimal32Type>(1_i32, 3, -10, 9, 9);
+        assert_eq!(non_zero_d32, None);
     }
 }

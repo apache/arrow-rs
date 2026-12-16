@@ -1,19 +1,7 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
 use std::{array::TryFromSliceError, borrow::Cow, ops::Range, str};
 
 use crate::VariantPathElement;
@@ -69,6 +57,7 @@ pub(crate) fn array_from_slice<const N: usize>(
         .map_err(|e: TryFromSliceError| ArrowError::InvalidArgumentError(e.to_string()))
 }
 
+#[inline]
 pub(crate) fn first_byte_from_slice(slice: &[u8]) -> Result<u8, ArrowError> {
     slice
         .first()
@@ -83,58 +72,45 @@ pub(crate) fn string_from_slice(
     offset: usize,
     range: Range<usize>,
 ) -> Result<&str, ArrowError> {
-    let offset_buffer = slice_from_slice_at_offset(slice, offset, range)?;
+    str_from_bytes(slice_from_slice_at_offset(slice, offset, range)?)
+}
 
+/// Interprets `bytes` as a UTF-8 string.
+#[inline]
+pub(crate) fn str_from_bytes(bytes: &[u8]) -> Result<&str, ArrowError> {
     //Use simdutf8 by default
     #[cfg(feature = "simdutf8")]
     {
-        simdutf8::basic::from_utf8(offset_buffer).map_err(|_| {
+        simdutf8::basic::from_utf8(bytes).map_err(|_| {
             // Use simdutf8::compat to return details about the decoding error
-            let e = simdutf8::compat::from_utf8(offset_buffer).unwrap_err();
+            let e = simdutf8::compat::from_utf8(bytes).unwrap_err();
             ArrowError::InvalidArgumentError(format!("encountered non UTF-8 data: {e}"))
         })
     }
 
     //Use std::str if simdutf8 is not enabled
     #[cfg(not(feature = "simdutf8"))]
-    str::from_utf8(offset_buffer)
+    str::from_utf8(bytes)
         .map_err(|_| ArrowError::InvalidArgumentError("invalid UTF-8 string".to_string()))
 }
 
-/// Performs a binary search over a range using a fallible key extraction function; a failed key
-/// extraction immediately terminates the search.
+/// Binary search over `range` with a fallible comparison, which returns the first error it hits.
 ///
-/// This is similar to the standard library's `binary_search_by`, but generalized to ranges instead
-/// of slices.
-///
-/// # Arguments
-/// * `range` - The range to search in
-/// * `target` - The target value to search for
-/// * `key_extractor` - A function that extracts a comparable key from slice elements.
-///   This function can fail and return None.
-///
-/// # Returns
-/// * `Some(Ok(index))` - Element found at the given index
-/// * `Some(Err(index))` - Element not found, but would be inserted at the given index
-/// * `None` - Key extraction failed
-pub(crate) fn try_binary_search_range_by<F>(
+/// Returns the index for which `cmp` returns [`Ordering::Equal`], if any.
+pub(crate) fn try_binary_search_range_by(
     range: Range<usize>,
-    cmp: F,
-) -> Option<Result<usize, usize>>
-where
-    F: Fn(usize) -> Option<Ordering>,
-{
+    cmp: impl Fn(usize) -> Result<Ordering, ArrowError>,
+) -> Result<Option<usize>, ArrowError> {
     let Range { mut start, mut end } = range;
     while start < end {
         let mid = start + (end - start) / 2;
         match cmp(mid)? {
-            Ordering::Equal => return Some(Ok(mid)),
+            Ordering::Equal => return Ok(Some(mid)),
             Ordering::Greater => end = mid,
             Ordering::Less => start = mid + 1,
         }
     }
-
-    Some(Err(start))
+    Ok(None)
 }
 
 /// Verifies the expected size of type T, for a type that should only grow if absolutely necessary.

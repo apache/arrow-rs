@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use bytes::Bytes;
 
@@ -21,7 +8,7 @@ use crate::encodings::rle::{MAX_RLE_DICTIONARY_BIT_WIDTH, RleDecoder};
 use crate::errors::{ParquetError, Result};
 
 /// Decoder for `Encoding::RLE_DICTIONARY` indices
-pub struct DictIndexDecoder {
+pub(crate) struct DictIndexDecoder {
     /// Decoder for the dictionary offsets array
     decoder: RleDecoder,
 
@@ -42,7 +29,7 @@ pub struct DictIndexDecoder {
 impl DictIndexDecoder {
     /// Create a new [`DictIndexDecoder`] with the provided data page, the number of levels
     /// associated with this data page, and the number of non-null values (if known)
-    pub fn new(data: Bytes, num_levels: usize, num_values: Option<usize>) -> Result<Self> {
+    pub(crate) fn new(data: Bytes, num_levels: usize, num_values: Option<usize>) -> Result<Self> {
         let bit_width = *data
             .first()
             .ok_or_else(|| general_err!("dictionary index page is empty"))?;
@@ -68,7 +55,11 @@ impl DictIndexDecoder {
     ///
     /// Will short-circuit and return on error
     #[inline(always)]
-    pub fn read<F: FnMut(&[i32]) -> Result<()>>(&mut self, len: usize, mut f: F) -> Result<usize> {
+    pub(crate) fn read<F: FnMut(&[i32]) -> Result<()>>(
+        &mut self,
+        len: usize,
+        mut f: F,
+    ) -> Result<usize> {
         let total_to_read = len.min(self.max_remaining_values);
 
         let mut values_read = 0;
@@ -99,7 +90,7 @@ impl DictIndexDecoder {
     }
 
     /// Skip up to `to_skip` values, returning the number of values skipped
-    pub fn skip(&mut self, to_skip: usize) -> Result<usize> {
+    pub(crate) fn skip(&mut self, to_skip: usize) -> Result<usize> {
         let to_skip = to_skip.min(self.max_remaining_values);
 
         let mut values_skip = 0;

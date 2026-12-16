@@ -1,19 +1,6 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 [package]
 name = "parquet"
@@ -37,6 +24,7 @@ ahash = { version = "0.8", default-features = false, features = ["runtime-rng"] 
 
 [dependencies]
 arrow-array = { workspace = true, optional = true }
+arrow-bit-utils = { workspace = true }
 arrow-buffer = { workspace = true, optional = true }
 arrow-csv = { workspace = true, optional = true }
 arrow-data = { workspace = true, optional = true }
@@ -56,7 +44,6 @@ brotli = { version = "9.0", default-features = false, features = ["std"], option
 flate2 = { version = "1.1", default-features = false, optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"], optional = true }
 zstd = { version = "0.14", optional = true, default-features = false }
-chrono = { workspace = true }
 num-bigint = { version = "0.5", default-features = false }
 num-integer = { version = "0.1.46", default-features = false, features = ["std"] }
 num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
@@ -75,8 +62,11 @@ half = { version = "2.1", default-features = false, features = ["num-traits"] }
 crc32fast = { version = "1.4.2", optional = true, default-features = false }
 simdutf8 = { workspace = true , optional = true }
 ring = { version = "0.17", default-features = false, features = ["std"], optional = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"], optional = true }
+ctr = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
+chrono = { workspace = true }
 mimalloc = { version = "0.1", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 criterion = { workspace = true, default-features = false, features = ["async_futures"]  }
@@ -94,8 +84,8 @@ arrow-cast = { workspace = true }
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt-multi-thread", "io-util", "fs", "sync"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 object_store = { workspace = true, features = ["azure", "fs"] }
-opendal = { version = "0.59.1", default-features = false, features = ["services-memory"] }
-sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+opendal = { version = "0.60.0", default-features = false, features = ["services-memory"] }
+sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -115,7 +105,7 @@ json = ["serde_json", "base64"]
 # Enable internal testing APIs
 test_common = ["arrow/test_utils"]
 # Experimental, unstable functionality primarily used for testing
-experimental = ["variant_experimental"]
+experimental = ["variant_experimental", "file_experimental"]
 # Enable async APIs
 async = ["futures", "tokio"]
 # Enable object_store integration
@@ -129,13 +119,15 @@ crc = ["dep:crc32fast"]
 # Enable SIMD UTF-8 validation
 simdutf8 = ["dep:simdutf8"]
 # Enable Parquet modular encryption support
-encryption = ["dep:ring"]
+encryption = ["dep:ring", "dep:aes-gcm", "dep:ctr"]
 # Enable flate2's default Rust backend
 flate2-rust_backend = ["flate2/rust_backend"]
 # Enable flate2's zlib-rs backend
 flate2-zlib-rs = ["flate2/zlib-rs"]
 # Enable parquet variant support
 variant_experimental = ["arrow", "parquet-variant", "parquet-variant-compute"]
+# Enable parquet FILE logical type support
+file_experimental = ["arrow"]
 # Enable geospatial support
 geospatial = ["parquet-geospatial"]
 # Alias for typo. TODO: Remove in future major version bump.
@@ -176,6 +168,11 @@ path = "./examples/opendal.rs"
 name = "custom_page_index"
 required-features = ["arrow"]
 path = "./examples/custom_page_index.rs"
+
+[[example]]
+name = "page_index_cache"
+required-features = ["arrow"]
+path = "./examples/page_index_cache.rs"
 
 [[test]]
 name = "arrow_reader"
@@ -319,6 +316,11 @@ required-features = ["experimental", "default"]
 harness = false
 
 [[bench]]
+name = "level_encoding"
+required-features = ["experimental", "default"]
+harness = false
+
+[[bench]]
 name = "metadata"
 harness = false
 
@@ -354,6 +356,7 @@ required-features = ["arrow"]
 
 [[bench]]
 name = "bloom_filter"
+required-features = ["arrow"]
 harness = false
 
 [[bench]]
