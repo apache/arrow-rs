@@ -644,12 +644,7 @@ impl Visitor {
 
         // test to see if the repeated field is a struct or one-tuple
         let items = repeated_field.get_fields();
-        if items.len() != 1
-            || (!repeated_field.is_list()
-                && !repeated_field.has_single_repeated_child()
-                && (repeated_field.name() == "array"
-                    || repeated_field.name() == format!("{}_tuple", list_type.name())))
-        {
+        if repeated_field.is_list_element(list_type.name()) {
             // If the repeated field is a group with multiple fields, then its type is the element
             // type and elements are required.
             //

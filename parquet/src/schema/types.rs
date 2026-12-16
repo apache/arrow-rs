@@ -234,6 +234,15 @@ impl Type {
         }
         false
     }
+
+    /// Returns whether a LIST's repeated child is the element rather than a wrapper.
+    pub(crate) fn is_list_element(&self, list_name: &str) -> bool {
+        self.is_primitive()
+            || self.get_fields().len() != 1
+            || (!self.is_list()
+                && !self.has_single_repeated_child()
+                && (self.name() == "array" || self.name() == format!("{list_name}_tuple")))
+    }
 }
 
 /// A builder for primitive types. All attributes are optional

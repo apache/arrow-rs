@@ -421,12 +421,115 @@ fn finite_vector_dictionary_and_run_end_values_use_logical_reachability() {
 }
 
 #[test]
+fn finite_vector_in_non_canonical_lists_roundtrips() {
+    // Exercise FINITE_VECTOR nesting in the legacy LIST types described in
+    // parquet-format's LogicalTypes.md, "Backward-compatibility rules":
+    // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#backward-compatibility-rules
+    //
+    // Rules 1 and 3 cannot have a FINITE_VECTOR as the direct list element:
+    // rule 1 requires a repeated primitive, but FINITE_VECTOR annotates a group;
+    // rule 3's element group is repeated, but a FINITE_VECTOR group must be
+    // required or optional.
+    for (element_name, annotated_list, multiple_fields) in [
+        // Legacy type 2: multiple fields preserve the repeated group as a struct.
+        ("element", true, true),
+        // Legacy type 4_1: `array` preserves a single-field struct.
+        ("array", true, false),
+        // Legacy type 4_2: `<list-name>_tuple` preserves a single-field struct.
+        ("records_tuple", true, false),
+        // Bare repeated group: non-null list of non-null structs, outside LIST rules.
+        ("records", false, true),
+    ] {
+        let score = if multiple_fields {
+            "required float score;"
+        } else {
+            ""
+        };
+        let repeated = format!(
+            "repeated group {element_name} {{
+                {score}
+                optional group v (FINITE_VECTOR(2)) {{
+                    repeated group list {{ required float element; }}
+                }}
+            }}"
+        );
+        let records = if annotated_list {
+            format!("optional group records (LIST) {{ {repeated} }}")
+        } else {
+            repeated
+        };
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(&format!("message schema {{ {records} }}")).unwrap(),
+        ));
+        let make_batch = |last_value| {
+            let vectors = vector(
+                Arc::new(Float32Array::from(vec![1., 2., 0., 0., 3., last_value])),
+                Some(NullBuffer::from(vec![true, false, true])),
+                false,
+            );
+            let mut fields = Vec::new();
+            let mut arrays = Vec::new();
+            if multiple_fields {
+                fields.push(Field::new("score", DataType::Float32, false));
+                // A preceding unannotated leaf must not get FINITE_VECTOR validation.
+                arrays
+                    .push(Arc::new(Float32Array::from(vec![f32::INFINITY, 10., 20.])) as ArrayRef);
+            }
+            fields.push(Field::new("v", vectors.data_type().clone(), true));
+            arrays.push(vectors);
+            let structs: ArrayRef = Arc::new(StructArray::new(fields.into(), arrays, None));
+            // Rows: two structs (one null vector), empty list, one struct, null/empty list.
+            let lists: ArrayRef = Arc::new(ListArray::new(
+                Arc::new(Field::new(element_name, structs.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0_i32, 2, 2, 3, 3].into()),
+                structs,
+                annotated_list.then(|| NullBuffer::from(vec![true, true, true, false])),
+            ));
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "records",
+                    lists.data_type().clone(),
+                    annotated_list,
+                )])),
+                vec![lists],
+            )
+            .unwrap()
+        };
+        let options = ArrowWriterOptions::new()
+            .with_skip_arrow_metadata(true)
+            .with_parquet_schema(parquet_schema);
+        let batch = make_batch(4.);
+        let file = write(&batch, batch.schema(), options.clone()).unwrap();
+        let actual = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, batch, "{element_name}, annotated={annotated_list}");
+
+        let invalid = make_batch(f32::INFINITY);
+        let error = write(&invalid, invalid.schema(), options)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Non-finite FINITE_VECTOR element")
+                && error.contains(&format!("{element_name}.v.list.element")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn finite_vector_nested_in_list_roundtrips() {
     let vectors = vector(
         Arc::new(Float32Array::from(vec![1., 2., 3., 4.])),
         None,
         false,
     );
+    // LIST rule 5: the generated repeated `list` group is a wrapper, not a struct.
+    // Its single child is the vector, named `item` rather than canonical `element`.
     let lists: ArrayRef = Arc::new(ListArray::new(
         Arc::new(Field::new("item", vectors.data_type().clone(), false)),
         OffsetBuffer::new(vec![0_i32, 2].into()),

@@ -27,7 +27,7 @@ use super::schema::{
 
 use crate::arrow::ArrowSchemaConverter;
 use crate::arrow::arrow_writer::byte_array::ByteArrayEncoder;
-use crate::basic::{LogicalType, PageType, Type as PhysicalType};
+use crate::basic::{LogicalType, PageType, Repetition, Type as PhysicalType};
 use crate::column::page::{CompressedPage, PageWriteSpec, PageWriter};
 use crate::column::page_encryption::PageEncryptor;
 use crate::column::writer::encoder::ColumnValueEncoder;
@@ -1503,11 +1503,21 @@ fn collect_finite_vector_columns(
         | ArrowDataType::FixedSizeList(element, _)
         | ArrowDataType::ListView(element)
         | ArrowDataType::LargeListView(element) => {
-            let [repeated] = parquet.get_fields() else {
-                return Err(arrow_err!("Invalid list containing FINITE_VECTOR"));
-            };
-            let [child] = repeated.get_fields() else {
-                return Err(arrow_err!("Invalid list element containing FINITE_VECTOR"));
+            let child = if !parquet.is_list()
+                && parquet.get_basic_info().has_repetition()
+                && parquet.get_basic_info().repetition() == Repetition::REPEATED
+            {
+                // A bare repeated group maps directly to a list of struct elements.
+                parquet
+            } else {
+                let [repeated] = parquet.get_fields() else {
+                    return Err(arrow_err!("Invalid list containing FINITE_VECTOR"));
+                };
+                if repeated.is_list_element(parquet.name()) {
+                    repeated.as_ref()
+                } else {
+                    &repeated.get_fields()[0]
+                }
             };
             collect_finite_vector_columns(child, element.data_type(), columns)?;
         }
