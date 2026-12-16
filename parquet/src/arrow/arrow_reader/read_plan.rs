@@ -116,6 +116,11 @@ impl ReadPlanBuilder {
         self.selection.as_ref()
     }
 
+    /// Returns the number of rows per batch
+    pub(crate) fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
     /// Specifies the number of rows in the row group, before filtering is applied.
     ///
     /// Returns a [`LimitedReadPlanBuilder`] that can apply

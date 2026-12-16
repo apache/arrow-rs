@@ -763,6 +763,15 @@ impl RowGroupMetaData {
         self.columns.iter().map(|c| c.total_compressed_size).sum()
     }
 
+    pub(super) fn checked_compressed_size(&self) -> Result<i64> {
+        let size: i128 = self
+            .columns
+            .iter()
+            .map(|c| i128::from(c.total_compressed_size))
+            .sum();
+        i64::try_from(size).map_err(|_| general_err!("Row group compressed size exceeds i64 range"))
+    }
+
     /// Returns reference to a schema descriptor.
     pub fn schema_descr(&self) -> &SchemaDescriptor {
         self.schema_descr.as_ref()
@@ -1850,6 +1859,7 @@ mod tests {
     use crate::file::metadata::thrift::tests::{
         read_column_chunk, read_column_chunk_with_options, read_row_group,
     };
+    use bytes::Bytes;
 
     #[test]
     #[expect(deprecated)]
@@ -2155,6 +2165,150 @@ mod tests {
     }
 
     #[test]
+    fn test_metadata_reader_rejects_negative_column_byte_ranges() {
+        let schema = get_test_schema_descr();
+        let column = ColumnChunkMetaData::builder(schema.column(0))
+            .build()
+            .unwrap();
+        let other_column = ColumnChunkMetaData::builder(schema.column(1))
+            .build()
+            .unwrap();
+
+        // A dictionary offset must not hide a negative data-page offset.
+        for (data_offset, dictionary_offset, compressed_size, expected_error) in [
+            (0, None, 0, None),
+            (0, Some(0), 0, None),
+            (-1, None, 0, Some("data_page_offset")),
+            (-1, Some(0), 0, Some("data_page_offset")),
+            (0, Some(-1), 0, Some("dictionary_page_offset")),
+            (0, None, -1, Some("total_compressed_size")),
+        ] {
+            let column = column
+                .clone()
+                .into_builder()
+                .set_data_page_offset(data_offset)
+                .set_dictionary_page_offset(dictionary_offset)
+                .set_total_compressed_size(compressed_size)
+                .build()
+                .unwrap();
+            let row_group = RowGroupMetaData::builder(schema.clone())
+                .set_column_metadata(vec![column, other_column.clone()])
+                .build()
+                .unwrap();
+            let metadata = ParquetMetaData::new(
+                FileMetaData::new(1, 0, None, None, schema.clone(), None),
+                vec![row_group],
+            );
+            let mut footer = Vec::new();
+            ParquetMetaDataWriter::new(&mut footer, &metadata)
+                .finish()
+                .unwrap();
+            let result = ParquetMetaDataReader::new().parse_and_finish(&Bytes::from(footer));
+            match expected_error {
+                Some(field) => {
+                    let err = result.unwrap_err();
+                    assert!(matches!(&err, ParquetError::General(_)));
+                    let message = err.to_string();
+                    assert!(message.contains(field), "{message}");
+                    assert!(message.contains("must not be negative"), "{message}");
+                }
+                None => assert_eq!(result.unwrap().row_group(0).column(0).byte_range(), (0, 0)),
+            }
+        }
+    }
+
+    #[test]
+    fn test_metadata_writer_checks_file_row_count_overflow() {
+        let schema = get_test_schema_descr();
+        let columns = schema
+            .columns()
+            .iter()
+            .map(|column| {
+                ColumnChunkMetaData::builder(column.clone())
+                    .build()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let row_group = RowGroupMetaData::builder(schema.clone())
+            .set_column_metadata(columns)
+            .build()
+            .unwrap();
+
+        for first_rows in [i64::MAX - 1, i64::MAX] {
+            let row_groups = [first_rows, 1]
+                .into_iter()
+                .map(|num_rows| {
+                    row_group
+                        .clone()
+                        .into_builder()
+                        .set_num_rows(num_rows)
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let metadata = ParquetMetaData::new(
+                FileMetaData::new(1, 0, None, None, schema.clone(), None),
+                row_groups,
+            );
+            let mut footer = Vec::new();
+            let result = ParquetMetaDataWriter::new(&mut footer, &metadata).finish();
+            if first_rows == i64::MAX {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("File row count exceeds i64 range"));
+            } else {
+                result.unwrap();
+                let decoded = ParquetMetaDataReader::new()
+                    .parse_and_finish(&Bytes::from(footer))
+                    .unwrap();
+                assert_eq!(decoded.file_metadata().num_rows(), i64::MAX);
+                assert_eq!(decoded.row_group(0).num_rows(), i64::MAX - 1);
+                assert_eq!(decoded.row_group(1).num_rows(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_metadata_writer_checks_row_group_compressed_size_overflow() {
+        let schema = get_test_schema_descr();
+        for first_size in [i64::MAX - 1, i64::MAX] {
+            let columns = schema
+                .columns()
+                .iter()
+                .zip([first_size, 1])
+                .map(|(column, compressed_size)| {
+                    ColumnChunkMetaData::builder(column.clone())
+                        .set_total_compressed_size(compressed_size)
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let row_group = RowGroupMetaData::builder(schema.clone())
+                .set_column_metadata(columns)
+                .build()
+                .unwrap();
+            let metadata = ParquetMetaData::new(
+                FileMetaData::new(1, 0, None, None, schema.clone(), None),
+                vec![row_group],
+            );
+            let mut footer = Vec::new();
+            let result = ParquetMetaDataWriter::new(&mut footer, &metadata).finish();
+            if first_size == i64::MAX {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("Row group compressed size exceeds i64 range")
+                );
+            } else {
+                result.unwrap();
+                let decoded = ParquetMetaDataReader::new()
+                    .parse_and_finish(&Bytes::from(footer))
+                    .unwrap();
+                assert_eq!(decoded.row_group(0).compressed_size(), i64::MAX);
+            }
+        }
+    }
+
+    #[test]
     fn test_compressed_size() {
         let schema_descr = get_test_schema_descr();
 
@@ -2301,7 +2455,8 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn test_memory_size_with_decryptor() {
         use crate::encryption::decrypt::FileDecryptionProperties;
-        use crate::file::metadata::thrift::encryption::AesGcmV1;
+        use crate::encryption::encrypt::ParquetCipher;
+        use crate::file::metadata::thrift::encryption::AesParameters;
 
         let schema_descr = get_test_schema_descr();
 
@@ -2322,7 +2477,7 @@ mod tests {
         let num_rows = 1000;
         let aad_file_unique = vec![1u8; 8];
         let aad_prefix = vec![2u8; 8];
-        let encryption_algorithm = EncryptionAlgorithm::AES_GCM_V1(AesGcmV1 {
+        let encryption_algorithm = EncryptionAlgorithm::AES_GCM_V1(AesParameters {
             aad_prefix: Some(aad_prefix.clone()),
             aad_file_unique: Some(aad_file_unique.clone()),
             supply_aad_prefix: Some(true),
@@ -2355,6 +2510,7 @@ mod tests {
             footer_key_metadata.as_deref(),
             aad_file_unique,
             aad_prefix,
+            ParquetCipher::AesGcmV1,
         )
         .unwrap();
 
@@ -2363,7 +2519,7 @@ mod tests {
             .set_file_decryptor(Some(decryptor))
             .build();
 
-        let expected_size_with_decryptor = 3104;
+        let expected_size_with_decryptor = 3112;
         assert!(expected_size_with_decryptor > base_expected_size);
 
         assert_eq!(
@@ -2440,7 +2596,7 @@ mod tests {
             #[cfg(feature = "encryption")]
             let file_metadata = file_metadata
                 .with_encryption_algorithm(Some(EncryptionAlgorithm::AES_GCM_V1(
-                    crate::file::metadata::thrift::encryption::AesGcmV1 {
+                    crate::file::metadata::thrift::encryption::AesParameters {
                         aad_prefix: Some(vec![1; 8]),
                         aad_file_unique: Some(vec![2; 8]),
                         supply_aad_prefix: Some(true),
