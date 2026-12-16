@@ -17,7 +17,7 @@ use crate::{CONTINUATION_MARKER, MessageHeader};
 
 /// A low-level interface for reading [`RecordBatch`] data from a stream of bytes
 ///
-/// See [StreamReader](crate::reader::StreamReader) for a higher-level interface
+/// See the [table](crate::reader#available-readers) for other available readers.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     /// The schema of this decoder, if read
@@ -312,17 +312,14 @@ impl StreamDecoder {
 /// Pull-based IPC stream reader over an owned in-memory [`Buffer`], with
 /// zero-copy decoding where possible.
 ///
-/// Where [`StreamReader`](crate::reader::StreamReader) reads from an arbitrary
-/// `R: Read` and copies each message body into a fresh allocation, this reader
-/// takes a fully materialized [`Buffer`] and decodes message bodies directly
-/// from it. Use this when the entire IPC stream is already in memory, such as
-/// an HTTP body, a memory-mapped file, a shared-memory segment, or
+/// This reader takes a fully materialized [`Buffer`] and decodes message bodies
+/// directly from it. Use this when the entire IPC stream is already in memory,
+/// such as an HTTP body, a memory-mapped file, a shared-memory segment, or
 /// [`bytes::Bytes`] from object storage.
 ///
-/// [`bytes::Bytes`]: https://docs.rs/bytes/latest/bytes/struct.Bytes.html
+/// See the [table](crate::reader#available-readers) for other available readers.
 ///
-/// For a streaming push-based interface that handles partial buffers (e.g. a
-/// chunked byte stream from object storage), use [`StreamDecoder`] directly.
+/// [`bytes::Bytes`]: https://docs.rs/bytes/latest/bytes/struct.Bytes.html
 ///
 /// # Buffer sharing
 ///

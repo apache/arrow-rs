@@ -1064,7 +1064,7 @@ pub fn read_footer_length(buf: [u8; 10]) -> Result<usize, ArrowError> {
 
 /// A low-level, push-based interface for reading an IPC file
 ///
-/// For a higher-level interface see [`FileReader`]
+/// See the [table](crate::reader#available-readers) for other available readers.
 ///
 /// For an example of using this API with `mmap` see the [`zero_copy_ipc`] example.
 ///
@@ -1418,7 +1418,7 @@ impl FileReaderBuilder {
 /// # See Also
 ///
 /// * [`Self::set_index`] for random access
-/// * [`StreamReader`] for reading streaming data
+/// * The [table](crate::reader#available-readers) for other available readers
 ///
 /// # Example: Reading from a `File`
 /// ```
@@ -1608,7 +1608,7 @@ impl<R: Read + Seek> RecordBatchReader for FileReader<R> {
 ///
 /// # See Also
 ///
-/// * [`FileReader`] for random access.
+/// * The [table](crate::reader#available-readers) for other available readers
 ///
 /// # Example
 /// ```
