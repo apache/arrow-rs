@@ -1336,17 +1336,17 @@ fn test_arrow_schema_precedence() {
     };
     let reader_options = ArrowReaderOptions::new()
         .with_schema(schema.clone())
-        .with_arrow_string_type(ArrowStringType::Utf8View)
-        .with_arrow_binary_type(ArrowBinaryType::LargeBinary)
-        .with_arrow_list_type(ArrowListType::LargeListView);
+        .with_arrow_string_type(Some(ArrowStringType::Utf8View))
+        .with_arrow_binary_type(Some(ArrowBinaryType::LargeBinary))
+        .with_arrow_list_type(Some(ArrowListType::LargeListView));
     let reader = ArrowReaderMetadata::load(&bytes, reader_options).unwrap();
     assert_eq!(reader.schema(), &schema);
 
     // Supplied type overrides take precedence over embedded arrow schema.
     let reader_options = ArrowReaderOptions::new()
-        .with_arrow_string_type(ArrowStringType::Utf8View)
-        .with_arrow_binary_type(ArrowBinaryType::LargeBinary)
-        .with_arrow_list_type(ArrowListType::LargeListView);
+        .with_arrow_string_type(Some(ArrowStringType::Utf8View))
+        .with_arrow_binary_type(Some(ArrowBinaryType::LargeBinary))
+        .with_arrow_list_type(Some(ArrowListType::LargeListView));
     let reader = ArrowReaderMetadata::load(&bytes, reader_options).unwrap();
     let schema = {
         let mut builder = arrow_schema::SchemaBuilder::new();

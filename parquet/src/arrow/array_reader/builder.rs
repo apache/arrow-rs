@@ -607,7 +607,9 @@ impl<'a> ArrayReaderBuilder<'a> {
 mod tests {
     use super::*;
     use crate::arrow::schema::virtual_type::RowNumber;
-    use crate::arrow::schema::{ArrowSchemaOptions, parquet_to_arrow_schema_and_fields};
+    use crate::arrow::schema::{
+        ArrowSchemaOptions, ParquetFileSchema, ReadProjection, parquet_to_arrow_schema_and_fields,
+    };
     use crate::file::reader::{FileReader, SerializedFileReader};
     use crate::util::test_common::file_util::get_test_file;
     use arrow::datatypes::Field;
@@ -617,14 +619,17 @@ mod tests {
     fn test_create_array_reader() {
         let file = get_test_file("nulls.snappy.parquet");
         let file_reader: Arc<dyn FileReader> = Arc::new(SerializedFileReader::new(file).unwrap());
-
         let file_metadata = file_reader.metadata().file_metadata();
-        let mask = ProjectionMask::leaves(file_metadata.schema_descr(), [0]);
-        let (_, fields) = parquet_to_arrow_schema_and_fields(
+
+        let parquet_file_schema = ParquetFileSchema::new_with_metadata(
             file_metadata.schema_descr(),
-            ProjectionMask::all(),
             file_metadata.key_value_metadata(),
-            &[],
+        );
+        let mask = ProjectionMask::leaves(file_metadata.schema_descr(), [0]);
+        let read_projection = ReadProjection::new(ProjectionMask::all());
+        let (_, fields) = parquet_to_arrow_schema_and_fields(
+            &parquet_file_schema,
+            read_projection,
             &ArrowSchemaOptions::default(),
         )
         .unwrap();
@@ -649,17 +654,25 @@ mod tests {
     fn test_create_array_reader_with_row_numbers() {
         let file = get_test_file("nulls.snappy.parquet");
         let file_reader: Arc<dyn FileReader> = Arc::new(SerializedFileReader::new(file).unwrap());
-
         let file_metadata = file_reader.metadata().file_metadata();
-        let mask = ProjectionMask::leaves(file_metadata.schema_descr(), [0]);
+
         let row_number_field = Arc::new(
             Field::new("row_number", DataType::Int64, false).with_extension_type(RowNumber),
         );
-        let (_, fields) = parquet_to_arrow_schema_and_fields(
+
+        let parquet_file_schema = ParquetFileSchema::new_with_metadata(
             file_metadata.schema_descr(),
-            ProjectionMask::all(),
             file_metadata.key_value_metadata(),
+        );
+        let mask = ProjectionMask::leaves(file_metadata.schema_descr(), [0]);
+        let read_projection = ReadProjection::new_with_virtual_columns(
+            ProjectionMask::all(),
             std::slice::from_ref(&row_number_field),
+        );
+
+        let (_, fields) = parquet_to_arrow_schema_and_fields(
+            &parquet_file_schema,
+            read_projection,
             &ArrowSchemaOptions::default(),
         )
         .unwrap();

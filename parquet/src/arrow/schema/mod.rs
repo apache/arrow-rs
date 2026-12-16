@@ -34,17 +34,37 @@ use crate::arrow::schema::extension::{
 pub(crate) use complex::{ParquetField, ParquetFieldType, VirtualColumnType};
 
 /// Represents possible Arrow string type variants.
+///
+/// See [`crate::arrow::arrow_reader::ArrowReaderOptions::with_arrow_string_type`] for usage details.
+///
+/// # Example:
+///
+/// ```
+/// use parquet::arrow::ArrowStringType;
+///
+/// let arrow_type = ArrowStringType::LargeUtf8;
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrowStringType {
     /// Use [`DataType::Utf8`]
     Utf8,
     /// Use [`DataType::LargeUtf8`]
     LargeUtf8,
-    // Use [`DataType::Utf8`]
+    /// Use [`DataType::Utf8`]
     Utf8View,
 }
 
 /// Represents possible Arrow binary type variants.
+///
+/// See [`crate::arrow::arrow_reader::ArrowReaderOptions::with_arrow_binary_type`] for usage details.
+///
+/// # Example:
+///
+/// ```
+/// use parquet::arrow::ArrowBinaryType;
+///
+/// let arrow_type = ArrowBinaryType::BinaryView;
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrowBinaryType {
     /// Use [`DataType::Binary`]
@@ -56,6 +76,16 @@ pub enum ArrowBinaryType {
 }
 
 /// Represents possible Arrow list type variants.
+///
+/// See [`crate::arrow::arrow_reader::ArrowReaderOptions::with_arrow_list_type`] for usage details.
+///
+/// # Example:
+///
+/// ```
+/// use parquet::arrow::ArrowListType;
+///
+/// let arrow_type = ArrowListType::List;
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrowListType {
     /// Use [`DataType::List`]
@@ -172,6 +202,47 @@ impl<'a> ParquetToArrowSchemaOptions<'a> {
     }
 }
 
+pub(crate) struct ParquetFileSchema<'a> {
+    schema: &'a SchemaDescriptor,
+    key_value_metadata: Option<&'a Vec<KeyValue>>,
+}
+
+pub(crate) struct ReadProjection<'a> {
+    mask: ProjectionMask,
+    virtual_columns: &'a [FieldRef],
+}
+
+impl<'a> ParquetFileSchema<'a> {
+    pub(crate) fn new_with_metadata(
+        schema: &'a SchemaDescriptor,
+        key_value_metadata: Option<&'a Vec<KeyValue>>,
+    ) -> Self {
+        ParquetFileSchema {
+            schema,
+            key_value_metadata,
+        }
+    }
+}
+
+impl<'a> ReadProjection<'a> {
+    pub(crate) fn new(mask: ProjectionMask) -> Self {
+        ReadProjection {
+            mask,
+            virtual_columns: &[],
+        }
+    }
+
+    pub(crate) fn new_with_virtual_columns(
+        mask: ProjectionMask,
+        virtual_columns: &'a [FieldRef],
+    ) -> Self {
+        ReadProjection {
+            mask,
+            virtual_columns,
+        }
+    }
+}
+
 /// Convert Parquet schema to Arrow schema including optional metadata
 ///
 /// Attempts to decode any existing Arrow schema metadata, falling back
@@ -190,11 +261,13 @@ pub fn parquet_to_arrow_schema_by_columns(
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
 ) -> Result<Schema> {
+    let parquet_file_schema =
+        ParquetFileSchema::new_with_metadata(parquet_schema, key_value_metadata);
+    let read_projection = ReadProjection::new(mask);
+
     Ok(parquet_to_arrow_schema_and_fields(
-        parquet_schema,
-        mask,
-        key_value_metadata,
-        &[],
+        &parquet_file_schema,
+        read_projection,
         &ArrowSchemaOptions::default(),
     )?
     .0)
@@ -206,13 +279,12 @@ pub fn parquet_to_arrow_schema_by_columns(
 /// [`parquet_to_arrow_field_levels`]), and uses it if present to ensure
 /// lossless round trips.
 pub(crate) fn parquet_to_arrow_schema_and_fields(
-    parquet_schema: &SchemaDescriptor,
-    mask: ProjectionMask,
-    key_value_metadata: Option<&Vec<KeyValue>>,
-    virtual_columns: &[FieldRef],
+    parquet_file_schema: &ParquetFileSchema,
+    read_projection: ReadProjection,
     arrow_schema_options: &ArrowSchemaOptions,
 ) -> Result<(Schema, Option<ParquetField>)> {
-    let mut metadata = parse_key_value_metadata(key_value_metadata).unwrap_or_default();
+    let mut metadata =
+        parse_key_value_metadata(parquet_file_schema.key_value_metadata).unwrap_or_default();
     let maybe_schema = metadata
         .remove(super::ARROW_SCHEMA_META_KEY)
         .map(|value| get_arrow_schema_from_metadata(&value))
@@ -232,9 +304,9 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
         .with_arrow_schema_options(arrow_schema_options.clone());
 
     let field_levels = parquet_to_arrow_field_levels_with_virtual_with_options(
-        parquet_schema,
-        mask,
-        virtual_columns,
+        parquet_file_schema.schema,
+        read_projection.mask,
+        read_projection.virtual_columns,
         &options,
     )?;
     let schema = Schema::new_with_metadata(field_levels.fields, metadata);
