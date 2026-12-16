@@ -136,32 +136,6 @@ fn allocated_memory(data: &ArrayData) -> (usize, usize) {
     (total, seen.len())
 }
 
-/// Returns `true` if `a` and `b` describe the same rows of the same buffers.
-fn same_data(a: &ArrayData, b: &ArrayData) -> bool {
-    let same_buffer = |x: &Buffer, y: &Buffer| x.as_ptr() == y.as_ptr() && x.len() == y.len();
-    let same_nulls = match (a.nulls(), b.nulls()) {
-        (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.offset() == y.offset() && x.len() == y.len() && same_buffer(x.buffer(), y.buffer())
-        }
-        _ => false,
-    };
-    a.data_type() == b.data_type()
-        && a.len() == b.len()
-        && a.offset() == b.offset()
-        && same_nulls
-        && a.buffers().len() == b.buffers().len()
-        && a.buffers()
-            .iter()
-            .zip(b.buffers())
-            .all(|(x, y)| same_buffer(x, y))
-        && a.child_data().len() == b.child_data().len()
-        && a.child_data()
-            .iter()
-            .zip(b.child_data())
-            .all(|(x, y)| same_data(x, y))
-}
-
 fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     downcast_primitive_array! {
         array => Ok(Arc::new(minify_primitive(array))),
@@ -230,7 +204,7 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
             let mut columns = Vec::with_capacity(array.num_columns());
             for c in array.columns() {
                 let data = c.to_data();
-                let column = match done.iter().find(|(d, _)| same_data(d, &data)) {
+                let column = match done.iter().find(|(d, _)| d.ptr_eq(&data)) {
                     Some((_, m)) => Arc::clone(m),
                     None => {
                         let m = minify_inner(c.as_ref())?;
@@ -475,6 +449,8 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
         DataType::FixedSizeList(field, size) => {
             let array = values.as_fixed_size_list();
             let size = *size as usize;
+            // The child array holds `array.len() * size` rows, so this
+            // product cannot overflow
             let child_ranges: Vec<_> = ranges
                 .iter()
                 .map(|r| r.start * size..r.end * size)
@@ -525,10 +501,9 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
             }
         },
         // `MutableArrayData` keeps the values of a dictionary, and `minify`
-        // prunes them afterwards. `gathers_parts` returns `false` for the
-        // flat types, so they do not reach this match.
-        DataType::Dictionary(_, _)
-        | DataType::Null
+        // prunes them afterwards.
+        DataType::Dictionary(_, _) => return gather_ranges_copy(values, ranges, len),
+        DataType::Null
         | DataType::Boolean
         | DataType::Int8
         | DataType::Int16
@@ -558,7 +533,9 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
         | DataType::LargeBinary
         | DataType::Utf8View
         | DataType::BinaryView
-        | DataType::FixedSizeBinary(_) => return gather_ranges_copy(values, ranges, len),
+        | DataType::FixedSizeBinary(_) => {
+            unreachable!("gathers_parts returns false for {}", values.data_type())
+        }
     };
     minify_inner(gathered.as_ref())
 }
@@ -698,12 +675,15 @@ fn gather_nulls(
     ranges: &[Range<usize>],
     len: usize,
 ) -> Option<NullBuffer> {
-    let nulls = nulls.filter(|n| n.null_count() > 0)?;
+    let nulls = nulls.filter(|n| n.null_count() > 0)?.inner();
+    let offset = nulls.offset();
+    let values = nulls.values();
     let mut builder = BooleanBufferBuilder::new(len);
     for r in ranges {
-        builder.append_buffer(&nulls.inner().slice(r.start, r.len()));
+        builder.append_packed_range(r.start + offset..r.end + offset, values);
     }
-    Some(NullBuffer::new(builder.finish()))
+    let nulls = NullBuffer::new(builder.build());
+    (nulls.null_count() > 0).then_some(nulls)
 }
 
 /// Returns the dense union of `rows` of `array`. The result shares the
@@ -814,15 +794,17 @@ fn view_data<T: ByteViewType + ?Sized>(
         ranges.sort_unstable();
     }
     let mut merged: Vec<(u32, usize, usize)> = vec![];
-    for (b, s, e) in ranges {
+    for (buffer, start, end) in ranges {
         match merged.last_mut() {
-            Some((mb, _, me)) if *mb == b && s <= *me => *me = (*me).max(e),
-            _ => merged.push((b, s, e)),
+            Some((last_buffer, _, last_end)) if *last_buffer == buffer && start <= *last_end => {
+                *last_end = (*last_end).max(end)
+            }
+            _ => merged.push((buffer, start, end)),
         }
     }
     let mut referenced = vec![0; array.data_buffers().len()];
-    for (b, s, e) in &merged {
-        referenced[*b as usize] += e - s;
+    for (buffer, start, end) in &merged {
+        referenced[*buffer as usize] += end - start;
     }
     ViewData {
         merged,
@@ -2463,18 +2445,11 @@ mod tests {
     }
 
     #[test]
-    fn test_same_data_compares_nulls() {
+    fn test_struct_columns_with_different_nulls() {
         let values = ScalarBuffer::<i32>::from(vec![1, 2, 3, 4]);
         let nulls = NullBuffer::from(vec![true, false, true, true, false]);
         let a = Int32Array::new(values.clone(), Some(nulls.slice(0, 4))).to_data();
         let shifted = Int32Array::new(values.clone(), Some(nulls.slice(1, 4))).to_data();
-        let other = NullBuffer::from(vec![true, false, true, true]);
-        let copied = Int32Array::new(values.clone(), Some(other)).to_data();
-        let none = Int32Array::new(values, None).to_data();
-        assert!(same_data(&a, &a.clone()));
-        assert!(!same_data(&a, &shifted));
-        assert!(!same_data(&a, &copied));
-        assert!(!same_data(&a, &none));
 
         // Columns that differ only in their nulls are not shared
         let field = |n| Arc::new(Field::new(n, DataType::Int32, true));
