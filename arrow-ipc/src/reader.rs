@@ -17,13 +17,6 @@
 //! (1) Assuming the data is uncompressed and properly aligned.
 //!
 //! (2) Assuming the message is within one chunk.
-//!
-//! # Notes
-//!
-//! The [`FileReader`] and [`StreamReader`] have similar interfaces,
-//! however the [`FileReader`] expects a reader that supports [`Seek`]ing
-//!
-//! [`Seek`]: std::io::Seek
 
 mod stream;
 pub use stream::*;
