@@ -2455,7 +2455,8 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn test_memory_size_with_decryptor() {
         use crate::encryption::decrypt::FileDecryptionProperties;
-        use crate::file::metadata::thrift::encryption::AesGcmV1;
+        use crate::encryption::encrypt::ParquetCipher;
+        use crate::file::metadata::thrift::encryption::AesParameters;
 
         let schema_descr = get_test_schema_descr();
 
@@ -2476,7 +2477,7 @@ mod tests {
         let num_rows = 1000;
         let aad_file_unique = vec![1u8; 8];
         let aad_prefix = vec![2u8; 8];
-        let encryption_algorithm = EncryptionAlgorithm::AES_GCM_V1(AesGcmV1 {
+        let encryption_algorithm = EncryptionAlgorithm::AES_GCM_V1(AesParameters {
             aad_prefix: Some(aad_prefix.clone()),
             aad_file_unique: Some(aad_file_unique.clone()),
             supply_aad_prefix: Some(true),
@@ -2509,6 +2510,7 @@ mod tests {
             footer_key_metadata.as_deref(),
             aad_file_unique,
             aad_prefix,
+            ParquetCipher::AesGcmV1,
         )
         .unwrap();
 
@@ -2517,7 +2519,7 @@ mod tests {
             .set_file_decryptor(Some(decryptor))
             .build();
 
-        let expected_size_with_decryptor = 3104;
+        let expected_size_with_decryptor = 3112;
         assert!(expected_size_with_decryptor > base_expected_size);
 
         assert_eq!(
@@ -2594,7 +2596,7 @@ mod tests {
             #[cfg(feature = "encryption")]
             let file_metadata = file_metadata
                 .with_encryption_algorithm(Some(EncryptionAlgorithm::AES_GCM_V1(
-                    crate::file::metadata::thrift::encryption::AesGcmV1 {
+                    crate::file::metadata::thrift::encryption::AesParameters {
                         aad_prefix: Some(vec![1; 8]),
                         aad_file_unique: Some(vec![2; 8]),
                         supply_aad_prefix: Some(true),

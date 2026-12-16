@@ -81,7 +81,7 @@ futures = "0.3.31"
 async-stream = "0.3.6"
 apache-avro = "0.22.0"
 object_store = { workspace = true, features = ["fs"] }
-opendal = { version = "0.59.1", default-features = false, features = ["services-memory"] }
+opendal = { version = "0.60.0", default-features = false, features = ["services-memory"] }
 half = { version = "2.1", default-features = false }
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt-multi-thread", "io-util", "fs"] }
 

@@ -13,11 +13,14 @@ use crate::{
 #[cfg(feature = "encryption")]
 use crate::{
     encryption::{
-        encrypt::{FileEncryptor, encrypt_thrift_object, write_signed_plaintext_thrift_object},
+        encrypt::{
+            FileEncryptor, ParquetCipher, encrypt_thrift_object,
+            write_signed_plaintext_thrift_object,
+        },
         modules::{ModuleType, create_footer_aad, create_module_aad},
     },
     file::column_crypto_metadata::ColumnCryptoMetaData,
-    file::metadata::thrift::encryption::{AesGcmV1, EncryptionAlgorithm, FileCryptoMetaData},
+    file::metadata::thrift::encryption::{AesParameters, EncryptionAlgorithm, FileCryptoMetaData},
 };
 use crate::{
     errors::{ParquetError, Result},
@@ -707,11 +710,15 @@ impl MetadataObjectWriter {
         } else {
             None
         };
-        EncryptionAlgorithm::AES_GCM_V1(AesGcmV1 {
+        let parameters = AesParameters {
             aad_prefix: aad_prefix.cloned(),
             aad_file_unique: Some(file_encryptor.aad_file_unique().clone()),
             supply_aad_prefix,
-        })
+        };
+        match file_encryptor.properties().algorithm() {
+            ParquetCipher::AesGcmV1 => EncryptionAlgorithm::AES_GCM_V1(parameters),
+            ParquetCipher::AesGcmCtrV1 => EncryptionAlgorithm::AES_GCM_CTR_V1(parameters),
+        }
     }
 
     fn file_crypto_metadata(file_encryptor: &'_ FileEncryptor) -> Result<FileCryptoMetaData<'_>> {
