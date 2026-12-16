@@ -1108,6 +1108,8 @@ pub struct ArrowColumnWriter {
     /// Non-null value hashes accumulated across all writes for this column's row group.
     /// `None` when tracking is disabled via [`WriterProperties::write_row_group_number_distinct_values`].
     distinct_values_seen: Option<DistinctValuesSet>,
+    /// Descriptor of the `element` leaf column when its enclosing group has the
+    /// Parquet `FINITE_VECTOR` annotation.
     finite_vector: Option<ColumnDescPtr>,
 }
 
@@ -1350,7 +1352,7 @@ impl ArrowWriteSchemaPlanError {
 struct ArrowWriteSchemaPlan {
     fields: Box<[ArrowTopLevelWriterSpec]>,
     leaves: Box<[ColumnDescPtr]>,
-    finite_vectors: Box<[bool]>,
+    finite_vectors: Option<Box<[bool]>>,
 }
 
 impl ArrowWriteSchemaPlan {
@@ -1377,15 +1379,22 @@ impl ArrowWriteSchemaPlan {
             )));
         }
 
-        let mut finite_vectors = Vec::with_capacity(leaf_count);
-        let arrow_type = ArrowDataType::Struct(arrow.fields().clone());
-        collect_finite_vector_columns(parquet.root_schema(), &arrow_type, &mut finite_vectors)?;
-        debug_assert_eq!(finite_vectors.len(), leaf_count);
+        // If the Parquet schema contains FINITE_VECTOR annotations, figure out which
+        // leaf columns use it.
+        let finite_vectors = if contains_finite_vector(parquet.root_schema()) {
+            let mut columns = Vec::with_capacity(leaf_count);
+            let arrow_type = ArrowDataType::Struct(arrow.fields().clone());
+            collect_finite_vector_columns(parquet.root_schema(), &arrow_type, &mut columns)?;
+            debug_assert_eq!(columns.len(), leaf_count);
+            Some(columns.into_boxed_slice())
+        } else {
+            None
+        };
 
         Ok(Self {
             fields: fields.into_boxed_slice(),
             leaves: parquet_leaves.to_vec().into_boxed_slice(),
-            finite_vectors: finite_vectors.into_boxed_slice(),
+            finite_vectors,
         })
     }
 }
@@ -1405,11 +1414,51 @@ fn contains_finite_vector(parquet: &Type) -> bool {
         .any(|field| contains_finite_vector(field))
 }
 
+fn validate_finite_vector(
+    parquet: &Type,
+    arrow_type: &ArrowDataType,
+    num_elements: i32,
+) -> Result<()> {
+    let ArrowDataType::FixedSizeList(_, size) = arrow_type else {
+        return Err(arrow_err!(
+            "FINITE_VECTOR field '{}' requires an Arrow fixed-size list, got {arrow_type}",
+            parquet.name()
+        ));
+    };
+    if *size != num_elements {
+        return Err(arrow_err!(
+            "FINITE_VECTOR length {num_elements} does not match Arrow fixed-size list length {size}"
+        ));
+    }
+    // Reuse conversion and the group builder's validation, including effective
+    // nullability of dictionary and run-end value types.
+    let field = Field::new(parquet.name(), arrow_type.clone(), true);
+    let converted = ArrowSchemaConverter::new()
+        .with_finite_vectors(true)
+        .convert(&Schema::new(vec![field]))?;
+    let expected = converted.column(0);
+    let element = &parquet.get_fields()[0].get_fields()[0];
+    let Type::PrimitiveType { type_length, .. } = element.as_ref() else {
+        unreachable!("FINITE_VECTOR elements are validated by the group builder")
+    };
+    if element.get_physical_type() != expected.physical_type()
+        || element.get_physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+            && *type_length != expected.type_length()
+    {
+        return Err(arrow_err!(
+            "Incompatible element representation for FINITE_VECTOR field '{}'",
+            parquet.name()
+        ));
+    }
+    Ok(())
+}
+
 fn collect_finite_vector_columns(
     parquet: &Type,
     arrow_type: &ArrowDataType,
     columns: &mut Vec<bool>,
 ) -> Result<()> {
+    // see if we can skip this branch of the schema tree
     if !contains_finite_vector(parquet) {
         fn append_leaves(parquet: &Type, columns: &mut Vec<bool>) {
             if parquet.is_primitive() {
@@ -1424,6 +1473,7 @@ fn collect_finite_vector_columns(
         return Ok(());
     }
 
+    // check for complex types first
     match arrow_type {
         ArrowDataType::Dictionary(_, value) => {
             return collect_finite_vector_columns(parquet, value, columns);
@@ -1433,43 +1483,15 @@ fn collect_finite_vector_columns(
         }
         _ => {}
     }
+
+    // now check if the current node is a finite vector. validate it and return.
     if let Some(LogicalType::FiniteVector(vector)) = parquet.get_basic_info().logical_type_ref() {
-        let ArrowDataType::FixedSizeList(_, size) = arrow_type else {
-            return Err(arrow_err!(
-                "FINITE_VECTOR field '{}' requires an Arrow fixed-size list, got {arrow_type}",
-                parquet.name()
-            ));
-        };
-        if *size != vector.num_elements {
-            return Err(arrow_err!(
-                "FINITE_VECTOR length {} does not match Arrow fixed-size list length {size}",
-                vector.num_elements
-            ));
-        }
-        // Reuse conversion and the group builder's validation, including effective
-        // nullability of dictionary and run-end value types.
-        let field = Field::new(parquet.name(), arrow_type.clone(), true);
-        let converted = ArrowSchemaConverter::new()
-            .with_finite_vectors(true)
-            .convert(&Schema::new(vec![field]))?;
-        let expected = converted.column(0);
-        let element = &parquet.get_fields()[0].get_fields()[0];
-        let Type::PrimitiveType { type_length, .. } = element.as_ref() else {
-            unreachable!("FINITE_VECTOR elements are validated by the group builder")
-        };
-        if element.get_physical_type() != expected.physical_type()
-            || element.get_physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
-                && *type_length != expected.type_length()
-        {
-            return Err(arrow_err!(
-                "Incompatible element representation for FINITE_VECTOR field '{}'",
-                parquet.name()
-            ));
-        }
+        validate_finite_vector(parquet, arrow_type, vector.num_elements)?;
         columns.push(true);
         return Ok(());
     }
 
+    // continue descending the tree, with some validation along the way
     match arrow_type {
         ArrowDataType::Struct(fields) if fields.len() == parquet.get_fields().len() => {
             for (parquet, arrow) in parquet.get_fields().iter().zip(fields) {
@@ -1734,12 +1756,14 @@ impl ArrowRowGroupWriterFactory {
                 &mut writers,
             )?;
         }
-        for ((writer, &finite_vector), descriptor) in writers
-            .iter_mut()
-            .zip(&schema_plan.finite_vectors)
-            .zip(&schema_plan.leaves)
-        {
-            writer.finite_vector = finite_vector.then(|| Arc::clone(descriptor));
+        if let Some(finite_vectors) = &schema_plan.finite_vectors {
+            for ((writer, &finite_vector), descriptor) in writers
+                .iter_mut()
+                .zip(finite_vectors)
+                .zip(&schema_plan.leaves)
+            {
+                writer.finite_vector = finite_vector.then(|| Arc::clone(descriptor));
+            }
         }
         Ok(writers)
     }
