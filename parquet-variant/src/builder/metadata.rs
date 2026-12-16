@@ -68,6 +68,11 @@ impl MetadataBuilder for WritableMetadataBuilder {
     }
 }
 
+// Hashing the entire dictionary into `known_field_names` costs roughly 4-5 full linear scans
+// (`metadata.len()` entries each). Spend up to this many full scans before switching to
+// incremental caching.
+const MAX_FULL_SCANS_BEFORE_CACHING: usize = 4;
+
 /// A metadata builder that cannot register new field names, and merely returns the field id
 /// associated with a known field name. This is useful for variant unshredding operations, where the
 /// metadata column is fixed and -- per variant shredding spec -- already contains all field names
@@ -96,13 +101,15 @@ impl<'m> ReadOnlyMetadataBuilder<'m> {
         Self {
             metadata,
             known_field_names: HashMap::new(),
-            scan_budget: metadata.len().saturating_mul(4),
+            scan_budget: metadata.len().saturating_mul(MAX_FULL_SCANS_BEFORE_CACHING),
             next_id: 0,
         }
     }
 
     fn find_and_cache(&mut self, name: &[u8]) -> Result<Option<u32>, ArrowError> {
         let view = self.metadata.view();
+        // Budget exhausted: scan forward from `next_id`, caching every entry we pass so each
+        // entry is visited at most once from here on.
         if !view.is_sorted() && self.scan_budget == 0 {
             for id in self.next_id..view.len() {
                 let key = view.entry(id)?;
