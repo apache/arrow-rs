@@ -23,7 +23,7 @@ use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, OffsetBuffer,
-    ScalarBuffer, bit_util,
+    RunEndBuffer, ScalarBuffer, bit_util,
 };
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_data::{ArrayData, ByteView, MAX_INLINE_VIEW_LEN};
@@ -658,11 +658,28 @@ fn gather_run<R: RunEndIndexType>(
         len += r.len();
     }
     let values = gather_ranges(array.values().as_ref(), &value_ranges)?;
-    let run_ends = PrimitiveArray::<R>::from_iter_values(run_ends);
-    Ok(Arc::new(RunArray::<R>::try_new(
-        &run_ends,
-        values.as_ref(),
-    )?))
+    Ok(new_run_array::<R>(
+        array.data_type(),
+        run_ends.into(),
+        len,
+        values,
+    ))
+}
+
+/// Returns a run array of type `data_type`. `RunArray::try_new` would use
+/// default field names instead of the names of `data_type`.
+fn new_run_array<R: RunEndIndexType>(
+    data_type: &DataType,
+    run_ends: ScalarBuffer<R::Native>,
+    len: usize,
+    values: ArrayRef,
+) -> ArrayRef {
+    assert_eq!(run_ends.len(), values.len(), "one value per run");
+    // `RunEndBuffer::new` checks the run ends
+    let run_ends = RunEndBuffer::new(run_ends, 0, len);
+    // SAFETY: `data_type` is the type of a valid input whose values `minify`
+    // copied without changing their type, and there is one value per run
+    Arc::new(unsafe { RunArray::<R>::new_unchecked(data_type.clone(), run_ends, values) })
 }
 
 /// Returns `true` if the last gathered value range ends with run `start`.
@@ -1252,10 +1269,12 @@ fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, Arrow
         PrimitiveArray::<R>::from_iter_values(run_ends.sliced_values())
     };
     let values = minify_inner(values.as_ref())?;
-    Ok(Arc::new(RunArray::<R>::try_new(
-        &run_ends,
-        values.as_ref(),
-    )?))
+    Ok(new_run_array::<R>(
+        array.data_type(),
+        run_ends.into_parts().1,
+        array.len(),
+        values,
+    ))
 }
 
 #[cfg(test)]
@@ -2309,6 +2328,30 @@ mod tests {
             UnionFields::try_new([0], [Field::new("a", child.data_type().clone(), true)]).unwrap();
         let type_ids = vec![0_i8; indices.len()].into();
         UnionArray::try_new(fields, type_ids, Some(indices.to_vec().into()), vec![child]).unwrap()
+    }
+
+    #[test]
+    fn test_run_end_encoded_keeps_field_names() {
+        let data_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("ends", DataType::Int32, false)),
+            Arc::new(Field::new("vals", DataType::Int32, true)),
+        );
+        let run_ends = RunEndBuffer::new(vec![2, 4, 6].into(), 0, 6);
+        let values = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        // SAFETY: three runs with three values of the field type
+        let runs =
+            unsafe { RunArray::<Int32Type>::new_unchecked(data_type.clone(), run_ends, values) };
+
+        // `minify_run`
+        let minified = minify(&runs.slice(1, 4)).unwrap();
+        assert_eq!(minified.data_type(), &data_type);
+        minified.to_data().validate_full().unwrap();
+
+        // `gather_run`, through a dense union child
+        let union = dense_union_of(Arc::new(runs), &[5, 0]);
+        let minified = minify(&union).unwrap();
+        assert_eq!(minified.as_union().child(0).data_type(), &data_type);
+        assert_eq!(minified.to_data(), union.to_data());
     }
 
     /// Returns the run ends of the run-end encoded array in `data`.
