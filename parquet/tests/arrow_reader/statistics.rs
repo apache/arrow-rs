@@ -18,7 +18,8 @@ use arrow::datatypes::{
 };
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
+    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array, DurationMicrosecondArray,
+    DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray, FixedSizeBinaryArray,
     Float16Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
     LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, StringViewArray,
     Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
@@ -1993,6 +1994,45 @@ async fn test_time64_nanosecond_diff_rg_sizes() {
         check: Check::Both,
     }
     .run();
+}
+
+#[tokio::test]
+async fn test_duration() {
+    // A file of 4 columns, one Duration column per time unit, all holding the same
+    // values. The values straddle zero so the signed ordering of the underlying
+    // INT64 statistics is exercised.
+    //
+    // 4 record batches of 4 rows become 4 row groups.
+    let reader = TestReader {
+        scenario: Scenario::Duration,
+        row_per_group: 4,
+    }
+    .build()
+    .await;
+
+    // Only row group statistics are checked: the data page arm of the converter
+    // still returns nulls for Duration.
+    macro_rules! check_duration_column {
+        ($array_type:ident, $column_name:expr) => {
+            Test {
+                reader: &reader,
+                expected_min: Arc::new($array_type::from(vec![-10, -1, 10, 100])),
+                expected_max: Arc::new($array_type::from(vec![-7, 2, 13, 103])),
+                expected_null_counts: UInt64Array::from(vec![0, 0, 0, 0]),
+                expected_row_counts: Some(UInt64Array::from(vec![4, 4, 4, 4])),
+                expected_max_value_exact: BooleanArray::from(vec![true, true, true, true]),
+                expected_min_value_exact: BooleanArray::from(vec![true, true, true, true]),
+                column_name: $column_name,
+                check: Check::RowGroup,
+            }
+            .run();
+        };
+    }
+
+    check_duration_column!(DurationSecondArray, "second");
+    check_duration_column!(DurationMillisecondArray, "millisecond");
+    check_duration_column!(DurationMicrosecondArray, "microsecond");
+    check_duration_column!(DurationNanosecondArray, "nanosecond");
 }
 
 #[tokio::test]

@@ -6,8 +6,8 @@
 
 use crate::arrow::array_reader::primitive_array::IntoBuffer;
 use crate::arrow::buffer::bit_util::and_then_dense_masks;
+use crate::arrow::decoder::PackedDecoder;
 use crate::arrow::record_reader::buffer::ValuesBuffer;
-use crate::arrow::record_reader::definition_levels::PackedDecoder;
 use crate::basic::Encoding;
 use crate::column::reader::decoder::{ColumnValueDecoder, ColumnValueDecoderImpl};
 use crate::data_type::BoolType;
@@ -150,7 +150,7 @@ impl ColumnValueDecoder for BooleanValueDecoder {
                 values_left: values,
             }),
             Encoding::RLE => {
-                let mut decoder = PackedDecoder::new(1);
+                let mut decoder = PackedDecoder::new();
                 decoder.set_data(Encoding::RLE, rle_value_data(data)?);
                 Mode::Rle(RleBits {
                     decoder,

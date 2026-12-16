@@ -28,7 +28,7 @@ jobs:
     name: Detect API changes
     runs-on: ubuntu-latest
     container:
-      image: amd64/rust@sha256:5b5938cbb2951fc2869eaf891a6616f722ef5bf28c90dc6a074c35c141e31537 # v1.99.1
+      image: amd64/rust:1
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -38,7 +38,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: $/.github/actions/setup-builder
       - name: Install cargo-semver-checks
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347  # v2.90.17
         with:
           tool: cargo-semver-checks
       - name: Compare public APIs with the target commit
