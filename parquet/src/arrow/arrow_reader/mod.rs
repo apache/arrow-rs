@@ -20,8 +20,9 @@ use std::sync::Arc;
 pub use crate::arrow::array_reader::RowGroups;
 use crate::arrow::array_reader::{ArrayReader, ArrayReaderBuilder};
 use crate::arrow::schema::{
-    ArrowBinaryType, ArrowListType, ArrowSchemaOptions, ArrowStringType,
-    ParquetToArrowSchemaOptions, parquet_to_arrow_field_levels_with_virtual_with_options,
+    ArrowBinaryType, ArrowListType, ArrowSchemaOptions, ArrowStringType, ParquetFileSchema,
+    ParquetToArrowSchemaOptions, ReadProjection,
+    parquet_to_arrow_field_levels_with_virtual_with_options,
 };
 use crate::arrow::schema::{
     ParquetField, parquet_to_arrow_schema_and_fields, virtual_type::is_virtual_column,
@@ -740,8 +741,8 @@ impl ArrowReaderOptions {
     /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
     ///
     /// Takes precedence over any embedded Arrow schema in the metadata.
-    pub fn with_arrow_string_type(mut self, string_type: ArrowStringType) -> Self {
-        self.arrow_string_type = Some(string_type);
+    pub fn with_arrow_string_type(mut self, string_type: Option<ArrowStringType>) -> Self {
+        self.arrow_string_type = string_type;
         self
     }
 
@@ -751,8 +752,8 @@ impl ArrowReaderOptions {
     /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
     ///
     /// Takes precedence over any embedded Arrow schema in the metadata.
-    pub fn with_arrow_binary_type(mut self, binary_type: ArrowBinaryType) -> Self {
-        self.arrow_binary_type = Some(binary_type);
+    pub fn with_arrow_binary_type(mut self, binary_type: Option<ArrowBinaryType>) -> Self {
+        self.arrow_binary_type = binary_type;
         self
     }
 
@@ -762,8 +763,8 @@ impl ArrowReaderOptions {
     /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
     ///
     /// Takes precedence over any embedded Arrow schema in the metadata.
-    pub fn with_arrow_list_type(mut self, list_type: ArrowListType) -> Self {
-        self.arrow_list_type = Some(list_type);
+    pub fn with_arrow_list_type(mut self, list_type: Option<ArrowListType>) -> Self {
+        self.arrow_list_type = list_type;
         self
     }
 
@@ -1154,11 +1155,18 @@ impl ArrowReaderMetadata {
                     false => metadata.file_metadata().key_value_metadata(),
                 };
 
-                let (schema, fields) = parquet_to_arrow_schema_and_fields(
+                let parquet_file_schema = ParquetFileSchema::new_with_metadata(
                     metadata.file_metadata().schema_descr(),
-                    ProjectionMask::all(),
                     kv_metadata,
+                );
+                let read_projection = ReadProjection::new_with_virtual_columns(
+                    ProjectionMask::all(),
                     &options.virtual_columns,
+                );
+
+                let (schema, fields) = parquet_to_arrow_schema_and_fields(
+                    &parquet_file_schema,
+                    read_projection,
                     &ArrowSchemaOptions::default()
                         .with_string_override(options.arrow_string_type.clone())
                         .with_binary_override(options.arrow_binary_type.clone())
