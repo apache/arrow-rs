@@ -746,7 +746,7 @@ impl ArrowReaderOptions {
         self
     }
 
-    /// Specifies which Arrow string array variant to use when reading Parquet
+    /// Specifies which Arrow binary array variant to use when reading Parquet
     /// columns that decode to Arrow binary arrays.
     ///
     /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
@@ -1168,9 +1168,9 @@ impl ArrowReaderMetadata {
                     &parquet_file_schema,
                     read_projection,
                     &ArrowSchemaOptions::default()
-                        .with_string_override(options.arrow_string_type.clone())
-                        .with_binary_override(options.arrow_binary_type.clone())
-                        .with_list_override(options.arrow_list_type.clone()),
+                        .with_string_override(options.arrow_string_type)
+                        .with_binary_override(options.arrow_binary_type)
+                        .with_list_override(options.arrow_list_type),
                 )?;
 
                 Ok(Self {

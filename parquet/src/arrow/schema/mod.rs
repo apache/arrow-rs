@@ -44,13 +44,13 @@ pub(crate) use complex::{ParquetField, ParquetFieldType, VirtualColumnType};
 ///
 /// let arrow_type = ArrowStringType::LargeUtf8;
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrowStringType {
     /// Use [`DataType::Utf8`]
     Utf8,
     /// Use [`DataType::LargeUtf8`]
     LargeUtf8,
-    /// Use [`DataType::Utf8`]
+    /// Use [`DataType::Utf8View`]
     Utf8View,
 }
 
@@ -65,7 +65,7 @@ pub enum ArrowStringType {
 ///
 /// let arrow_type = ArrowBinaryType::BinaryView;
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrowBinaryType {
     /// Use [`DataType::Binary`]
     Binary,
@@ -86,7 +86,7 @@ pub enum ArrowBinaryType {
 ///
 /// let arrow_type = ArrowListType::List;
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrowListType {
     /// Use [`DataType::List`]
     List,
@@ -344,6 +344,7 @@ pub struct FieldLevels {
 /// and its embedded arrow schema. The parquet `schema` must be treated as authoritative in such
 /// an event. See [#1663](https://github.com/apache/arrow-rs/issues/1663) for more information
 ///
+/// Note: this is a low-level API, most users will want to make use of the higher-level
 /// [`parquet_to_arrow_schema`] for decoding metadata from a parquet file.
 pub fn parquet_to_arrow_field_levels(
     schema: &SchemaDescriptor,
@@ -3219,8 +3220,8 @@ mod tests {
         let options =
             ArrowSchemaOptions::default().with_list_override(Some(ArrowListType::LargeList));
         assert_eq!(
-            options.apply_string_override(DataType::List(item_field.clone())),
-            DataType::List(item_field.clone())
+            options.apply_list_override(DataType::List(item_field.clone())),
+            DataType::LargeList(item_field.clone())
         );
     }
 }
