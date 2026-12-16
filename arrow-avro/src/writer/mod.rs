@@ -4435,4 +4435,90 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_roundtrip_record_field_metadata() -> Result<(), AvroError> {
+        let id_field = Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([
+            ("field-id".to_string(), "500".to_string()),
+            ("ns\\field-id".to_string(), "600".to_string()),
+            ("my\"key".to_string(), "\"val\"".to_string()),
+        ]));
+        let name_field = Field::new("name", DataType::Utf8, true).with_metadata(HashMap::from([
+            ("field-id".to_string(), "501".to_string()),
+            ("tag".to_string(), "\"primary\"".to_string()),
+        ]));
+        let inner_field = Arc::new(
+            Field::new("x", DataType::Int32, false)
+                .with_metadata(HashMap::from([("field-id".to_string(), "503".to_string())])),
+        );
+        let nested_field = Field::new(
+            "nested",
+            DataType::Struct(vec![inner_field.clone()].into()),
+            false,
+        )
+        .with_metadata(HashMap::from([("field-id".to_string(), "502".to_string())]));
+
+        let schema = Arc::new(Schema::new(vec![id_field, name_field, nested_field]));
+        let nested_array = StructArray::from(vec![(
+            inner_field,
+            Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+                Arc::new(nested_array) as ArrayRef,
+            ],
+        )?;
+
+        let mut writer = AvroWriter::new(Vec::new(), schema.as_ref().clone())?;
+        writer.write(&batch)?;
+        writer.finish()?;
+        let bytes = writer.into_inner();
+
+        let reader = ReaderBuilder::new().build(Cursor::new(bytes.as_slice()))?;
+        let read_schema = reader.schema();
+        assert_eq!(
+            read_schema.field(0).metadata(),
+            &HashMap::from([
+                ("field-id".to_string(), "500".to_string()),
+                ("ns\\field-id".to_string(), "600".to_string()),
+                ("my\"key".to_string(), "\"val\"".to_string()),
+            ])
+        );
+        assert_eq!(
+            read_schema.field(1).metadata(),
+            &HashMap::from([
+                ("field-id".to_string(), "501".to_string()),
+                ("tag".to_string(), "\"primary\"".to_string()),
+            ])
+        );
+        assert_eq!(
+            read_schema.field(2).metadata(),
+            &HashMap::from([
+                (AVRO_NAME_METADATA_KEY.to_string(), "nested".to_string()),
+                ("field-id".to_string(), "502".to_string()),
+            ])
+        );
+        let DataType::Struct(read_nested_fields) = read_schema.field(2).data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(
+            read_nested_fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "503".to_string())])
+        );
+
+        let projected_reader = ReaderBuilder::new()
+            .with_projection(vec![1])
+            .build(Cursor::new(bytes.as_slice()))?;
+        assert_eq!(
+            projected_reader.schema().field(0).metadata(),
+            &HashMap::from([
+                ("field-id".to_string(), "501".to_string()),
+                ("tag".to_string(), "\"primary\"".to_string()),
+            ])
+        );
+        Ok(())
+    }
 }
