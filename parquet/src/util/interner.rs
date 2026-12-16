@@ -118,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_preserve_bits_across_growth() {
+    fn dictionary_keys_remain_stable_after_rehash() {
         fn check<T: ParquetValueType>(values: &[T], distinct: impl Fn(usize) -> T) {
             let mut interner = Interner::new(Values(Vec::new()));
             let capacity = interner.dedup.capacity();
