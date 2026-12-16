@@ -117,6 +117,16 @@ fn add_benchmark(c: &mut Criterion) {
     let runs = RunArray::<Int32Type>::try_new(&run_ends, &run_values).unwrap();
     bench(c, "minify run end encoded slice", mid(&runs).as_ref());
 
+    // Like `concat` of one-row arrays: 1000 fully used data buffers of 20 bytes
+    let views = StringViewArray::new(
+        (0..1000u32).map(|b| make_view(&[b'x'; 20], b, 0)).collect(),
+        (0..1000)
+            .map(|_| Buffer::from_vec(vec![b'x'; 20]))
+            .collect::<Vec<_>>(),
+        None,
+    );
+    bench(c, "minify utf8view 1000 small buffers", &views);
+
     let minimal = minify(mid(&lists).as_ref()).unwrap();
     bench(c, "minify list<utf8> already minimal", minimal.as_ref());
     let minimal = minify(mid(&null_ranges).as_ref()).unwrap();
