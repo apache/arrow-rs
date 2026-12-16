@@ -105,6 +105,43 @@ macro_rules! statistics_enum_func {
     }};
 }
 
+/// Applies the thrift `is_max_value_exact` / `is_min_value_exact` flags to statistics decoded
+/// for a fixed-width physical type (BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE).
+///
+/// parquet.thrift allows inexact (widened) bounds for every type, so the flags must be honored
+/// here too, not only for the byte-array types. When a flag is absent the existing default
+/// (exact) is kept. Byte-array statistics are returned unchanged, because their decoders
+/// already apply the flags.
+pub(crate) fn apply_exact_flags(
+    stats: Statistics,
+    max_exact: Option<bool>,
+    min_exact: Option<bool>,
+) -> Statistics {
+    fn apply<T>(
+        s: ValueStatistics<T>,
+        max_exact: Option<bool>,
+        min_exact: Option<bool>,
+    ) -> ValueStatistics<T> {
+        let s = match max_exact {
+            Some(e) => s.with_max_is_exact(e),
+            None => s,
+        };
+        match min_exact {
+            Some(e) => s.with_min_is_exact(e),
+            None => s,
+        }
+    }
+    match stats {
+        Statistics::Boolean(s) => Statistics::Boolean(apply(s, max_exact, min_exact)),
+        Statistics::Int32(s) => Statistics::Int32(apply(s, max_exact, min_exact)),
+        Statistics::Int64(s) => Statistics::Int64(apply(s, max_exact, min_exact)),
+        Statistics::Int96(s) => Statistics::Int96(apply(s, max_exact, min_exact)),
+        Statistics::Float(s) => Statistics::Float(apply(s, max_exact, min_exact)),
+        Statistics::Double(s) => Statistics::Double(apply(s, max_exact, min_exact)),
+        other => other,
+    }
+}
+
 /// Converts Thrift definition into `Statistics`.
 pub(crate) fn from_thrift_page_stats(
     physical_type: Type,
@@ -286,31 +323,7 @@ pub(crate) fn from_thrift_page_stats(
                 ),
             };
 
-            // `is_max_value_exact` / `is_min_value_exact` apply to every physical type, not only
-            // FLOAT, DOUBLE and the byte arrays: a writer may store wider (inexact) bounds for
-            // integers and booleans too. When the flags are absent, keep the existing default.
-            fn apply_exact<T>(
-                s: ValueStatistics<T>,
-                max_exact: Option<bool>,
-                min_exact: Option<bool>,
-            ) -> ValueStatistics<T> {
-                let s = match max_exact {
-                    Some(e) => s.with_max_is_exact(e),
-                    None => s,
-                };
-                match min_exact {
-                    Some(e) => s.with_min_is_exact(e),
-                    None => s,
-                }
-            }
-            let (max_exact, min_exact) = (stats.is_max_value_exact, stats.is_min_value_exact);
-            let res = match res {
-                Statistics::Boolean(s) => Statistics::Boolean(apply_exact(s, max_exact, min_exact)),
-                Statistics::Int32(s) => Statistics::Int32(apply_exact(s, max_exact, min_exact)),
-                Statistics::Int64(s) => Statistics::Int64(apply_exact(s, max_exact, min_exact)),
-                Statistics::Int96(s) => Statistics::Int96(apply_exact(s, max_exact, min_exact)),
-                other => other,
-            };
+            let res = apply_exact_flags(res, stats.is_max_value_exact, stats.is_min_value_exact);
 
             Some(res)
         }
