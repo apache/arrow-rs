@@ -184,7 +184,10 @@ impl ArrayReader for FixedSizeListArrayReader {
             .len(list_len)
             .add_child_data(child_data);
 
-        if self.nullable {
+        // A required list still needs a validity bitmap when an ancestor is null for
+        // some rows: those rows hold `fixed_size` null items, which a required item field
+        // allows only where the list itself is null. The ancestor masks the list's nulls.
+        if self.nullable || items_count != list_len {
             let mut validity = BooleanBufferBuilder::new(list_len);
             build_filtered_validity_bitmap(
                 &boundary_defs,
@@ -227,13 +230,13 @@ mod tests {
         array_reader::{ListArrayReader, test_util::make_int32_page_reader},
         arrow_reader::{ArrowReaderBuilder, ArrowReaderOptions, ParquetRecordBatchReader},
     };
-    use arrow::datatypes::{Field, Int32Type};
+    use arrow::datatypes::{Field, Fields, Int32Type, UInt32Type};
     use arrow_array::{
-        FixedSizeListArray, ListArray, PrimitiveArray, RecordBatch,
+        FixedSizeListArray, ListArray, PrimitiveArray, RecordBatch, StructArray, UInt32Array,
         builder::{FixedSizeListBuilder, Int32Builder, ListBuilder},
         cast::AsArray,
     };
-    use arrow_buffer::Buffer;
+    use arrow_buffer::{Buffer, NullBuffer};
     use arrow_data::ArrayDataBuilder;
     use arrow_schema::Schema;
     use bytes::Bytes;
@@ -623,5 +626,75 @@ mod tests {
             Some(vec![None, None, None, None]),
         ]);
         assert_eq!(col, &expected);
+    }
+
+    #[test]
+    fn test_required_list_under_nullable_struct() {
+        // A nullable struct holding a required fixed-size list of required items:
+        // [{l: [1, 2]}, null, null]. The list has no null of its own, but under the
+        // null structs the reader inserts null items, which the required item field
+        // only allows when the list masks them.
+        let item = Arc::new(Field::new("item", ArrowType::UInt32, false));
+        let list_type = ArrowType::FixedSizeList(Arc::clone(&item), 2);
+        let fields = Fields::from(vec![Field::new("l", list_type, false)]);
+        let list = FixedSizeListArray::new(
+            Arc::clone(&item),
+            2,
+            Arc::new(UInt32Array::from(vec![1, 2, 0, 0, 0, 0])),
+            None,
+        );
+        let structs = StructArray::new(
+            fields.clone(),
+            vec![Arc::new(list)],
+            Some(NullBuffer::from(vec![true, false, false])),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            ArrowType::Struct(fields),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(structs)]).unwrap();
+
+        let mut buffer = Vec::with_capacity(1024);
+        let mut writer = ArrowWriter::try_new(&mut buffer, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let mut reader = ParquetRecordBatchReader::try_new(Bytes::from(buffer), 1024).unwrap();
+        let actual = reader.next().unwrap().unwrap();
+        assert_eq!(actual.schema(), schema);
+
+        // What the reader builds passes the checks its constructors make
+        actual.column(0).to_data().validate_full().unwrap();
+        let read = actual.column(0).as_struct();
+        assert_eq!(
+            read.logical_nulls(),
+            Some(NullBuffer::from(vec![true, false, false]))
+        );
+        let read_list = read.column(0).as_fixed_size_list();
+        // The list is null where the struct is, which masks its null items
+        assert_eq!(
+            read_list.nulls(),
+            Some(&NullBuffer::from(vec![true, false, false]))
+        );
+        assert_eq!(read_list.values().as_primitive::<UInt32Type>().value(0), 1);
+        assert_eq!(read_list.values().as_primitive::<UInt32Type>().value(1), 2);
+        FixedSizeListArray::try_new(
+            Arc::clone(&item),
+            2,
+            Arc::clone(read_list.values()),
+            read_list.nulls().cloned(),
+        )
+        .unwrap();
+
+        // and so do the kernels that rebuild it
+        let column = actual.column(0).as_ref();
+        let taken = arrow_select::take::take(column, &UInt32Array::from(vec![2, 0]), None).unwrap();
+        assert_eq!(
+            taken.logical_nulls(),
+            Some(NullBuffer::from(vec![false, true]))
+        );
+        arrow_select::concat::concat(&[column, column]).unwrap();
+        arrow_select::interleave::interleave(&[column], &[(0, 2), (0, 0)]).unwrap();
     }
 }

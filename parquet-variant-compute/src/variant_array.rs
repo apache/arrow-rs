@@ -391,10 +391,7 @@ impl VariantArray {
     /// Use `try_value` if you need to handle conversion errors gracefully.
     ///
     /// # Panics
-    /// Panics if
-    /// * the index is out of bounds,
-    /// * the `metadata`/`value` bytes of the row are invalid, which includes reading a null row, or
-    /// * both `value` and `typed_value` are non-null for a non-struct `typed_value`.
+    /// Panics if [`VariantArray::try_value`] would error.
     pub fn value(&self, index: usize) -> Variant<'_, '_> {
         self.try_value(index)
             .unwrap_or_else(|err| panic!("VariantArray::value({index}) failed: {err}"))
@@ -411,6 +408,25 @@ impl VariantArray {
     /// - the index is out of bounds
     /// - the data in `typed_value` cannot be interpreted as a valid `Variant`
     /// - both `value` and `typed_value` are non-null for a non-struct `typed_value`
+    /// - `typed_value` is a non-null struct or list for the row, even when the data is valid
+    ///   (see below)
+    ///
+    /// # Shredded structs and lists
+    ///
+    /// Rows with a non-null struct or list `typed_value` return an error
+    /// because the returned [`Variant`] borrows its bytes from this array.
+    ///
+    /// [`Variant::Object`] and [`Variant::List`] are implemented as views over
+    /// a contiguous section of bytes, but a shredded struct or list has no
+    /// variant-encoded bytes (its values are stored as Arrow arrays). Given
+    /// the current implementation of [`Variant`], reading such a row would
+    /// require encoding the row back into variant-formatted bytes, and there
+    /// is nowhere to put those bytes. Note that a `typed_value` with primitive
+    /// values does not have the same problem, because the [`Variant`] holds
+    /// those values inline or borrows a string or binary slice directly.
+    ///
+    /// To read these rows, call [`unshred_variant`](crate::unshred_variant())
+    /// once and read from the result.
     ///
     /// # Panics
     ///

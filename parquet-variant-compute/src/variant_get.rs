@@ -16,6 +16,7 @@ use arrow_schema::{ArrowError, DataType, FieldRef};
 use parquet_variant::{Variant, VariantMetadataView, VariantPath, VariantPathElement, VariantView};
 
 use crate::ShreddingState;
+use crate::unshred_variant::unshred_if_nested;
 use crate::variant_array::{BinaryColumn, all_null_value_column};
 use crate::variant_to_arrow::make_variant_to_arrow_row_builder;
 use crate::{VariantArray, VariantType, unshred_variant};
@@ -304,6 +305,7 @@ fn shredded_get_path(
             // Only the `NotShredded` step passes a non-empty `path`, and its target has no
             // `typed_value`.
             debug_assert!(path.is_empty() && !requested_variant);
+            let target = unshred_if_nested(target)?;
             let mut builder = make_variant_to_arrow_row_builder(
                 target.metadata_column(),
                 as_type,
@@ -2031,9 +2033,7 @@ mod test {
                 for offset in [0, 1] {
                     let array = array.slice(offset, array.len() - offset);
                     let result = variant_get(&array, options.clone()).unwrap();
-                    let result =
-                        crate::unshred_variant(&VariantArray::try_new(&result).unwrap()).unwrap();
-                    let json = crate::variant_to_json(&ArrayRef::from(result)).unwrap();
+                    let json = crate::variant_to_json(&result).unwrap();
                     assert_eq!(
                         json,
                         expected.slice(offset, array.len()),
@@ -4961,10 +4961,15 @@ mod test {
             r#"{"outer":{"list":[1, "two", 3]}}"#,
             r#"{"outer":{"list":"not a list"}}"#,
         ]));
-        let variant_array = ArrayRef::from(json_to_variant(&string_array).unwrap());
+        let variant_array = json_to_variant(&string_array).unwrap();
 
         let element_array: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(3)]));
         let field = Arc::new(Field::new("item", Int64, true));
+        let list = Field::new("list", DataType::List(field.clone()), true);
+        let outer = Field::new("outer", DataType::Struct(vec![list].into()), true);
+        let shredded =
+            shred_variant(&variant_array, &DataType::Struct(vec![outer].into())).unwrap();
+        let inputs = [ArrayRef::from(variant_array), ArrayRef::from(shredded)];
 
         let expectations = vec![
             (
@@ -5032,9 +5037,11 @@ mod test {
                         true,
                     ))));
 
-            let result = variant_get(&variant_array, options).unwrap();
-            assert_eq!(result.data_type(), expected.data_type());
-            assert_eq!(&result, &expected);
+            for input in &inputs {
+                let result = variant_get(input, options.clone()).unwrap();
+                assert_eq!(result.data_type(), expected.data_type());
+                assert_eq!(&result, &expected);
+            }
         }
 
         for (idx, expected) in [
@@ -5053,7 +5060,7 @@ mod test {
                 DataType::Int64,
                 true,
             ))));
-            let index_result = variant_get(&variant_array, index_options).unwrap();
+            let index_result = variant_get(&inputs[0], index_options).unwrap();
             let index_expected: ArrayRef = Arc::new(Int64Array::from(expected));
             assert_eq!(&index_result, &index_expected);
         }
@@ -5143,31 +5150,31 @@ mod test {
     #[test]
     fn test_variant_get_list_like_unsafe_cast_preserves_null_elements() {
         let string_array: ArrayRef = Arc::new(StringArray::from(vec!["[1, null, 3]"]));
-        let variant_array = ArrayRef::from(json_to_variant(&string_array).unwrap());
+        let variant_array = json_to_variant(&string_array).unwrap();
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+        let shredded = shred_variant(&variant_array, &list).unwrap();
         let cast_options = CastOptions {
             safe: false,
             ..Default::default()
         };
         let options = GetOptions::new()
-            .with_as_type(Some(FieldRef::from(Field::new(
-                "result",
-                DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
-                true,
-            ))))
+            .with_as_type(Some(FieldRef::from(Field::new("result", list, true))))
             .with_cast_options(cast_options);
 
-        let result = variant_get(&variant_array, options).unwrap();
-        let list_array = result.as_any().downcast_ref::<ListArray>().unwrap();
-        let values = list_array
-            .values()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        for input in [variant_array, shredded] {
+            let result = variant_get(&ArrayRef::from(input), options.clone()).unwrap();
+            let list_array = result.as_any().downcast_ref::<ListArray>().unwrap();
+            let values = list_array
+                .values()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
 
-        assert_eq!(values.len(), 3);
-        assert_eq!(values.value(0), 1);
-        assert!(values.is_null(1));
-        assert_eq!(values.value(2), 3);
+            assert_eq!(values.len(), 3);
+            assert_eq!(values.value(0), 1);
+            assert!(values.is_null(1));
+            assert_eq!(values.value(2), 3);
+        }
     }
 
     #[test]
