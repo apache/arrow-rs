@@ -317,8 +317,9 @@ impl StreamDecoder {
 /// takes a fully materialized [`Buffer`] and decodes message bodies directly
 /// from it. Use this when the entire IPC stream is already in memory, such as
 /// an HTTP body, a memory-mapped file, a shared-memory segment, or
-/// `bytes::Bytes` from object storage. `Buffer::from(bytes)` converts a
-/// `bytes::Bytes` without copying.
+/// [`bytes::Bytes`] from object storage.
+///
+/// [`bytes::Bytes`]: https://docs.rs/bytes/latest/bytes/struct.Bytes.html
 ///
 /// For a streaming push-based interface that handles partial buffers (e.g. a
 /// chunked byte stream from object storage), use [`StreamDecoder`] directly.
