@@ -1659,6 +1659,56 @@ impl<R> fmt::Debug for StreamReader<R> {
     }
 }
 
+/// Build an Arrow [`StreamReader`] with custom options.
+#[derive(Debug, Default)]
+pub struct StreamReaderBuilder {
+    /// Optional projection for which columns to load (zero-based column indices)
+    projection: Option<Vec<usize>>,
+    /// Passed through to construct [`VerifierOptions`]
+    max_fb_depth: Option<usize>,
+}
+
+impl StreamReaderBuilder {
+    /// Options for creating a new [`StreamReader`].
+    ///
+    /// To convert a builder into a reader, call [`StreamReaderBuilder::build`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Optional projection for which columns to load (zero-based column indices).
+    pub fn with_projection(mut self, projection: Vec<usize>) -> Self {
+        self.projection = Some(projection);
+        self
+    }
+
+    /// Flatbuffers option for parsing each message. Controls the max depth for schemas with
+    /// nested fields.
+    ///
+    /// By default this is set to `64` which roughly translates to a schema with
+    /// a field nested 60 levels down through other struct fields.
+    ///
+    /// This default limit is enforced to protect against malicious streams with an extremely
+    /// deep flatbuffer structure which could cause a denial of service attack.
+    ///
+    /// If you need to ingest a trusted stream with a deeply nested field and are facing the
+    /// error `"Unable to get root as message: DepthLimitReached"` then increase this
+    /// parameter as necessary.
+    pub fn with_max_fb_depth(mut self, max_fb_depth: usize) -> Self {
+        self.max_fb_depth = Some(max_fb_depth);
+        self
+    }
+
+    /// Build [`StreamReader`] with given reader, reading the schema from the first message.
+    pub fn build<R: Read>(self, reader: R) -> Result<StreamReader<R>, ArrowError> {
+        let mut verifier_options = VerifierOptions::default();
+        if let Some(max_fb_depth) = self.max_fb_depth {
+            verifier_options.max_depth = max_fb_depth;
+        }
+        StreamReader::try_new_with_verifier_options(reader, self.projection, verifier_options)
+    }
+}
+
 impl<R: Read> StreamReader<BufReader<R>> {
     /// Try to create a new stream reader with the reader wrapped in a BufReader.
     ///
@@ -1684,7 +1734,15 @@ impl<R: Read> StreamReader<R> {
         reader: R,
         projection: Option<Vec<usize>>,
     ) -> Result<StreamReader<R>, ArrowError> {
-        let mut msg_reader = MessageReader::new(reader);
+        Self::try_new_with_verifier_options(reader, projection, VerifierOptions::default())
+    }
+
+    fn try_new_with_verifier_options(
+        reader: R,
+        projection: Option<Vec<usize>>,
+        verifier_options: VerifierOptions,
+    ) -> Result<StreamReader<R>, ArrowError> {
+        let mut msg_reader = MessageReader::new(reader, verifier_options);
         let message = msg_reader.maybe_next()?;
         let Some((message, _)) = message else {
             return Err(ArrowError::IpcError(
@@ -1944,13 +2002,15 @@ fn read_body_bounded<R: Read>(reader: &mut R, len: usize) -> Result<MutableBuffe
 struct MessageReader<R> {
     reader: R,
     buf: Vec<u8>,
+    verifier_options: VerifierOptions,
 }
 
 impl<R: Read> MessageReader<R> {
-    fn new(reader: R) -> Self {
+    fn new(reader: R, verifier_options: VerifierOptions) -> Self {
         Self {
             reader,
             buf: Vec::new(),
+            verifier_options,
         }
     }
 
@@ -1982,9 +2042,10 @@ impl<R: Read> MessageReader<R> {
             )));
         }
 
-        let message = crate::root_as_message(self.buf.as_slice()).map_err(|err| {
-            ArrowError::ParseError(format!("Unable to get root as message: {err:?}"))
-        })?;
+        let message = crate::root_as_message_with_opts(&self.verifier_options, self.buf.as_slice())
+            .map_err(|err| {
+                ArrowError::ParseError(format!("Unable to get root as message: {err:?}"))
+            })?;
 
         let body_len = usize::try_from(message.bodyLength()).map_err(|_| {
             ArrowError::ParseError(format!(
@@ -3809,6 +3870,99 @@ mod tests {
         let roundtrip_batch = reader.next().unwrap().unwrap();
 
         assert_eq!(batch, roundtrip_batch);
+    }
+
+    #[test]
+    fn test_stream_with_deeply_nested_columns() {
+        // 60 is upper limit for default settings (64)
+        let limit = 61;
+
+        let fields = (0..limit).fold(
+            vec![Field::new("leaf", DataType::Boolean, false)],
+            |field, index| vec![Field::new_struct(format!("{index}"), field, false)],
+        );
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::new_empty(schema);
+
+        let mut buf = Vec::new();
+        let mut writer =
+            crate::writer::StreamWriter::try_new(&mut buf, batch.schema_ref()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let err = StreamReader::try_new(buf.as_slice(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("DepthLimitReached"),
+            "unexpected error: {err}"
+        );
+
+        let mut reader = StreamReaderBuilder::new()
+            .with_max_fb_depth(65)
+            .build(buf.as_slice())
+            .unwrap();
+        let roundtrip_batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch, roundtrip_batch);
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn test_stream_reader_builder_projection() {
+        let batch = create_test_projection_batch_data(&create_test_projection_schema());
+        let mut buf = Vec::new();
+        let mut writer =
+            crate::writer::StreamWriter::try_new(&mut buf, batch.schema_ref()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let mut reader = StreamReaderBuilder::new()
+            .with_projection(vec![0, 2])
+            .build(buf.as_slice())
+            .unwrap();
+        let read = reader.next().unwrap().unwrap();
+        assert_eq!(read, batch.project(&[0, 2]).unwrap());
+    }
+
+    #[test]
+    fn test_stream_decoder_with_deeply_nested_columns() {
+        let fields = (0..61).fold(
+            vec![Field::new("leaf", DataType::Boolean, false)],
+            |field, index| vec![Field::new_struct(format!("{index}"), field, false)],
+        );
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::new_empty(schema);
+
+        let mut buf = Vec::new();
+        let mut writer =
+            crate::writer::StreamWriter::try_new(&mut buf, batch.schema_ref()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let buf = Buffer::from_vec(buf);
+
+        let err = StreamDecoder::new().decode(&mut buf.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("DepthLimitReached"),
+            "unexpected error: {err}"
+        );
+
+        // Fed whole, then one byte at a time, so each message is verified both in place
+        // and after being assembled in the scratch buffer.
+        for chunk_size in [buf.len(), 1] {
+            let mut decoder = StreamDecoder::new().with_max_fb_depth(65);
+            let mut output = None;
+            for chunk in buf.as_slice().chunks(chunk_size) {
+                let mut chunk = Buffer::from(chunk);
+                while !chunk.is_empty() {
+                    if let Some(read) = decoder.decode(&mut chunk).unwrap() {
+                        output = Some(read);
+                    }
+                }
+            }
+            decoder.finish().unwrap();
+            assert_eq!(output.unwrap(), batch, "chunk_size {chunk_size}");
+        }
     }
 
     #[test]
