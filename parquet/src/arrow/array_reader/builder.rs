@@ -625,6 +625,7 @@ mod tests {
             ProjectionMask::all(),
             file_metadata.key_value_metadata(),
             &[],
+            None,
         )
         .unwrap();
 
@@ -659,6 +660,7 @@ mod tests {
             ProjectionMask::all(),
             file_metadata.key_value_metadata(),
             std::slice::from_ref(&row_number_field),
+            None,
         )
         .unwrap();
 
