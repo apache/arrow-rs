@@ -60,7 +60,7 @@ jobs:
           mkdir /d/protoc
           cd /d/protoc
           curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v21.4/protoc-21.4-win64.zip
-          unzip protoc-21.4-win64.zip
+          7z x protoc-21.4-win64.zip
           export PATH=$PATH:/d/protoc/bin
           protoc --version
 
@@ -120,7 +120,7 @@ jobs:
     name: Verify MSRV (Minimum Supported Rust Version)
     runs-on: ubuntu-latest
     container:
-      image: amd64/rust@sha256:5b5938cbb2951fc2869eaf891a6616f722ef5bf28c90dc6a074c35c141e31537 # v1.99.1
+      image: amd64/rust:1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

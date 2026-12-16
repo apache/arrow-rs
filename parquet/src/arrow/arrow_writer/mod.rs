@@ -1120,6 +1120,7 @@ impl ArrowColumnWriter {
             levels.def_level_data().as_ref(),
             levels.rep_level_data().as_ref(),
             levels.array(),
+            levels.non_null_indices(),
         )?;
 
         let num_chunks = chunks.len();
@@ -2190,6 +2191,12 @@ fn chunk_array_slice(
     indices: impl ExactSizeIterator<Item = usize>,
     writer: impl Fn(usize, &mut [u8]),
 ) -> Vec<FixedLenByteArray> {
+    if chunk_size == 0 {
+        // A FixedSizeBinary(0) column has no bytes per value, and
+        // `chunks_exact_mut(0)` panics. Every value is the empty byte array.
+        let empty = FixedLenByteArray::from(ByteArray::from(Bytes::new()));
+        return vec![empty; indices.len()];
+    }
     let capacity = indices.len() * chunk_size;
     // TODO: This could be done with Vec::spare_capacity_mut,
     //       but [MaybeUninit]::write_copy_of_slice is gated behind MSRV 1.93
@@ -2817,9 +2824,12 @@ mod tests {
         ));
         let plain = cast(&array, &DataType::Utf8).unwrap();
         // Eight rows justify a four-slot cache, even with only two rows per mini-batch.
+        let cache_size = 4 * std::mem::size_of::<u64>();
+        // The statistics bitmap is one 64-byte buffer, plus the four keys it last folded
+        let folded_values_size = 64 + 4 * std::mem::size_of::<usize>();
         assert_eq!(
             dictionary_writer_memory_size(array, 2),
-            dictionary_writer_memory_size(plain, 2) + 4 * std::mem::size_of::<u64>()
+            dictionary_writer_memory_size(plain, 2) + cache_size + folded_values_size
         );
     }
 
@@ -5042,6 +5052,59 @@ mod tests {
     }
 
     #[test]
+    fn test_dictionary_array_writes_same_file_as_its_values() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let write = |arrays: &[ArrayRef]| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "c",
+                arrays[0].data_type().clone(),
+                true,
+            )]));
+            let props = WriterProperties::builder()
+                .set_write_batch_size(64)
+                .set_data_page_size_limit(1024)
+                .build();
+            let options = ArrowWriterOptions::new()
+                .with_properties(props)
+                .with_skip_arrow_metadata(true);
+            let mut buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new_with_options(&mut buf, schema.clone(), options).unwrap();
+            for array in arrays {
+                let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()]).unwrap();
+                writer.write(&batch).unwrap();
+            }
+            writer.close().unwrap();
+            buf
+        };
+        for dict_len in [1, 3, 50, 2000] {
+            let mut dictionary = || -> ArrayRef {
+                let values: StringArray = (0..dict_len)
+                    .map(|i| (i % 11 != 3).then(|| format!("{:03x}", rng.random_range(0..4096))))
+                    .collect();
+                let keys: Int32Array = (0..5000)
+                    .map(|_| rng.random_bool(0.9).then(|| rng.random_range(0..dict_len)))
+                    .collect();
+                Arc::new(DictionaryArray::new(keys, Arc::new(values)))
+            };
+            // The same dictionary twice, then another one with different values for its keys
+            let first = dictionary();
+            let dictionaries = [first.clone(), first, dictionary()];
+            let plain = dictionaries
+                .iter()
+                .map(|dictionary| cast(dictionary, &DataType::Utf8).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                write(&dictionaries),
+                write(&plain),
+                "dictionary of {dict_len} values"
+            );
+        }
+    }
+
+    #[test]
     fn test_disabled_statistics_with_page() {
         let file_schema = Schema::new(vec![
             Field::new("a", DataType::Utf8, true),
@@ -6648,5 +6711,41 @@ mod tests {
         assert_eq!(direct, (-1, 1), "incorrect direct Parquet stats");
         assert_eq!(fixed, (-1, 1), "incorrect Arrow FixedSizeBinaryArray stats");
         assert_eq!(binary, (-1, 1), "incorrect Arrow BinaryArray stats");
+    }
+
+    #[test]
+    fn test_fixed_size_binary_zero_length() {
+        // A FixedSizeBinary(0) column is a valid Arrow array. It used to panic
+        // with "chunk size must be non-zero" from `chunk_array_slice`.
+        let array = FixedSizeBinaryArray::try_new_with_len(
+            0,
+            arrow_buffer::Buffer::from(Vec::<u8>::new()),
+            None,
+            3,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter(vec![("c", Arc::new(array) as ArrayRef)]).unwrap();
+
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buf))
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+        assert_eq!(batches.len(), 1);
+        let column = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(column.len(), 3);
+        assert_eq!(column.value_size(), 0);
+        for i in 0..column.len() {
+            assert!(column.value(i).is_empty());
+        }
     }
 }
