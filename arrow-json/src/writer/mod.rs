@@ -107,7 +107,9 @@ use crate::StructMode;
 use arrow_array::*;
 use arrow_schema::*;
 
-pub use encoder::{Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder};
+pub use encoder::{
+    Encoder, EncoderFactory, EncoderOptions, NonFiniteFloatFormat, NullableEncoder, make_encoder,
+};
 
 /// This trait defines how to format a sequence of JSON objects to a
 /// byte stream.
@@ -271,6 +273,29 @@ impl WriterBuilder {
     /// a fallback for types that are not supported by the default encoder.
     pub fn with_encoder_factory(mut self, factory: Arc<dyn EncoderFactory>) -> Self {
         self.0 = self.0.with_encoder_factory(factory);
+        self
+    }
+
+    /// Returns how this writer writes `NaN` and infinite floating point values.
+    pub fn non_finite_float_format(&self) -> NonFiniteFloatFormat {
+        self.0.non_finite_float_format()
+    }
+
+    /// Set how to write `NaN` and infinite floating point values.
+    ///
+    /// JSON has no representation for these values, so by default they are
+    /// written as `null`. With [`NonFiniteFloatFormat::String`] they are written
+    /// as strings, which [`ReaderBuilder`] parses back into floating point columns:
+    ///
+    /// ```json
+    /// {"a":"NaN","b":"Infinity","c":"-Infinity"}
+    /// ```
+    ///
+    /// Default is [`NonFiniteFloatFormat::Null`].
+    ///
+    /// [`ReaderBuilder`]: crate::ReaderBuilder
+    pub fn with_non_finite_float_format(mut self, format: NonFiniteFloatFormat) -> Self {
+        self.0 = self.0.with_non_finite_float_format(format);
         self
     }
 
@@ -2722,5 +2747,98 @@ mod tests {
         assert_eq!(values.value(0), "a");
         assert!(values.is_null(1));
         assert_eq!(values.value(2), "b");
+    }
+
+    fn non_finite_floats_batch(values: &[Option<f64>]) -> RecordBatch {
+        let f16s: Float16Array = values.iter().map(|v| v.map(half::f16::from_f64)).collect();
+        let f32s: Float32Array = values.iter().map(|v| v.map(|v| v as f32)).collect();
+        let f64s = Float64Array::from(values.to_vec());
+        let list = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Float64, true)),
+            OffsetBuffer::from_lengths(vec![1; values.len()]),
+            Arc::new(f64s.clone()),
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f16", DataType::Float16, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+            Field::new("list", list.data_type().clone(), true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(f16s),
+                Arc::new(f32s),
+                Arc::new(f64s),
+                Arc::new(list),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn write_non_finite_floats(batch: &RecordBatch, format: NonFiniteFloatFormat) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut writer = WriterBuilder::new()
+            .with_explicit_nulls(true)
+            .with_non_finite_float_format(format)
+            .build::<_, LineDelimited>(&mut buf);
+        writer.write(batch).unwrap();
+        writer.finish().unwrap();
+        buf
+    }
+
+    #[test]
+    fn test_writer_non_finite_floats() {
+        let batch = non_finite_floats_batch(&[
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(-f64::NAN),
+            Some(1.5),
+            None,
+        ]);
+
+        assert_json_eq(
+            &write_non_finite_floats(&batch, NonFiniteFloatFormat::Null),
+            r#"{"f16":null,"f32":null,"f64":null,"list":[null]}
+{"f16":null,"f32":null,"f64":null,"list":[null]}
+{"f16":null,"f32":null,"f64":null,"list":[null]}
+{"f16":null,"f32":null,"f64":null,"list":[null]}
+{"f16":1.5,"f32":1.5,"f64":1.5,"list":[1.5]}
+{"f16":null,"f32":null,"f64":null,"list":[null]}
+"#,
+        );
+
+        assert_json_eq(
+            &write_non_finite_floats(&batch, NonFiniteFloatFormat::String),
+            r#"{"f16":"NaN","f32":"NaN","f64":"NaN","list":["NaN"]}
+{"f16":"Infinity","f32":"Infinity","f64":"Infinity","list":["Infinity"]}
+{"f16":"-Infinity","f32":"-Infinity","f64":"-Infinity","list":["-Infinity"]}
+{"f16":"NaN","f32":"NaN","f64":"NaN","list":["NaN"]}
+{"f16":1.5,"f32":1.5,"f64":1.5,"list":[1.5]}
+{"f16":null,"f32":null,"f64":null,"list":[null]}
+"#,
+        );
+    }
+
+    #[test]
+    fn test_non_finite_floats_roundtrip() {
+        // -NaN is written as "NaN" and so is not bit-identical after a roundtrip.
+        let batch = non_finite_floats_batch(&[
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(1.5),
+            None,
+        ]);
+        let buf = write_non_finite_floats(&batch, NonFiniteFloatFormat::String);
+
+        let read: Vec<RecordBatch> = ReaderBuilder::new(batch.schema())
+            .build(std::io::Cursor::new(&buf))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(read, vec![batch]);
     }
 }
