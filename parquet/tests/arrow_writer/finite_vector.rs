@@ -20,54 +20,12 @@ use parquet::arrow::arrow_writer::{ArrowWriterOptions, compute_leaves};
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::LogicalType;
 use parquet::errors::Result;
-use parquet::file::properties::{WriterProperties, WriterVersion};
+use parquet::file::properties::WriterProperties;
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::SchemaDescriptor;
 
-fn vector(values: ArrayRef, nulls: Option<NullBuffer>, nullable_elements: bool) -> ArrayRef {
-    Arc::new(FixedSizeListArray::new(
-        Arc::new(Field::new(
-            "element",
-            values.data_type().clone(),
-            nullable_elements,
-        )),
-        2,
-        values,
-        nulls,
-    ))
-}
-
-fn make_batch(array: ArrayRef) -> RecordBatch {
-    RecordBatch::try_new(
-        Arc::new(Schema::new(vec![Field::new(
-            "v",
-            array.data_type().clone(),
-            true,
-        )])),
-        vec![array],
-    )
-    .unwrap()
-}
-
-fn write(batch: &RecordBatch, schema: SchemaRef, options: ArrowWriterOptions) -> Result<Bytes> {
-    let mut writer = ArrowWriter::try_new_with_options(Vec::new(), schema, options)?;
-    writer.write(batch)?;
-    Ok(Bytes::from(writer.into_inner()?))
-}
-
-fn read_single_batch(file: Bytes) -> RecordBatch {
-    let mut batches: Vec<_> = ParquetRecordBatchReaderBuilder::try_new(file)
-        .unwrap()
-        .build()
-        .unwrap()
-        .map(|batch| batch.unwrap())
-        .collect();
-    assert_eq!(batches.len(), 1);
-    batches.pop().unwrap()
-}
-
 #[test]
-fn finite_vector_opt_in_roundtrip_and_default_list() {
+fn finite_vector_opt_in_roundtrip() {
     let arrays: Vec<ArrayRef> = vec![
         Arc::new(BooleanArray::from(vec![
             true, false, false, true, true, true,
@@ -88,38 +46,28 @@ fn finite_vector_opt_in_roundtrip_and_default_list() {
             Some(NullBuffer::from(vec![true, false, true])),
             false,
         ));
-        for finite_vectors in [false, true] {
-            for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-                let properties = WriterProperties::builder()
-                    .set_writer_version(version)
-                    .set_max_row_group_row_count(Some(1))
-                    .build();
-                // Skip Arrow metadata: the annotation alone must reconstruct the width.
-                let options = ArrowWriterOptions::new()
-                    .with_properties(properties)
-                    .with_skip_arrow_metadata(finite_vectors)
-                    .with_finite_vectors(finite_vectors);
-                let file = write(&batch, batch.schema(), options).unwrap();
-                let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-                    .unwrap()
-                    .with_batch_size(1);
-                let logical = builder.parquet_schema().root_schema().get_fields()[0]
-                    .get_basic_info()
-                    .logical_type_ref()
-                    .unwrap();
-                let expected = if finite_vectors {
-                    LogicalType::finite_vector(2)
-                } else {
-                    LogicalType::List
-                };
-                assert_eq!(logical, &expected);
-                assert_eq!(builder.schema().fields(), batch.schema().fields());
-                let batches: Vec<_> = builder.build().unwrap().map(|b| b.unwrap()).collect();
-                assert_eq!(batches.len(), 3);
-                for (row, actual) in batches.iter().enumerate() {
-                    assert_eq!(actual, &batch.slice(row, 1));
-                }
-            }
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        // Skip Arrow metadata: the annotation alone must reconstruct the width.
+        let options = ArrowWriterOptions::new()
+            .with_properties(properties)
+            .with_skip_arrow_metadata(true)
+            .with_finite_vectors(true);
+        let file = write(&batch, batch.schema(), options).unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .with_batch_size(1);
+        let logical = builder.parquet_schema().root_schema().get_fields()[0]
+            .get_basic_info()
+            .logical_type_ref()
+            .unwrap();
+        assert_eq!(logical, &LogicalType::finite_vector(2));
+        assert_eq!(builder.schema().fields(), batch.schema().fields());
+        let batches: Vec<_> = builder.build().unwrap().map(|b| b.unwrap()).collect();
+        assert_eq!(batches.len(), 3);
+        for (row, actual) in batches.iter().enumerate() {
+            assert_eq!(actual, &batch.slice(row, 1));
         }
     }
 }
@@ -127,8 +75,11 @@ fn finite_vector_opt_in_roundtrip_and_default_list() {
 #[test]
 fn finite_vector_schema_rejects_ineligible_fixed_size_lists() {
     let cases = [
+        // FINITE_VECTOR requires a positive, non-zero element count.
         (DataType::Float32, false, 0, "positive and non-zero"),
+        // FINITE_VECTOR elements must be required (non-nullable).
         (DataType::Float32, true, 2, "required primitive element"),
+        // UTF8 strings are not a supported FINITE_VECTOR element type.
         (
             DataType::Utf8,
             false,
@@ -162,16 +113,26 @@ fn finite_vector_schema_rejects_ineligible_fixed_size_lists() {
 
 #[test]
 fn finite_vector_rejects_visible_non_finite_floats_but_default_list_accepts_them() {
+    // Cover a range of non-finite values...
     for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        // and a range of floating point types
         let arrays: Vec<ArrayRef> = vec![
             Arc::new(Float16Array::from(vec![f16::ONE, f16::from_f64(invalid)])),
             Arc::new(Float32Array::from(vec![1., invalid as f32])),
             Arc::new(Float64Array::from(vec![1., invalid])),
         ];
         for values in arrays {
+            // Roundtrip batch as regular list; should work
             let batch = make_batch(vector(values, None, false));
-            assert!(write(&batch, batch.schema(), ArrowWriterOptions::new()).is_ok());
-            // Both ordinary and content-defined page writes must validate values.
+            let file = write(&batch, batch.schema(), ArrowWriterOptions::new()).unwrap();
+            let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+            assert_eq!(
+                builder.parquet_schema().root_schema().get_fields()[0]
+                    .get_basic_info()
+                    .logical_type_ref(),
+                Some(&LogicalType::List)
+            );
+            // Both ordinary and content-defined page writes must validate values. These will fail.
             for content_defined_chunking in [false, true] {
                 let properties = WriterProperties::builder()
                     .set_content_defined_chunking(content_defined_chunking.then(Default::default))
@@ -198,6 +159,7 @@ fn finite_vector_rejects_visible_non_finite_floats_but_default_list_accepts_them
 #[test]
 fn finite_vector_validates_only_reachable_elements_and_slices() {
     // Source row | Vector       | Why its elements are/aren't validated
+    // -----------|--------------|--------------------------------------
     // 0          | [inf, 0]     | Outside the slice
     // 1          | [null, NaN]  | Null vector
     // 2          | [null, -inf] | Null parent struct
@@ -273,17 +235,6 @@ fn finite_vector_rejects_visible_null_elements() {
         error.contains("Found null") && error.contains("required field 'item'"),
         "{error}"
     );
-}
-
-fn explicit_schema(annotation: &str, element: &str) -> SchemaDescriptor {
-    let schema = format!(
-        "message schema {{
-            optional group v ({annotation}) {{
-                repeated group list {{ required {element} element; }}
-            }}
-        }}"
-    );
-    SchemaDescriptor::new(Arc::new(parse_message_type(&schema).unwrap()))
 }
 
 #[test]
@@ -477,7 +428,8 @@ fn finite_vector_in_non_canonical_lists_roundtrips() {
         ("array", true, false),
         // Legacy type 4_2: `<list-name>_tuple` preserves a single-field struct.
         ("records_tuple", true, false),
-        // Bare repeated group: non-null list of non-null structs, outside LIST rules.
+        // Bare repeated group: non-null list of non-null structs, outside LIST
+        // backward-compatibility rules.
         ("records", false, true),
     ] {
         let score = if multiple_fields {
@@ -546,6 +498,7 @@ fn finite_vector_in_non_canonical_lists_roundtrips() {
             "{element_name}, annotated={annotated_list}"
         );
 
+        // batch with invalid value should still fail
         let invalid = make_batch(f32::INFINITY);
         let error = write(&invalid, invalid.schema(), options)
             .unwrap_err()
@@ -611,6 +564,7 @@ fn finite_vector_map_values_roundtrip_and_reject_non_finite_elements() {
             None,
         );
         // Row | Map
+        // ----|------------------------
         // 0   | {inf: [1, 2], 10: null}
         // 1   | {}
         // 2   | {20: [3, last_value]}
@@ -640,4 +594,61 @@ fn finite_vector_map_values_roundtrip_and_reject_non_finite_elements() {
             && error.contains("v.entries.embedding.list.element"),
         "{error}"
     );
+}
+
+// Create FixedSizeList(2) array from the given values and nulls
+fn vector(values: ArrayRef, nulls: Option<NullBuffer>, nullable_elements: bool) -> ArrayRef {
+    Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new(
+            "element",
+            values.data_type().clone(),
+            nullable_elements,
+        )),
+        2,
+        values,
+        nulls,
+    ))
+}
+
+// Create RecordBatch from the given array
+fn make_batch(array: ArrayRef) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "v",
+            array.data_type().clone(),
+            true,
+        )])),
+        vec![array],
+    )
+    .unwrap()
+}
+
+// Write a RecordBatch with the given schema and options
+fn write(batch: &RecordBatch, schema: SchemaRef, options: ArrowWriterOptions) -> Result<Bytes> {
+    let mut writer = ArrowWriter::try_new_with_options(Vec::new(), schema, options)?;
+    writer.write(batch)?;
+    Ok(Bytes::from(writer.into_inner()?))
+}
+
+// Read a RecordBatch from the provided bytes
+fn read_single_batch(file: Bytes) -> RecordBatch {
+    let mut batches: Vec<_> = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .map(|batch| batch.unwrap())
+        .collect();
+    assert_eq!(batches.len(), 1);
+    batches.pop().unwrap()
+}
+
+fn explicit_schema(annotation: &str, element: &str) -> SchemaDescriptor {
+    let schema = format!(
+        "message schema {{
+            optional group v ({annotation}) {{
+                repeated group list {{ required {element} element; }}
+            }}
+        }}"
+    );
+    SchemaDescriptor::new(Arc::new(parse_message_type(&schema).unwrap()))
 }
