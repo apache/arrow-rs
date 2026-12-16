@@ -577,7 +577,7 @@ mod tests_to_then_from_ffi {
     use std::mem::ManuallyDrop;
 
     use arrow_buffer::{ArrowNativeType, NullBuffer};
-    use arrow_schema::Field;
+    use arrow_schema::{Field, UnionFields};
 
     use crate::builder::UnionBuilder;
     use crate::cast::AsArray;
@@ -1329,6 +1329,21 @@ mod tests_to_then_from_ffi {
     }
 
     #[test]
+    fn test_union_without_fields_round_trip() -> Result<()> {
+        for (mode, format) in [(UnionMode::Sparse, "+us:"), (UnionMode::Dense, "+ud:")] {
+            let data_type = DataType::Union(UnionFields::empty(), mode);
+            let union = new_empty_array(&data_type);
+            let (array, schema) = to_ffi(&union.to_data())?;
+            assert_eq!(schema.format(), format);
+
+            let data = unsafe { from_ffi(array, &schema) }?;
+            assert_eq!(data.data_type(), &data_type);
+            assert!(data.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_run_array() -> Result<()> {
         let value_data =
             PrimitiveArray::<Int8Type>::from_iter_values([10_i8, 11, 12, 13, 14, 15, 16, 17]);
@@ -1396,6 +1411,7 @@ mod tests_to_then_from_ffi {
 
 #[cfg(test)]
 mod tests_from_ffi {
+    use rstest::rstest;
     #[cfg(not(feature = "force_validate"))]
     use std::ptr::NonNull;
     use std::sync::Arc;
@@ -1715,44 +1731,41 @@ mod tests_from_ffi {
     /// short-circuited to 0 on the length alone.
     ///
     /// <https://github.com/apache/arrow-rs/issues/10910>
-    #[test]
-    fn test_zero_length_bytes_at_non_zero_offset() -> Result<()> {
+    #[rstest]
+    #[case::utf8(DataType::Utf8, Buffer::from_slice_ref([0i32, 1, 3, 5]))]
+    #[case::binary(DataType::Binary, Buffer::from_slice_ref([0i32, 1, 3, 5]))]
+    #[case::large_utf8(DataType::LargeUtf8, Buffer::from_slice_ref([0i64, 1, 3, 5]))]
+    #[case::large_binary(DataType::LargeBinary, Buffer::from_slice_ref([0i64, 1, 3, 5]))]
+    fn test_zero_length_bytes_at_non_zero_offset(
+        #[case] data_type: DataType,
+        #[case] offsets: Buffer,
+        #[values(0, 1, 2, 3)] offset: usize,
+    ) -> Result<()> {
         // "x", "aa", "bb", viewed as zero elements starting at `offset`.
-        let small = Buffer::from_slice_ref([0i32, 1, 3, 5]);
-        let large = Buffer::from_slice_ref([0i64, 1, 3, 5]);
         let values = Buffer::from(b"xaabb".as_slice());
 
-        for (data_type, offsets) in [
-            (DataType::Utf8, &small),
-            (DataType::Binary, &small),
-            (DataType::LargeUtf8, &large),
-            (DataType::LargeBinary, &large),
-        ] {
-            for offset in 0..4 {
-                let data = ArrayData::try_new(
-                    data_type.clone(),
-                    0,
-                    None,
-                    offset,
-                    vec![offsets.clone(), values.clone()],
-                    vec![],
-                )?;
+        let data = ArrayData::try_new(
+            data_type.clone(),
+            0,
+            None,
+            offset,
+            vec![offsets, values],
+            vec![],
+        )?;
 
-                let array = FFI_ArrowArray::new(&data);
-                let schema = FFI_ArrowSchema::try_from(&data_type)?;
-                let imported = unsafe { from_ffi(array, &schema) }?;
+        let array = FFI_ArrowArray::new(&data);
+        let schema = FFI_ArrowSchema::try_from(&data_type)?;
+        let imported = unsafe { from_ffi(array, &schema) }?;
 
-                // `from_ffi` builds the `ArrayData` with `new_unchecked`, so an
-                // inconsistency only surfaces once something validates it.
-                imported.validate_full()?;
-                assert_eq!(imported.len(), 0);
-                assert_eq!(imported, data);
+        // `from_ffi` builds the `ArrayData` with `new_unchecked`, so an
+        // inconsistency only surfaces once something validates it.
+        imported.validate_full()?;
+        assert_eq!(imported.len(), 0);
+        assert_eq!(imported, data);
 
-                // The values buffer is sized from the last offset of the window,
-                // not short-circuited to 0.
-                assert_eq!(imported.buffers()[1].len(), [0, 1, 3, 5][offset]);
-            }
-        }
+        // The values buffer is sized from the last offset of the window,
+        // not short-circuited to 0.
+        assert_eq!(imported.buffers()[1].len(), [0, 1, 3, 5][offset]);
 
         Ok(())
     }

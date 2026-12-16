@@ -5,6 +5,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use arrow_buffer::bit_util::apply_bitwise_unary_op;
 use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, NullBuffer, RunEndBuffer, ScalarBuffer};
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef};
@@ -174,7 +175,7 @@ impl<R: RunEndIndexType> RunArray<R> {
         }
 
         // 2. run_ends must not contain null values.
-        if run_ends.nulls().is_some() {
+        if run_ends.null_count() != 0 {
             return Err(ArrowError::InvalidArgumentError(
                 "Found null values in run_ends array. The run_ends array should not have null values."
                     .to_string(),
@@ -222,7 +223,7 @@ impl<R: RunEndIndexType> RunArray<R> {
         Ok(Self {
             data_type,
             run_ends: run_ends_buffer,
-            values: values.slice(0, values.len()),
+            values: values.to_arc(),
         })
     }
 
@@ -542,6 +543,10 @@ unsafe impl<T: RunEndIndexType> Array for RunArray<T> {
         self
     }
 
+    fn to_arc(&self) -> ArrayRef {
+        Arc::new(self.clone())
+    }
+
     fn to_data(&self) -> ArrayData {
         self.clone().into()
     }
@@ -583,32 +588,20 @@ unsafe impl<T: RunEndIndexType> Array for RunArray<T> {
         let len = self.len();
         let nulls = self.values.logical_nulls()?;
         let mut out = BooleanBufferBuilder::new(len);
-        let offset = self.run_ends.offset();
-        let mut valid_start = 0;
-        let mut last_end = 0;
-        for (idx, end) in self.run_ends.values().iter().enumerate() {
-            let end = end.as_usize();
-            if end < offset {
-                continue;
-            }
-            let end = (end - offset).min(len);
-            if nulls.is_null(idx) {
-                if valid_start < last_end {
-                    out.append_n(last_end - valid_start, true);
-                }
-                out.append_n(end - last_end, false);
-                valid_start = end;
-            }
-            last_end = end;
-            if end == len {
-                break;
+        out.resize(len);
+        if len > 0 {
+            let offset = self.run_ends.offset();
+            let physical_start = self.get_start_physical_index();
+            let run_ends = &self.run_ends.values()[physical_start..=self.get_end_physical_index()];
+            let valid = nulls.inner().slice(physical_start, run_ends.len());
+            for (start, end) in valid.set_slices() {
+                let start = start
+                    .checked_sub(1)
+                    .map_or(0, |i| run_ends[i].as_usize() - offset);
+                let end = (run_ends[end - 1].as_usize() - offset).min(len);
+                apply_bitwise_unary_op(out.as_slice_mut(), start, end - start, |_| u64::MAX);
             }
         }
-        if valid_start < len {
-            out.append_n(len - valid_start, true)
-        }
-        // Sanity check
-        assert_eq!(out.len(), len);
         Some(out.finish().into())
     }
 
@@ -806,6 +799,10 @@ impl<'a, R: RunEndIndexType, V> TypedRunArray<'a, R, V> {
 unsafe impl<R: RunEndIndexType, V: Sync> Array for TypedRunArray<'_, R, V> {
     fn as_any(&self) -> &dyn Any {
         self.run_array
+    }
+
+    fn to_arc(&self) -> ArrayRef {
+        Arc::new(self.run_array.clone())
     }
 
     fn to_data(&self) -> ArrayData {
@@ -1241,6 +1238,18 @@ mod tests {
     }
 
     #[test]
+    fn test_run_array_run_ends_with_empty_null_buffer() {
+        let values = Int32Array::from(vec![7, 8]);
+        let run_ends = Int32Array::new(vec![2, 3].into(), Some(NullBuffer::new_valid(2)));
+
+        assert_eq!(run_ends.null_count(), 0);
+        assert!(run_ends.nulls().is_some());
+
+        let array = RunArray::<Int32Type>::try_new(&run_ends, &values).unwrap();
+        assert_eq!(array.len(), 3);
+    }
+
+    #[test]
     fn test_run_array_run_ends_with_zeroes() {
         let values: StringArray = [Some("foo"), Some("bar"), Some("baz")]
             .into_iter()
@@ -1414,6 +1423,45 @@ mod tests {
             let n = a.logical_nulls().unwrap();
             let n = n.into_iter().collect::<Vec<_>>();
             assert_eq!(&n, &expected[offset..offset + length], "{offset} {length}");
+        }
+
+        for bitmap_offset in [0, 1, 3, 7, 63, 64, 65] {
+            for boundary in [63usize, 64, 65] {
+                for invert in [false, true] {
+                    let valid: Vec<_> = (0usize..132)
+                        .map(|i| (i.abs_diff(boundary) <= 2 || (126..129).contains(&i)) ^ invert)
+                        .collect();
+                    let values = Int32Array::from_iter(
+                        (0..bitmap_offset)
+                            .map(|i| (i % 2 == 0).then_some(-1))
+                            .chain(valid.iter().enumerate().map(|(i, v)| v.then_some(i as i32))),
+                    )
+                    .slice(bitmap_offset, valid.len());
+                    assert_eq!(values.nulls().unwrap().offset(), bitmap_offset);
+                    let mut expected = Vec::new();
+                    let run =
+                        Int32Array::from_iter_values(valid.iter().enumerate().map(|(i, v)| {
+                            expected.extend(std::iter::repeat_n(*v, i % 5 + 1));
+                            expected.len() as i32
+                        }));
+                    let array = RunArray::try_new(&run, &values).unwrap();
+                    for offset in [0, 1, 2, 63, 64, 65, 184, 189, 194, expected.len()] {
+                        for length in [0, 1, 65, expected.len() - offset] {
+                            let length = length.min(expected.len() - offset);
+                            let actual = array.slice(offset, length).logical_nulls().unwrap();
+                            let expected = &expected[offset..offset + length];
+                            assert_eq!(
+                                actual.null_count(),
+                                expected.iter().filter(|v| !**v).count()
+                            );
+                            assert!(
+                                actual.iter().eq(expected.iter().copied()),
+                                "bitmap_offset={bitmap_offset} boundary={boundary} invert={invert} offset={offset} length={length}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

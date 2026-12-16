@@ -1372,7 +1372,7 @@ impl ArrayData {
                         run_ends_data.len, values_data.len
                     )));
                 }
-                if run_ends_data.nulls.is_some() {
+                if run_ends_data.null_count() != 0 {
                     return Err(ArrowError::InvalidArgumentError(
                         "Found null values in run_ends array. The run_ends array should not have null values.".to_string(),
                     ));
@@ -1575,11 +1575,19 @@ impl ArrayData {
                 let child = &self.child_data[0];
                 if !field.is_nullable() {
                     let element_len = *len as usize;
-                    let child_nulls = child.nulls().map(|nulls| {
-                        nulls.slice(self.offset * element_len, self.len * element_len)
-                    });
-                    let expanded = self.nulls.as_ref().map(|nulls| nulls.expand(element_len));
-                    self.validate_non_nullable(expanded.as_ref(), child, child_nulls.as_ref())?;
+                    let child_nulls = child
+                        .nulls()
+                        .map(|nulls| nulls.slice(self.offset * element_len, self.len * element_len))
+                        .filter(|nulls| nulls.null_count() != 0);
+                    if let Some(child_nulls) = child_nulls {
+                        let expanded = self
+                            .nulls
+                            .as_ref()
+                            .map(|nulls| nulls.try_expand(element_len))
+                            .transpose()
+                            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                        self.validate_non_nullable(expanded.as_ref(), child, Some(&child_nulls))?;
+                    }
                 }
             }
             DataType::Struct(fields) => {
@@ -2566,6 +2574,7 @@ mod tests {
     use crate::transform::MutableArrayData;
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::{Field, Fields};
+    use rstest::rstest;
 
     // See arrow/tests/array_data_validation.rs for test of array validation
 
@@ -3573,34 +3582,20 @@ mod tests {
         data.validate_full().unwrap();
     }
 
-    #[test]
-    fn test_null_view_types() {
+    #[rstest]
+    #[case::binary_view(DataType::BinaryView)]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::list_view(DataType::ListView(Arc::new(Field::new_list_field(
+        DataType::Int32,
+        true
+    ))))]
+    #[case::large_list_view(DataType::LargeListView(Arc::new(Field::new_list_field(
+        DataType::Int32,
+        true
+    ))))]
+    fn test_null_view_types(#[case] data_type: DataType) {
         let array_len = 32;
-        let array = ArrayData::new_null(&DataType::BinaryView, array_len);
-        assert_eq!(array.len(), array_len);
-        for i in 0..array.len() {
-            assert!(array.is_null(i));
-        }
-
-        let array = ArrayData::new_null(&DataType::Utf8View, array_len);
-        assert_eq!(array.len(), array_len);
-        for i in 0..array.len() {
-            assert!(array.is_null(i));
-        }
-
-        let array = ArrayData::new_null(
-            &DataType::ListView(Arc::new(Field::new_list_field(DataType::Int32, true))),
-            array_len,
-        );
-        assert_eq!(array.len(), array_len);
-        for i in 0..array.len() {
-            assert!(array.is_null(i));
-        }
-
-        let array = ArrayData::new_null(
-            &DataType::LargeListView(Arc::new(Field::new_list_field(DataType::Int32, true))),
-            array_len,
-        );
+        let array = ArrayData::new_null(&data_type, array_len);
         assert_eq!(array.len(), array_len);
         for i in 0..array.len() {
             assert!(array.is_null(i));

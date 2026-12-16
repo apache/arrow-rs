@@ -13,10 +13,11 @@ use arrow::{
     error::Result,
 };
 use arrow_schema::{ArrowError, DataType, FieldRef};
-use parquet_variant::{VariantPath, VariantPathElement};
+use parquet_variant::{Variant, VariantMetadataView, VariantPath, VariantPathElement, VariantView};
 
 use crate::ShreddingState;
-use crate::variant_array::all_null_value_column;
+use crate::unshred_variant::unshred_if_nested;
+use crate::variant_array::{BinaryColumn, all_null_value_column};
 use crate::variant_to_arrow::make_variant_to_arrow_row_builder;
 use crate::{VariantArray, VariantType, unshred_variant};
 
@@ -162,10 +163,16 @@ pub(crate) fn follow_shredded_path_element(
             })?;
 
             let state = ShreddingState::try_from(struct_array)?;
-            Ok(ShreddedPathStep::Success {
-                state,
-                path_nulls: None,
-            })
+            // Encoded Variant nulls and valid typed structs (including empty objects) are present.
+            let path_nulls = state.value_column().nulls().and_then(|value_nulls| {
+                match state.typed_value_column() {
+                    Some(typed_value) => typed_value.logical_nulls().map(|typed_nulls| {
+                        NullBuffer::new(value_nulls.inner() | typed_nulls.inner())
+                    }),
+                    None => Some(value_nulls.clone()),
+                }
+            });
+            Ok(ShreddedPathStep::Success { state, path_nulls })
         }
         VariantPathElement::Index { index } => {
             let typed_value = typed_value.as_ref();
@@ -192,6 +199,61 @@ pub(crate) fn follow_shredded_path_element(
     }
 }
 
+/// Extracts `path` from an unshredded variant column, reading each row's encoded bytes directly.
+///
+/// A row reads only the headers and field names along `path`, and decodes only the value it finds.
+fn get_path_from_bytes(
+    target: &VariantArray,
+    path: &[VariantPathElement<'_>],
+    as_type: Option<&DataType>,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef> {
+    let mut builder = make_variant_to_arrow_row_builder(
+        target.metadata_column(),
+        as_type,
+        cast_options,
+        target.len(),
+    )?;
+    let metadata = BinaryColumn::new(target.metadata_column());
+    let value = BinaryColumn::new(target.value_column());
+
+    for i in 0..target.len() {
+        if target.is_null(i) {
+            builder.append_null()?;
+            continue;
+        }
+        // A row with neither `value` nor `typed_value` is `Variant::Null`, which has no fields.
+        let Some(value) = value.value(i) else {
+            if path.is_empty() {
+                builder.append_value(Variant::Null)?;
+            } else {
+                builder.append_null()?;
+            }
+            continue;
+        };
+        let found = row_value(metadata.value(i), value)
+            .and_then(|row| row.get_path(path))
+            .and_then(|found| found.map(|found| found.try_to_variant()).transpose());
+        match found {
+            Ok(Some(found)) => {
+                builder.append_value(found)?;
+            }
+            Ok(None) => builder.append_null()?,
+            Err(_) if cast_options.safe => builder.append_null()?,
+            Err(e) => return Err(e),
+        }
+    }
+    builder.finish()
+}
+
+/// Views a row of an unshredded variant column.
+fn row_value<'a>(metadata: Option<&'a [u8]>, value: &'a [u8]) -> Result<VariantView<'a, 'a>> {
+    let metadata = metadata.ok_or_else(|| {
+        ArrowError::InvalidArgumentError("Variant metadata is null in a non-null row".to_string())
+    })?;
+    VariantView::try_new(VariantMetadataView::try_new(metadata)?, value)
+}
+
 /// Follows the given path as far as possible through shredded variant fields. If the path ends on a
 /// shredded field, return it directly. Otherwise, use a row shredder to follow the rest of the path
 /// and extract the requested value on a per-row basis.
@@ -212,7 +274,7 @@ fn shredded_get_path(
     // Helper that extracts the value at `path` and casts it to the requested type, or returns it as
     // an unshredded binary variant when `Variant` output is requested.
     let shred_basic_variant =
-        |target: VariantArray, path: VariantPath<'_>, as_field: Option<&Field>| {
+        |target: VariantArray, path: &[VariantPathElement<'_>], as_field: Option<&Field>| {
             // A `VariantType` extension on `as_field` requests `Variant` output: return an
             // unshredded binary variant instead of casting to a concrete Arrow type.
             let requested_variant =
@@ -228,20 +290,8 @@ fn shredded_get_path(
                 ));
             }
 
-            // Collapse any shredding back to binary. Only the `NotShredded` step below passes a
-            // non-empty `path`, and there `target` is already a plain `value` column (no
-            // `typed_value`) -- so `unshred_variant` hits its clone fast-path, with nothing deeper
-            // to shred. The builder then walks any remaining path per-row, emitting variant output
-            // because `as_type` is `None`.
-            let target = if requested_variant {
-                unshred_variant(&target)?
-            } else {
-                target
-            };
-
-            // Path exhausted, variant requested: return the target directly.
             if requested_variant && path.is_empty() {
-                return Ok(ArrayRef::from(target));
+                return Ok(ArrayRef::from(unshred_variant(&target)?));
             }
 
             let as_type = if requested_variant {
@@ -249,9 +299,15 @@ fn shredded_get_path(
             } else {
                 as_field.map(|f| f.data_type())
             };
+            if target.typed_value_column().is_none() {
+                return get_path_from_bytes(&target, path, as_type, cast_options);
+            }
+            // Only the `NotShredded` step passes a non-empty `path`, and its target has no
+            // `typed_value`.
+            debug_assert!(path.is_empty() && !requested_variant);
+            let target = unshred_if_nested(target)?;
             let mut builder = make_variant_to_arrow_row_builder(
                 target.metadata_column(),
-                path,
                 as_type,
                 cast_options,
                 target.len(),
@@ -277,6 +333,7 @@ fn shredded_get_path(
 
     // Peel away the prefix of path elements that traverses the shredded parts of this variant
     // column. Shredding will traverse the rest of the path on a per-row basis.
+    let variant_output = as_field.is_none_or(Field::has_valid_extension_type::<VariantType>);
     let mut shredding_state = input.shredding_state().clone();
     let mut accumulated_nulls = input.inner().nulls().cloned();
     let mut path_index = 0;
@@ -288,8 +345,12 @@ fn shredded_get_path(
                     accumulated_nulls =
                         NullBuffer::union(accumulated_nulls.as_ref(), typed_value.nulls());
                 }
-                accumulated_nulls =
-                    NullBuffer::union(accumulated_nulls.as_ref(), path_nulls.as_ref());
+                // Typed outputs skip this: a missing field's null `typed_value` already
+                // yields NULL we can zero-copy.
+                if variant_output || matches!(path_element, VariantPathElement::Index { .. }) {
+                    accumulated_nulls =
+                        NullBuffer::union(accumulated_nulls.as_ref(), path_nulls.as_ref());
+                }
                 shredding_state = state;
                 path_index += 1;
             }
@@ -317,7 +378,7 @@ fn shredded_get_path(
                     None,
                     accumulated_nulls,
                 );
-                return shred_basic_variant(target, path[path_index..].into(), as_field);
+                return shred_basic_variant(target, &path[path_index..], as_field);
             }
         }
     }
@@ -352,7 +413,7 @@ fn shredded_get_path(
         && let DataType::Struct(fields) = as_field.data_type()
     {
         if target.typed_value_column().is_none() {
-            return shred_basic_variant(target, VariantPath::default(), Some(as_field));
+            return shred_basic_variant(target, &[], Some(as_field));
         }
 
         let children = fields
@@ -371,7 +432,7 @@ fn shredded_get_path(
     }
 
     // Not a struct, so directly shred the variant as the requested type
-    shred_basic_variant(target, VariantPath::default(), Some(as_field))
+    shred_basic_variant(target, &[], Some(as_field))
 }
 
 /// Returns true if `as_field` requests *shredded* `Variant` output.
@@ -1931,6 +1992,56 @@ mod test {
         assert_eq!(result_variant.value(0), Variant::Int32(1));
         // Row 1: expect x=42
         assert_eq!(result_variant.value(1), Variant::Int32(42));
+    }
+
+    #[test]
+    fn test_missing_shredded_object_field_preserves_null_semantics() {
+        let b = DataType::Struct(vec![Field::new("b", DataType::Int64, true)].into());
+        let schema = DataType::Struct(vec![Field::new("a", b, true)].into());
+        let rows = [
+            Some(r#"{"a": {"b": 7}}"#),
+            Some(r#"{"a": {}}"#),
+            Some(r#"{"a": 7}"#),
+            Some(r#"{"a": null}"#),
+            Some("{}"),
+            None,
+        ];
+        let input =
+            json_to_variant(&(Arc::new(StringArray::from(rows.to_vec())) as ArrayRef)).unwrap();
+        let shredded = shred_variant(&input, &schema).unwrap();
+        let cases = [
+            (
+                "a",
+                [
+                    Some(r#"{"b":7}"#),
+                    Some("{}"),
+                    Some("7"),
+                    Some("null"),
+                    None,
+                    None,
+                ],
+            ),
+            ("a.b", [Some("7"), None, None, None, None, None]),
+        ];
+        for (path, expected) in cases {
+            let options = GetOptions::new_with_path(VariantPath::try_from(path).unwrap());
+            let expected = StringArray::from(expected.to_vec());
+            for array in [
+                ArrayRef::from(input.clone()),
+                ArrayRef::from(shredded.clone()),
+            ] {
+                for offset in [0, 1] {
+                    let array = array.slice(offset, array.len() - offset);
+                    let result = variant_get(&array, options.clone()).unwrap();
+                    let json = crate::variant_to_json(&result).unwrap();
+                    assert_eq!(
+                        json,
+                        expected.slice(offset, array.len()),
+                        "{path}, offset={offset}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4850,10 +4961,15 @@ mod test {
             r#"{"outer":{"list":[1, "two", 3]}}"#,
             r#"{"outer":{"list":"not a list"}}"#,
         ]));
-        let variant_array = ArrayRef::from(json_to_variant(&string_array).unwrap());
+        let variant_array = json_to_variant(&string_array).unwrap();
 
         let element_array: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(3)]));
         let field = Arc::new(Field::new("item", Int64, true));
+        let list = Field::new("list", DataType::List(field.clone()), true);
+        let outer = Field::new("outer", DataType::Struct(vec![list].into()), true);
+        let shredded =
+            shred_variant(&variant_array, &DataType::Struct(vec![outer].into())).unwrap();
+        let inputs = [ArrayRef::from(variant_array), ArrayRef::from(shredded)];
 
         let expectations = vec![
             (
@@ -4921,9 +5037,11 @@ mod test {
                         true,
                     ))));
 
-            let result = variant_get(&variant_array, options).unwrap();
-            assert_eq!(result.data_type(), expected.data_type());
-            assert_eq!(&result, &expected);
+            for input in &inputs {
+                let result = variant_get(input, options.clone()).unwrap();
+                assert_eq!(result.data_type(), expected.data_type());
+                assert_eq!(&result, &expected);
+            }
         }
 
         for (idx, expected) in [
@@ -4942,7 +5060,7 @@ mod test {
                 DataType::Int64,
                 true,
             ))));
-            let index_result = variant_get(&variant_array, index_options).unwrap();
+            let index_result = variant_get(&inputs[0], index_options).unwrap();
             let index_expected: ArrayRef = Arc::new(Int64Array::from(expected));
             assert_eq!(&index_result, &index_expected);
         }
@@ -5032,31 +5150,31 @@ mod test {
     #[test]
     fn test_variant_get_list_like_unsafe_cast_preserves_null_elements() {
         let string_array: ArrayRef = Arc::new(StringArray::from(vec!["[1, null, 3]"]));
-        let variant_array = ArrayRef::from(json_to_variant(&string_array).unwrap());
+        let variant_array = json_to_variant(&string_array).unwrap();
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+        let shredded = shred_variant(&variant_array, &list).unwrap();
         let cast_options = CastOptions {
             safe: false,
             ..Default::default()
         };
         let options = GetOptions::new()
-            .with_as_type(Some(FieldRef::from(Field::new(
-                "result",
-                DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
-                true,
-            ))))
+            .with_as_type(Some(FieldRef::from(Field::new("result", list, true))))
             .with_cast_options(cast_options);
 
-        let result = variant_get(&variant_array, options).unwrap();
-        let list_array = result.as_any().downcast_ref::<ListArray>().unwrap();
-        let values = list_array
-            .values()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        for input in [variant_array, shredded] {
+            let result = variant_get(&ArrayRef::from(input), options.clone()).unwrap();
+            let list_array = result.as_any().downcast_ref::<ListArray>().unwrap();
+            let values = list_array
+                .values()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
 
-        assert_eq!(values.len(), 3);
-        assert_eq!(values.value(0), 1);
-        assert!(values.is_null(1));
-        assert_eq!(values.value(2), 3);
+            assert_eq!(values.len(), 3);
+            assert_eq!(values.value(0), 1);
+            assert!(values.is_null(1));
+            assert_eq!(values.value(2), 3);
+        }
     }
 
     #[test]
