@@ -385,18 +385,16 @@ impl ContentDefinedChunker {
 
                 // Check boundary before incrementing value_offset so that
                 // num_values reflects only entries in the completed chunk.
+                // At offset 0 the chunk is empty, it closes the previous call's page.
                 if rep_level == 0 && self.need_new_chunk() {
-                    let levels_to_write = offset - prev_offset;
-                    if levels_to_write > 0 {
-                        chunks.push(CdcChunk {
-                            level_offset: prev_offset,
-                            num_levels: levels_to_write,
-                            value_offset: prev_value_offset,
-                            num_values: value_offset - prev_value_offset,
-                        });
-                        prev_offset = offset;
-                        prev_value_offset = value_offset;
-                    }
+                    chunks.push(CdcChunk {
+                        level_offset: prev_offset,
+                        num_levels: offset - prev_offset,
+                        value_offset: prev_value_offset,
+                        num_values: value_offset - prev_value_offset,
+                    });
+                    prev_offset = offset;
+                    prev_value_offset = value_offset;
                 }
                 if def_level == self.max_def_level {
                     value_offset += 1;
@@ -804,6 +802,40 @@ mod tests {
         assert_eq!(chunks.iter().map(|c| c.num_levels).sum::<usize>(), 6);
         assert_eq!(chunks.iter().map(|c| c.num_values).sum::<usize>(), 3);
     }
+
+    #[test]
+    fn test_nested_boundary_at_start_of_call() {
+        let options = CdcOptions {
+            min_chunk_size: 64,
+            max_chunk_size: 1024,
+            norm_level: 0,
+        };
+        let indices: Vec<usize> = (0..1024).collect();
+        // Chunk lengths of lists start..end, each holding one value
+        let lengths = |chunker: &mut ContentDefinedChunker, start: usize, end: usize| {
+            let n = end - start;
+            let chunks = chunker.calculate(
+                LevelDataRef::Uniform { value: 1, count: n },
+                LevelDataRef::Uniform { value: 0, count: n },
+                n,
+                &indices[..n],
+                |c, i| c.roll_fixed::<4>(&((start + i) as i32).to_le_bytes()),
+            );
+            chunks.iter().map(|c| c.num_levels).collect::<Vec<_>>()
+        };
+
+        let mut chunker = ContentDefinedChunker::new(&make_desc(1, 1), &options).unwrap();
+        let whole = lengths(&mut chunker, 0, 1024);
+        assert!(whole.len() > 1);
+
+        // Split at the first cut, the second call starts with an empty chunk
+        // that closes the first call's page.
+        let mut chunker = ContentDefinedChunker::new(&make_desc(1, 1), &options).unwrap();
+        assert_eq!(lengths(&mut chunker, 0, whole[0]), [whole[0]]);
+        let second = lengths(&mut chunker, whole[0], 1024);
+        assert_eq!(second[0], 0);
+        assert_eq!(second[1..], whole[1..]);
+    }
 }
 
 /// Integration tests that exercise CDC through the Arrow writer/reader roundtrip.
@@ -1090,6 +1122,7 @@ mod arrow_tests {
                 let page = page.unwrap();
                 match page.page_type() {
                     crate::basic::PageType::DATA_PAGE | crate::basic::PageType::DATA_PAGE_V2 => {
+                        assert!(page.num_values() > 0, "empty data page");
                         info.page_lengths.push(page.num_values() as i64);
                     }
                     crate::basic::PageType::DICTIONARY_PAGE => {
