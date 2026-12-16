@@ -31,7 +31,10 @@ pub(crate) enum Predicate<'a> {
     StartsWith(&'a str),
     EndsWith(&'a str),
 
-    /// Case-sensitive LIKE with only `%` wildcards and multiple literal segments
+    /// Case-sensitive LIKE with only `%` wildcards and multiple literal segments.
+    ///
+    /// Patterns such as `%foo%bar%` can be evaluated with sequential substring
+    /// searches for `foo` followed by `bar`, avoiding regex matching.
     OrderedLiterals {
         segments: Vec<Finder<'a>>,
         anchored_start: bool,
