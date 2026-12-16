@@ -22,8 +22,8 @@ use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Int32Array, Int64Array, ListArray,
     RecordBatch, StringArray, StructArray, new_null_array,
 };
-use arrow_avro::compression::CompressionCodec;
-use arrow_avro::reader::ReaderBuilder;
+use arrow_avro::compression::{CODEC_METADATA_KEY, CompressionCodec};
+use arrow_avro::reader::{ReaderBuilder, read_header_info};
 use arrow_avro::schema::SCHEMA_METADATA_KEY;
 use arrow_avro::writer::WriterBuilder;
 use arrow_avro::writer::format::AvroOcfFormat;
@@ -103,6 +103,15 @@ fn cases() -> Vec<Case> {
             codec: None,
             ..manifest("v2_uncompressed", V2_MANIFEST, JAVA_DEFAULTS, &[1, 10000])
         },
+        manifest(
+            "v2_12_columns",
+            V2_MANIFEST,
+            Shape {
+                metric_columns: 12,
+                ..JAVA_DEFAULTS
+            },
+            &[1, 1000],
+        ),
         manifest("v1", V1_MANIFEST, JAVA_DEFAULTS, &[1, 1000]),
         manifest("v3", V3_MANIFEST, JAVA_DEFAULTS, &[1, 1000]),
         manifest(
@@ -187,19 +196,6 @@ fn write_long(out: &mut Vec<u8>, n: i64) {
         v >>= 7;
     }
     out.push(v as u8);
-}
-
-fn read_long(bytes: &[u8], pos: &mut usize) -> i64 {
-    let (mut v, mut shift) = (0u64, 0);
-    loop {
-        let b = bytes[*pos];
-        *pos += 1;
-        v |= u64::from(b & 0x7f) << shift;
-        if b < 0x80 {
-            return (v >> 1) as i64 ^ -((v & 1) as i64);
-        }
-        shift += 7;
-    }
 }
 
 /// An object container file header with the given metadata and sync marker.
@@ -391,15 +387,15 @@ fn data_file(field: &Field, rows: usize, shape: &Shape) -> ArrayRef {
     Arc::new(StructArray::new(fields.clone(), columns, None))
 }
 
-/// Manifest entries for added files, which inherit their snapshot IDs and
-/// sequence numbers where the format version allows it.
+/// Manifest entries for added files, whose sequence numbers are null so readers
+/// inherit them.
 fn manifest_entries(schema: &SchemaRef, rows: usize, shape: &Shape) -> RecordBatch {
     let columns = schema
         .fields()
         .iter()
         .map(|f| match f.name().as_str() {
             "status" => ints(rows, |_| 1),
-            "snapshot_id" if !f.is_nullable() => longs(rows, |_| 5_699_608_042_525_680_694),
+            "snapshot_id" => longs(rows, |_| 5_699_608_042_525_680_694),
             "data_file" => data_file(f, rows, shape),
             _ => default_column(f, rows),
         })
@@ -444,8 +440,9 @@ fn manifest_files(schema: &SchemaRef, rows: usize) -> RecordBatch {
                 let summary_columns = summary
                     .iter()
                     .map(|s| match s.name().as_str() {
-                        "contains_null" => Arc::new(BooleanArray::from(vec![false; n])) as ArrayRef,
-                        "contains_nan" => new_null_array(s.data_type(), n),
+                        "contains_null" | "contains_nan" => {
+                            Arc::new(BooleanArray::from(vec![false; n])) as ArrayRef
+                        }
                         "lower_bound" => bounds(false),
                         "upper_bound" => bounds(true),
                         _ => default_column(s, n),
@@ -476,37 +473,26 @@ fn write(batch: &RecordBatch, codec: Option<CompressionCodec>, rows_per_block: u
     }
     writer.finish().unwrap();
     let file = writer.into_inner();
-    let mut pos = 4;
-    let mut codec_name = Vec::new();
-    loop {
-        let count = read_long(&file, &mut pos);
-        if count == 0 {
-            break;
-        }
-        if count < 0 {
-            // A negative count is followed by the block's size in bytes.
-            read_long(&file, &mut pos);
-        }
-        for _ in 0..count.unsigned_abs() {
-            let mut field = || {
-                let len = read_long(&file, &mut pos) as usize;
-                pos += len;
-                &file[pos - len..pos]
-            };
-            let (key, value) = (field(), field());
-            if key == b"avro.codec" {
-                codec_name = value.to_vec();
-            }
-        }
-    }
+    let info = read_header_info(Cursor::new(file.as_slice())).unwrap();
+    let data = usize::try_from(info.header_len()).unwrap();
+    let codec_name: &[u8] = match codec {
+        Some(CompressionCodec::Deflate) => b"deflate",
+        Some(CompressionCodec::Snappy) => b"snappy",
+        Some(CompressionCodec::ZStandard) => b"zstandard",
+        Some(CompressionCodec::Bzip2) => b"bzip2",
+        Some(CompressionCodec::Xz) => b"xz",
+        None => b"null",
+    };
     let schema = batch.schema();
-    let avro_schema = schema.metadata()[SCHEMA_METADATA_KEY].as_bytes();
-    let mut metadata = vec![(SCHEMA_METADATA_KEY, avro_schema)];
-    if !codec_name.is_empty() {
-        metadata.push(("avro.codec", codec_name.as_slice()));
-    }
-    let mut out = header(&metadata, &file[pos..pos + 16]);
-    out.extend_from_slice(&file[pos + 16..]);
+    let metadata = [
+        (
+            SCHEMA_METADATA_KEY,
+            schema.metadata()[SCHEMA_METADATA_KEY].as_bytes(),
+        ),
+        (CODEC_METADATA_KEY, codec_name),
+    ];
+    let mut out = header(&metadata, &info.sync());
+    out.extend_from_slice(&file[data..]);
     out
 }
 
