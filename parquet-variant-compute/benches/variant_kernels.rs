@@ -285,6 +285,16 @@ pub fn variant_get_list_index_bench(c: &mut Criterion) {
     c.bench_function("variant_get_list_index_shredded", |b| {
         b.iter(|| variant_get(&input, options.clone()).unwrap())
     });
+
+    let options =
+        GetOptions::new().with_as_type(Some(Arc::new(Field::new("value", list_type, true))));
+    assert_eq!(
+        variant_get(&input, options.clone()).unwrap().null_count(),
+        0
+    );
+    c.bench_function("variant_get_list_from_shredded_list", |b| {
+        b.iter(|| variant_get(&input, options.clone()).unwrap())
+    });
 }
 
 pub fn variant_get_list_index_all_oob_int64_bench(c: &mut Criterion) {

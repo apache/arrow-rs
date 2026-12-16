@@ -70,9 +70,9 @@ versions in the intervening months. See [ticket #5368] for more details.
 
 To keep our maintenance burden down, we do regularly scheduled releases (major
 and minor) from the `main` branch. How we handle PRs with breaking API changes
-is described in the [contributing] guide.
+is described in the [contributing guide's breaking changes section][breaking-changes].
 
-[contributing]: CONTRIBUTING.md#breaking-changes
+[breaking-changes]: CONTRIBUTING.md#breaking-changes
 
 Planned Release Schedule
 
