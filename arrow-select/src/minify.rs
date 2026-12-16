@@ -67,6 +67,11 @@ use crate::take::take;
 /// without a copy. This makes `minify` cheap on an array that is already
 /// minimal, and calling it twice copies nothing the second time.
 ///
+/// `minify` also copies the data buffers of a view array that are smaller
+/// than 8 KiB into one buffer if there are two or more of them. Many small
+/// buffers cost an allocation each, and some code is quadratic in their
+/// number.
+///
 /// A buffer that other arrays share counts as too large when its allocation
 /// is larger than the visible data. `minify` copies it, so the total memory in
 /// use can grow until the other arrays drop the shared buffer.
@@ -837,11 +842,37 @@ fn keeps_view_buffer(buffer: &Buffer, referenced: usize) -> bool {
     referenced > 0 && referenced == buffer.len() && !is_oversized(buffer)
 }
 
+/// A data buffer smaller than this is small. This is the first block size of
+/// `GenericByteViewBuilder`.
+const SMALL_VIEW_BUFFER: usize = 8 * 1024;
+
+/// Clears `kept` for the small kept buffers if the result would otherwise
+/// hold two or more small buffers, counting the new buffer of the copied
+/// ranges. `minify` then copies them into one buffer.
+///
+/// Each buffer has its own allocation and reference count, and code that
+/// clones the buffer list per row is quadratic in the number of buffers, see
+/// <https://github.com/apache/datafusion/issues/27390>. The result has at most
+/// one small buffer, so a second call keeps all buffers.
+fn merge_small_view_buffers(buffers: &[Buffer], merged: &[(u32, usize, usize)], kept: &mut [bool]) {
+    let is_small = |i: usize| kept[i] && buffers[i].len() < SMALL_VIEW_BUFFER;
+    let small = (0..buffers.len()).filter(|i| is_small(*i)).count();
+    let copies = merged.iter().any(|(b, _, _)| !kept[*b as usize]);
+    if small + usize::from(copies) < 2 {
+        return;
+    }
+    for (i, b) in buffers.iter().enumerate() {
+        if b.len() < SMALL_VIEW_BUFFER {
+            kept[i] = false;
+        }
+    }
+}
+
 /// Byte views can share bytes, appear out of order and leave gaps in the
 /// data buffers.
 ///
-/// `minify` keeps each data buffer whose bytes the valid views all reference.
-/// It copies the referenced ranges of the other buffers back to back into new
+/// `minify` keeps each data buffer whose bytes the valid views all reference,
+/// except small buffers that [`merge_small_view_buffers`] merges. It copies the referenced ranges of the other buffers back to back into new
 /// buffers, and moves each view to the copy of its range. Views that share
 /// bytes keep sharing them. Unreferenced buffers go away.
 fn minify_byte_view<T: ByteViewType + ?Sized>(
@@ -854,11 +885,12 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
         null_views,
     } = view_data(array, nulls.as_ref());
     let old_buffers = array.data_buffers();
-    let kept: Vec<bool> = old_buffers
+    let mut kept: Vec<bool> = old_buffers
         .iter()
         .zip(&referenced)
         .map(|(b, r)| keeps_view_buffer(b, *r))
         .collect();
+    merge_small_view_buffers(old_buffers, &merged, &mut kept);
     if !null_views && kept.iter().all(|k| *k) {
         let views = minify_scalar_buffer(array.views());
         // SAFETY: the views, data buffers and null bits stay the same
@@ -1543,13 +1575,68 @@ mod tests {
 
     #[test]
     fn test_byte_views_reuse_fully_used_buffers() {
+        let n = SMALL_VIEW_BUFFER as u32;
         let buffers = vec![
-            Buffer::from_vec(vec![b'x'; 13]),
-            Buffer::from_vec(vec![b'y'; 26]),
+            Buffer::from_vec(vec![b'x'; n as usize]),
+            Buffer::from_vec(vec![b'y'; 2 * n as usize]),
         ];
-        let array = byte_views(buffers, &[(0, 0, 13), (1, 13, 13), (1, 0, 13)]);
+        let array = byte_views(buffers, &[(0, 0, n), (1, n, n), (1, 0, n)]);
         let minified = minify(&array).unwrap();
         assert_eq!(minified.to_data(), array.to_data());
+        let (mut a, mut b) = (vec![], vec![]);
+        pointers(&array.to_data(), &mut a);
+        pointers(&minified.to_data(), &mut b);
+        assert_eq!(a, b);
+    }
+
+    fn buffer_lens(array: &ArrayRef) -> Vec<usize> {
+        let views = array.as_binary_view();
+        views.data_buffers().iter().map(|b| b.len()).collect()
+    }
+
+    #[test]
+    fn test_byte_views_merge_small_buffers() {
+        // 50 fully used buffers of 13 bytes, as `concat` of one-row arrays gives
+        let buffers = (0..50).map(|_| Buffer::from_vec(vec![b'x'; 13])).collect();
+        let views: Vec<_> = (0..50).map(|b| (b, 0, 13)).collect();
+        let array = byte_views(buffers, &views);
+        let minified = minify(&array).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        assert_eq!(buffer_lens(&minified), [50 * 13]);
+        // A second call keeps the merged buffer
+        let (mut a, mut b) = (vec![], vec![]);
+        pointers(&minified.to_data(), &mut a);
+        pointers(&minify(&minified).unwrap().to_data(), &mut b);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_byte_views_merge_small_buffer_with_copied_ranges() {
+        let n = SMALL_VIEW_BUFFER as u32;
+        let buffers = vec![
+            Buffer::from_vec(vec![b'x'; 13]),
+            // Half used, so `minify` copies the used half
+            Buffer::from_vec(vec![b'y'; 2 * n as usize]),
+            Buffer::from_vec(vec![b'z'; n as usize]),
+        ];
+        let array = byte_views(buffers, &[(0, 0, 13), (1, 0, 20), (2, 0, n)]);
+        let minified = minify(&array).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        // The large buffer stays, the small one joins the copied range
+        assert_eq!(buffer_lens(&minified), [n as usize, 33]);
+        let large = &minified.as_binary_view().data_buffers()[0];
+        assert_eq!(large.as_ptr(), array.data_buffers()[2].as_ptr());
+    }
+
+    #[test]
+    fn test_byte_views_keep_one_small_buffer() {
+        let n = SMALL_VIEW_BUFFER as u32;
+        let buffers = vec![
+            Buffer::from_vec(vec![b'x'; 13]),
+            Buffer::from_vec(vec![b'z'; n as usize]),
+        ];
+        let array = byte_views(buffers, &[(0, 0, 13), (1, 0, n)]);
+        let minified = minify(&array).unwrap();
         let (mut a, mut b) = (vec![], vec![]);
         pointers(&array.to_data(), &mut a);
         pointers(&minified.to_data(), &mut b);
