@@ -282,7 +282,9 @@ mod tests {
     use crate::arrow::array_reader::test_util::make_int32_page_reader;
     use crate::arrow::arrow_reader::DEFAULT_BATCH_SIZE;
     use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
-    use crate::arrow::schema::{ArrowSchemaOptions, parquet_to_arrow_schema_and_fields};
+    use crate::arrow::schema::{
+        ArrowSchemaOptions, ParquetFileSchema, ReadProjection, parquet_to_arrow_schema_and_fields,
+    };
     use crate::arrow::{ArrowWriter, ProjectionMask, parquet_to_arrow_schema};
     use crate::file::properties::WriterProperties;
     use crate::file::reader::{FileReader, SerializedFileReader};
@@ -660,18 +662,19 @@ mod tests {
         writer.close().unwrap();
 
         let file_reader: Arc<dyn FileReader> = Arc::new(SerializedFileReader::new(file).unwrap());
-
         let file_metadata = file_reader.metadata().file_metadata();
         let schema = file_metadata.schema_descr();
-        let mask = ProjectionMask::leaves(schema, vec![0]);
+        let parquet_file_schema =
+            ParquetFileSchema::new_with_metadata(schema, file_metadata.key_value_metadata());
+        let read_projection = ReadProjection::new(ProjectionMask::all());
         let (_, fields) = parquet_to_arrow_schema_and_fields(
-            schema,
-            ProjectionMask::all(),
-            file_metadata.key_value_metadata(),
-            &[],
+            &parquet_file_schema,
+            read_projection,
             &ArrowSchemaOptions::default(),
         )
         .unwrap();
+
+        let mask = ProjectionMask::leaves(schema, vec![0]);
 
         let metrics = ArrowReaderMetrics::disabled();
         let mut array_reader = ArrayReaderBuilder::new(&file_reader, &metrics)
