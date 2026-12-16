@@ -2,17 +2,30 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::basic::Type;
 use crate::data_type::AsBytes;
+use crate::data_type::private::ParquetValueType;
 use hashbrown::HashTable;
 use std::fmt::Debug;
 
 const DEFAULT_DEDUP_CAPACITY: usize = 4096;
 
+// Dispatch on the physical type so byte arrays never need a per-value length check.
+#[inline]
+fn hash_value<T: ParquetValueType>(state: &ahash::RandomState, value: &T) -> u64 {
+    let bytes = value.as_bytes();
+    match T::PHYSICAL_TYPE {
+        Type::INT32 | Type::FLOAT => state.hash_one(u32::from_ne_bytes(bytes.try_into().unwrap())),
+        Type::INT64 | Type::DOUBLE => state.hash_one(u64::from_ne_bytes(bytes.try_into().unwrap())),
+        _ => state.hash_one(bytes),
+    }
+}
+
 /// Storage trait for [`Interner`]
 pub trait Storage {
     type Key: Copy;
 
-    type Value: AsBytes + ?Sized;
+    type Value: ParquetValueType;
 
     /// Gets an element by its key
     fn get(&self, idx: Self::Key) -> &Self::Value;
@@ -54,15 +67,15 @@ impl<S: Storage> Interner<S> {
     /// codegen units, so unrelated changes can turn it into a call per value.
     #[inline]
     pub fn intern(&mut self, value: &S::Value) -> S::Key {
-        let hash = self.state.hash_one(value.as_bytes());
+        let hash = hash_value(&self.state, value);
 
         *self
             .dedup
             .entry(
                 hash,
-                // Compare bytes rather than directly comparing values so NaNs can be interned
+                // Dictionary keys distinguish signed zeros and distinct NaN payloads.
                 |index| value.as_bytes() == self.storage.get(*index).as_bytes(),
-                |key| self.state.hash_one(self.storage.get(*key).as_bytes()),
+                |key| hash_value(&self.state, self.storage.get(*key)),
             )
             .or_insert_with(|| self.storage.push(value))
             .get()
@@ -76,5 +89,75 @@ impl<S: Storage> Interner<S> {
     /// Returns the storage for this interner
     pub fn storage(&self) -> &S {
         &self.storage
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_type::ByteArray;
+
+    struct Values<T>(Vec<T>);
+
+    impl<T: ParquetValueType> Storage for Values<T> {
+        type Key = usize;
+        type Value = T;
+
+        fn get(&self, index: usize) -> &T {
+            &self.0[index]
+        }
+
+        fn push(&mut self, value: &T) -> usize {
+            self.0.push(value.clone());
+            self.0.len() - 1
+        }
+
+        fn estimated_memory_size(&self) -> usize {
+            self.0.capacity() * size_of::<T>()
+        }
+    }
+
+    #[test]
+    fn keys_preserve_bits_across_growth() {
+        fn check<T: ParquetValueType>(values: &[T], distinct: impl Fn(usize) -> T) {
+            let mut interner = Interner::new(Values(Vec::new()));
+            let capacity = interner.dedup.capacity();
+            for (key, value) in values.iter().enumerate() {
+                assert_eq!(interner.intern(value), key);
+                assert_eq!(interner.intern(value), key);
+            }
+            for i in 1..=capacity {
+                assert_eq!(interner.intern(&distinct(i)), values.len() + i - 1);
+            }
+            assert!(interner.dedup.capacity() > capacity);
+            for (key, value) in values.iter().enumerate().rev() {
+                assert_eq!(interner.intern(value), key);
+            }
+        }
+
+        check(
+            &[
+                0.0,
+                -0.0,
+                f32::from_bits(0x7fc0_0001),
+                f32::from_bits(0x7fc0_0002),
+            ],
+            |i| i as f32,
+        );
+        check(
+            &[
+                0.0,
+                -0.0,
+                f64::from_bits(0x7ff8_0000_0000_0001),
+                f64::from_bits(0x7ff8_0001_0000_0001),
+            ],
+            |i| i as f64,
+        );
+        check(&[i32::MIN, -1, 0, i32::MAX], |i| i as i32);
+        check(&[i64::MIN, -1, 0, i64::MAX], |i| (i as i64) << 32);
+        check(
+            &[0, 4, 8, 12, 16].map(|len| ByteArray::from(vec![0; len])),
+            |i| ByteArray::from(i.to_le_bytes().to_vec()),
+        );
     }
 }
