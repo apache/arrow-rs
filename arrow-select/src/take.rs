@@ -22,7 +22,7 @@ use arrow_schema::{ArrowError, DataType, FieldRef, SortOptions, UnionFields, Uni
 
 use num_traits::{CheckedAdd, Zero};
 
-use crate::interleave::{MIN_VALUES_PER_ROW, interleave_ranges, push_range};
+use crate::interleave::{MIN_VALUES_PER_ROW, interleave_ranges, nests_lists, push_range};
 
 /// Take elements by index from [Array], creating a new [Array] from those indexes.
 ///
@@ -1507,8 +1507,9 @@ where
 /// `take` implementation for `FixedSizeListArray`
 ///
 /// Copies a non-primitive child one row's range at a time, since an index for each of its
-/// values can take far more memory than the values. A primitive child, a child of rows shorter
-/// than [`MIN_VALUES_PER_ROW`], or any child when an index is null, is taken by index.
+/// values can take far more memory than the values. A primitive child, a child that nests no
+/// lists in rows shorter than [`MIN_VALUES_PER_ROW`], or any child when an index is null, is
+/// taken by index.
 fn take_fixed_size_list<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     values: &FixedSizeListArray,
     indices: &PrimitiveArray<IndexType>,
@@ -1530,7 +1531,7 @@ fn take_fixed_size_list<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: b
             nulls.as_ref(),
         )?
     } else if child.data_type().is_primitive()
-        || (length as usize) < MIN_VALUES_PER_ROW
+        || ((length as usize) < MIN_VALUES_PER_ROW && !nests_lists(child.data_type()))
         || indices.null_count() > 0
     {
         let list_indices = take_value_indices_from_fixed_size_list(values, indices, length)?;

@@ -132,6 +132,46 @@ fn interleave_lists_allocates_for_the_values_they_hold() {
 }
 
 #[test]
+fn interleave_short_nested_lists_allocates_for_their_rows() {
+    // 1,024 rows of four list levels of three values each over 82,944 booleans, with or
+    // without a struct around the values of each level
+    let nested = |in_structs: bool| {
+        let booleans = BooleanArray::from_iter((0..1024 * 81).map(|v| Some(v % 5 == 0)));
+        let mut values: Arc<dyn Array> = Arc::new(booleans);
+        for level in (0..4).rev() {
+            if in_structs {
+                let field = Field::new("values", values.data_type().clone(), false);
+                values = Arc::new(StructArray::new(
+                    Fields::from(vec![field]),
+                    vec![values],
+                    None,
+                ));
+            }
+            values = Arc::new(ListArray::new(
+                Arc::new(Field::new_list_field(values.data_type().clone(), false)),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(3, 1024 * 3usize.pow(level))),
+                values,
+                None,
+            ));
+        }
+        values
+    };
+    let indices: Vec<_> = (0..1024).rev().map(|row| (0, row)).collect();
+
+    for lists in [nested(false), nested(true)] {
+        let (result, largest) =
+            largest_allocation(|| interleave(&[lists.as_ref()], &indices).unwrap());
+
+        for row in 0..1024 {
+            let expected = lists.as_list::<i32>().value(1023 - row).to_data();
+            assert_eq!(result.as_list::<i32>().value(row).to_data(), expected);
+        }
+        // An index for each boolean alone takes 1.3 MiB
+        assert!(largest <= 256 * 1024, "allocation of {largest} bytes");
+    }
+}
+
+#[test]
 fn interleave_lists_of_strings_beyond_their_offsets_fails_before_allocating() {
     let strings = StringArray::from(vec!["x".repeat(1 << 18); 4]);
     let lists = ListArray::new(
@@ -165,6 +205,26 @@ fn take_fixed_size_list_of_booleans_allocates_for_the_rows_taken() {
     }
     // 128 KiB of values, where an index for each value takes 4 MiB
     assert!(largest <= 256 * 1024, "allocation of {largest} bytes");
+}
+
+#[test]
+fn take_short_nested_fixed_size_lists_allocates_for_the_rows_taken() {
+    // 1,024 rows of three levels of fixed-size lists of three over 27,648 booleans
+    let booleans = BooleanArray::from_iter((0..1024 * 27).map(|v| Some(v % 5 == 0)));
+    let mut lists = fixed_size_list_of(Arc::new(booleans), 3);
+    for _ in 0..2 {
+        lists = fixed_size_list_of(Arc::new(lists), 3);
+    }
+    let indices = UInt32Array::from_iter_values((0..1024).rev());
+
+    let (taken, largest) = largest_allocation(|| take(&lists, &indices, None).unwrap());
+
+    for row in 0..1024 {
+        let expected = lists.value(1023 - row).to_data();
+        assert_eq!(taken.as_fixed_size_list().value(row).to_data(), expected);
+    }
+    // An index for each boolean alone takes 108 KiB
+    assert!(largest <= 64 * 1024, "allocation of {largest} bytes");
 }
 
 #[test]

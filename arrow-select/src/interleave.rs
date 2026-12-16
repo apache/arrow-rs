@@ -606,9 +606,25 @@ fn interleave_list_like_child<L: ListLikeArray>(
     })
 }
 
-/// Below this many values per row on average, a nested child is gathered by index, which
-/// costs less than a copy per row.
+/// Below this many values per row on average, a nested child that holds no lists is gathered
+/// by index, which costs less than a copy per row.
 pub(crate) const MIN_VALUES_PER_ROW: usize = 4;
+
+/// Whether values of `data_type` hold lists, fixed-size lists or maps, whose gather by index
+/// keeps the indices of every level of nesting at once
+pub(crate) fn nests_lists(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::Map(_, _) => true,
+        DataType::Struct(fields) => fields.iter().any(|field| nests_lists(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| nests_lists(field.data_type())),
+        _ => false,
+    }
+}
 
 /// Interleaves the values of the rows `indices` of lists, `capacity` in all, where the values
 /// of `row` of the list at `array` are the range `values_of(array, row)` of `children[array]`.
@@ -618,7 +634,7 @@ fn interleave_list_values(
     capacity: usize,
     values_of: impl Fn(usize, usize) -> Range<usize>,
 ) -> Result<ArrayRef, ArrowError> {
-    if capacity < MIN_VALUES_PER_ROW * indices.len() {
+    if capacity < MIN_VALUES_PER_ROW * indices.len() && !nests_lists(children[0].data_type()) {
         let mut child_indices = Vec::with_capacity(capacity);
         for &(array, row) in indices {
             child_indices.extend(values_of(array, row).map(|i| (array, i)));
