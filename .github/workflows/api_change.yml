@@ -65,12 +65,7 @@ jobs:
               *) return "$status" ;;
             esac
           }
-          check_api --workspace --exclude parquet "${new_crates[@]}" --all-features
-          # With async enabled, cargo-semver-checks confuses the sync (&self) and async
-          # (&mut self) get_row_group_column_bloom_filter methods on identical source.
-          # Scan parquet with the rest of the workspace once this is fixed:
-          # https://github.com/obi1kenobi/cargo-semver-checks/issues/1781
-          check_api -p parquet --default-features
+          check_api --workspace "${new_crates[@]}" --all-features
       # dev_pr.yml reads this step's conclusion through the Actions API.
       - name: API changes detected
         if: steps.compare.outputs.breaking == 'true'
