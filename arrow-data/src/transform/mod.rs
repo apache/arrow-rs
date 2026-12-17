@@ -1173,6 +1173,7 @@ mod test {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
+    #[cfg_attr(miri, ignore)] // Miri aborts on huge allocations instead of returning null
     fn test_try_extend_nulls_reports_allocation_failure() {
         // `usize::MAX` slots need an enormous validity bitmap, which cannot be
         // allocated. The fallible API must report this rather than panic.
