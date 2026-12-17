@@ -69,9 +69,9 @@
 //! the Arrow union schema. Dense and sparse unions use the same JSON format.
 //! If the selected value is null, the object still contains both members,
 //! for example `{"type_id":3,"value":null}`, even when null fields are omitted.
-//! With the built-in union encoder, a valid dictionary key preserves this
-//! tagged object even when the selected value is null. A null dictionary key
-//! follows the writer's usual null handling.
+//! The built-in union encoder also preserves the tag for dictionary and
+//! run-end encoded values. A null dictionary key follows the writer's usual
+//! null handling.
 //!
 //! ## Writing to [serde_json] JSON Objects
 //!
@@ -2229,25 +2229,33 @@ mod tests {
     }
 
     #[test]
-    fn write_dictionary_with_union_values() {
+    fn write_dictionary_and_run_end_encoded_union_values() {
         let mut values = UnionBuilder::new_dense();
         values.append_null::<Int32Type>("int").unwrap();
         values.append_null::<Float32Type>("float").unwrap();
+        let values = values.build().unwrap();
+        let runs = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 3]), &values).unwrap();
         let dictionary = DictionaryArray::<Int8Type>::new(
             Int8Array::from(vec![Some(1), Some(0), None]),
-            Arc::new(values.build().unwrap()),
+            Arc::new(values),
         );
-        let batch = RecordBatch::try_from_iter([("u", Arc::new(dictionary) as ArrayRef)]).unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("dict", Arc::new(dictionary) as ArrayRef),
+            ("run", Arc::new(runs) as ArrayRef),
+        ])
+        .unwrap();
         let mut writer = ArrayWriter::new(Vec::new());
         writer.write(&batch).unwrap();
         writer.finish().unwrap();
         let rows: Value = serde_json::from_slice(&writer.into_inner()).unwrap();
+        let int = json!({"type_id": 0, "value": null});
+        let float = json!({"type_id": 1, "value": null});
         assert_eq!(
             rows,
             json!([
-                {"u": {"type_id": 1, "value": null}},
-                {"u": {"type_id": 0, "value": null}},
-                {}
+                {"dict": float, "run": int},
+                {"dict": int, "run": int},
+                {"run": float}
             ])
         );
     }
@@ -2255,17 +2263,20 @@ mod tests {
     #[rstest]
     #[case::factory_handles_union(UnionBuilder::new_sparse(), true)]
     #[case::factory_declines_union(UnionBuilder::new_dense(), false)]
-    fn dictionary_union_null_with_factory(#[case] mut values: UnionBuilder, #[case] is_null: bool) {
+    fn encoded_union_null_with_factory(#[case] mut values: UnionBuilder, #[case] expected: bool) {
         values.append_null::<Int32Type>("int").unwrap();
-        let dictionary = DictionaryArray::<Int8Type>::new(
-            Int8Array::from(vec![0]),
-            Arc::new(values.build().unwrap()),
-        );
-        let field = Arc::new(Field::new("u", dictionary.data_type().clone(), true));
+        let values = values.build().unwrap();
+        let runs = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), &values).unwrap();
+        let dictionary =
+            DictionaryArray::<Int8Type>::new(Int8Array::from(vec![0]), Arc::new(values));
         let (_, factory) = make_fallback_encoder_test_data();
         let options = EncoderOptions::default().with_encoder_factory(factory);
-        let encoder = make_encoder(&field, &dictionary, &options).unwrap();
-        assert_eq!(encoder.is_null(0), is_null);
+        let is_null = |array: &dyn Array| {
+            let field = Arc::new(Field::new("u", array.data_type().clone(), true));
+            make_encoder(&field, array, &options).unwrap().is_null(0)
+        };
+        assert_eq!(is_null(&dictionary), expected);
+        assert_eq!(is_null(&runs), expected);
     }
 
     #[test]
