@@ -140,7 +140,7 @@ use crate::schema::{
 use crate::writer::encoder::{RecordEncoder, RecordEncoderBuilder, write_long};
 use crate::writer::format::{AvroFormat, AvroOcfFormat, AvroSoeFormat};
 use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{ArrowError, Schema, SchemaRef};
 use bytes::{Bytes, BytesMut};
 use std::io::Write;
 use std::sync::Arc;
@@ -301,6 +301,23 @@ impl EncodedRows {
     }
 }
 
+/// Returns the Avro schema that the writer encodes with and that an OCF header declares.
+///
+/// The generated schema leaves out internal Arrow attributes (such as `arrowTimeUnit`),
+/// because the reader would return them as field metadata.
+fn writer_avro_schema(schema: &Schema) -> Result<AvroSchema, ArrowError> {
+    match schema.metadata.get(SCHEMA_METADATA_KEY) {
+        Some(json) => Ok(AvroSchema::new(json.clone())),
+        None => AvroSchema::from_arrow_with_options(
+            schema,
+            Some(AvroSchemaOptions {
+                null_order: None,
+                strip_metadata: true,
+            }),
+        ),
+    }
+}
+
 /// Builder to configure and create a `Writer`.
 #[derive(Debug, Clone)]
 pub struct WriterBuilder {
@@ -315,7 +332,7 @@ impl WriterBuilder {
     /// Create a new builder with default settings.
     ///
     /// The Avro schema used for writing is determined as follows:
-    /// 1) If the Arrow schema metadata contains `avro::schema` (see `SCHEMA_METADATA_KEY`),
+    /// 1) If the Arrow schema metadata contains `avro.schema` (see [`SCHEMA_METADATA_KEY`]),
     ///    that JSON is used verbatim.
     /// 2) Otherwise, the Arrow schema is converted to an Avro record schema.
     pub fn new(schema: Schema) -> Self {
@@ -359,16 +376,7 @@ impl WriterBuilder {
     }
 
     fn prepare_encoder<F: AvroFormat>(&self) -> Result<(Arc<Schema>, RecordEncoder), AvroError> {
-        let avro_schema = match self.schema.metadata.get(SCHEMA_METADATA_KEY) {
-            Some(json) => AvroSchema::new(json.clone()),
-            None => AvroSchema::from_arrow_with_options(
-                &self.schema,
-                Some(AvroSchemaOptions {
-                    null_order: None,
-                    strip_metadata: true,
-                }),
-            )?,
-        };
+        let avro_schema = writer_avro_schema(&self.schema)?;
         let maybe_fingerprint = if F::NEEDS_PREFIX {
             match &self.fingerprint_strategy {
                 Some(FingerprintStrategy::Id(id)) => Some(Fingerprint::Id(*id)),

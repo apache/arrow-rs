@@ -6,8 +6,9 @@
 
 use crate::compression::{CODEC_METADATA_KEY, CompressionCodec};
 use crate::errors::AvroError;
-use crate::schema::{AvroSchema, AvroSchemaOptions, SCHEMA_METADATA_KEY};
+use crate::schema::SCHEMA_METADATA_KEY;
 use crate::writer::encoder::write_long;
+use crate::writer::writer_avro_schema;
 use arrow_schema::Schema;
 use rand::Rng;
 use std::fmt::Debug;
@@ -50,20 +51,8 @@ impl AvroFormat for AvroOcfFormat {
     ) -> Result<(), AvroError> {
         let mut rng = rand::rng();
         rng.fill_bytes(&mut self.sync_marker);
-        // Choose the Avro schema JSON that the file will advertise.
-        // If `schema.metadata[SCHEMA_METADATA_KEY]` exists, use it verbatim;
-        // otherwise generate it from the Arrow schema.
-        let avro_schema = match schema.metadata.get(SCHEMA_METADATA_KEY) {
-            Some(json) => AvroSchema::new(json.clone()),
-            None => AvroSchema::from_arrow_with_options(
-                schema,
-                Some(AvroSchemaOptions {
-                    null_order: None,
-                    strip_metadata: true,
-                }),
-            )
-            .map_err(|e| AvroError::SchemaError(format!("{e:?}")))?,
-        };
+        let avro_schema =
+            writer_avro_schema(schema).map_err(|e| AvroError::SchemaError(format!("{e:?}")))?;
         // Magic
         writer.write_all(b"Obj\x01")?;
         // File metadata map: { "avro.schema": <json>, "avro.codec": <codec> }
