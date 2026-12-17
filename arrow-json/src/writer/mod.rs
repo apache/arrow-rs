@@ -2260,6 +2260,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn write_run_end_encoded_dictionary_with_null_union() {
+        let mut values = UnionBuilder::new_dense();
+        values.append_null::<Int32Type>("int").unwrap();
+        let dictionary = DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![Some(0), None]),
+            Arc::new(values.build().unwrap()),
+        );
+        let run_ends = Int32Array::from(vec![2, 3]);
+        let runs = RunArray::<Int32Type>::try_new(&run_ends, &dictionary).unwrap();
+        let batch = RecordBatch::try_from_iter([("u", Arc::new(runs) as ArrayRef)]).unwrap();
+
+        let mut writer = ArrayWriter::new(Vec::new());
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let rows: Value = serde_json::from_slice(&writer.into_inner()).unwrap();
+        let tagged = json!({"u": {"type_id": 0, "value": null}});
+        assert_eq!(rows, json!([tagged, tagged, {}]));
+    }
+
+    #[test]
+    fn write_dictionary_with_sliced_union_runs() {
+        let mut values = UnionBuilder::new_sparse();
+        values.append_null::<Int32Type>("int").unwrap();
+        let dictionary = DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![None, Some(0), None]),
+            Arc::new(values.build().unwrap()),
+        );
+        let run_ends = Int32Array::from(vec![1, 3, 4]);
+        let runs = RunArray::<Int32Type>::try_new(&run_ends, &dictionary).unwrap();
+        let outer = DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![Some(1), Some(0), None]),
+            Arc::new(runs.slice(2, 2)),
+        );
+        let batch = RecordBatch::try_from_iter([("u", Arc::new(outer) as ArrayRef)]).unwrap();
+
+        let mut writer = ArrayWriter::new(Vec::new());
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let rows: Value = serde_json::from_slice(&writer.into_inner()).unwrap();
+        assert_eq!(rows, json!([{}, {"u": {"type_id": 0, "value": null}}, {}]));
+    }
+
     #[rstest]
     #[case::factory_handles_union(UnionBuilder::new_sparse(), true)]
     #[case::factory_declines_union(UnionBuilder::new_dense(), false)]

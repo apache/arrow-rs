@@ -9,7 +9,7 @@ use crate::StructMode;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
-use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_buffer::{ArrowNativeType, NullBuffer, NullBufferBuilder, OffsetBuffer, ScalarBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{ArrowError, DataType, FieldRef};
 use half::f16;
@@ -763,17 +763,20 @@ fn make_values_encoder<'a>(
     array: &dyn Array,
     values: &'a dyn Array,
     options: &'a EncoderOptions,
+    map_nulls: impl FnOnce(&NullBuffer) -> Option<NullBuffer>,
 ) -> Result<(NullableEncoder<'a>, Option<NullBuffer>), ArrowError> {
-    let custom = options.custom_encoder(field, values)?;
-    let nulls = if custom.is_none() && matches!(values.data_type(), DataType::Union(..)) {
-        // Only a null dictionary key can suppress a tagged union, never a null child.
-        array.nulls().cloned()
-    } else {
-        array.logical_nulls()
-    };
-    let encoder = match custom {
-        Some(encoder) => encoder,
-        None => make_builtin_encoder(field, values, options)?,
+    if let Some(encoder) = options.custom_encoder(field, values)? {
+        return Ok((encoder, array.logical_nulls()));
+    }
+
+    let encoder = make_builtin_encoder(field, values, options)?;
+    // A nested encoder can preserve a union tag even when Arrow considers the value null.
+    let nulls = match &encoder.nulls {
+        Some(nulls) if nulls.null_count() > 0 => match values.data_type() {
+            DataType::Dictionary(..) | DataType::RunEndEncoded(..) => map_nulls(nulls),
+            _ => array.logical_nulls(),
+        },
+        _ => array.nulls().cloned(),
     };
     Ok((encoder, nulls))
 }
@@ -788,7 +791,15 @@ fn make_dictionary_encoder<'a, K: ArrowDictionaryKeyType>(
     array: &'a DictionaryArray<K>,
     options: &'a EncoderOptions,
 ) -> Result<NullableEncoder<'a>, ArrowError> {
-    let (encoder, nulls) = make_values_encoder(field, array, array.values().as_ref(), options)?;
+    let map_nulls = |values: &NullBuffer| {
+        let mut nulls = NullBufferBuilder::new(array.len());
+        for key in array.keys_iter() {
+            nulls.append(key.is_some_and(|k| values.is_valid(k)));
+        }
+        nulls.build()
+    };
+    let (encoder, nulls) =
+        make_values_encoder(field, array, array.values().as_ref(), options, map_nulls)?;
     let dictionary = DictionaryEncoder::<K> {
         keys: array.keys().values().clone(),
         encoder,
@@ -812,7 +823,21 @@ fn make_run_encoder<'a, R: RunEndIndexType>(
     array: &'a RunArray<R>,
     options: &'a EncoderOptions,
 ) -> Result<NullableEncoder<'a>, ArrowError> {
-    let (encoder, nulls) = make_values_encoder(field, array, array.values().as_ref(), options)?;
+    let map_nulls = |values: &NullBuffer| {
+        let mut nulls = NullBufferBuilder::new(array.len());
+        let start = array.get_start_physical_index();
+        for (i, end) in array.run_ends().sliced_values().enumerate() {
+            let len = end.as_usize() - nulls.len();
+            if values.is_valid(start + i) {
+                nulls.append_n_non_nulls(len);
+            } else {
+                nulls.append_n_nulls(len);
+            }
+        }
+        nulls.build()
+    };
+    let (encoder, nulls) =
+        make_values_encoder(field, array, array.values().as_ref(), options, map_nulls)?;
     let run = RunEndEncodedEncoder {
         run_array: array,
         encoder,
