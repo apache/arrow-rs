@@ -4521,4 +4521,398 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_resolve_omitted_subfield_ignores_custom_default_attribute() -> Result<(), AvroError> {
+        use apache_avro::{
+            Schema as ApacheSchema, Writer as ApacheWriter, types::Value as AvroValue,
+        };
+
+        let writer_avro = r#"{
+            "type": "record",
+            "name": "R",
+            "fields": [
+                {"name": "id", "type": "int"}
+            ]
+        }"#;
+        let apache_schema = ApacheSchema::parse_str(writer_avro).expect("valid writer schema");
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ApacheWriter::new(&apache_schema, &mut bytes).unwrap();
+            for id in [1i32, 2i32] {
+                let row = AvroValue::Record(vec![("id".into(), AvroValue::Int(id))]);
+                writer.append_value_ref(&row).unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        let reader_avro = r#"{
+            "type": "record",
+            "name": "R",
+            "fields": [
+                {"name": "id", "type": "int"},
+                {
+                    "name": "s",
+                    "type": {
+                        "type": "record",
+                        "name": "S",
+                        "fields": [
+                            {
+                                "name": "x",
+                                "type": ["null", "int"],
+                                "default": null,
+                                "avro.field.default": 7,
+                                "field-id": 42
+                            }
+                        ]
+                    },
+                    "default": {}
+                }
+            ]
+        }"#;
+
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader_avro.to_string()))
+            .build(Cursor::new(bytes.as_slice()))?;
+        let decoded = reader.next().expect("expected one batch")?;
+        assert_eq!(decoded.num_rows(), 2);
+
+        let ids = decoded.column(0).as_primitive::<Int32Type>();
+        assert_eq!(ids.values(), &[1, 2]);
+
+        let s_col = decoded.column(1).as_struct();
+        let x_col = s_col.column(0).as_primitive::<Int32Type>();
+        assert_eq!(x_col.len(), 2);
+        assert_eq!(x_col.null_count(), 2);
+        assert!(x_col.is_null(0));
+        assert!(x_col.is_null(1));
+
+        let decoded_schema = decoded.schema();
+        let DataType::Struct(s_fields) = decoded_schema.field(1).data_type() else {
+            panic!("expected struct field");
+        };
+        assert_eq!(
+            s_fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "42".to_string())])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_roundtrip_field_attributes_isolated_from_writer_type_hints() -> Result<(), AvroError> {
+        use apache_avro::{
+            Decimal as ApacheDecimal, Reader as ApacheReader, Schema as ApacheSchema,
+            Writer as ApacheWriter, types::Value as AvroValue,
+        };
+        use arrow_array::FixedSizeBinaryArray;
+
+        let writer_avro = r#"{
+            "type": "record",
+            "name": "R",
+            "fields": [
+                {
+                    "name": "d",
+                    "type": {"type": "fixed", "name": "ID", "size": 16},
+                    "logicalType": "uuid",
+                    "field-id": 100
+                },
+                {
+                    "name": "dec",
+                    "type": {"type": "bytes", "logicalType": "decimal", "precision": 9, "scale": 2},
+                    "size": 1,
+                    "avro.name": "FakeFixed",
+                    "avro.namespace": "com.fake",
+                    "field-id": 200
+                },
+                {
+                    "name": "label",
+                    "type": "string",
+                    "size": 42,
+                    "field-id": 300
+                },
+                {
+                    "name": "real_uuid",
+                    "type": {"type": "fixed", "name": "RealUuid", "size": 16, "logicalType": "uuid"},
+                    "field-id": 400
+                }
+            ]
+        }"#;
+
+        let raw_d_0 = [0u8; 16];
+        let raw_d_1: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let raw_uuid_0: [u8; 16] = [
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        let raw_uuid_1 = [0u8; 16];
+
+        let apache_schema = ApacheSchema::parse_str(writer_avro).expect("valid writer schema");
+        let mut original_bytes = Vec::new();
+        {
+            let mut writer = ApacheWriter::new(&apache_schema, &mut original_bytes).unwrap();
+            let rows = [
+                (
+                    raw_d_0,
+                    12345i32.to_be_bytes().to_vec(),
+                    "alpha",
+                    raw_uuid_0,
+                ),
+                (
+                    raw_d_1,
+                    (-6789i32).to_be_bytes().to_vec(),
+                    "beta",
+                    raw_uuid_1,
+                ),
+            ];
+            for (d_bytes, dec_bytes, label, uuid_bytes) in rows {
+                let row = AvroValue::Record(vec![
+                    ("d".into(), AvroValue::Fixed(16, d_bytes.to_vec())),
+                    (
+                        "dec".into(),
+                        AvroValue::Decimal(ApacheDecimal::from(dec_bytes)),
+                    ),
+                    ("label".into(), AvroValue::String(label.to_string())),
+                    (
+                        "real_uuid".into(),
+                        AvroValue::Fixed(16, uuid_bytes.to_vec()),
+                    ),
+                ]);
+                writer.append_value_ref(&row).unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        let mut reader1 = ReaderBuilder::new().build(Cursor::new(original_bytes.as_slice()))?;
+        let batch1 = reader1.next().expect("expected initial batch")?;
+        assert!(!batch1.schema().metadata().contains_key(SCHEMA_METADATA_KEY));
+
+        let mut writer2 = AvroWriter::new(Vec::new(), batch1.schema().as_ref().clone())?;
+        writer2.write(&batch1)?;
+        writer2.finish()?;
+        let rewritten_bytes = writer2.into_inner();
+
+        let apache_rows: Vec<_> = ApacheReader::new(Cursor::new(rewritten_bytes.as_slice()))
+            .expect("apache-avro should read rewritten header")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("apache-avro should decode all rewritten rows");
+        assert_eq!(apache_rows.len(), 2);
+
+        let mut reader2 = ReaderBuilder::new().build(Cursor::new(rewritten_bytes.as_slice()))?;
+        let rewritten_schema_json: Value = serde_json::from_slice(
+            reader2
+                .avro_header()
+                .get(SCHEMA_METADATA_KEY)
+                .expect("avro.schema header"),
+        )
+        .unwrap();
+        assert_eq!(
+            avro_field_type(&rewritten_schema_json, "d"),
+            &json!({"type": "fixed", "name": "ID", "size": 16})
+        );
+        assert_eq!(
+            avro_field_type(&rewritten_schema_json, "dec"),
+            &json!({"type": "bytes", "logicalType": "decimal", "precision": 9, "scale": 2})
+        );
+
+        let batch2 = reader2.next().expect("expected rewritten batch")?;
+        assert_eq!(batch2.num_rows(), 2);
+
+        let d_out = batch2
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(d_out.value(0), &raw_d_0);
+        assert_eq!(d_out.value(1), &raw_d_1);
+
+        #[cfg(feature = "small_decimals")]
+        {
+            let dec_out = batch2
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Decimal32Array>()
+                .unwrap();
+            assert_eq!(dec_out.value(0), 12345);
+            assert_eq!(dec_out.value(1), -6789);
+        }
+        #[cfg(not(feature = "small_decimals"))]
+        {
+            let dec_out = batch2
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Decimal128Array>()
+                .unwrap();
+            assert_eq!(dec_out.value(0), 12345);
+            assert_eq!(dec_out.value(1), -6789);
+        }
+
+        let label_out = batch2.column(2).as_string::<i32>();
+        assert_eq!(label_out.value(0), "alpha");
+        assert_eq!(label_out.value(1), "beta");
+
+        let uuid_out = batch2
+            .column(3)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(uuid_out.value(0), &raw_uuid_0);
+        assert_eq!(uuid_out.value(1), &raw_uuid_1);
+
+        let rt_schema = batch2.schema();
+        assert_eq!(
+            rt_schema.field(0).metadata(),
+            &HashMap::from([
+                (AVRO_NAME_METADATA_KEY.to_string(), "ID".to_string()),
+                ("field-id".to_string(), "100".to_string()),
+            ])
+        );
+        assert_eq!(
+            rt_schema.field(1).metadata(),
+            &HashMap::from([
+                ("precision".to_string(), "9".to_string()),
+                ("scale".to_string(), "2".to_string()),
+                ("field-id".to_string(), "200".to_string()),
+            ])
+        );
+        assert_eq!(
+            rt_schema.field(2).metadata(),
+            &HashMap::from([
+                ("size".to_string(), "42".to_string()),
+                ("field-id".to_string(), "300".to_string()),
+            ])
+        );
+        assert_eq!(
+            rt_schema.field(3).metadata().get("logicalType"),
+            Some(&"uuid".to_string())
+        );
+        assert_eq!(
+            rt_schema.field(3).metadata().get("field-id"),
+            Some(&"400".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_nested_named_record_sibling_ref_values_and_metadata() -> Result<(), AvroError> {
+        use apache_avro::{
+            Schema as ApacheSchema, Writer as ApacheWriter, types::Value as AvroValue,
+        };
+
+        let writer_avro = r#"{
+            "type": "record",
+            "name": "R",
+            "fields": [
+                {
+                    "name": "a",
+                    "type": {
+                        "type": "record",
+                        "name": "Box",
+                        "fields": [
+                            {
+                                "name": "v",
+                                "type": {
+                                    "type": "record",
+                                    "name": "Item",
+                                    "fields": [
+                                        {"name": "x", "type": "int", "field-id": 1}
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                },
+                {"name": "b", "type": "Item"}
+            ]
+        }"#;
+
+        let apache_schema = ApacheSchema::parse_str(writer_avro).expect("valid writer schema");
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ApacheWriter::new(&apache_schema, &mut bytes).unwrap();
+            for (ax, bx) in [(10i32, 20i32), (30i32, 40i32)] {
+                let row = AvroValue::Record(vec![
+                    (
+                        "a".into(),
+                        AvroValue::Record(vec![(
+                            "v".into(),
+                            AvroValue::Record(vec![("x".into(), AvroValue::Int(ax))]),
+                        )]),
+                    ),
+                    (
+                        "b".into(),
+                        AvroValue::Record(vec![("x".into(), AvroValue::Int(bx))]),
+                    ),
+                ]);
+                writer.append_value_ref(&row).unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        let reader_avro = r#"{
+            "type": "record",
+            "name": "R",
+            "fields": [
+                {
+                    "name": "a",
+                    "type": {
+                        "type": "record",
+                        "name": "Box",
+                        "fields": [
+                            {
+                                "name": "v",
+                                "type": {
+                                    "type": "record",
+                                    "name": "Item",
+                                    "fields": [
+                                        {"name": "x", "type": "long", "field-id": 2}
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                },
+                {"name": "b", "type": "Item"}
+            ]
+        }"#;
+
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader_avro.to_string()))
+            .build(Cursor::new(bytes.as_slice()))?;
+        let decoded = reader.next().expect("expected one batch")?;
+
+        let decoded_schema = decoded.schema();
+        let DataType::Struct(box_fields) = decoded_schema.field(0).data_type() else {
+            panic!("expected Box struct");
+        };
+        let DataType::Struct(a_item_fields) = box_fields[0].data_type() else {
+            panic!("expected a.v Item struct");
+        };
+        let DataType::Struct(b_item_fields) = decoded_schema.field(1).data_type() else {
+            panic!("expected b Item struct");
+        };
+        assert_eq!(
+            a_item_fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "2".to_string())])
+        );
+        assert_eq!(
+            b_item_fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "2".to_string())])
+        );
+
+        let a_vals = decoded
+            .column(0)
+            .as_struct()
+            .column(0)
+            .as_struct()
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>();
+        let b_vals = decoded
+            .column(1)
+            .as_struct()
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>();
+        assert_eq!(a_vals.values(), &[10, 30]);
+        assert_eq!(b_vals.values(), &[20, 40]);
+        Ok(())
+    }
 }
