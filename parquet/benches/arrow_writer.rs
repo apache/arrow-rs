@@ -1652,58 +1652,58 @@ fn create_writer_props() -> Vec<(&'static str, WriterProperties)> {
 }
 
 /// Compares LIST and FINITE_VECTOR on the same 8192 non-nullable Float32 vectors
-/// of width 128, using seeded, finite values.
+/// at widths 128 and 1024, using seeded, finite values.
 ///
 /// Input construction is excluded; writer construction, write, and close are timed.
 /// Plain, uncompressed encoding avoids masking validation costs with dictionary
 /// encoding or compression. Both cases omit Arrow metadata.
 fn bench_finite_vector_writers(c: &mut Criterion) {
     const ROWS: usize = 8192;
-    const WIDTH: i32 = 128;
 
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
         .set_encoding(Encoding::PLAIN)
         .set_compression(Compression::UNCOMPRESSED)
         .build();
-    let mut group = c.benchmark_group("fixed_size_list_f32_non_null_128");
-    group.throughput(Throughput::Bytes(
-        (ROWS * WIDTH as usize * size_of::<f32>()) as u64,
-    ));
-    let batch = OnceCell::new();
-    for (name, finite_vectors) in [("list", false), ("finite_vector", true)] {
-        let options = ArrowWriterOptions::new()
-            .with_properties(props.clone())
-            .with_skip_arrow_metadata(true)
-            .with_finite_vectors(finite_vectors);
-        group.bench_function(name, |b| {
-            let batch = batch.get_or_init(|| {
-                let vectors = Arc::new(FixedSizeListArray::new(
-                    Arc::new(Field::new("element", DataType::Float32, false)),
-                    WIDTH,
-                    Arc::new(create_f32_array(ROWS * WIDTH as usize, 0.0)),
-                    None,
-                ));
-                let schema = Arc::new(Schema::new(vec![Field::new(
-                    "v",
-                    vectors.data_type().clone(),
-                    false,
-                )]));
-                RecordBatch::try_new(schema, vec![vectors]).unwrap()
+    for width in [128, 1024] {
+        let num_values = ROWS * width as usize;
+        let mut group = c.benchmark_group(format!("fixed_size_list_f32_non_null_{width}"));
+        group.throughput(Throughput::Bytes((num_values * size_of::<f32>()) as u64));
+        let batch = OnceCell::new();
+        for (name, finite_vectors) in [("list", false), ("finite_vector", true)] {
+            let options = ArrowWriterOptions::new()
+                .with_properties(props.clone())
+                .with_skip_arrow_metadata(true)
+                .with_finite_vectors(finite_vectors);
+            group.bench_function(name, |b| {
+                let batch = batch.get_or_init(|| {
+                    let vectors = Arc::new(FixedSizeListArray::new(
+                        Arc::new(Field::new("element", DataType::Float32, false)),
+                        width,
+                        Arc::new(create_f32_array(num_values, 0.0)),
+                        None,
+                    ));
+                    let schema = Arc::new(Schema::new(vec![Field::new(
+                        "v",
+                        vectors.data_type().clone(),
+                        false,
+                    )]));
+                    RecordBatch::try_new(schema, vec![vectors]).unwrap()
+                });
+                b.iter(|| {
+                    let mut writer = ArrowWriter::try_new_with_options(
+                        Empty::default(),
+                        batch.schema(),
+                        options.clone(),
+                    )
+                    .unwrap();
+                    writer.write(black_box(batch)).unwrap();
+                    black_box(writer.close()).unwrap();
+                });
             });
-            b.iter(|| {
-                let mut writer = ArrowWriter::try_new_with_options(
-                    Empty::default(),
-                    batch.schema(),
-                    options.clone(),
-                )
-                .unwrap();
-                writer.write(black_box(batch)).unwrap();
-                black_box(writer.close()).unwrap();
-            });
-        });
+        }
+        group.finish();
     }
-    group.finish();
 }
 
 fn bench_all_writers(c: &mut Criterion) {
