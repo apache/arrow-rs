@@ -2191,6 +2191,12 @@ fn chunk_array_slice(
     indices: impl ExactSizeIterator<Item = usize>,
     writer: impl Fn(usize, &mut [u8]),
 ) -> Vec<FixedLenByteArray> {
+    if chunk_size == 0 {
+        // A FixedSizeBinary(0) column has no bytes per value, and
+        // `chunks_exact_mut(0)` panics. Every value is the empty byte array.
+        let empty = FixedLenByteArray::from(ByteArray::from(Bytes::new()));
+        return vec![empty; indices.len()];
+    }
     let capacity = indices.len() * chunk_size;
     // TODO: This could be done with Vec::spare_capacity_mut,
     //       but [MaybeUninit]::write_copy_of_slice is gated behind MSRV 1.93
@@ -6705,5 +6711,41 @@ mod tests {
         assert_eq!(direct, (-1, 1), "incorrect direct Parquet stats");
         assert_eq!(fixed, (-1, 1), "incorrect Arrow FixedSizeBinaryArray stats");
         assert_eq!(binary, (-1, 1), "incorrect Arrow BinaryArray stats");
+    }
+
+    #[test]
+    fn test_fixed_size_binary_zero_length() {
+        // A FixedSizeBinary(0) column is a valid Arrow array. It used to panic
+        // with "chunk size must be non-zero" from `chunk_array_slice`.
+        let array = FixedSizeBinaryArray::try_new_with_len(
+            0,
+            arrow_buffer::Buffer::from(Vec::<u8>::new()),
+            None,
+            3,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter(vec![("c", Arc::new(array) as ArrayRef)]).unwrap();
+
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buf))
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+        assert_eq!(batches.len(), 1);
+        let column = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(column.len(), 3);
+        assert_eq!(column.value_size(), 0);
+        for i in 0..column.len() {
+            assert!(column.value(i).is_empty());
+        }
     }
 }

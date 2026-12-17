@@ -125,86 +125,15 @@ impl<OffsetSize: OffsetSizeTrait> ArrayReader for ListArrayReader<OffsetSize> {
         let mut list_offsets: Vec<OffsetSize> = Vec::with_capacity(levels_len + 1);
         let mut validity = self.nullable.then(|| BooleanBufferBuilder::new(levels_len));
 
-        // Count direct child values of this list.
-        //
-        // `d >= self.def_level` excludes null/empty parent lists: an empty
-        // list is encoded as `d == self.def_level - 1` (a null list lower
-        // still), so it carries no child value and must not advance the
-        // offset. Emptiness is handled by this definition-level guard, not
-        // by the repetition level.
-        //
-        // `r <= self.rep_level` (not `==`) keeps only direct children: the
-        // first element of each list has `r < self.rep_level` (it coincides
-        // with an outer/row boundary), so `==` would drop it; continuation
-        // entries of a nested child's own list have `r > self.rep_level` and
-        // are excluded.
-        //
-        // Split the scan by nullable/parent-threshold mode to avoid checking
-        // these options once per decoded level in the hot loop.
-        let mut cur_offset: usize = 0;
-        let def_level = self.def_level;
-        let rep_level = self.rep_level;
-
-        match (self.parent_threshold, validity.as_mut()) {
-            (None, Some(validity)) => {
-                for (&d, &r) in def_levels.iter().zip(rep_levels) {
-                    if r < rep_level {
-                        list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
-                        validity.append(d + 1 >= def_level);
-                    }
-
-                    if d >= def_level && r <= rep_level {
-                        cur_offset += 1;
-                    }
-                }
-            }
-            (None, None) => {
-                for (&d, &r) in def_levels.iter().zip(rep_levels) {
-                    if r < rep_level {
-                        list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
-                    }
-
-                    if d >= def_level && r <= rep_level {
-                        cur_offset += 1;
-                    }
-                }
-            }
-            (Some(threshold), Some(validity)) => {
-                for (&d, &r) in def_levels.iter().zip(rep_levels) {
-                    // When this list is a child of another list, skip entries
-                    // belonging to null/empty parent lists.
-                    if d < threshold {
-                        continue;
-                    }
-
-                    if r < rep_level {
-                        list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
-                        validity.append(d + 1 >= def_level);
-                    }
-
-                    if d >= def_level && r <= rep_level {
-                        cur_offset += 1;
-                    }
-                }
-            }
-            (Some(threshold), None) => {
-                for (&d, &r) in def_levels.iter().zip(rep_levels) {
-                    // When this list is a child of another list, skip entries
-                    // belonging to null/empty parent lists.
-                    if d < threshold {
-                        continue;
-                    }
-
-                    if r < rep_level {
-                        list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
-                    }
-
-                    if d >= def_level && r <= rep_level {
-                        cur_offset += 1;
-                    }
-                }
-            }
-        }
+        let cur_offset = count_list_children(
+            def_levels,
+            rep_levels,
+            self.def_level,
+            self.rep_level,
+            self.parent_threshold,
+            validity.as_mut(),
+            &mut list_offsets,
+        );
 
         list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
 
@@ -262,6 +191,89 @@ impl<OffsetSize: OffsetSizeTrait> ArrayReader for ListArrayReader<OffsetSize> {
     }
 }
 
+/// Pushes each list's start offset (and validity) and returns the number of child values.
+///
+/// `d >= def_level` excludes null/empty parent lists: an empty list is encoded
+/// as `d == def_level - 1` (a null list lower still), so it carries no child
+/// value and must not advance the offset. Emptiness is handled by this
+/// definition-level guard, not by the repetition level.
+///
+/// `r <= rep_level` (not `==`) keeps only direct children: the first element
+/// of each list has `r < rep_level` (it coincides with an outer/row boundary),
+/// so `==` would drop it; continuation entries of a nested child's own list
+/// have `r > rep_level` and are excluded.
+// Not inlined: inside `consume_batch` LLVM keeps the count or the level
+// thresholds on the stack and reloads them on every level.
+#[inline(never)]
+fn count_list_children<OffsetSize: OffsetSizeTrait>(
+    def_levels: &[i16],
+    rep_levels: &[i16],
+    def_level: i16,
+    rep_level: i16,
+    parent_threshold: Option<i16>,
+    validity: Option<&mut BooleanBufferBuilder>,
+    list_offsets: &mut Vec<OffsetSize>,
+) -> usize {
+    let mut cur_offset: usize = 0;
+
+    // Split the scan by nullable/parent-threshold mode to avoid checking
+    // these options once per decoded level in the hot loop.
+    match (parent_threshold, validity) {
+        (None, Some(validity)) => {
+            for (&d, &r) in def_levels.iter().zip(rep_levels) {
+                if r < rep_level {
+                    list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
+                    validity.append(d + 1 >= def_level);
+                }
+
+                cur_offset += (d >= def_level && r <= rep_level) as usize;
+            }
+        }
+        (None, None) => {
+            for (&d, &r) in def_levels.iter().zip(rep_levels) {
+                if r < rep_level {
+                    list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
+                }
+
+                cur_offset += (d >= def_level && r <= rep_level) as usize;
+            }
+        }
+        (Some(threshold), Some(validity)) => {
+            for (&d, &r) in def_levels.iter().zip(rep_levels) {
+                // When this list is a child of another list, skip entries
+                // belonging to null/empty parent lists.
+                if d < threshold {
+                    continue;
+                }
+
+                if r < rep_level {
+                    list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
+                    validity.append(d + 1 >= def_level);
+                }
+
+                cur_offset += (d >= def_level && r <= rep_level) as usize;
+            }
+        }
+        (Some(threshold), None) => {
+            for (&d, &r) in def_levels.iter().zip(rep_levels) {
+                // When this list is a child of another list, skip entries
+                // belonging to null/empty parent lists.
+                if d < threshold {
+                    continue;
+                }
+
+                if r < rep_level {
+                    list_offsets.push(OffsetSize::from_usize(cur_offset).unwrap());
+                }
+
+                cur_offset += (d >= def_level && r <= rep_level) as usize;
+            }
+        }
+    }
+
+    cur_offset
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,7 +282,9 @@ mod tests {
     use crate::arrow::array_reader::test_util::make_int32_page_reader;
     use crate::arrow::arrow_reader::DEFAULT_BATCH_SIZE;
     use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
-    use crate::arrow::schema::parquet_to_arrow_schema_and_fields;
+    use crate::arrow::schema::{
+        ArrowSchemaOptions, ParquetFileSchema, ReadProjection, parquet_to_arrow_schema_and_fields,
+    };
     use crate::arrow::{ArrowWriter, ProjectionMask, parquet_to_arrow_schema};
     use crate::file::properties::WriterProperties;
     use crate::file::reader::{FileReader, SerializedFileReader};
@@ -648,17 +662,19 @@ mod tests {
         writer.close().unwrap();
 
         let file_reader: Arc<dyn FileReader> = Arc::new(SerializedFileReader::new(file).unwrap());
-
         let file_metadata = file_reader.metadata().file_metadata();
         let schema = file_metadata.schema_descr();
-        let mask = ProjectionMask::leaves(schema, vec![0]);
+        let parquet_file_schema =
+            ParquetFileSchema::new_with_metadata(schema, file_metadata.key_value_metadata());
+        let read_projection = ReadProjection::new(ProjectionMask::all());
         let (_, fields) = parquet_to_arrow_schema_and_fields(
-            schema,
-            ProjectionMask::all(),
-            file_metadata.key_value_metadata(),
-            &[],
+            &parquet_file_schema,
+            read_projection,
+            &ArrowSchemaOptions::default(),
         )
         .unwrap();
+
+        let mask = ProjectionMask::leaves(schema, vec![0]);
 
         let metrics = ArrowReaderMetrics::disabled();
         let mut array_reader = ArrayReaderBuilder::new(&file_reader, &metrics)
