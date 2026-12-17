@@ -42,7 +42,8 @@ use crate::cast::dictionary::*;
 use crate::cast::list::*;
 use crate::cast::map::*;
 pub(crate) use crate::cast::numeric::{
-    cast_bool_to_numeric, cast_numeric_arrays, cast_numeric_to_bool,
+    cast_bool_to_numeric, cast_f64_to_f16, cast_numeric_arrays, cast_numeric_to_bool,
+    cmp_decimal_to_f16_midpoint, round_to_f16_via_f64,
 };
 pub use crate::cast::numeric::{cast_num_to_bool, num_cast, single_bool_to_numeric};
 use crate::cast::run_array::*;
@@ -77,6 +78,15 @@ pub use string::cast_single_string_to_boolean_default;
 const F64_EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
 /// Integers below 2^24 convert to an `f32` exactly.
 const F32_EXACT_INT_LIMIT: f64 = 16_777_216.0;
+
+/// The unscaled value as an `f64` when its magnitude is below `limit`, where it
+/// converts exactly. `as_float` gives the same value there, but calls
+/// `__floattidf` for `i128` and `i256::to_f64` for `i256`, which converting
+/// through `i64` avoids.
+#[inline]
+fn exact_unscaled<T: ArrowNativeType>(x: T, limit: f64) -> Option<f64> {
+    x.to_i64().map(|x| x as f64).filter(|x| x.abs() < limit)
+}
 
 /// Lossy conversion from decimal to float.
 ///
@@ -152,22 +162,14 @@ where
     }
     let pow = 10_f64.powi(scale.unsigned_abs().into());
     let values = if scale >= 0 {
-        array.unary::<_, Float64Type>(|x| {
-            let unscaled = as_float(x);
-            if unscaled.abs() < F64_EXACT_INT_LIMIT {
-                unscaled / pow
-            } else {
-                decimal_to_f64_rounded_once::<D>(x, scale, unscaled)
-            }
+        array.unary::<_, Float64Type>(|x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+            Some(unscaled) => unscaled / pow,
+            None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
         })
     } else {
-        array.unary::<_, Float64Type>(|x| {
-            let unscaled = as_float(x);
-            if unscaled.abs() < F64_EXACT_INT_LIMIT {
-                unscaled * pow
-            } else {
-                decimal_to_f64_rounded_once::<D>(x, scale, unscaled)
-            }
+        array.unary::<_, Float64Type>(|x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+            Some(unscaled) => unscaled * pow,
+            None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
         })
     };
     Ok(Arc::new(values))
@@ -194,25 +196,84 @@ where
     }
     let pow = 10_f32.powi(scale.unsigned_abs().into());
     let values = if scale >= 0 {
-        array.unary::<_, Float32Type>(|x| {
-            let unscaled = as_float(x);
-            if unscaled.abs() < F32_EXACT_INT_LIMIT {
-                unscaled as f32 / pow
-            } else {
-                decimal_to_f32_rounded_once::<D>(x, scale, unscaled)
-            }
+        array.unary::<_, Float32Type>(|x| match exact_unscaled(x, F32_EXACT_INT_LIMIT) {
+            Some(unscaled) => unscaled as f32 / pow,
+            None => decimal_to_f32_rounded_once::<D>(x, scale, as_float(x)),
         })
     } else {
-        array.unary::<_, Float32Type>(|x| {
-            let unscaled = as_float(x);
-            if unscaled.abs() < F32_EXACT_INT_LIMIT {
-                unscaled as f32 * pow
-            } else {
-                decimal_to_f32_rounded_once::<D>(x, scale, unscaled)
-            }
+        array.unary::<_, Float32Type>(|x| match exact_unscaled(x, F32_EXACT_INT_LIMIT) {
+            Some(unscaled) => unscaled as f32 * pow,
+            None => decimal_to_f32_rounded_once::<D>(x, scale, as_float(x)),
         })
     };
     Ok(Arc::new(values))
+}
+
+/// Casts a decimal array to `Float16`, rounding each value once. `f16` can't hold
+/// `10^scale` from scale 5 up, so the division happens in `f64`, as in
+/// [`cast_decimal_to_f64`]. Narrowing that `f64` rounds a second time, which goes
+/// wrong only where the `f64` is an `f16` midpoint, and [`round_to_f16_via_f64`]
+/// corrects those values. The sign of `nearest * 10^scale - unscaled`, which
+/// `mul_add` computes with one rounding, says which way each one rounds.
+fn cast_decimal_to_f16<D, F>(
+    array: &dyn Array,
+    as_float: &F,
+    scale: i8,
+) -> Result<ArrayRef, ArrowError>
+where
+    D: DecimalType + ArrowPrimitiveType,
+    F: Fn(D::Native) -> f64,
+{
+    let array = array.as_primitive::<D>();
+    // Compares a value with a midpoint where `mul_add` can't, because the unscaled
+    // value is 2^53 or more or the scale is outside `-22..=22`. Those values already
+    // get their nearest `f64` from their text in `decimal_to_f64_rounded_once`.
+    let text = |x: D::Native, nearest: f64| {
+        cmp_decimal_to_f16_midpoint(&D::format_decimal(x, u8::MAX, 0), scale, nearest)
+    };
+    let values = array.values();
+    // No power of ten outside this range is exactly representable.
+    let values = if !(-22..=22).contains(&scale) {
+        round_to_f16_via_f64(
+            values,
+            |x| decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            text,
+        )
+    } else if scale >= 0 {
+        let pow = 10_f64.powi(scale.into());
+        round_to_f16_via_f64(
+            values,
+            |x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                Some(unscaled) => unscaled / pow,
+                None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            },
+            |x, nearest| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                Some(unscaled) => {
+                    let above = nearest.mul_add(pow, -unscaled);
+                    0.0.partial_cmp(&above).unwrap_or(Ordering::Equal)
+                }
+                None => text(x, nearest),
+            },
+        )
+    } else {
+        let pow = 10_f64.powi(scale.unsigned_abs().into());
+        round_to_f16_via_f64(
+            values,
+            |x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                Some(unscaled) => unscaled * pow,
+                None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            },
+            |x, nearest| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                // Exact for any product small enough to be a midpoint.
+                Some(_) => Ordering::Equal,
+                None => text(x, nearest),
+            },
+        )
+    };
+    Ok(Arc::new(PrimitiveArray::<Float16Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
 }
 
 /// CastOptions provides a way to override the default cast behaviors
@@ -497,7 +558,10 @@ fn cast_reinterpret_arrays<I: ArrowPrimitiveType, O: ArrowPrimitiveType<Native =
 /// * Primitive to `List`: a list array with 1 value per slot is created
 /// * `Date32` and `Date64`: precision lost when going to higher interval
 /// * `Time32` and `Time64`: precision lost when going to higher interval
-/// * `Timestamp` and `Date{32|64}`: precision lost when going to higher interval
+/// * `Timestamp` and `Date{32|64}`: precision lost when going to higher interval.
+///   Casting a `Timestamp` to a coarser unit floors, so an instant before the Unix
+///   epoch stays in the coarser interval that contains it, as casting a `Timestamp`
+///   to `Date32` already does
 /// * `Timestamp` to `Date32`, `Time32`, or `Time64`: timestamps without a timezone
 ///   support the full `i64` range; timestamps with a timezone must lie within Chrono's
 ///   date range. If safe is true, a timestamp outside that range or a `Date32` day
@@ -1558,7 +1622,7 @@ pub fn cast_with_options(
         (Float64, Int16) => cast_numeric_arrays::<Float64Type, Int16Type>(array, cast_options),
         (Float64, Int32) => cast_numeric_arrays::<Float64Type, Int32Type>(array, cast_options),
         (Float64, Int64) => cast_numeric_arrays::<Float64Type, Int64Type>(array, cast_options),
-        (Float64, Float16) => cast_numeric_arrays::<Float64Type, Float16Type>(array, cast_options),
+        (Float64, Float16) => Ok(Arc::new(cast_f64_to_f16(array.as_primitive()))),
         (Float64, Float32) => cast_numeric_arrays::<Float64Type, Float32Type>(array, cast_options),
         // end numeric casts
 
@@ -1766,12 +1830,17 @@ pub fn cast_with_options(
             let converted = match from_size.cmp(&to_size) {
                 Ordering::Greater => {
                     // A constant divisor lets the compiler replace each division with a multiply
-                    // and shifts. The ratio of two time units is always one of these three
+                    // and shifts. The ratio of two time units is always one of these three.
+                    //
+                    // `div_euclid` floors rather than truncating toward zero, so an instant
+                    // before the epoch stays in the coarser interval that contains it.
                     match from_size / to_size {
-                        1_000 => time_array.unary::<_, Int64Type>(|o| o / 1_000),
-                        1_000_000 => time_array.unary::<_, Int64Type>(|o| o / 1_000_000),
-                        1_000_000_000 => time_array.unary::<_, Int64Type>(|o| o / 1_000_000_000),
-                        divisor => time_array.unary::<_, Int64Type>(|o| o / divisor),
+                        1_000 => time_array.unary::<_, Int64Type>(|o| o.div_euclid(1_000)),
+                        1_000_000 => time_array.unary::<_, Int64Type>(|o| o.div_euclid(1_000_000)),
+                        1_000_000_000 => {
+                            time_array.unary::<_, Int64Type>(|o| o.div_euclid(1_000_000_000))
+                        }
+                        divisor => time_array.unary::<_, Int64Type>(|o| o.div_euclid(divisor)),
                     }
                 }
                 Ordering::Equal => time_array.clone(),
@@ -1868,9 +1937,11 @@ pub fn cast_with_options(
             cast_timestamp_to_time::<TimestampNanosecondType>(array, to_type, cast_options)
         }
         (Date64, Timestamp(TimeUnit::Second, _)) => {
+            // Floor rather than truncate toward zero so a value before the epoch
+            // does not round up to the epoch, matching the `Date64` to `Date32` cast.
             let array = array
                 .as_primitive::<Date64Type>()
-                .unary::<_, TimestampSecondType>(|x| x / MILLISECONDS);
+                .unary::<_, TimestampSecondType>(|x| x.div_euclid(MILLISECONDS));
 
             cast_with_options(&array, to_type, cast_options)
         }

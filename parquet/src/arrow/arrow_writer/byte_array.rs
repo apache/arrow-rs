@@ -27,7 +27,7 @@ use arrow_array::{
     FixedSizeBinaryArray, GenericByteArray, LargeBinaryArray, LargeStringArray, StringArray,
     StringViewArray, TypedDictionaryArray,
 };
-use arrow_buffer::{ArrowNativeType, Buffer};
+use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, Buffer};
 use arrow_schema::DataType;
 use std::sync::{Arc, Weak};
 
@@ -575,8 +575,16 @@ struct DictEncoder {
     interner: ByteArrayInterner,
     indices: Vec<u64>,
     variable_length_bytes: i64,
-    /// The interned index of each value of the last arrow dictionary encoded
+    /// The interned index of each value of the last arrow dictionary encoded with the cache
     dictionary_cache: Option<DictionaryCache>,
+    /// The last arrow dictionary encoded without the cache, and how many rows referencing it
+    /// were, so a dictionary shared by many small writes still gets a cache
+    uncached: Option<(Weak<dyn Array>, usize)>,
+}
+
+/// Whether `values` refers to `dictionary`, by allocation.
+fn same_allocation(values: &Weak<dyn Array>, dictionary: &ArrayRef) -> bool {
+    std::ptr::addr_eq(values.as_ptr(), Arc::as_ptr(dictionary))
 }
 
 /// The interned index of each value of an arrow dictionary, so each value is hashed once
@@ -595,7 +603,7 @@ impl DictionaryCache {
     const NOT_INTERNED: u64 = u64::MAX;
 
     fn is_for(&self, dictionary: &ArrayRef) -> bool {
-        std::ptr::addr_eq(self.values.as_ptr(), Arc::as_ptr(dictionary))
+        same_allocation(&self.values, dictionary)
     }
 }
 
@@ -618,16 +626,42 @@ impl DictEncoder {
         Ok(())
     }
 
-    /// Whether to encode the rows of an arrow dictionary with `dictionary` as its values and
-    /// `num_rows` rows with [`Self::encode_dictionary`]
-    fn use_dictionary_cache(&self, dictionary: &ArrayRef, num_rows: usize) -> bool {
+    /// Whether to encode `rows` rows of an arrow dictionary with `dictionary` as its values
+    /// with [`Self::encode_dictionary`], in a write of `num_rows` rows
+    fn use_dictionary_cache(
+        &mut self,
+        dictionary: &ArrayRef,
+        rows: usize,
+        num_rows: usize,
+    ) -> bool {
+        if self
+            .dictionary_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_for(dictionary))
+        {
+            return true;
+        }
+        // No later write can reference a dictionary that has been dropped
+        self.dictionary_cache
+            .take_if(|cache| cache.values.strong_count() == 0);
+
         // A new cache has a slot per dictionary value, which only pays off if the values are
-        // referenced by enough rows
-        dictionary.len() <= num_rows
-            || self
-                .dictionary_cache
-                .as_ref()
-                .is_some_and(|cache| cache.is_for(dictionary))
+        // referenced by enough rows: in this write, or in this and earlier calls that encoded
+        // the same dictionary without the cache
+        if dictionary.len() <= num_rows {
+            self.uncached = None;
+            return true;
+        }
+        let counted = match &mut self.uncached {
+            Some((values, counted)) if same_allocation(values, dictionary) => counted,
+            uncached => &mut uncached.insert((Arc::downgrade(dictionary), 0)).1,
+        };
+        *counted += rows;
+        if dictionary.len() <= *counted {
+            self.uncached = None;
+            return true;
+        }
+        false
     }
 
     /// Encode the rows of an arrow dictionary at `indices` to the in-progress page
@@ -757,6 +791,54 @@ pub struct ByteArrayEncoder {
     bloom_filter_target_fpp: f64,
     geo_stats_accumulator: Option<Box<dyn GeoStatsAccumulator>>,
     is_decimal: bool,
+    folded_values: Option<FoldedValues>,
+}
+
+/// The values of a dictionary already folded (included) in the page's
+/// statistics.
+///
+/// This structure is an optimization so later batches with the same dictionary
+/// can avoid comparing string values that have already been included in the
+/// statistics.
+#[derive(Debug)]
+struct FoldedValues {
+    /// The dictionary's values, identified as in [`DictionaryCache`]
+    values: Weak<dyn Array>,
+    /// True for values that has folded into the page's statistics,
+    /// false for those that have not
+    folded: BooleanBufferBuilder,
+    /// Number of values in `values` that have not yet been included in the statistics.
+    unfolded: usize,
+    /// The keys the last call to [`Self::fold`] folded, kept to reuse its allocation
+    newly_folded: Vec<usize>,
+}
+
+impl FoldedValues {
+    fn reset(&mut self, dictionary: &ArrayRef) {
+        self.values = Arc::downgrade(dictionary);
+        self.folded.truncate(0);
+        self.folded.append_n(dictionary.len(), false);
+        self.unfolded = dictionary.len();
+    }
+
+    /// Mark `keys` folded (included in the statistics).
+    ///
+    /// Returns all keys that are not already folded, in original order.
+    fn fold(&mut self, keys: impl Iterator<Item = usize>) -> &[usize] {
+        self.newly_folded.clear();
+        for key in keys {
+            if !self.folded.get_bit(key) {
+                self.folded.set_bit(key, true);
+                self.newly_folded.push(key);
+            }
+        }
+        self.unfolded -= self.newly_folded.len();
+        &self.newly_folded
+    }
+
+    fn estimated_memory_size(&self) -> usize {
+        self.folded.capacity() / 8 + self.newly_folded.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 impl ColumnValueEncoder for ByteArrayEncoder {
@@ -798,6 +880,7 @@ impl ColumnValueEncoder for ByteArrayEncoder {
             max_value: None,
             geo_stats_accumulator,
             is_decimal,
+            folded_values: None,
         })
     }
 
@@ -813,8 +896,8 @@ impl ColumnValueEncoder for ByteArrayEncoder {
     ) -> Result<()> {
         if let DataType::Dictionary(key, value) = values.data_type() {
             let dictionary = values.as_any_dictionary().values();
-            if self.dict_encoder.as_ref().is_some_and(|encoder| {
-                encoder.use_dictionary_cache(dictionary, num_values_in_batch)
+            if self.dict_encoder.as_mut().is_some_and(|encoder| {
+                encoder.use_dictionary_cache(dictionary, indices.len(), num_values_in_batch)
             }) {
                 return downcast_dict_values_op!(
                     key,
@@ -964,7 +1047,13 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         let stats_size = self.min_value.as_ref().map(|v| v.len()).unwrap_or_default()
             + self.max_value.as_ref().map(|v| v.len()).unwrap_or_default();
 
-        encoder_size + bloom_filter_size + stats_size
+        let folded_values_size = self
+            .folded_values
+            .as_ref()
+            .map(|folded_values| folded_values.estimated_memory_size())
+            .unwrap_or_default();
+
+        encoder_size + bloom_filter_size + stats_size + folded_values_size
     }
 
     fn estimated_dict_page_size(&self) -> Option<usize> {
@@ -1006,6 +1095,9 @@ impl ColumnValueEncoder for ByteArrayEncoder {
     fn flush_data_page(&mut self) -> Result<DataPageValues<ByteArray>> {
         let min_value = self.min_value.take();
         let max_value = self.max_value.take();
+        if let Some(folded_values) = &mut self.folded_values {
+            folded_values.values = Weak::<StringArray>::new();
+        }
 
         match &mut self.dict_encoder {
             Some(encoder) => Ok(encoder.flush_data_page(min_value, max_value)),
@@ -1061,7 +1153,7 @@ where
     &'a V: ArrayAccessor,
     <&'a V as ArrayAccessor>::Item: Copy + Ord + Default + AsRef<[u8]>,
 {
-    update_statistics(values, indices, encoder);
+    update_dictionary_statistics(values, indices, dictionary, encoder);
     encoder
         .dict_encoder
         .as_mut()
@@ -1070,6 +1162,10 @@ where
 }
 
 /// Updates the statistics of `encoder` with the values at `indices`
+///
+/// Not inlined: `encode` is its only caller for each arrow array type, and the per-row loop
+/// compiles to fewer instructions in its own function than inlined there.
+#[inline(never)]
 fn update_statistics<T>(values: T, indices: &[usize], encoder: &mut ByteArrayEncoder)
 where
     T: ArrayAccessor + Copy,
@@ -1079,28 +1175,72 @@ where
         if let Some(accumulator) = encoder.geo_stats_accumulator.as_mut() {
             update_geo_stats_accumulator(accumulator.as_mut(), values, indices);
         } else if let Some((min, max)) = compute_min_max(values, indices, encoder.is_decimal) {
-            // Compare before copying: `write_gather` runs once per
-            // mini-batch, and a byte-budgeted mini-batch of large values can
-            // hold a single value, so an unconditional copy here would
-            // duplicate every value once for `min` and once for `max`.
-            let min = min.as_ref();
-            if encoder
-                .min_value
-                .as_ref()
-                .is_none_or(|m| is_greater(encoder.is_decimal, m.data(), min))
-            {
-                encoder.min_value = Some(min.to_vec().into());
-            }
-
-            let max = max.as_ref();
-            if encoder
-                .max_value
-                .as_ref()
-                .is_none_or(|m| is_greater(encoder.is_decimal, max, m.data()))
-            {
-                encoder.max_value = Some(max.to_vec().into());
-            }
+            update_min_max(encoder, min.as_ref(), max.as_ref());
         }
+    }
+}
+
+/// [`update_statistics`] for the rows of an arrow dictionary at `indices`, folding each
+/// dictionary value once per page rather than once per row that references it
+///
+/// Folding only a value's first row in the page gives the same statistics as folding every
+/// row: the comparisons are strict, so a repeat of a value already folded never replaces it.
+fn update_dictionary_statistics<'a, K, V>(
+    values: TypedDictionaryArray<'a, K, V>,
+    indices: &[usize],
+    dictionary: &ArrayRef,
+    encoder: &mut ByteArrayEncoder,
+) where
+    K: ArrowDictionaryKeyType,
+    V: Sync + Send,
+    &'a V: ArrayAccessor,
+    <&'a V as ArrayAccessor>::Item: Copy + Ord + Default + AsRef<[u8]>,
+{
+    if encoder.statistics_enabled == EnabledStatistics::None {
+        return;
+    }
+
+    let mut folded_values = encoder
+        .folded_values
+        .take()
+        .unwrap_or_else(|| FoldedValues {
+            values: Weak::<StringArray>::new(),
+            folded: BooleanBufferBuilder::new(dictionary.len()),
+            unfolded: 0,
+            newly_folded: Vec::new(),
+        });
+    if !std::ptr::addr_eq(folded_values.values.as_ptr(), Arc::as_ptr(dictionary)) {
+        folded_values.reset(dictionary);
+    }
+
+    if folded_values.unfolded > 0 {
+        let keys = values.keys().values();
+        let newly_folded = folded_values.fold(indices.iter().map(|&idx| keys[idx].as_usize()));
+        update_statistics(values.values(), newly_folded, encoder);
+    }
+    encoder.folded_values = Some(folded_values);
+}
+
+/// Folds the `min` and `max` of a batch into the encoder's statistics
+#[inline(always)]
+fn update_min_max(encoder: &mut ByteArrayEncoder, min: &[u8], max: &[u8]) {
+    // Compare before copying: `write_gather` runs once per mini-batch, and a byte-budgeted
+    // mini-batch of large values can hold a single value, so an unconditional copy here
+    // would duplicate every value once for `min` and once for `max`.
+    if encoder
+        .min_value
+        .as_ref()
+        .is_none_or(|m| is_greater(encoder.is_decimal, m.data(), min))
+    {
+        encoder.min_value = Some(min.to_vec().into());
+    }
+
+    if encoder
+        .max_value
+        .as_ref()
+        .is_none_or(|m| is_greater(encoder.is_decimal, max, m.data()))
+    {
+        encoder.max_value = Some(max.to_vec().into());
     }
 }
 
@@ -1270,14 +1410,39 @@ mod tests {
 
     #[test]
     fn use_dictionary_cache_new_dictionary() {
-        let encoder = DictEncoder::default();
+        let mut encoder = DictEncoder::default();
         let dictionary = string_values(3);
 
         // A new cache only pays off with at least one row per dictionary value
-        assert!(encoder.use_dictionary_cache(&dictionary, 4));
-        assert!(encoder.use_dictionary_cache(&dictionary, 3));
-        assert!(!encoder.use_dictionary_cache(&dictionary, 2));
-        assert!(!encoder.use_dictionary_cache(&dictionary, 0));
+        assert!(encoder.use_dictionary_cache(&dictionary, 4, 4));
+        assert!(encoder.use_dictionary_cache(&dictionary, 3, 3));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 3));
+        assert!(!DictEncoder::default().use_dictionary_cache(&dictionary, 2, 2));
+        assert!(!DictEncoder::default().use_dictionary_cache(&dictionary, 0, 0));
+    }
+
+    #[test]
+    fn use_dictionary_cache_dictionary_shared_by_writes() {
+        let mut encoder = DictEncoder::default();
+        let dictionary = string_values(3);
+
+        // Each write references too few rows, the writes together enough
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+
+        // The calls one write is split into count its rows once
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 2));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 2));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+
+        // Another dictionary in between starts the count again
+        let mut encoder = DictEncoder::default();
+        let other = string_values(3);
+        assert!(!encoder.use_dictionary_cache(&dictionary, 2, 2));
+        assert!(!encoder.use_dictionary_cache(&other, 2, 2));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 2, 2));
     }
 
     #[test]
@@ -1294,12 +1459,57 @@ mod tests {
             .unwrap();
 
         // An existing cache is reused however few rows reference it
-        assert!(encoder.use_dictionary_cache(&dictionary, 1));
-        assert!(encoder.use_dictionary_cache(&dictionary, 0));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 0, 0));
 
         // Equal values in a different allocation do not use the existing cache
         let other = string_values(3);
-        assert!(!encoder.use_dictionary_cache(&other, 2));
-        assert!(encoder.use_dictionary_cache(&other, 3));
+        assert!(!encoder.use_dictionary_cache(&other, 2, 2));
+        assert!(encoder.use_dictionary_cache(&other, 3, 3));
+    }
+
+    #[test]
+    fn use_dictionary_cache_dropped_dictionary() {
+        let mut encoder = DictEncoder::default();
+        let dictionary = string_values(3);
+        let array = DictionaryArray::new(Int32Array::from(vec![0, 1, 2]), dictionary.clone());
+        encoder
+            .encode_dictionary(
+                array.downcast_dict::<StringArray>().unwrap(),
+                &[0, 1, 2],
+                &dictionary,
+            )
+            .unwrap();
+        let other = string_values(3);
+
+        // A write of another dictionary keeps the cache while its dictionary is alive
+        assert!(!encoder.use_dictionary_cache(&other, 1, 1));
+        assert!(encoder.dictionary_cache.is_some());
+
+        // and frees it once the dictionary is dropped
+        drop(array);
+        drop(dictionary);
+        assert!(!encoder.use_dictionary_cache(&other, 1, 1));
+        assert!(encoder.dictionary_cache.is_none());
+    }
+
+    #[test]
+    fn use_dictionary_cache_releases_weak_reference() {
+        let dictionary = string_values(3);
+
+        // Counting rows across writes holds one weak reference to the dictionary, released
+        // once enough rows reference it
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert_eq!(Arc::weak_count(&dictionary), 1);
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert_eq!(Arc::weak_count(&dictionary), 0);
+
+        // or once one write references enough rows
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 3));
+        assert_eq!(Arc::weak_count(&dictionary), 0);
     }
 }
