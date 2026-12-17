@@ -36,6 +36,29 @@ fn strings_with_null_ranges(len: usize) -> StringArray {
     StringArray::new(offsets, values, Some(nulls))
 }
 
+fn dense_union(len: usize) -> UnionArray {
+    let union_fields = UnionFields::try_new(
+        [0, 1],
+        [
+            Field::new("i", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ],
+    )
+    .unwrap();
+    let type_ids: ScalarBuffer<i8> = (0..len).map(|i| (i % 2) as i8).collect();
+    let offsets: ScalarBuffer<i32> = (0..len as i32).map(|i| i / 2).collect();
+    UnionArray::try_new(
+        union_fields,
+        type_ids,
+        Some(offsets),
+        vec![
+            Arc::new(create_primitive_array::<Int32Type>(len / 2, 0.1)),
+            Arc::new(create_string_array::<i32>(len / 2, 0.1)),
+        ],
+    )
+    .unwrap()
+}
+
 fn add_benchmark(c: &mut Criterion) {
     let ints = create_primitive_array::<Int32Type>(PARENT, 0.1);
     bench(c, "minify i32 slice", mid(&ints).as_ref());
@@ -81,26 +104,7 @@ fn add_benchmark(c: &mut Criterion) {
     );
     bench(c, "minify listview slice", mid(&list_views).as_ref());
 
-    let union_fields = UnionFields::try_new(
-        [0, 1],
-        [
-            Field::new("i", DataType::Int32, true),
-            Field::new("s", DataType::Utf8, true),
-        ],
-    )
-    .unwrap();
-    let type_ids: ScalarBuffer<i8> = (0..PARENT).map(|i| (i % 2) as i8).collect();
-    let union_offsets: ScalarBuffer<i32> = (0..PARENT as i32).map(|i| i / 2).collect();
-    let union = UnionArray::try_new(
-        union_fields,
-        type_ids,
-        Some(union_offsets),
-        vec![
-            Arc::new(create_primitive_array::<Int32Type>(PARENT / 2, 0.1)),
-            Arc::new(create_string_array::<i32>(PARENT / 2, 0.1)),
-        ],
-    )
-    .unwrap();
+    let union = dense_union(PARENT);
     bench(c, "minify dense union slice", mid(&union).as_ref());
 
     let dict_values = create_string_array::<i32>(PARENT, 0.0);
@@ -140,9 +144,9 @@ fn add_benchmark(c: &mut Criterion) {
     );
 }
 
-/// Cases for review: already compact arrays, small slices of large parents,
-/// many view buffers, unsorted views and large dictionaries. `gc` and `take`
-/// are baselines that do comparable work.
+/// Benchmarks for already-compact arrays, small slices of large parents, many
+/// view buffers, unsorted views and large dictionaries, alongside `gc` and
+/// `take` baselines.
 fn add_extra(c: &mut Criterion) {
     let take_all = |a: &dyn Array| {
         let idx = UInt32Array::from_iter_values(0..a.len() as u32);
@@ -217,27 +221,8 @@ fn add_extra(c: &mut Criterion) {
         })
     });
 
-    let union_fields = UnionFields::try_new(
-        [0, 1],
-        [
-            Field::new("i", DataType::Int32, true),
-            Field::new("s", DataType::Utf8, true),
-        ],
-    )
-    .unwrap();
     let n = 1_000_000;
-    let type_ids: ScalarBuffer<i8> = (0..n).map(|i| (i % 2) as i8).collect();
-    let offsets: ScalarBuffer<i32> = (0..n as i32).map(|i| i / 2).collect();
-    let union = UnionArray::try_new(
-        union_fields,
-        type_ids,
-        Some(offsets),
-        vec![
-            Arc::new(create_primitive_array::<Int32Type>(n / 2, 0.1)),
-            Arc::new(create_string_array::<i32>(n / 2, 0.1)),
-        ],
-    )
-    .unwrap();
+    let union = dense_union(n);
     bench(
         c,
         "minify dense union slice 100 of 1M",
