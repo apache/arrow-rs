@@ -4,6 +4,7 @@
 
 use crate::arith::derive_arith;
 use crate::bigint::div::div_rem;
+use crate::{AddIndicatorDivisorI256, DivisorI256};
 use num_bigint::BigInt;
 use num_traits::{
     Bounded, CheckedAdd, CheckedDiv, CheckedMul, CheckedNeg, CheckedRem, CheckedShl, CheckedShr,
@@ -15,6 +16,7 @@ use std::cmp::Ordering;
 use std::num::ParseIntError;
 use std::ops::{BitAnd, BitOr, BitXor, Neg, Not, Shl, Shr};
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 pub(crate) mod div;
 
@@ -57,25 +59,39 @@ impl std::fmt::Debug for i256 {
     }
 }
 
+static TEN_POW_38_DIVISOR: LazyLock<AddIndicatorDivisorI256> = LazyLock::new(|| {
+    let ten_pow_38 = i256::from_i128(10_i128.pow(38));
+    match DivisorI256::new(ten_pow_38) {
+        Some(DivisorI256::AddIndicator(divisor)) => divisor,
+        _ => unreachable!("expect AddIndicator as 10^38 is not a power of 2"),
+    }
+});
+
 impl std::fmt::Display for i256 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(v) = Self::to_i128(*self) {
             return write!(f, "{v}");
         }
 
-        // The magnitude has up to 77 digits, so it splits into at most three
-        // chunks of 38 digits that each fit an i128. It is taken as unsigned
-        // limbs, which also holds the magnitude of i256::MIN.
-        let chunk = Self::from_i128(10_i128.pow(38)).as_digits();
-        let (high, low) = div_rem(&self.wrapping_abs().as_digits(), &chunk);
-        let (top, mid) = div_rem(&high, &chunk);
-        let [top, mid, low] = [top, mid, low].map(|digits| Self::from_digits(digits).as_i128());
-
+        let (q, r) = TEN_POW_38_DIVISOR.wrapping_div_rem(*self);
+        // |r| = value / 10^78 is less than 10^38, hence fits i128
+        let low = r.as_i128().unsigned_abs();
         let sign = if self.is_negative() { "-" } else { "" };
-        if top != 0 {
-            write!(f, "{sign}{top}{mid:038}{low:038}")
-        } else {
-            write!(f, "{sign}{mid}{low:038}")
+        match q.to_i128() {
+            Some(q) => {
+                // q fits i128, so self is less than 2^127 * 10^38
+                // or larger than -(2^127 + 1) * 10^38, which is any Decimal256
+                let top = q.unsigned_abs();
+                write!(f, "{sign}{top}{low:038}")
+            }
+            None => {
+                // some 77-digit i256 values, which are not allowed by any decimal precisions,
+                // but can be hold in i256
+                let (q2, r2) = TEN_POW_38_DIVISOR.wrapping_div_rem(q);
+                let top = q2.as_i128().unsigned_abs();
+                let mid = r2.as_i128().unsigned_abs();
+                write!(f, "{sign}{top}{mid:038}{low:038}")
+            }
         }
     }
 }
@@ -1943,6 +1959,11 @@ mod tests {
     #[test]
     fn test_display_matches_bigint() {
         let ten_pow_38 = i256::from_i128(10_i128.pow(38));
+        let ten_pow_76 = ten_pow_38.wrapping_mul(ten_pow_38);
+        // Values that have a max/min 128-bit quotient when divided by 10^38
+        let q_max = ten_pow_38.wrapping_mul(i256::from_i128(i128::MAX));
+        let q_min = ten_pow_38.wrapping_mul(i256::from_i128(i128::MIN));
+        let r_max = ten_pow_38.wrapping_sub(i256::ONE);
         let mut cases = vec![
             i256::ZERO,
             i256::ONE,
@@ -1954,12 +1975,21 @@ mod tests {
             ten_pow_38,
             ten_pow_38.wrapping_sub(i256::ONE),
             ten_pow_38.wrapping_neg(),
-            ten_pow_38.wrapping_mul(ten_pow_38),
-            ten_pow_38.wrapping_mul(ten_pow_38).wrapping_neg(),
-            ten_pow_38.wrapping_mul(ten_pow_38).wrapping_add(i256::ONE),
+            ten_pow_76,
+            ten_pow_76.wrapping_neg(),
+            ten_pow_76.wrapping_add(i256::ONE),
             i256::MAX,
             i256::MIN,
             i256::MIN.wrapping_add(i256::ONE),
+            // smallest Decimal256(76) value and the next one
+            -(ten_pow_76.wrapping_add(i256::ONE)),
+            -(ten_pow_76.wrapping_sub(i256::ONE)),
+            // cases for one division in Display
+            q_max.wrapping_add(r_max),
+            q_min.wrapping_sub(r_max),
+            // cases for two divisions in Display
+            q_max.wrapping_add(ten_pow_38),
+            q_min.wrapping_sub(ten_pow_38),
         ];
         // Every digit count, with and without zeros in the lower chunks
         let mut value = i256::ONE;
@@ -1970,6 +2000,22 @@ mod tests {
             value = value.wrapping_mul(i256::from_i128(10));
         }
         for case in cases {
+            let expected = BigInt::from_signed_bytes_le(&case.to_le_bytes()).to_string();
+            assert_eq!(case.to_string(), expected);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
+    fn test_i256_display_fuzz() {
+        let mut rng = StdRng::seed_from_u64(42);
+
+        for _ in 0..1000 {
+            // Try random high/low parts
+            let low = u128::from(rng.random::<u64>()) | (u128::from(rng.random::<u64>()) << 64);
+            let high = u128::from(rng.random::<u64>()) | (u128::from(rng.random::<u64>()) << 64);
+            // Try random shifts
+            let case = i256::from_parts(low, high as i128) >> rng.random_range(0..=255u8);
             let expected = BigInt::from_signed_bytes_le(&case.to_le_bytes()).to_string();
             assert_eq!(case.to_string(), expected);
         }
