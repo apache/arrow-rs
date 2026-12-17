@@ -105,7 +105,7 @@ json = ["serde_json", "base64"]
 # Enable internal testing APIs
 test_common = ["arrow/test_utils"]
 # Experimental, unstable functionality primarily used for testing
-experimental = ["variant_experimental", "file_experimental"]
+experimental = ["file_experimental"]
 # Enable async APIs
 async = ["futures", "tokio"]
 # Enable object_store integration
@@ -125,7 +125,7 @@ flate2-rust_backend = ["flate2/rust_backend"]
 # Enable flate2's zlib-rs backend
 flate2-zlib-rs = ["flate2/zlib-rs"]
 # Enable parquet variant support
-variant_experimental = ["arrow", "parquet-variant", "parquet-variant-compute"]
+variant = ["arrow", "parquet-variant", "parquet-variant-compute"]
 # Enable parquet FILE logical type support
 file_experimental = ["arrow"]
 # Enable geospatial support
@@ -196,7 +196,7 @@ path = "./tests/encryption/mod.rs"
 
 [[test]]
 name = "variant_integration"
-required-features = ["arrow", "variant_experimental", "serde"]
+required-features = ["arrow", "variant", "serde"]
 path = "./tests/variant_integration.rs"
 
 [[bin]]

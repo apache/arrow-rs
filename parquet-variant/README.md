@@ -18,14 +18,6 @@ This crate contains an implementation of [Variant Binary Encoding] from
 
 Please see the [API documentation](https://docs.rs/parquet-variant/latest) for more details.
 
-## 🚧 Work In Progress
-
-NOTE: This crate is under active development and is not yet ready for production use. 
-If you are interested in helping, you can find more information on the GitHub [Variant issue]
-
-[Variant issue]: https://github.com/apache/arrow-rs/issues/6736
-
-
 ## License
 
 Licensed under the Apache License, Version 2.0: <http://www.apache.org/licenses/LICENSE-2.0>.

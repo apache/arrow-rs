@@ -3070,7 +3070,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "variant_experimental")]
+    #[cfg(feature = "variant")]
     fn arrow_variant_to_parquet_variant() -> Result<()> {
         use parquet_variant_compute::VariantType;
         let variant_fields = Fields::from(vec![
