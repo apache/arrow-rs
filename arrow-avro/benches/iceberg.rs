@@ -22,8 +22,8 @@ use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Int32Array, Int64Array, ListArray,
     RecordBatch, StringArray, StructArray, new_null_array,
 };
-use arrow_avro::compression::{CODEC_METADATA_KEY, CompressionCodec};
-use arrow_avro::reader::{ReaderBuilder, read_header_info};
+use arrow_avro::compression::CompressionCodec;
+use arrow_avro::reader::ReaderBuilder;
 use arrow_avro::schema::SCHEMA_METADATA_KEY;
 use arrow_avro::writer::WriterBuilder;
 use arrow_avro::writer::format::AvroOcfFormat;
@@ -457,11 +457,7 @@ fn manifest_files(schema: &SchemaRef, rows: usize) -> RecordBatch {
     RecordBatch::try_new(schema.clone(), columns).unwrap()
 }
 
-/// Writes `batch` with `arrow-avro`'s writer, which encodes the data with the
-/// Avro schema in the batch's metadata but writes a header with a schema it
-/// derives from the Arrow schema (<https://github.com/apache/arrow-rs/issues/12728>).
-/// The header is replaced with one that holds the original schema, as an
-/// Iceberg writer's would.
+/// Writes `batch` as an Avro OCF using the Avro schema in the batch's metadata.
 fn write(batch: &RecordBatch, codec: Option<CompressionCodec>, rows_per_block: usize) -> Vec<u8> {
     let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
         .with_compression(codec)
@@ -472,28 +468,7 @@ fn write(batch: &RecordBatch, codec: Option<CompressionCodec>, rows_per_block: u
         writer.write(&batch.slice(offset, len)).unwrap();
     }
     writer.finish().unwrap();
-    let file = writer.into_inner();
-    let info = read_header_info(Cursor::new(file.as_slice())).unwrap();
-    let data = usize::try_from(info.header_len()).unwrap();
-    let codec_name: &[u8] = match codec {
-        Some(CompressionCodec::Deflate) => b"deflate",
-        Some(CompressionCodec::Snappy) => b"snappy",
-        Some(CompressionCodec::ZStandard) => b"zstandard",
-        Some(CompressionCodec::Bzip2) => b"bzip2",
-        Some(CompressionCodec::Xz) => b"xz",
-        None => b"null",
-    };
-    let schema = batch.schema();
-    let metadata = [
-        (
-            SCHEMA_METADATA_KEY,
-            schema.metadata()[SCHEMA_METADATA_KEY].as_bytes(),
-        ),
-        (CODEC_METADATA_KEY, codec_name),
-    ];
-    let mut out = header(&metadata, &info.sync());
-    out.extend_from_slice(&file[data..]);
-    out
+    writer.into_inner()
 }
 
 /// Writes `batch` in blocks of about [`BLOCK_BYTES`] before compression.
