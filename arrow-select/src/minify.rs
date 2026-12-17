@@ -141,6 +141,11 @@ fn allocated_memory(data: &ArrayData) -> (usize, usize) {
     (total, seen.len())
 }
 
+// This module uses `::new_unchecked` constructors (matching `take`, `filter`,
+// and `interleave`) to avoid redundant O(n) / O(bytes) re-validation passes
+// (UTF-8, offset monotonicity, key/offset bounds, null counting) on data
+// derived from already-validated inputs. `RunArray::new_unchecked` is also
+// needed to preserve custom field names.
 fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     downcast_primitive_array! {
         array => Ok(Arc::new(minify_primitive(array))),
@@ -322,32 +327,6 @@ fn nulls_with_ranges<'a, O: OffsetSizeTrait>(
         null_start = end;
     }
     None
-}
-
-/// Returns offsets that give every null row an empty range, plus the child
-/// ranges of the valid rows. Adjacent child ranges merge into one range.
-fn compact_offsets<O: OffsetSizeTrait>(
-    offsets: &OffsetBuffer<O>,
-    nulls: &NullBuffer,
-) -> (OffsetBuffer<O>, Vec<Range<usize>>) {
-    let mut ranges: Vec<Range<usize>> = vec![];
-    let mut compacted = Vec::with_capacity(offsets.len());
-    compacted.push(O::zero());
-    let mut null_start = 0;
-    for (s, e) in nulls.valid_slices() {
-        let last = compacted[compacted.len() - 1];
-        compacted.extend(std::iter::repeat_n(last, s - null_start));
-        let base = offsets[s];
-        compacted.extend(offsets[s + 1..=e].iter().map(|o| last + (*o - base)));
-        null_start = e;
-
-        push_range(&mut ranges, base.as_usize()..offsets[e].as_usize());
-    }
-    let last = compacted[compacted.len() - 1];
-    compacted.resize(offsets.len(), last);
-    // SAFETY: the offsets start at zero and never decrease
-    let offsets = unsafe { OffsetBuffer::new_unchecked(compacted.into()) };
-    (offsets, ranges)
 }
 
 /// Returns `true` if [`gather_ranges`] gathers `data_type` by its parts
@@ -577,8 +556,8 @@ fn gather_ranges_copy(
 }
 
 /// Returns the offsets of `ranges` of rows back to back, plus the child
-/// ranges that the valid rows reference. Null rows get an empty range, as in
-/// [`compact_offsets`], so that `minify` of the result gathers nothing again.
+/// ranges that the valid rows reference. Null rows get an empty range so that
+/// `minify` of the result gathers nothing again.
 fn gather_offsets<O: OffsetSizeTrait>(
     offsets: &OffsetBuffer<O>,
     nulls: Option<&NullBuffer>,
@@ -741,7 +720,7 @@ fn minify_list_child<O: OffsetSizeTrait>(
             ))
         }
         Some(nulls) => {
-            let (offsets, ranges) = compact_offsets(offsets, nulls);
+            let (offsets, ranges) = gather_offsets(offsets, Some(nulls), &[0..offsets.len() - 1]);
             Ok((offsets, gather_ranges(values, &ranges)?))
         }
     }
@@ -763,7 +742,8 @@ fn minify_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> GenericByteArr
             (offsets, values)
         }
         Some(nulls) => {
-            let (offsets, ranges) = compact_offsets(array.offsets(), nulls);
+            let (offsets, ranges) =
+                gather_offsets(array.offsets(), Some(nulls), &[0..array.len()]);
             let bytes = array.values().as_slice();
             let mut values = Vec::with_capacity(offsets[offsets.len() - 1].as_usize());
             for r in ranges {
@@ -776,11 +756,25 @@ fn minify_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> GenericByteArr
     unsafe { GenericByteArray::new_unchecked(offsets, values, minify_nulls(array.nulls())) }
 }
 
+/// A byte range `start..end` within a byte-view data buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ViewRange {
+    buffer: u32,
+    start: usize,
+    end: usize,
+}
+
+/// The destination of a copied [`ViewRange`] in the minified buffers.
+#[derive(Clone, Copy)]
+struct MovedRange {
+    buffer: u32,
+    offset: u32,
+}
+
 /// The out-of-line bytes that the valid rows of a view array reference.
 struct ViewData {
-    /// The disjoint, sorted ranges as `(buffer index, start, end)`. Bytes
-    /// that several views share appear once.
-    merged: Vec<(u32, usize, usize)>,
+    /// The disjoint, sorted ranges. Bytes that several views share appear once.
+    merged: Vec<ViewRange>,
     /// The bytes in `merged` per data buffer
     referenced: Vec<usize>,
     /// `true` if a null row has an out-of-line view
@@ -809,24 +803,28 @@ fn view_data<T: ByteViewType + ?Sized>(
         let view = ByteView::from(*v);
         // A data buffer can be longer than `u32::MAX`, so the end can overflow `u32`
         let start = view.offset as usize;
-        ranges.push((view.buffer_index, start, start + len as usize));
+        ranges.push(ViewRange {
+            buffer: view.buffer_index,
+            start,
+            end: start + len as usize,
+        });
     }
     // Builders and `gc` write views in order, so the sort is often not needed
     if !ranges.is_sorted() {
         ranges.sort_unstable();
     }
-    let mut merged: Vec<(u32, usize, usize)> = vec![];
-    for (buffer, start, end) in ranges {
+    let mut merged: Vec<ViewRange> = vec![];
+    for range in ranges {
         match merged.last_mut() {
-            Some((last_buffer, _, last_end)) if *last_buffer == buffer && start <= *last_end => {
-                *last_end = (*last_end).max(end)
+            Some(last) if last.buffer == range.buffer && range.start <= last.end => {
+                last.end = last.end.max(range.end);
             }
-            _ => merged.push((buffer, start, end)),
+            _ => merged.push(range),
         }
     }
     let mut referenced = vec![0; array.data_buffers().len()];
-    for (buffer, start, end) in &merged {
-        referenced[*buffer as usize] += end - start;
+    for r in &merged {
+        referenced[r.buffer as usize] += r.end - r.start;
     }
     ViewData {
         merged,
@@ -854,10 +852,10 @@ const SMALL_VIEW_BUFFER: usize = 8 * 1024;
 /// clones the buffer list per row is quadratic in the number of buffers, see
 /// <https://github.com/apache/datafusion/issues/27390>. The result has at most
 /// one small buffer, so a second call keeps all buffers.
-fn merge_small_view_buffers(buffers: &[Buffer], merged: &[(u32, usize, usize)], kept: &mut [bool]) {
+fn merge_small_view_buffers(buffers: &[Buffer], merged: &[ViewRange], kept: &mut [bool]) {
     let is_small = |i: usize| kept[i] && buffers[i].len() < SMALL_VIEW_BUFFER;
     let small = (0..buffers.len()).filter(|i| is_small(*i)).count();
-    let copies = merged.iter().any(|(b, _, _)| !kept[*b as usize]);
+    let copies = merged.iter().any(|r| !kept[r.buffer as usize]);
     if small + usize::from(copies) < 2 {
         return;
     }
@@ -906,17 +904,17 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
     }
     // The new buffer index and offset of each copied range in `merged`
     let copied: Vec<usize> = (0..merged.len())
-        .filter(|i| !kept[merged[*i].0 as usize])
+        .filter(|i| !kept[merged[*i].buffer as usize])
         .collect();
-    let mut moved = vec![(0u32, 0u32); merged.len()];
+    let mut moved = vec![MovedRange { buffer: 0, offset: 0 }; merged.len()];
     let mut start = 0;
     while start < copied.len() {
         // A view offset is a `u32`. `gc` limits a buffer to `i32::MAX` bytes.
         let mut end = start;
         let mut len = 0usize;
         while end < copied.len() {
-            let (_, s, e) = merged[copied[end]];
-            let range_len = e - s;
+            let range = merged[copied[end]];
+            let range_len = range.end - range.start;
             if end > start && len + range_len > i32::MAX as usize {
                 break;
             }
@@ -925,9 +923,12 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
         }
         let mut bytes = Vec::with_capacity(len);
         for i in &copied[start..end] {
-            let (b, s, e) = merged[*i];
-            moved[*i] = (buffers.len() as u32, bytes.len() as u32);
-            bytes.extend_from_slice(&old_buffers[b as usize][s..e]);
+            let range = merged[*i];
+            moved[*i] = MovedRange {
+                buffer: buffers.len() as u32,
+                offset: bytes.len() as u32,
+            };
+            bytes.extend_from_slice(&old_buffers[range.buffer as usize][range.start..range.end]);
         }
         buffers.push(Buffer::from_vec(bytes));
         start = end;
@@ -950,10 +951,10 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
             if kept[b as usize] {
                 return view.with_buffer_index(new_index[b as usize]).as_u128();
             }
-            let r = merged.partition_point(|(mb, ms, _)| (*mb, *ms) <= (b, o as usize)) - 1;
-            let (new_buffer, base) = moved[r];
-            view.with_buffer_index(new_buffer)
-                .with_offset(base + (o as usize - merged[r].1) as u32)
+            let r = merged.partition_point(|m| (m.buffer, m.start) <= (b, o as usize)) - 1;
+            let dst = moved[r];
+            view.with_buffer_index(dst.buffer)
+                .with_offset(dst.offset + (o as usize - merged[r].start) as u32)
                 .as_u128()
         })
         .collect();
@@ -1058,6 +1059,16 @@ fn minify_list_view<O: OffsetSizeTrait>(
         bases[i] + offset - merged[i].start
     };
 
+    let remap = |map_offset: &dyn Fn(usize) -> usize| -> (ScalarBuffer<O>, ScalarBuffer<O>) {
+        let (offsets, sizes) = list_views(array)
+            .map(|(valid, offset, size)| match valid && size > 0 {
+                true => (O::usize_as(map_offset(offset)), O::usize_as(size)),
+                false => (O::zero(), O::zero()),
+            })
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        (offsets.into(), sizes.into())
+    };
+
     let (offsets, sizes, values) = match merged.as_slice() {
         [] | [_] => {
             let range = merged.first().cloned().unwrap_or(0..0);
@@ -1067,24 +1078,14 @@ fn minify_list_view<O: OffsetSizeTrait>(
                 let sizes = minify_scalar_buffer(array.sizes());
                 (offsets, sizes, values)
             } else {
-                let (offsets, sizes) = list_views(array)
-                    .map(|(valid, offset, size)| match valid && size > 0 {
-                        true => (O::usize_as(offset - range.start), O::usize_as(size)),
-                        false => (O::zero(), O::zero()),
-                    })
-                    .unzip::<_, _, Vec<_>, Vec<_>>();
-                (offsets.into(), sizes.into(), values)
+                let (offsets, sizes) = remap(&|offset| offset - range.start);
+                (offsets, sizes, values)
             }
         }
         _ => {
             let values = gather_ranges(array.values().as_ref(), &merged)?;
-            let (offsets, sizes) = list_views(array)
-                .map(|(valid, offset, size)| match valid && size > 0 {
-                    true => (O::usize_as(moved(offset)), O::usize_as(size)),
-                    false => (O::zero(), O::zero()),
-                })
-                .unzip::<_, _, Vec<_>, Vec<_>>();
-            (offsets.into(), sizes.into(), values)
+            let (offsets, sizes) = remap(&moved);
+            (offsets, sizes, values)
         }
     };
     // SAFETY: every view of a valid row lies inside `values`, and null rows
@@ -2561,7 +2562,11 @@ mod tests {
         let data = view_data(&array, None);
         assert_eq!(
             data.merged,
-            [(0, u32::MAX as usize - 10, u32::MAX as usize + 10)]
+            [ViewRange {
+                buffer: 0,
+                start: u32::MAX as usize - 10,
+                end: u32::MAX as usize + 10,
+            }]
         );
         assert_eq!(data.referenced, [20]);
     }
