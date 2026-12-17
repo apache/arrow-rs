@@ -142,6 +142,7 @@ use crate::writer::format::{AvroFormat, AvroOcfFormat, AvroSoeFormat};
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, Schema, SchemaRef};
 use bytes::{Bytes, BytesMut};
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -326,6 +327,7 @@ pub struct WriterBuilder {
     row_capacity: Option<usize>,
     capacity: usize,
     fingerprint_strategy: Option<FingerprintStrategy>,
+    file_metadata: HashMap<String, Vec<u8>>,
 }
 
 impl WriterBuilder {
@@ -342,6 +344,7 @@ impl WriterBuilder {
             row_capacity: None,
             capacity: 1024,
             fingerprint_strategy: None,
+            file_metadata: HashMap::new(),
         }
     }
 
@@ -355,6 +358,17 @@ impl WriterBuilder {
     /// Change the compression codec.
     pub fn with_compression(mut self, codec: Option<CompressionCodec>) -> Self {
         self.codec = codec;
+        self
+    }
+
+    /// Adds a key-value pair to the OCF file header.
+    ///
+    /// Repeated keys replace the previous value. Values may contain arbitrary bytes.
+    /// Keys starting with `avro.` are reserved and cause [`Self::build`] to fail.
+    /// Formats without file metadata support and [`Self::build_encoder`] reject
+    /// non-empty file metadata. Arrow schema metadata is not copied into the header.
+    pub fn with_file_metadata(mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
+        self.file_metadata.insert(key.into(), value.into());
         self
     }
 
@@ -410,6 +424,11 @@ impl WriterBuilder {
     /// `Encoder` only supports stream formats (no OCF sync markers). Attempting to build an
     /// encoder with an OCF format (e.g. [`AvroOcfFormat`]) will return an error.
     pub fn build_encoder<F: AvroFormat>(self) -> Result<Encoder, AvroError> {
+        if !self.file_metadata.is_empty() {
+            return Err(AvroError::InvalidArgument(
+                "File metadata is not supported by Encoder".to_string(),
+            ));
+        }
         if F::default().sync_marker().is_some() {
             return Err(AvroError::InvalidArgument(
                 "Encoder only supports stream formats (no OCF header/sync marker)".to_string(),
@@ -439,7 +458,7 @@ impl WriterBuilder {
             ));
         }
         let (schema, encoder) = self.prepare_encoder::<F>()?;
-        format.start_stream(&mut writer, &schema, self.codec)?;
+        format.start_stream_with_metadata(&mut writer, &schema, self.codec, &self.file_metadata)?;
         Ok(Writer {
             writer,
             schema,
@@ -1156,6 +1175,66 @@ mod tests {
         let trailer = &out[out.len() - 16..];
         assert_eq!(trailer.len(), 16, "expected 16‑byte sync marker");
         Ok(())
+    }
+
+    #[test]
+    fn test_ocf_writer_file_metadata() -> Result<(), AvroError> {
+        let schema = make_schema().with_metadata(HashMap::from([(
+            "unrelated".to_string(),
+            "schema metadata".to_string(),
+        )]));
+        let batch = make_batch();
+        let mut writer = WriterBuilder::new(schema)
+            .with_file_metadata("producer", b"old")
+            .with_file_metadata("producer", [0, 255, 128])
+            .with_file_metadata("empty", Vec::new())
+            .build::<_, AvroOcfFormat>(Vec::new())?;
+        writer.write(&batch)?;
+        writer.finish()?;
+
+        let mut reader = ReaderBuilder::new().build(Cursor::new(writer.into_inner()))?;
+        let header = reader.avro_header();
+        assert_eq!(header.metadata().count(), 4);
+        assert_eq!(header.get("producer"), Some([0, 255, 128].as_slice()));
+        assert_eq!(header.get("empty"), Some([].as_slice()));
+        assert!(header.get("unrelated").is_none());
+        assert_eq!(header.get("avro.codec"), Some(b"null".as_slice()));
+        assert_eq!(reader.next().unwrap()?.columns(), batch.columns());
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_metadata_reserved_keys() {
+        for key in ["avro.schema", "avro.codec", "avro.custom"] {
+            let mut output = Vec::new();
+            let error = WriterBuilder::new(make_schema())
+                .with_file_metadata(key, b"value")
+                .build::<_, AvroOcfFormat>(&mut output)
+                .unwrap_err();
+            assert!(matches!(error, AvroError::InvalidArgument(message) if message.contains(key)));
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_file_metadata_unsupported_formats() {
+        use crate::writer::format::AvroBinaryFormat;
+
+        let builder = WriterBuilder::new(make_schema()).with_file_metadata("key", b"value");
+        let mut output = Vec::new();
+        let error = builder
+            .clone()
+            .build::<_, AvroSoeFormat>(&mut output)
+            .unwrap_err();
+        assert!(matches!(error, AvroError::InvalidArgument(_)));
+        assert!(output.is_empty());
+
+        for result in [
+            builder.clone().build_encoder::<AvroSoeFormat>(),
+            builder.build_encoder::<AvroBinaryFormat>(),
+        ] {
+            assert!(matches!(result, Err(AvroError::InvalidArgument(_))));
+        }
     }
 
     #[test]
