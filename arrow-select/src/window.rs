@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn test_shift_union_without_nullable_field() {
         let union = sparse_union(vec![Field::new("a", DataType::Int32, false)]);
-        // Issue 10992: a kernel returns an error when no union field can hold the new null.
+        // A kernel returns an error when no union field can hold the new null.
         for offset in [1, -1, 2] {
             let err = shift(&union, offset).unwrap_err();
             assert_eq!(
@@ -265,7 +265,7 @@ mod tests {
 
         let res = shift(&union, 1).unwrap();
         let res = res.as_union();
-        // Issue 10992: row 0 is vacated and selects "b" (type id 1); row 1 keeps "a" = 1.
+        // Row 0 is vacated and selects "b" (type id 1); row 1 keeps "a" = 1.
         assert_eq!(res.type_ids(), &[1, 0]);
         assert_eq!(res.child(0).null_count(), 0);
         assert!(res.logical_nulls().unwrap().is_null(0));
@@ -283,8 +283,7 @@ mod tests {
     #[test]
     fn test_shift_run_end_encoded_non_nullable_values() {
         let run = run_array(false);
-        // Issue 10992: a run-end encoded array whose values field is not nullable
-        // cannot hold the new null.
+        // A run-end encoded array whose values field is not nullable cannot hold the new null.
         for offset in [1, -1, 2] {
             let err = shift(run.as_ref(), offset).unwrap_err();
             assert_eq!(
@@ -318,7 +317,7 @@ mod tests {
             non_nullable_ree.as_ref(),
         )
         .unwrap();
-        // Issue 10992: outer REE values is nullable, but inner REE values is not.
+        // Outer REE values is nullable, but inner REE values is not.
         let err = shift(&nested_ree_data, 1).unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -377,7 +376,7 @@ mod tests {
 
             let res = shift(&union, 1).unwrap();
             let res = res.as_union();
-            // Issue 10992: field "r" is nullable, but its REE values field is not, so row 0 selects "b".
+            // Field "r" is nullable, but its REE values field is not, so row 0 selects "b".
             assert_eq!(res.type_ids(), &[1, 0], "{mode:?}");
             assert_eq!(res.child(0).logical_null_count(), 0, "{mode:?}");
             assert_eq!(res.logical_null_count(), 1, "{mode:?}");

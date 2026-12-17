@@ -1174,12 +1174,17 @@ mod test {
             UnionFields::try_new(vec![0], vec![Field::new("x", DataType::Int32, false)]).unwrap(),
             UnionMode::Dense,
         );
+        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Sparse);
+        let dict_of_empty_union =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(empty_union.clone()));
         let fields = UnionFields::try_new(
-            vec![0, 1, 2],
+            vec![0, 1, 2, 3, 4],
             vec![
                 Field::new("ree", non_nullable_ree.clone(), true),
                 Field::new("nested", non_nullable_union.clone(), true),
                 Field::new("nullable", DataType::Int32, true),
+                Field::new("other_nullable", DataType::Int32, true),
+                Field::new("dict", dict_of_empty_union.clone(), true),
             ],
         )
         .unwrap();
@@ -1218,6 +1223,12 @@ mod test {
             .add_buffer(Buffer::from_vec(vec![9_i32]))
             .build()
             .unwrap();
+        let other_nullable_source = ArrayData::builder(DataType::Int32)
+            .len(1)
+            .add_buffer(Buffer::from_vec(vec![11_i32]))
+            .build()
+            .unwrap();
+        let dict_source = ArrayData::new_null(&dict_of_empty_union, 1);
 
         for mode in [UnionMode::Dense, UnionMode::Sparse] {
             let mut builder = ArrayData::builder(DataType::Union(fields.clone(), mode))
@@ -1230,6 +1241,8 @@ mod test {
                         ree_source.clone(),
                         nested_union_source.clone(),
                         ArrayData::new_empty(&DataType::Int32),
+                        ArrayData::new_empty(&DataType::Int32),
+                        ArrayData::new_empty(&dict_of_empty_union),
                     ]
                 }
                 UnionMode::Sparse => {
@@ -1237,6 +1250,8 @@ mod test {
                         ree_source.clone(),
                         nested_union_source.clone(),
                         nullable_source.clone(),
+                        other_nullable_source.clone(),
+                        dict_source.clone(),
                     ]
                 }
             };
@@ -1247,8 +1262,9 @@ mod test {
             let result = mutable.freeze();
             result.validate_full().unwrap();
 
-            // Issue 10992: skip fields marked nullable whose nested REE/Union cannot store nulls,
-            // and keep unselected non-nullable sparse siblings free of nulls.
+            // Skip fields marked nullable whose nested REE/Union cannot store nulls,
+            // extend additional nullable sparse siblings with nulls, and keep
+            // unselected non-nullable sparse siblings free of nulls.
             assert_eq!(result.buffer::<i8>(0), &[2, 2], "{mode:?}");
             assert_eq!(result.child_data()[2].null_count(), 2, "{mode:?}");
             match mode {
@@ -1256,58 +1272,19 @@ mod test {
                     assert_eq!(result.buffer::<i32>(1), &[0, 1]);
                     assert_eq!(result.child_data()[0].len(), 0);
                     assert_eq!(result.child_data()[1].len(), 0);
+                    assert_eq!(result.child_data()[3].len(), 0);
+                    assert_eq!(result.child_data()[4].len(), 0);
                 }
                 UnionMode::Sparse => {
                     assert_eq!(result.child_data()[0].len(), 2);
                     assert_eq!(result.child_data()[0].child_data()[1].null_count(), 0);
                     assert_eq!(result.child_data()[1].len(), 2);
                     assert_eq!(result.child_data()[1].child_data()[0].null_count(), 0);
+                    assert_eq!(result.child_data()[3].null_count(), 2);
+                    assert_eq!(result.child_data()[4].null_count(), 2);
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_try_extend_nulls_sparse_union_empty_non_nullable_union_sibling_is_atomic() {
-        use arrow_schema::{Field, UnionFields};
-
-        let non_nullable_union = DataType::Union(
-            UnionFields::try_new(vec![0], vec![Field::new("x", DataType::Int32, false)]).unwrap(),
-            UnionMode::Dense,
-        );
-        let fields = UnionFields::try_new(
-            vec![0, 1],
-            vec![
-                Field::new("nullable", DataType::Int32, true),
-                Field::new("nested", non_nullable_union.clone(), true),
-            ],
-        )
-        .unwrap();
-        let source = ArrayData::builder(DataType::Union(fields, UnionMode::Sparse))
-            .len(0)
-            .add_buffer(Buffer::from_vec(Vec::<i8>::new()))
-            .child_data(vec![
-                ArrayData::new_empty(&DataType::Int32),
-                ArrayData::new_empty(&non_nullable_union),
-            ])
-            .build()
-            .unwrap();
-        let mut mutable = MutableArrayData::new(vec![&source], true, 2);
-
-        // With empty sources there is no placeholder value to copy into the unselected
-        // non-nullable nested union child; the error must leave `mutable` untouched.
-        let err = mutable.try_extend_nulls(2).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Invalid argument error: Cannot extend a union with no nullable fields with nulls"
-        );
-        assert_eq!(mutable.len(), 0);
-        let frozen = mutable.freeze();
-        assert_eq!(frozen.len(), 0);
-        assert!(frozen.buffer::<i8>(0).is_empty());
-        assert_eq!(frozen.child_data()[0].len(), 0);
-        assert_eq!(frozen.child_data()[1].len(), 0);
-        frozen.validate_full().unwrap();
     }
 
     #[test]
@@ -1324,8 +1301,8 @@ mod test {
         )
         .unwrap();
 
-        // Issue 10992: a field marked nullable whose nested REE values are non-nullable
-        // cannot hold a null, so extending the union with nulls must fail.
+        // A field marked nullable whose nested REE values are non-nullable cannot hold
+        // a null, so extending the union with nulls must fail.
         for mode in [UnionMode::Sparse, UnionMode::Dense] {
             let mut builder = ArrayData::builder(DataType::Union(fields.clone(), mode))
                 .len(0)

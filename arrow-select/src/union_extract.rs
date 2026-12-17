@@ -1411,8 +1411,8 @@ mod tests {
         .unwrap()
     }
 
-    // Issue 10992: a kernel returns an error when it would put a null in a run-end
-    // encoded array whose values field is not nullable.
+    // A kernel returns an error when it would put a null in a run-end encoded
+    // array whose values field is not nullable.
     #[test]
     fn sparse_ree_target_cannot_hold_null() {
         let child = ree(2, false);
@@ -1446,8 +1446,8 @@ mod tests {
         }
     }
 
-    // Issue 10992: a union null must be stored in a nullable field, and a kernel
-    // returns an error when the union has none.
+    // A union null must be stored in a nullable field, and a kernel returns an
+    // error when the union has none.
     #[test]
     fn dense_union_target_cannot_hold_null() {
         let target_fields =
@@ -1577,7 +1577,7 @@ mod tests {
         .unwrap();
         let extracted = union_extract(&union, "b").unwrap();
         let extracted = extracted.as_union();
-        // Issue 10992: a union null is stored in a nullable field, here "y" (type id 1),
+        // A union null is stored in a nullable field, here "y" (type id 1),
         // and "x" stays empty.
         assert_eq!(extracted.type_ids(), &[1]);
         assert!(extracted.child(0).is_empty());
@@ -1593,7 +1593,7 @@ mod tests {
             RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2]), inner_ree.as_ref())
                 .unwrap(),
         );
-        // Issue 10992: outer REE values is nullable, but inner REE values is not.
+        // Outer REE values is nullable, but inner REE values is not.
         // [0, 0] hits case 3.2, [1, 0] hits case 4.2.
         for type_ids in [vec![0, 0], vec![1, 0]] {
             let union = UnionArray::try_new(
@@ -1647,7 +1647,7 @@ mod tests {
             .unwrap();
             let extracted = union_extract(&union, "b").unwrap();
             let extracted = extracted.as_union();
-            // Issue 10992: field "r" is nullable, but its REE values field is not, so nulls go to "y".
+            // Field "r" is nullable, but its REE values field is not, so nulls go to "y".
             assert_eq!(extracted.type_ids(), &expected_ids[..]);
             assert_eq!(extracted.child(0).logical_null_count(), 0);
             extracted.to_data().validate_full().unwrap();
