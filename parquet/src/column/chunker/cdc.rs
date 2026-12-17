@@ -3,6 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #[cfg(feature = "arrow")]
+use crate::arrow::arrow_writer::ArrayLevels;
+#[cfg(feature = "arrow")]
 use crate::column::writer::LevelDataRef;
 use crate::errors::{ParquetError, Result};
 use crate::file::properties::CdcOptions;
@@ -267,7 +269,6 @@ impl ContentDefinedChunker {
         &mut self,
         def_levels: LevelDataRef<'_>,
         rep_levels: LevelDataRef<'_>,
-        num_levels: usize,
         non_null_indices: &[usize],
         mut roll_value: F,
     ) -> Vec<CdcChunk>
@@ -276,6 +277,12 @@ impl ContentDefinedChunker {
     {
         let has_def_levels = self.max_def_level > 0;
         let has_rep_levels = self.max_rep_level > 0;
+        // Repeated columns always have definition levels.
+        let num_levels = if has_def_levels {
+            def_levels.len()
+        } else {
+            non_null_indices.len()
+        };
 
         let mut chunks = Vec::new();
         let mut prev_offset: usize = 0;
@@ -418,29 +425,22 @@ impl ContentDefinedChunker {
         chunks
     }
 
-    /// Compute CDC chunk boundaries by dispatching on the Arrow array's data type
-    /// to feed value bytes into the rolling hash.
-    ///
-    /// `non_null_indices` gives the leaf array position of each non-null value
-    /// written for this column, in level order.
+    /// Compute CDC chunk boundaries for one leaf column by dispatching on the
+    /// Arrow array's data type to feed value bytes into the rolling hash.
     #[cfg(feature = "arrow")]
-    pub(crate) fn get_arrow_chunks(
-        &mut self,
-        def_levels: LevelDataRef<'_>,
-        rep_levels: LevelDataRef<'_>,
-        array: &dyn arrow_array::Array,
-        non_null_indices: &[usize],
-    ) -> Result<Vec<CdcChunk>> {
+    pub(crate) fn get_arrow_chunks(&mut self, levels: &ArrayLevels) -> Result<Vec<CdcChunk>> {
         use arrow_array::cast::AsArray;
         use arrow_schema::DataType;
 
-        // For nested (list) data, null list entries can own non-zero child
-        // ranges in the leaf array, so `array.len()` may exceed the number of
-        // levels.  Always drive the loop by the level count; fall back to the
-        // array length only when there are no levels at all.
-        let num_levels = match (def_levels.len(), rep_levels.len()) {
-            (0, 0) => array.len(),
-            (d, r) => d.max(r),
+        let def_levels = levels.def_level_data().as_ref();
+        let rep_levels = levels.rep_level_data().as_ref();
+        let non_null_indices = levels.non_null_indices();
+        // Dictionary values are hashed through their keys, which have the
+        // same positions as the dictionary array.
+        let array = levels.array();
+        let array = match array.as_any_dictionary_opt() {
+            Some(dict) => dict.keys(),
+            None => array.as_ref(),
         };
 
         macro_rules! fixed_width {
@@ -448,55 +448,31 @@ impl ContentDefinedChunker {
                 let data = array.to_data();
                 let buffer = data.buffers()[0].as_slice();
                 let values = &buffer[data.offset() * $N..];
-                self.calculate(
-                    def_levels,
-                    rep_levels,
-                    num_levels,
-                    non_null_indices,
-                    |c, i| {
-                        let offset = i * $N;
-                        let slice = &values[offset..offset + $N];
-                        c.roll_fixed::<$N>(slice.try_into().unwrap());
-                    },
-                )
+                self.calculate(def_levels, rep_levels, non_null_indices, |c, i| {
+                    let offset = i * $N;
+                    let slice = &values[offset..offset + $N];
+                    c.roll_fixed::<$N>(slice.try_into().unwrap());
+                })
             }};
         }
 
         macro_rules! binary_like {
             ($a:expr) => {{
                 let a = $a;
-                self.calculate(
-                    def_levels,
-                    rep_levels,
-                    num_levels,
-                    non_null_indices,
-                    |c, i| {
-                        c.roll(a.value(i).as_ref());
-                    },
-                )
+                self.calculate(def_levels, rep_levels, non_null_indices, |c, i| {
+                    c.roll(a.value(i).as_ref());
+                })
             }};
         }
 
         let dtype = array.data_type();
         let chunks = match dtype {
-            DataType::Null => self.calculate(
-                def_levels,
-                rep_levels,
-                num_levels,
-                non_null_indices,
-                |_, _| {},
-            ),
+            DataType::Null => self.calculate(def_levels, rep_levels, non_null_indices, |_, _| {}),
             DataType::Boolean => {
                 let a = array.as_boolean();
-                self.calculate(
-                    def_levels,
-                    rep_levels,
-                    num_levels,
-                    non_null_indices,
-                    |c, i| {
-                        c.roll_fixed(&[a.value(i) as u8]);
-                    },
-                )
+                self.calculate(def_levels, rep_levels, non_null_indices, |c, i| {
+                    c.roll_fixed(&[a.value(i) as u8]);
+                })
             }
             DataType::Int8 | DataType::UInt8 => fixed_width!(1),
             DataType::Int16 | DataType::UInt16 | DataType::Float16 => fixed_width!(2),
@@ -526,10 +502,6 @@ impl ContentDefinedChunker {
             DataType::LargeUtf8 => binary_like!(array.as_string::<i64>()),
             DataType::BinaryView => binary_like!(array.as_binary_view()),
             DataType::Utf8View => binary_like!(array.as_string_view()),
-            DataType::Dictionary(_, _) => {
-                let dict = array.as_any_dictionary();
-                self.get_arrow_chunks(def_levels, rep_levels, dict.keys(), non_null_indices)?
-            }
             _ => {
                 return Err(ParquetError::General(format!(
                     "content-defined chunking is not supported for data type {dtype:?}",
@@ -642,7 +614,6 @@ mod tests {
         let chunks = chunker.calculate(
             LevelDataRef::Absent,
             LevelDataRef::Absent,
-            num_values,
             &indices,
             |c, i| {
                 c.roll_fixed::<4>(&(i as i32).to_le_bytes());
@@ -670,7 +641,6 @@ mod tests {
         let chunks = chunker.calculate(
             LevelDataRef::Absent,
             LevelDataRef::Absent,
-            num_values,
             &indices,
             |c, i| {
                 c.roll_fixed::<4>(&(i as i32).to_le_bytes());
@@ -706,22 +676,12 @@ mod tests {
         let indices: Vec<usize> = (0..200).collect();
 
         let mut chunker1 = ContentDefinedChunker::new(&make_desc(0, 0), &options).unwrap();
-        let chunks1 = chunker1.calculate(
-            LevelDataRef::Absent,
-            LevelDataRef::Absent,
-            200,
-            &indices,
-            roll,
-        );
+        let chunks1 =
+            chunker1.calculate(LevelDataRef::Absent, LevelDataRef::Absent, &indices, roll);
 
         let mut chunker2 = ContentDefinedChunker::new(&make_desc(0, 0), &options).unwrap();
-        let chunks2 = chunker2.calculate(
-            LevelDataRef::Absent,
-            LevelDataRef::Absent,
-            200,
-            &indices,
-            roll,
-        );
+        let chunks2 =
+            chunker2.calculate(LevelDataRef::Absent, LevelDataRef::Absent, &indices, roll);
 
         assert_eq!(chunks1.len(), chunks2.len());
         for (a, b) in chunks1.iter().zip(chunks2.iter()) {
@@ -752,7 +712,6 @@ mod tests {
         let chunks = chunker.calculate(
             LevelDataRef::Materialized(&def_levels),
             LevelDataRef::Absent,
-            num_levels,
             &non_null_indices,
             |c, i| {
                 seen_indices.push(i);
@@ -790,7 +749,6 @@ mod tests {
         let chunks = chunker.calculate(
             LevelDataRef::Materialized(&def_levels),
             LevelDataRef::Materialized(&rep_levels),
-            def_levels.len(),
             &non_null_indices,
             |c, i| {
                 seen_indices.push(i);
@@ -817,7 +775,6 @@ mod tests {
             let chunks = chunker.calculate(
                 LevelDataRef::Uniform { value: 1, count: n },
                 LevelDataRef::Uniform { value: 0, count: n },
-                n,
                 &indices[..n],
                 |c, i| c.roll_fixed::<4>(&((start + i) as i32).to_le_bytes()),
             );
@@ -855,7 +812,6 @@ mod arrow_tests {
 
     use crate::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::arrow::arrow_writer::ArrowWriter;
-    use crate::column::writer::LevelDataRef;
     use crate::file::properties::{
         CdcOptions, WriterProperties, WriterPropertiesBuilder, WriterVersion,
     };
@@ -2420,23 +2376,23 @@ mod arrow_tests {
         let n = CDC_PART_SIZE / bpr;
         let offset = 10usize;
 
+        let field = Field::new("col", DataType::Int32, false);
+        let levels = |array: ArrayRef| {
+            crate::arrow::arrow_writer::calculate_array_levels(&array, &field)
+                .unwrap()
+                .remove(0)
+        };
+
         let array: Int32Array = (0..n).map(|i| test_hash(0, i as u64) as i32).collect();
-        let indices: Vec<usize> = (0..array.len()).collect();
         let mut chunker = super::ContentDefinedChunker::new(&desc, &options).unwrap();
         let chunks = chunker
-            .get_arrow_chunks(LevelDataRef::Absent, LevelDataRef::Absent, &array, &indices)
+            .get_arrow_chunks(&levels(Arc::new(array.clone())))
             .unwrap();
 
         let sliced = array.slice(offset, n - offset);
-        let sliced_indices: Vec<usize> = (0..sliced.len()).collect();
         let mut chunker2 = super::ContentDefinedChunker::new(&desc, &options).unwrap();
         let chunks2 = chunker2
-            .get_arrow_chunks(
-                LevelDataRef::Absent,
-                LevelDataRef::Absent,
-                &sliced,
-                &sliced_indices,
-            )
+            .get_arrow_chunks(&levels(Arc::new(sliced)))
             .unwrap();
 
         let values: Vec<usize> = chunks.iter().map(|c| c.num_values).collect();

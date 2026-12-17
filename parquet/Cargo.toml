@@ -86,7 +86,7 @@ rand = { version = "0.10", default-features = false, features = ["std", "std_rng
 object_store = { workspace = true, features = ["azure", "fs"] }
 opendal = { version = "0.60.0", default-features = false, features = ["services-memory"] }
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
-
+rstest = { workspace = true }
 [package.metadata.docs.rs]
 all-features = true
 
