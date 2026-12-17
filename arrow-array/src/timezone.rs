@@ -76,9 +76,14 @@ fn parse_fixed_offset(tz: &str) -> Option<FixedOffset> {
     if values.iter().any(|x| *x > 9) {
         return None;
     }
-    let secs = (values[0] * 10 + values[1]) as i32 * 60 * 60
-        + (values[2] * 10 + values[3]) as i32 * 60
-        + (values[4] * 10 + values[5]) as i32;
+    let hours = (values[0] * 10 + values[1]) as i32;
+    let minutes = (values[2] * 10 + values[3]) as i32;
+    let seconds = (values[4] * 10 + values[5]) as i32;
+    // 01:00:67 and 01:99:00 are not offsets. A total under one day is not enough.
+    if minutes > 59 || seconds > 59 {
+        return None;
+    }
+    let secs = hours * 60 * 60 + minutes * 60 + seconds;
 
     match bytes[0] {
         b'+' => FixedOffset::east_opt(secs),

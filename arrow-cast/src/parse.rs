@@ -157,6 +157,8 @@ impl TimestampParser {
 /// * `1997-01-31 092656`               # close to RCF3339, no fractional seconds
 /// * `1997-01-31 092656+04:00`         # close to RCF3339, no fractional seconds or time separator
 /// * `1883-11-18T12:00:00-07:52:58`   # offset with seconds, as written for local mean time
+/// * `2023-01-01 04:05:06.789 +07:30:00` # space before an offset that includes seconds
+/// * `2023-01-01 040506 +07:30:00`    # compact time, then a space and an offset with seconds
 /// * `1997-01-31`                      # close to RCF3339, only date no time
 ///
 /// [IANA timezones] are only supported if the `arrow-array/chrono-tz` or `arrow-array/jiff` feature is enabled
@@ -185,8 +187,6 @@ impl TimestampParser {
 /// Some formats supported by PostgresSql <https://www.postgresql.org/docs/current/datatype-datetime.html#DATATYPE-DATETIME-TIME-TABLE>
 /// are not supported, like
 ///
-/// * "2023-01-01 04:05:06.789 +07:30:00",
-/// * "2023-01-01 040506 +07:30:00",
 /// * "2023-01-01 04:05:06.789 PST",
 ///
 /// [IANA timezones]: https://www.iana.org/time-zones
@@ -1865,6 +1865,12 @@ mod tests {
             ("1800-01-01T00:53:28.5+00:53:28", "1800-01-01T00:00:00.5Z"),
             ("1800-01-01 00:53:28+00:53:28", "1800-01-01T00:00:00Z"),
             ("2024-01-01T00:00:00+00:00:00", "2024-01-01T00:00:00Z"),
+            // A space before the offset is trimmed, including an offset with seconds.
+            (
+                "2023-01-01 04:05:06.789 +07:30:00",
+                "2022-12-31T20:35:06.789Z",
+            ),
+            ("2023-01-01 040506 +07:30:00", "2022-12-31T20:35:06Z"),
         ];
         for (input, utc) in cases {
             assert_eq!(
@@ -1879,6 +1885,11 @@ mod tests {
             "2024-01-01T00:00:00+00:00:0a",
             "2024-01-01T00:00:00+00:0000",
             "2024-01-01T00:00:00+0000:00",
+            // Minutes and seconds above 59 are not a real offset.
+            "2024-01-01T00:00:00+01:00:67",
+            "2024-01-01T00:00:00+01:99:00",
+            // Abbreviations such as PST are not offsets or IANA names.
+            "2023-01-01 04:05:06.789 PST",
         ] {
             assert!(parse_timestamp(input).is_err(), "{input}");
         }
