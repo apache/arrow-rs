@@ -63,9 +63,6 @@ macro_rules! dict_helper {
 /// ```
 ///
 /// For selecting values by index from a single array see [`crate::take`]
-///
-/// Returns [`ArrowError::RunEndIndexOverflowError`] if the output contains more
-/// rows than its run-end type can represent, including in nested arrays.
 pub fn interleave(
     values: &[&dyn Array],
     indices: &[(usize, usize)],

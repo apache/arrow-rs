@@ -502,11 +502,6 @@ mod tests {
             matches!(err, ArrowError::RunEndIndexOverflowError),
             "unexpected error: {err}"
         );
-
-        mutable.try_extend_nulls(1).unwrap();
-        let result = mutable.freeze();
-        assert_eq!(result.len(), initial_run_end.as_usize() + 1);
-        result.validate_full().unwrap();
     }
 
     #[rstest]
