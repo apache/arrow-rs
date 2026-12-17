@@ -4206,7 +4206,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)] // Allocates more than u32::MAX bits
+    #[cfg(target_pointer_width = "64")]
     fn test_take_fixed_size_list_child_offsets_past_u32() {
         // Row `straddle` starts at child index u32::MAX and ends past it, the
         // row after it starts past u32::MAX
@@ -4214,12 +4214,17 @@ mod tests {
         let child_len = (straddle + 2) * 3;
         let start = straddle * 3;
 
-        let mut bits = MutableBuffer::from_len_zeroed(bit_util::ceil(child_len, 8));
-        for i in [start, start + 2, start + 4] {
-            bit_util::set_bit(bits.as_slice_mut(), i);
-        }
-        let child = BooleanArray::new(BooleanBuffer::new(bits.into(), 0, child_len), None);
-        let field = Arc::new(Field::new_list_field(DataType::Boolean, true));
+        // Use a RunEndEncoded child so the test exercises u64 child indices
+        // without allocating >500 MiB.
+        let run_ends = Int64Array::from(vec![
+            start as i64,
+            (start + 2) as i64,
+            (start + 4) as i64,
+            child_len as i64,
+        ]);
+        let run_values = Int32Array::from(vec![0, 1, 2, 3]);
+        let child = RunArray::<Int64Type>::try_new(&run_ends, &run_values).unwrap();
+        let field = Arc::new(Field::new_list_field(child.data_type().clone(), true));
         let list = FixedSizeListArray::try_new(field, 3, Arc::new(child), None).unwrap();
 
         let indices = UInt64Array::from(vec![
@@ -4232,10 +4237,17 @@ mod tests {
         let r = r.as_fixed_size_list();
         assert_eq!(r.len(), 4);
         assert!(r.is_null(2));
-        let row = |i: usize| r.value(i).as_boolean().values().iter().collect::<Vec<_>>();
-        assert_eq!(row(0), [true, false, true]);
-        assert_eq!(row(1), [false, false, false]);
-        assert_eq!(row(3), [false, true, false]);
+        let row = |i: usize| {
+            r.value(i)
+                .as_run::<Int64Type>()
+                .downcast::<Int32Array>()
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(row(0), [Some(1), Some(1), Some(2)]);
+        assert_eq!(row(1), [Some(0), Some(0), Some(0)]);
+        assert_eq!(row(3), [Some(2), Some(3), Some(3)]);
     }
 
     #[test]
