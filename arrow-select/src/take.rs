@@ -2040,6 +2040,14 @@ to_indices_reinterpret!(Int64Type, UInt64Type);
 ///
 /// This function will call [`take`] on each array of the [`RecordBatch`] and assemble a new [`RecordBatch`].
 ///
+/// # Memory usage
+/// Byte view arrays (`BinaryView` and `Utf8View`), including nested children,
+/// can share input data buffers, so selecting a few rows may keep large
+/// allocations alive after the input is dropped. To compact a view array,
+/// use [`BinaryViewArray::gc`] or [`StringViewArray::gc`], which copy the
+/// referenced values. For nested arrays, compact the affected children and
+/// rebuild their parents.
+///
 /// # Errors
 /// This function errors whenever:
 /// * `indices` is not an integer array
