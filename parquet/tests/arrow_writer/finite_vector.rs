@@ -157,6 +157,39 @@ fn finite_vector_rejects_visible_non_finite_floats_but_default_list_accepts_them
 }
 
 #[test]
+fn finite_vector_checks_the_first_non_finite_element_across_blocks_and_tail() {
+    let options = ArrowWriterOptions::new().with_finite_vectors(true);
+    // Each single-error case must trigger fallback on its own. In the last
+    // case both a block and the tail contain an error; report the earlier one.
+    for bad in [&[][..], &[31], &[32], &[64], &[69], &[32, 69]] {
+        let mut values = [1.0_f64; 70];
+        for &i in bad {
+            values[i] = f64::INFINITY;
+        }
+        let arrays: [ArrayRef; 3] = [
+            Arc::new(Float16Array::from_iter_values(values.map(f16::from_f64))),
+            Arc::new(Float32Array::from_iter_values(values.map(|v| v as f32))),
+            Arc::new(Float64Array::from_iter_values(values)),
+        ];
+        for array in arrays {
+            let batch = make_batch(vector(array, None, false));
+            let result = write(&batch, batch.schema(), options.clone());
+            if let Some(first) = bad.first() {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!(
+                        "Non-finite FINITE_VECTOR element at index {first} in column"
+                    )),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(read_single_batch(result.unwrap()), batch);
+            }
+        }
+    }
+}
+
+#[test]
 fn finite_vector_validates_only_reachable_elements_and_slices() {
     // Source row | Vector       | Why its elements are/aren't validated
     // -----------|--------------|--------------------------------------
@@ -344,9 +377,14 @@ fn finite_vector_serialized_column_writer_rejects_non_finite_elements() {
 
 #[test]
 fn finite_vector_dictionary_validates_only_referenced_values() {
-    // Dictionary value 1 is infinite: only keys that reference it are invalid.
-    let values: ArrayRef = Arc::new(Float32Array::from(vec![1., f32::INFINITY]));
-    for (keys, valid) in [(vec![0, 0], true), (vec![0, 1], false)] {
+    let values: ArrayRef = Arc::new(Float32Array::from(vec![1., f32::INFINITY, f32::NAN]));
+    // Report the first invalid *key position*, not the key or the position
+    // of the first non-finite entry in dictionary order.
+    for (keys, error_position) in [
+        (vec![0, 0], None),
+        (vec![0, 2, 1, 2], Some(1)),
+        (vec![0, 0, 0, 2, 1, 2], Some(3)),
+    ] {
         let dictionary: ArrayRef =
             Arc::new(DictionaryArray::new(Int8Array::from(keys), values.clone()));
         let batch = make_batch(vector(dictionary, None, false));
@@ -355,14 +393,16 @@ fn finite_vector_dictionary_validates_only_referenced_values() {
             batch.schema(),
             ArrowWriterOptions::new().with_finite_vectors(true),
         );
-        if valid {
-            assert_eq!(read_single_batch(result.unwrap()), batch);
-        } else {
+        if let Some(position) = error_position {
             let error = result.unwrap_err().to_string();
             assert!(
-                error.contains("Non-finite FINITE_VECTOR element"),
+                error.contains(&format!(
+                    "Non-finite FINITE_VECTOR element at index {position} in column"
+                )),
                 "{error}"
             );
+        } else {
+            assert_eq!(read_single_batch(result.unwrap()), batch);
         }
     }
 }
@@ -546,8 +586,16 @@ fn finite_vector_map_values_roundtrip_and_reject_non_finite_elements() {
     // Legacy MAP names/annotation placements retain this same entry-group shape,
     // so one layout exercises the traversal without a legacy-form matrix.
     let make_maps = |last_value| {
+        // Element 2 is under the null vector; only element 5 can cause an error.
         let vectors = vector(
-            Arc::new(Float32Array::from(vec![1., 2., 0., 0., 3., last_value])),
+            Arc::new(Float32Array::from(vec![
+                1.,
+                2.,
+                f32::NAN,
+                0.,
+                3.,
+                last_value,
+            ])),
             Some(NullBuffer::from(vec![true, false, true])),
             false,
         );
@@ -590,7 +638,7 @@ fn finite_vector_map_values_roundtrip_and_reject_non_finite_elements() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("Non-finite FINITE_VECTOR element")
+        error.contains("Non-finite FINITE_VECTOR element at index 5 in column")
             && error.contains("v.entries.embedding.list.element"),
         "{error}"
     );

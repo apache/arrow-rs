@@ -689,8 +689,15 @@ impl ArrowWriterOptions {
     /// Write fixed-size lists as `FINITE_VECTOR` instead of `LIST` (default `false`).
     ///
     /// Every fixed-size list must have a positive length and a non-nullable,
-    /// supported primitive element type. Writes reject non-finite elements in
-    /// non-null vectors. Elements hidden by null vectors or ancestors are ignored.
+    /// supported primitive element type. Writes reject NaN and infinity only
+    /// in elements of non-null vectors that are actually written.
+    ///
+    /// For best write performance, use finite placeholders (such as zero) for
+    /// elements masked by null vectors or ancestors, and keep unused Arrow
+    /// dictionary entries finite. When any elements are selected for writing,
+    /// validation scans the backing float values, including unreferenced dictionary
+    /// entries. A hidden NaN or infinity is allowed, but finding one triggers a
+    /// second pass over the selected elements.
     ///
     /// This option does not modify an explicit [`Self::with_parquet_schema`].
     /// An explicit `FINITE_VECTOR` schema receives the same validation regardless
@@ -1166,19 +1173,33 @@ impl ArrowColumnWriter {
             return Ok(());
         };
         levels.validate_finite_vector(descriptor)?;
+        let selected = levels.non_null_indices();
+        if selected.is_empty() {
+            return Ok(());
+        }
         let array = levels.array();
         let dictionary = array.as_any_dictionary_opt();
         let values = dictionary.map_or_else(|| array.as_ref(), |dict| dict.values().as_ref());
-        let keys = dictionary.map(|dict| dict.normalized_keys());
-        let index = |position| keys.as_ref().map_or(position, |keys| keys[position]);
         macro_rules! non_finite {
             ($ty:ty) => {{
                 let values = values.as_primitive::<$ty>();
-                levels
-                    .non_null_indices()
+                let (blocks, tail) = values.values().as_chunks::<32>();
+                // Reducing a whole block without short-circuiting lets LLVM vectorize the scan.
+                let all_finite = blocks
                     .iter()
-                    .copied()
-                    .find(|&position| !values.value(index(position)).is_finite())
+                    .all(|block| block.iter().fold(true, |finite, v| finite & v.is_finite()))
+                    && tail.iter().all(|v| v.is_finite());
+                if all_finite {
+                    None
+                } else {
+                    // A non-finite slot may be hidden. Only the selected positions, in
+                    // write order, determine whether and where to report an error.
+                    let keys = dictionary.map(|dict| dict.normalized_keys());
+                    selected.iter().copied().find(|&position| {
+                        let index = keys.as_ref().map_or(position, |keys| keys[position]);
+                        !values.value(index).is_finite()
+                    })
+                }
             }};
         }
         let invalid = match values.data_type() {
