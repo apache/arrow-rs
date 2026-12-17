@@ -409,12 +409,7 @@ fn make_builtin_encoder<'a>(
         }
 
         DataType::RunEndEncoded(_, _) => downcast_run_array! {
-            array => {
-                NullableEncoder::new(
-                    Box::new(RunEndEncodedEncoder::try_new(field, array, options)?),
-                    array.logical_nulls(),
-                )
-            },
+            array => make_run_encoder(field, array, options)?,
             _ => unreachable!()
         }
 
@@ -763,6 +758,26 @@ impl Encoder for UnionEncoder<'_> {
     }
 }
 
+fn make_values_encoder<'a>(
+    field: &'a FieldRef,
+    array: &dyn Array,
+    values: &'a dyn Array,
+    options: &'a EncoderOptions,
+) -> Result<(NullableEncoder<'a>, Option<NullBuffer>), ArrowError> {
+    let custom = options.custom_encoder(field, values)?;
+    let nulls = if custom.is_none() && matches!(values.data_type(), DataType::Union(..)) {
+        // Only a null dictionary key can suppress a tagged union, never a null child.
+        array.nulls().cloned()
+    } else {
+        array.logical_nulls()
+    };
+    let encoder = match custom {
+        Some(encoder) => encoder,
+        None => make_builtin_encoder(field, values, options)?,
+    };
+    Ok((encoder, nulls))
+}
+
 struct DictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
     keys: ScalarBuffer<K::Native>,
     encoder: NullableEncoder<'a>,
@@ -773,18 +788,7 @@ fn make_dictionary_encoder<'a, K: ArrowDictionaryKeyType>(
     array: &'a DictionaryArray<K>,
     options: &'a EncoderOptions,
 ) -> Result<NullableEncoder<'a>, ArrowError> {
-    let values = array.values().as_ref();
-    let custom = options.custom_encoder(field, values)?;
-    let nulls = if custom.is_none() && matches!(values.data_type(), DataType::Union(..)) {
-        // A valid key must reach the built-in union encoder so it can write the tag.
-        array.keys().nulls().cloned()
-    } else {
-        array.logical_nulls()
-    };
-    let encoder = match custom {
-        Some(encoder) => encoder,
-        None => make_builtin_encoder(field, values, options)?,
-    };
+    let (encoder, nulls) = make_values_encoder(field, array, array.values().as_ref(), options)?;
     let dictionary = DictionaryEncoder::<K> {
         keys: array.keys().values().clone(),
         encoder,
@@ -803,18 +807,17 @@ struct RunEndEncodedEncoder<'a, R: RunEndIndexType> {
     encoder: NullableEncoder<'a>,
 }
 
-impl<'a, R: RunEndIndexType> RunEndEncodedEncoder<'a, R> {
-    fn try_new(
-        field: &'a FieldRef,
-        array: &'a RunArray<R>,
-        options: &'a EncoderOptions,
-    ) -> Result<Self, ArrowError> {
-        let encoder = make_encoder(field, array.values().as_ref(), options)?;
-        Ok(Self {
-            run_array: array,
-            encoder,
-        })
-    }
+fn make_run_encoder<'a, R: RunEndIndexType>(
+    field: &'a FieldRef,
+    array: &'a RunArray<R>,
+    options: &'a EncoderOptions,
+) -> Result<NullableEncoder<'a>, ArrowError> {
+    let (encoder, nulls) = make_values_encoder(field, array, array.values().as_ref(), options)?;
+    let run = RunEndEncodedEncoder {
+        run_array: array,
+        encoder,
+    };
+    Ok(NullableEncoder::new(Box::new(run), nulls))
 }
 
 impl<R: RunEndIndexType> Encoder for RunEndEncodedEncoder<'_, R> {
