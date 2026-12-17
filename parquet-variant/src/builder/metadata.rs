@@ -68,6 +68,11 @@ impl MetadataBuilder for WritableMetadataBuilder {
     }
 }
 
+// Hashing the entire dictionary into `known_field_names` costs roughly 4-5 full linear scans
+// (`metadata.len()` entries each). Spend up to this many full scans before switching to
+// incremental caching.
+const MAX_FULL_SCANS_BEFORE_CACHING: usize = 4;
+
 /// A metadata builder that cannot register new field names, and merely returns the field id
 /// associated with a known field name. This is useful for variant unshredding operations, where the
 /// metadata column is fixed and -- per variant shredding spec -- already contains all field names
@@ -83,7 +88,11 @@ pub struct ReadOnlyMetadataBuilder<'m> {
     // for a given field name is expensive -- O(n) for a large and unsorted metadata dictionary.
     // Field names borrowed from a sorted `metadata` bypass this cache; see
     // `VariantMetadata::borrowed_field_id`.
-    known_field_names: HashMap<&'m str, u32>,
+    known_field_names: HashMap<&'m [u8], u32>,
+    // For sparse projections, a few linear scans cost less than hashing the dictionary.
+    scan_budget: usize,
+    // Once the budget runs out, all entries before next_id are cached.
+    next_id: usize,
 }
 
 impl<'m> ReadOnlyMetadataBuilder<'m> {
@@ -92,7 +101,37 @@ impl<'m> ReadOnlyMetadataBuilder<'m> {
         Self {
             metadata,
             known_field_names: HashMap::new(),
+            scan_budget: metadata.len().saturating_mul(MAX_FULL_SCANS_BEFORE_CACHING),
+            next_id: 0,
         }
+    }
+
+    fn find_and_cache(&mut self, name: &[u8]) -> Result<Option<u32>, ArrowError> {
+        let view = self.metadata.view();
+        // Budget exhausted: scan forward from `next_id`, caching every entry we pass so each
+        // entry is visited at most once from here on.
+        if !view.is_sorted() && self.scan_budget == 0 {
+            for id in self.next_id..view.len() {
+                let key = view.entry(id)?;
+                self.next_id = id + 1;
+                // Unsorted dictionaries can contain duplicates. Keep the first id.
+                self.known_field_names.entry(key).or_insert(id as u32);
+                if key == name {
+                    return Ok(Some(id as u32));
+                }
+            }
+            return Ok(None);
+        }
+
+        let found = view.find(name)?;
+        if !view.is_sorted() {
+            let visited = found.map_or(view.len(), |id| id as usize + 1);
+            self.scan_budget = self.scan_budget.saturating_sub(visited);
+        }
+        if let Some(id) = found {
+            self.known_field_names.insert(view.entry(id as usize)?, id);
+        }
+        Ok(found)
     }
 }
 
@@ -109,18 +148,16 @@ impl MetadataBuilder for ReadOnlyMetadataBuilder<'_> {
             return Ok(field_id);
         }
 
-        if let Some(field_id) = self.known_field_names.get(field_name) {
+        let name = field_name.as_bytes();
+        if let Some(field_id) = self.known_field_names.get(name) {
             return Ok(*field_id);
         }
 
-        let Some((field_id, field_name)) = self.metadata.get_entry(field_name) else {
-            return Err(ArrowError::InvalidArgumentError(format!(
+        self.find_and_cache(name)?.ok_or_else(|| {
+            ArrowError::InvalidArgumentError(format!(
                 "Field name '{field_name}' not found in metadata dictionary"
-            )));
-        };
-
-        self.known_field_names.insert(field_name, field_id);
-        Ok(field_id)
+            ))
+        })
     }
     fn field_name(&self, field_id: usize) -> &str {
         &self.metadata[field_id]
@@ -290,7 +327,7 @@ mod test {
     use crate::{
         ParentState, ValueBuilder, VariantMetadata,
         builder::{
-            metadata::{ReadOnlyMetadataBuilder, WritableMetadataBuilder},
+            metadata::{MetadataBuilder, ReadOnlyMetadataBuilder, WritableMetadataBuilder},
             object::ObjectBuilder,
         },
     };
@@ -374,6 +411,32 @@ mod test {
         let field_names: Vec<Box<str>> = vec!["a".into(), "b".into(), "c".into()];
         let metadata = WritableMetadataBuilder::from_iter(field_names);
         assert_eq!(metadata.num_field_names(), 3);
+    }
+
+    #[test]
+    fn test_unsorted_metadata_keeps_first_id() {
+        // Unsorted dictionary with entries ["a", "", "a", "b", "c"].
+        let metadata =
+            VariantMetadata::try_new(&[1, 5, 0, 1, 1, 2, 3, 4, b'a', b'a', b'b', b'c']).unwrap();
+        let mut builder = ReadOnlyMetadataBuilder::new(&metadata);
+        builder.scan_budget = metadata.len();
+        assert_eq!(builder.try_upsert_field_name("c").unwrap(), 4);
+        assert_eq!(builder.try_upsert_field_name("").unwrap(), 1);
+        assert_eq!(builder.try_upsert_field_name("b").unwrap(), 3);
+        assert_eq!(builder.try_upsert_field_name(&metadata[2]).unwrap(), 0);
+        assert!(builder.try_upsert_field_name("missing").is_err());
+    }
+
+    #[test]
+    fn test_unsorted_cache_stops_at_invalid_offset() {
+        // Invalid UTF-8 before "a" and an invalid offset after it.
+        let metadata = VariantMetadata::new(&[1, 4, 0, 1, 2, 99, 2, 0xff, b'a']);
+        let mut builder = ReadOnlyMetadataBuilder::new(&metadata);
+        builder.scan_budget = 0;
+        assert_eq!(builder.try_upsert_field_name("a").unwrap(), 1);
+        assert_eq!(builder.next_id, 2);
+        assert!(builder.try_upsert_field_name("missing").is_err());
+        assert_eq!(builder.next_id, 2);
     }
 
     #[test]
