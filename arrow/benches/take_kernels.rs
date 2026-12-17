@@ -6,7 +6,7 @@
 extern crate criterion;
 use criterion::Criterion;
 
-use arrow_buffer::ScalarBuffer;
+use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use rand::RngExt;
 
 use arrow::compute::{TakeOptions, take, take_record_batch};
@@ -314,6 +314,27 @@ fn add_benchmark(c: &mut Criterion) {
     let values = create_primitive_list_array::<i32, Int32Type>(1024, 0.5, 0.5, 20);
     let indices = create_random_index(1024, 0.5, 1024);
     c.bench_function("take list i32 null values null indices 1024", |b| {
+        b.iter(|| bench_take(&values, &indices))
+    });
+
+    let mut rng = seedable_rng();
+    let lengths: Vec<usize> = (0..1024).map(|_| rng.random_range(0..=20)).collect();
+    let strings = create_string_array_with_len_range_and_prefix_and_seed::<i32>(
+        lengths.iter().sum(),
+        0.0,
+        0,
+        64,
+        "",
+        42,
+    );
+    let values = ListArray::new(
+        Arc::new(Field::new_list_field(DataType::Utf8, true)),
+        OffsetBuffer::from_lengths(lengths),
+        Arc::new(strings),
+        None,
+    );
+    let indices = create_random_index(1024, 0.0, 1024);
+    c.bench_function("take list<str> 1024", |b| {
         b.iter(|| bench_take(&values, &indices))
     });
 
