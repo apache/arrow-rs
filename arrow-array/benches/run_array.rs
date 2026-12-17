@@ -10,7 +10,8 @@ use arrow_array::{
 };
 use arrow_buffer::NullBuffer;
 use criterion::{
-    BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main, measurement::WallTime,
+    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
@@ -134,5 +135,76 @@ fn criterion_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, criterion_benchmark);
+#[derive(Clone, Copy)]
+enum Runs {
+    OneRow,
+    RandomLengths,
+    DuplicateAt(usize),
+    MixedFailures,
+}
+
+fn run_input(case: Runs, values: &Int32Array, rng: &mut StdRng) -> Int32Array {
+    let len = values.len();
+    let mut end = 0;
+    let mut ends: Vec<_> = (0..len)
+        .map(|_| {
+            end += match case {
+                Runs::RandomLengths => rng.random_range(1..=127),
+                _ => 1,
+            };
+            end
+        })
+        .collect();
+    let invalid = match case {
+        Runs::DuplicateAt(index) => Some(index),
+        Runs::MixedFailures if rng.random_bool(0.5) => Some(rng.random_range(1..len)),
+        _ => None,
+    };
+    if let Some(index) = invalid {
+        ends[index] = ends[index - 1];
+    }
+    let ends = Int32Array::from(ends);
+    let result = RunArray::<Int32Type>::try_new(&ends, values);
+    assert_eq!(result.is_err(), invalid.is_some());
+    if let Ok(array) = result {
+        assert_eq!(array.len(), end as usize);
+    }
+    ends
+}
+
+// Measure full scans of increasing run ends and the cost of finding the first
+// duplicate when validation rejects a block.
+fn bench_try_new(c: &mut Criterion) {
+    let mut group = c.benchmark_group("run_array try_new");
+    let mut rng = StdRng::seed_from_u64(42);
+    for len in [8, ROWS] {
+        let values = Int32Array::from_iter_values(0..len as i32);
+        for (name, case) in [
+            ("one_row", Runs::OneRow),
+            ("random_runs", Runs::RandomLengths),
+            ("invalid_early", Runs::DuplicateAt(1)),
+            ("invalid_late", Runs::DuplicateAt(len - 1)),
+            ("random_failure", Runs::MixedFailures),
+        ] {
+            let inputs: Vec<_> = (0..32)
+                .map(|_| run_input(case, &values, &mut rng))
+                .collect();
+            let mut index = 0;
+            group.bench_function(BenchmarkId::new(name, len), |b| {
+                b.iter_batched(
+                    || {
+                        let ends = inputs[index].clone();
+                        index = (index + 1) % inputs.len();
+                        ends
+                    },
+                    |ends| RunArray::<Int32Type>::try_new(black_box(&ends), black_box(&values)),
+                    BatchSize::SmallInput,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, criterion_benchmark, bench_try_new);
 criterion_main!(benches);
