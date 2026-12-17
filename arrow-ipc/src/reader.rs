@@ -4,12 +4,19 @@
 
 //! Arrow IPC File and Stream Readers
 //!
-//! # Notes
+//! # Available Readers
 //!
-//! The [`FileReader`] and [`StreamReader`] have similar interfaces,
-//! however the [`FileReader`] expects a reader that supports [`Seek`]ing
+//! | Reader                 | Format | Input                                   | Copies message bodies? | Use when                                         |
+//! | ---------------------- | ------ | --------------------------------------- | ---------------------- | ------------------------------------------------ |
+//! | [`StreamReader`]       | stream | any [`Read`]                            | Yes                    | Reading from a socket, pipe, or file             |
+//! | [`BufferStreamReader`] | stream | one complete [`Buffer`]                 | No (1)                 | The whole stream is already in memory            |
+//! | [`StreamDecoder`]      | stream | [`Buffer`] chunks, pushed by the caller | No (1) (2)             | Chunked or async sources, such as object storage |
+//! | [`FileReader`]         | file   | [`Read`] + [`Seek`]                     | Yes                    | Random access to a file                          |
+//! | [`FileDecoder`]        | file   | [`Buffer`]s located by the caller       | No (1)                 | Memory-mapped files or custom IO                 |
 //!
-//! [`Seek`]: std::io::Seek
+//! (1) Assuming the data is uncompressed and properly aligned.
+//!
+//! (2) Assuming the message is within one chunk.
 
 mod stream;
 pub use stream::*;
@@ -1050,7 +1057,7 @@ pub fn read_footer_length(buf: [u8; 10]) -> Result<usize, ArrowError> {
 
 /// A low-level, push-based interface for reading an IPC file
 ///
-/// For a higher-level interface see [`FileReader`]
+/// See the [table](crate::reader#available-readers) for other available readers.
 ///
 /// For an example of using this API with `mmap` see the [`zero_copy_ipc`] example.
 ///
@@ -1404,7 +1411,7 @@ impl FileReaderBuilder {
 /// # See Also
 ///
 /// * [`Self::set_index`] for random access
-/// * [`StreamReader`] for reading streaming data
+/// * The [table](crate::reader#available-readers) for other available readers
 ///
 /// # Example: Reading from a `File`
 /// ```
@@ -1594,7 +1601,7 @@ impl<R: Read + Seek> RecordBatchReader for FileReader<R> {
 ///
 /// # See Also
 ///
-/// * [`FileReader`] for random access.
+/// * The [table](crate::reader#available-readers) for other available readers
 ///
 /// # Example
 /// ```
