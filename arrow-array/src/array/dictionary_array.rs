@@ -286,9 +286,28 @@ impl<K: ArrowDictionaryKeyType> DictionaryArray<K> {
             let zero = K::Native::usize_as(0);
             let values_len = values.len();
 
-            if let Some((idx, v)) = keys.values().iter().enumerate().find(|(idx, v)| {
-                (v.is_lt(zero) || v.as_usize() >= values_len) && keys.is_valid(*idx)
-            }) {
+            // Nullable keys retain scalar validation so invalid values hidden by nulls are ignored.
+            let start = if keys.null_count() == 0 {
+                keys.values()
+                    .chunks(64)
+                    .position(|chunk| {
+                        chunk.iter().fold(false, |invalid, v| {
+                            invalid | v.is_lt(zero) | (v.as_usize() >= values_len)
+                        })
+                    })
+                    .map_or(keys.len(), |block| block * 64)
+            } else {
+                0
+            };
+            if let Some((idx, v)) = keys
+                .values()
+                .iter()
+                .enumerate()
+                .skip(start)
+                .find(|(idx, v)| {
+                    (v.is_lt(zero) || v.as_usize() >= values_len) && keys.is_valid(*idx)
+                })
+            {
                 return Err(ArrowError::InvalidArgumentError(format!(
                     "Invalid dictionary key {v:?} at index {idx}, expected 0 <= key < {values_len}",
                 )));
@@ -1390,6 +1409,47 @@ mod tests {
         let values: StringArray = [Some("foo"), Some("bar")].into_iter().collect();
         let keys: Int32Array = std::iter::once(Some(-100)).collect();
         DictionaryArray::new(keys, Arc::new(values));
+    }
+
+    fn check_try_new_first_invalid<K: ArrowDictionaryKeyType>() {
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["west", "east", "north"]));
+        for len in [1, 63, 64, 65, 129] {
+            for offset in [0, 3] {
+                let valid = PrimitiveArray::<K>::from_iter_values(std::iter::repeat_n(
+                    K::Native::usize_as(1),
+                    offset + len,
+                ));
+                let valid = valid.slice(offset, len);
+                let array =
+                    DictionaryArray::<K>::try_new(valid.clone(), Arc::clone(&values)).unwrap();
+                assert_eq!(array.keys(), &valid);
+                for index in [0, len - 1] {
+                    let mut keys = vec![K::Native::usize_as(1); offset + len];
+                    keys[offset + index] = K::Native::usize_as(3);
+                    let keys = PrimitiveArray::<K>::from_iter_values(keys).slice(offset, len);
+                    let error = DictionaryArray::<K>::try_new(keys.clone(), Arc::clone(&values))
+                        .unwrap_err();
+                    let expected = ArrowError::InvalidArgumentError(format!(
+                        "Invalid dictionary key 3 at index {index}, expected 0 <= key < 3"
+                    ));
+                    assert_eq!(error.to_string(), expected.to_string());
+                    let nulls =
+                        NullBuffer::from_iter((0..offset + len).map(|i| i != offset + index))
+                            .slice(offset, len);
+                    let hidden = PrimitiveArray::<K>::new(keys.values().clone(), Some(nulls));
+                    let array = DictionaryArray::<K>::try_new(hidden, Arc::clone(&values)).unwrap();
+                    assert!(array.is_null(index));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_new_first_invalid_boundary() {
+        check_try_new_first_invalid::<Int8Type>();
+        check_try_new_first_invalid::<Int64Type>();
+        check_try_new_first_invalid::<UInt8Type>();
+        check_try_new_first_invalid::<UInt32Type>();
     }
 
     #[test]
