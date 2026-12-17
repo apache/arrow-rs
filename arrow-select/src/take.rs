@@ -22,6 +22,8 @@ use arrow_schema::{ArrowError, DataType, FieldRef, SortOptions, UnionFields, Uni
 
 use num_traits::{CheckedAdd, Zero};
 
+use crate::interleave::{MIN_VALUES_PER_ROW, interleave_ranges, nests_lists, push_range};
+
 /// Take elements by index from [Array], creating a new [Array] from those indexes.
 ///
 /// ```text
@@ -1504,9 +1506,10 @@ where
 
 /// `take` implementation for `FixedSizeListArray`
 ///
-/// Calculates the index and indexed offset for the inner array,
-/// applying `take` on the inner array, then reconstructing a list array
-/// with the indexed offsets
+/// Copies a non-primitive child one row's range at a time, since an index for each of its
+/// values can take far more memory than the values. A primitive child, a child that nests no
+/// lists in rows shorter than [`MIN_VALUES_PER_ROW`], or any child when an index is null, is
+/// taken by index.
 fn take_fixed_size_list<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     values: &FixedSizeListArray,
     indices: &PrimitiveArray<IndexType>,
@@ -1527,9 +1530,27 @@ fn take_fixed_size_list<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: b
             element_size,
             nulls.as_ref(),
         )?
-    } else {
+    } else if child.data_type().is_primitive()
+        || ((length as usize) < MIN_VALUES_PER_ROW && !nests_lists(child.data_type()))
+        || indices.null_count() > 0
+    {
         let list_indices = take_value_indices_from_fixed_size_list(values, indices, length)?;
         take_masked_child::<UInt32Type, VALIDATE_INDICES>(child.as_ref(), &list_indices)?
+    } else {
+        let size = length as usize;
+        let mut ranges = Vec::with_capacity(indices.len());
+        for index in indices.values() {
+            let index = index.as_usize();
+            if index >= values.len() {
+                out_of_bounds_index(index)
+            }
+            push_range(&mut ranges, 0, index * size..(index + 1) * size);
+        }
+        let len = indices
+            .len()
+            .checked_mul(size)
+            .ok_or_else(|| ArrowError::MemoryError("take output size overflow".into()))?;
+        interleave_ranges(&[child.as_ref()], &ranges, len)?
     };
 
     FixedSizeListArray::try_new_with_length(
@@ -5213,5 +5234,119 @@ mod tests {
         assert_eq!(taken.num_rows(), 4);
 
         assert!(take_record_batch(&batch, &UInt32Array::from(vec![3])).is_err());
+    }
+
+    fn fixed_size_list_of(child: ArrayRef, size: i32) -> FixedSizeListArray {
+        let field = Arc::new(Field::new_list_field(child.data_type().clone(), true));
+        FixedSizeListArray::new(field, size, child, None)
+    }
+
+    #[test]
+    fn test_take_fixed_size_list_of_structs_takes_ranges_of_values() {
+        let flags = BooleanArray::from_iter((0..16).map(|i| (i % 3 != 1).then_some(i % 2 == 0)));
+        let counts = Int64Array::from_iter((0..16).map(|i| (i % 4 != 0).then_some(i)));
+        let names = StringArray::from_iter((0..16).map(|i| (i % 5 != 2).then(|| format!("n{i}"))));
+        let structs: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![
+                Field::new("flag", DataType::Boolean, true),
+                Field::new("count", DataType::Int64, true),
+                Field::new("name", DataType::Utf8, true),
+            ]),
+            vec![Arc::new(flags), Arc::new(counts), Arc::new(names)],
+            Some(NullBuffer::from_iter((0..16).map(|i| i % 7 != 3))),
+        ));
+        let lists = FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(structs.data_type().clone(), true)),
+            4,
+            Arc::clone(&structs),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        )
+        .slice(1, 3);
+
+        let taken = take(&lists, &UInt32Array::from(vec![2, 0, 2, 1]), None).unwrap();
+
+        let taken = taken.as_fixed_size_list();
+        assert_eq!(taken.len(), 4);
+        assert_eq!(
+            taken.nulls().unwrap().iter().collect::<Vec<_>>(),
+            [true, false, true, true]
+        );
+        let child_indices =
+            UInt32Array::from_iter_values([3, 1, 3, 2].iter().flat_map(|row| row * 4..row * 4 + 4));
+        let expected = take(&structs, &child_indices, None).unwrap();
+        assert_eq!(taken.values().as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn test_take_fixed_size_list_of_strings_with_null_indices() {
+        let strings = StringArray::from_iter_values((0..24).map(|v| format!("s{v}")));
+        let lists = fixed_size_list_of(Arc::new(strings), 4).slice(1, 5);
+        let indices = UInt32Array::from(vec![Some(4), None, Some(0)]);
+
+        let taken = take(&lists, &indices, None).unwrap();
+
+        let taken = taken.as_fixed_size_list();
+        assert_eq!(taken.len(), 3);
+        assert!(taken.is_null(1));
+        let values: Vec<_> = taken.values().as_string::<i32>().iter().collect();
+        let (taken_4, taken_0) = (["s20", "s21", "s22", "s23"], ["s4", "s5", "s6", "s7"]);
+        let expected: Vec<_> = (taken_4.map(Some).into_iter())
+            .chain([None; 4])
+            .chain(taken_0.map(Some))
+            .collect();
+        assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn test_take_fixed_size_list_of_overlapping_list_views_shares_their_values() {
+        let views: ArrayRef = Arc::new(ListViewArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            vec![0; 64].into(),
+            vec![4096; 64].into(),
+            Arc::new(Int32Array::from_iter_values(0..4096)),
+            None,
+        ));
+        let field = Arc::new(Field::new("views", views.data_type().clone(), true));
+        let structs: ArrayRef = Arc::new(StructArray::from(vec![(field, Arc::clone(&views))]));
+        let indices = UInt32Array::from_iter_values((0..16).rev());
+        for child in [views, structs] {
+            let taken = take(&fixed_size_list_of(child, 4), &indices, None).unwrap();
+
+            let taken = taken.as_fixed_size_list().values();
+            let views = match taken.as_struct_opt() {
+                Some(structs) => structs.column(0).as_list_view::<i32>(),
+                None => taken.as_list_view::<i32>(),
+            };
+            assert_eq!(views.len(), 64);
+            assert_eq!(views.values().len(), 4096);
+            assert!((0..64).all(|row| views.value_size(row) == 4096));
+        }
+    }
+
+    #[test]
+    fn test_take_fixed_size_list_of_run_end_encoded_values() {
+        let runs = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![4, 6, 12]),
+            &Int32Array::from(vec![10, 20, 30]),
+        )
+        .unwrap();
+        let lists = fixed_size_list_of(Arc::new(runs), 4);
+
+        let taken = take(&lists, &UInt32Array::from(vec![2, 1, 0]), None).unwrap();
+
+        let runs = taken.as_fixed_size_list().values().as_run::<Int32Type>();
+        let values = runs.values().as_primitive::<Int32Type>();
+        let decoded: Vec<_> = (0..runs.len())
+            .map(|i| values.value(runs.get_physical_index(i)))
+            .collect();
+        assert_eq!(decoded, [30, 30, 30, 30, 20, 20, 30, 30, 10, 10, 10, 10]);
+        assert_eq!(runs.run_ends().values(), &[4, 6, 8, 12]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Out-of-bounds index 3")]
+    fn test_take_fixed_size_list_of_booleans_out_of_bounds() {
+        let lists = fixed_size_list_of(Arc::new(BooleanArray::from(vec![true; 12])), 4);
+        take(&lists, &UInt32Array::from(vec![3]), None).unwrap();
     }
 }
