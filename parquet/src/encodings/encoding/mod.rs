@@ -20,10 +20,13 @@ pub use alp_encoder::AlpEncoder;
 pub use byte_stream_split_encoder::{ByteStreamSplitEncoder, VariableWidthByteStreamSplitEncoder};
 use bytes::Bytes;
 pub use dict_encoder::DictEncoder;
+pub(crate) use pfor_encoder::PforEncoder;
 
 mod alp_encoder;
 mod byte_stream_split_encoder;
 mod dict_encoder;
+mod pfor_encoder;
+mod pfor_plan;
 
 // ----------------------------------------------------------------------
 // Encoders
@@ -89,6 +92,13 @@ pub(crate) fn get_encoder_with_properties<T: DataType>(
 
 pub(crate) mod private {
     use super::*;
+    use crate::file::properties::DEFAULT_PFOR_DELTA_ENABLED;
+
+    /// Whether a PFOR column may difference its vectors, from the column's properties if it has
+    /// them.
+    fn pfor_delta_enabled(options: Option<&ResolvedColumnProperties>) -> bool {
+        options.map_or(DEFAULT_PFOR_DELTA_ENABLED, |props| props.pfor_delta_enabled)
+    }
 
     /// A trait that allows getting an [`Encoder`] implementation for a [`DataType`]
     /// with the corresponding [`ParquetValueType`]. This is necessary to support
@@ -170,6 +180,13 @@ pub(crate) mod private {
                     T::get_physical_type()
                 ));
             }
+            Encoding::PFOR => {
+                return Err(general_err!(
+                    "Encoding {} only supports INT32 and INT64, got {}",
+                    encoding,
+                    T::get_physical_type()
+                ));
+            }
             #[expect(deprecated, reason = "BIT_PACKED is the encoding we reject here")]
             e @ Encoding::BIT_PACKED => return Err(nyi_err!("Encoding {} is not supported", e)),
         };
@@ -177,8 +194,43 @@ pub(crate) mod private {
     }
 
     impl GetEncoder for bool {}
-    impl GetEncoder for i32 {}
-    impl GetEncoder for i64 {}
+    impl GetEncoder for i32 {
+        #[expect(
+            private_interfaces,
+            reason = "this trait is not nameable outside the crate"
+        )]
+        fn get_encoder<T: DataType<T = Self>>(
+            descr: &ColumnDescPtr,
+            encoding: Encoding,
+            options: Option<&ResolvedColumnProperties>,
+        ) -> Result<Box<dyn Encoder<T>>> {
+            match encoding {
+                Encoding::PFOR => Ok(Box::new(
+                    PforEncoder::new().with_delta_enabled(pfor_delta_enabled(options))?,
+                )),
+                _ => get_encoder_default(descr, encoding, options),
+            }
+        }
+    }
+
+    impl GetEncoder for i64 {
+        #[expect(
+            private_interfaces,
+            reason = "this trait is not nameable outside the crate"
+        )]
+        fn get_encoder<T: DataType<T = Self>>(
+            descr: &ColumnDescPtr,
+            encoding: Encoding,
+            options: Option<&ResolvedColumnProperties>,
+        ) -> Result<Box<dyn Encoder<T>>> {
+            match encoding {
+                Encoding::PFOR => Ok(Box::new(
+                    PforEncoder::new().with_delta_enabled(pfor_delta_enabled(options))?,
+                )),
+                _ => get_encoder_default(descr, encoding, options),
+            }
+        }
+    }
     impl GetEncoder for Int96 {}
     impl GetEncoder for ByteArray {}
     impl GetEncoder for FixedLenByteArray {}
@@ -1198,6 +1250,11 @@ mod tests {
                     "Encoding ALP only supports FLOAT and DOUBLE, got {}",
                     T::get_physical_type()
                 ))
+            } else if encoding == Encoding::PFOR {
+                Some(general_err!(
+                    "Encoding PFOR only supports INT32 and INT64, got {}",
+                    T::get_physical_type()
+                ))
             } else {
                 Some(unsupported_column_encoding(
                     encoding,
@@ -1215,6 +1272,7 @@ mod tests {
             Encoding::DELTA_BYTE_ARRAY,
             Encoding::BYTE_STREAM_SPLIT,
             Encoding::ALP,
+            Encoding::PFOR,
         ];
         for physical in [
             Type::BOOLEAN,
@@ -1232,6 +1290,7 @@ mod tests {
                     Encoding::PLAIN,
                     Encoding::DELTA_BINARY_PACKED,
                     Encoding::BYTE_STREAM_SPLIT,
+                    Encoding::PFOR,
                 ],
                 Type::INT96 => &[Encoding::PLAIN],
                 Type::FLOAT | Type::DOUBLE => {
