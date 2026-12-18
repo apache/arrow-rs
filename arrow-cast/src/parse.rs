@@ -733,9 +733,6 @@ fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
     }
     // The year substring is the sign and the digits (but not the separator),
     // e.g. for "+10999-12-31", hyphen is 5 and s[..6] is "+10999".
-    if !rest[..hyphen].bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
     let year: i32 = string[..hyphen + 1].parse().ok()?;
     // The remainder should begin with a '-' which we strip off, leaving the month-day part.
     let remainder = string[hyphen + 1..].strip_prefix('-')?;
