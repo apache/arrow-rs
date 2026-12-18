@@ -50,11 +50,15 @@ use DataType::*;
 /// uncompressed length may be set to -1 to indicate that the data that
 /// follows is not compressed, which can be useful for cases where
 /// compression does not yield appreciable savings.
+///
+/// Data that is not decompressed is returned as a slice of `a_data`, or copied
+/// into a buffer of its own if `copy_buffers` is true.
 fn read_buffer(
     buf: &crate::Buffer,
     a_data: &Buffer,
     compression_codec: Option<CompressionCodec>,
     decompression_context: &mut DecompressionContext,
+    copy_buffers: bool,
 ) -> Result<Buffer, ArrowError> {
     let start_offset = buf.offset() as usize;
     let buf_data = a_data
@@ -62,9 +66,10 @@ fn read_buffer(
         .map_err(|e| ArrowError::IpcError(e.to_string()))?;
     // corner case: empty buffer
     match (buf_data.is_empty(), compression_codec) {
+        (true, _) | (_, None) if copy_buffers => Ok(Buffer::from_slice_ref(buf_data.as_slice())),
         (true, _) | (_, None) => Ok(buf_data),
         (false, Some(decompressor)) => {
-            decompressor.decompress_to_buffer(&buf_data, decompression_context)
+            decompressor.decompress_to_buffer(&buf_data, decompression_context, copy_buffers)
         }
     }
 }
@@ -475,6 +480,9 @@ pub struct RecordBatchDecoder<'a> {
     /// Are buffers required to already be aligned? See
     /// [`RecordBatchDecoder::with_require_alignment`] for details
     require_alignment: bool,
+    /// Does every buffer get an allocation of its own? See
+    /// [`RecordBatchDecoder::with_copy_buffers`] for details
+    copy_buffers: bool,
     /// Should validation be skipped when reading data? Defaults to false.
     ///
     /// See [`FileDecoder::with_skip_validation`] for details.
@@ -514,6 +522,7 @@ impl<'a> RecordBatchDecoder<'a> {
             buffers: buffers.iter(),
             projection: None,
             require_alignment: false,
+            copy_buffers: false,
             skip_validation: UnsafeFlag::new(),
         })
     }
@@ -534,6 +543,15 @@ impl<'a> RecordBatchDecoder<'a> {
     /// if necessary.
     pub fn with_require_alignment(mut self, require_alignment: bool) -> Self {
         self.require_alignment = require_alignment;
+        self
+    }
+
+    /// Set copy_buffers (default: false)
+    ///
+    /// If true, buffers stored uncompressed are copied out of `buf` instead of
+    /// being zero-copy slices of it, so the decoded arrays do not keep `buf` alive.
+    pub fn with_copy_buffers(mut self, copy_buffers: bool) -> Self {
+        self.copy_buffers = copy_buffers;
         self
     }
 
@@ -648,6 +666,7 @@ impl<'a> RecordBatchDecoder<'a> {
             self.data,
             self.compression,
             &mut self.decompression_context,
+            self.copy_buffers,
         )
     }
 
@@ -855,6 +874,30 @@ pub fn read_dictionary_impl(
     require_alignment: bool,
     skip_validation: UnsafeFlag,
 ) -> Result<(), ArrowError> {
+    read_dictionary_with_options(
+        buf,
+        batch,
+        schema,
+        dictionaries_by_id,
+        metadata,
+        require_alignment,
+        false,
+        skip_validation,
+    )
+}
+
+/// [`read_dictionary_impl`] with [`RecordBatchDecoder::with_copy_buffers`] as well
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn read_dictionary_with_options(
+    buf: &Buffer,
+    batch: crate::DictionaryBatch,
+    schema: &Schema,
+    dictionaries_by_id: &mut HashMap<i64, ArrayRef>,
+    metadata: &MetadataVersion,
+    require_alignment: bool,
+    copy_buffers: bool,
+    skip_validation: UnsafeFlag,
+) -> Result<(), ArrowError> {
     let id = batch.id();
 
     let dictionary_values = get_dictionary_values(
@@ -864,6 +907,7 @@ pub fn read_dictionary_impl(
         dictionaries_by_id,
         metadata,
         require_alignment,
+        copy_buffers,
         skip_validation,
     )?;
 
@@ -947,6 +991,7 @@ fn child_field_with_dict_id(data_type: &DataType, id: i64) -> Option<&Field> {
 /// Given a dictionary batch IPC message/body along with the full state of a
 /// stream including schema, dictionary cache, metadata, and other flags, this
 /// function will parse the buffer into an array of dictionary values.
+#[expect(clippy::too_many_arguments)]
 fn get_dictionary_values(
     buf: &Buffer,
     batch: crate::DictionaryBatch,
@@ -954,6 +999,7 @@ fn get_dictionary_values(
     dictionaries_by_id: &HashMap<i64, ArrayRef>,
     metadata: &MetadataVersion,
     require_alignment: bool,
+    copy_buffers: bool,
     skip_validation: UnsafeFlag,
 ) -> Result<ArrayRef, ArrowError> {
     let id = batch.id();
@@ -983,6 +1029,7 @@ fn get_dictionary_values(
                 metadata,
             )?
             .with_require_alignment(require_alignment)
+            .with_copy_buffers(copy_buffers)
             .with_skip_validation(skip_validation)
             .read_record_batch()?;
 
@@ -1126,6 +1173,7 @@ pub struct FileDecoder {
     version: MetadataVersion,
     projection: Option<Vec<usize>>,
     require_alignment: bool,
+    copy_buffers: bool,
     skip_validation: UnsafeFlag,
 }
 
@@ -1138,6 +1186,7 @@ impl FileDecoder {
             dictionaries: Default::default(),
             projection: None,
             require_alignment: false,
+            copy_buffers: false,
             skip_validation: UnsafeFlag::new(),
         }
     }
@@ -1162,6 +1211,12 @@ impl FileDecoder {
     /// [`arrow_data::ArrayData`].
     pub fn with_require_alignment(mut self, require_alignment: bool) -> Self {
         self.require_alignment = require_alignment;
+        self
+    }
+
+    /// See [`RecordBatchDecoder::with_copy_buffers`] (default: false)
+    pub fn with_copy_buffers(mut self, copy_buffers: bool) -> Self {
+        self.copy_buffers = copy_buffers;
         self
     }
 
@@ -1198,13 +1253,14 @@ impl FileDecoder {
         match message.header_type() {
             crate::MessageHeader::DictionaryBatch => {
                 let batch = message.header_as_dictionary_batch().unwrap();
-                read_dictionary_impl(
+                read_dictionary_with_options(
                     &buf.slice(block.metaDataLength() as _),
                     batch,
                     &self.schema,
                     &mut self.dictionaries,
                     &message.version(),
                     self.require_alignment,
+                    self.copy_buffers,
                     self.skip_validation.clone(),
                 )
             }
@@ -1239,6 +1295,7 @@ impl FileDecoder {
                 )?
                 .with_projection(self.projection.as_deref())
                 .with_require_alignment(self.require_alignment)
+                .with_copy_buffers(self.copy_buffers)
                 .with_skip_validation(self.skip_validation.clone())
                 .read_record_batch()
                 .map(Some)
@@ -1829,6 +1886,7 @@ impl<R: Read> StreamReader<R> {
                     &self.schema,
                     &self.dictionaries_by_id,
                     &version,
+                    false,
                     false,
                     self.skip_validation.clone(),
                 )?;
@@ -4607,5 +4665,212 @@ mod tests {
             err.to_string().contains("Unexpected end of stream"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A batch with each kind of buffer decoding builds: validity, offsets, values, view
+    /// data, list and struct children, and dictionary values. All are too small for
+    /// compressing them to make them smaller, so a compressed batch stores them as they
+    /// are, except `repeated`'s values, which do compress.
+    fn copy_buffers_batch() -> RecordBatch {
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1), None]),
+            None,
+            Some(vec![Some(3)]),
+        ]);
+        let structs = StructArray::from(vec![
+            (
+                Arc::new(Field::new("s", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![Some("x"), None, Some("z")])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("i", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![None, Some(10), Some(20)])) as ArrayRef,
+            ),
+        ]);
+        let views = StringViewArray::from(vec![
+            Some("longer than a view's inline twelve bytes"),
+            None,
+            Some("short"),
+        ]);
+        let dictionary = DictionaryArray::<Int32Type>::from_iter(["hello", "hello", "world"]);
+        let repeated = StringArray::from(vec!["the quick brown fox ".repeat(64); 3]);
+        RecordBatch::try_from_iter([
+            (
+                "int32",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+            ),
+            (
+                "utf8",
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])) as _,
+            ),
+            (
+                "empty_utf8",
+                Arc::new(StringArray::from(vec!["", "", ""])) as _,
+            ),
+            ("utf8_view", Arc::new(views) as _),
+            ("list", Arc::new(list) as _),
+            ("struct", Arc::new(structs) as _),
+            ("dictionary", Arc::new(dictionary) as _),
+            ("repeated", Arc::new(repeated) as _),
+        ])
+        .unwrap()
+    }
+
+    /// How many buffers of `batch`, its children's, null buffers and dictionary values
+    /// included, are slices of `input`'s allocation, and how many are not.
+    fn buffers_sharing(batch: &RecordBatch, input: &Buffer) -> (usize, usize) {
+        fn count(data: &ArrayData, input: &Buffer, counts: &mut (usize, usize)) {
+            let nulls = data.nulls().map(|nulls| nulls.buffer());
+            for buffer in data.buffers().iter().chain(nulls) {
+                if buffer.data_ptr() == input.data_ptr() {
+                    counts.0 += 1;
+                } else {
+                    counts.1 += 1;
+                }
+            }
+            for child in data.child_data() {
+                count(child, input, counts);
+            }
+        }
+        let mut counts = (0, 0);
+        for column in batch.columns() {
+            count(&column.to_data(), input, &mut counts);
+        }
+        counts
+    }
+
+    /// With `copy_buffers`, no buffer is a slice of the input; without it, the buffers
+    /// that are not decompressed are. Under a codec some buffers are decompressed, which
+    /// shows that the batch has buffers on both paths.
+    fn check_copy_buffers(
+        decoded: &RecordBatch,
+        input: &Buffer,
+        compression: Option<crate::CompressionType>,
+        copy_buffers: bool,
+    ) {
+        assert_eq!(decoded, &copy_buffers_batch());
+        let (shared, own) = buffers_sharing(decoded, input);
+        if copy_buffers {
+            assert_eq!(shared, 0, "buffers sharing the input");
+        } else {
+            assert_ne!(shared, 0, "the default decodes zero-copy");
+            if compression.is_some() {
+                assert_ne!(own, 0, "no buffer was decompressed");
+            }
+        }
+    }
+
+    fn copy_buffers_write_options(compression: Option<crate::CompressionType>) -> IpcWriteOptions {
+        IpcWriteOptions::default()
+            .try_with_compression(compression)
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::uncompressed(None)]
+    #[cfg_attr(feature = "lz4", case::lz4(Some(crate::CompressionType::LZ4_FRAME)))]
+    #[cfg_attr(feature = "zstd", case::zstd(Some(crate::CompressionType::ZSTD)))]
+    fn test_stream_decoder_copy_buffers(
+        #[case] compression: Option<crate::CompressionType>,
+        #[values(false, true)] copy_buffers: bool,
+    ) {
+        let batch = copy_buffers_batch();
+        let mut out = Vec::new();
+        let options = copy_buffers_write_options(compression);
+        let mut writer =
+            crate::writer::StreamWriter::try_new_with_options(&mut out, &batch.schema(), options)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let input = Buffer::from_vec(out);
+        let mut remaining = input.clone();
+        let mut decoder = StreamDecoder::new().with_copy_buffers(copy_buffers);
+        let decoded = loop {
+            if let Some(decoded) = decoder.decode(&mut remaining).unwrap() {
+                break decoded;
+            }
+        };
+        check_copy_buffers(&decoded, &input, compression, copy_buffers);
+    }
+
+    #[rstest]
+    #[case::uncompressed(None)]
+    #[cfg_attr(feature = "lz4", case::lz4(Some(crate::CompressionType::LZ4_FRAME)))]
+    #[cfg_attr(feature = "zstd", case::zstd(Some(crate::CompressionType::ZSTD)))]
+    fn test_file_decoder_copy_buffers(
+        #[case] compression: Option<crate::CompressionType>,
+        #[values(false, true)] copy_buffers: bool,
+    ) {
+        let batch = copy_buffers_batch();
+        let mut out = Vec::new();
+        let options = copy_buffers_write_options(compression);
+        let mut writer =
+            crate::writer::FileWriter::try_new_with_options(&mut out, &batch.schema(), options)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let input = Buffer::from_vec(out);
+        let trailer_start = input.len() - 10;
+        let footer_len = read_footer_length(input[trailer_start..].try_into().unwrap()).unwrap();
+        let footer = root_as_footer(&input[trailer_start - footer_len..trailer_start]).unwrap();
+        let mut decoder =
+            FileDecoder::new(batch.schema(), footer.version()).with_copy_buffers(copy_buffers);
+        let block_data = |block: &Block| {
+            let block_len = block.bodyLength() as usize + block.metaDataLength() as usize;
+            input.slice_with_length(block.offset() as _, block_len)
+        };
+        for block in footer.dictionaries().iter().flatten() {
+            decoder.read_dictionary(block, &block_data(block)).unwrap();
+        }
+        let block = footer.recordBatches().unwrap().get(0);
+        let decoded = decoder
+            .read_record_batch(block, &block_data(block))
+            .unwrap()
+            .unwrap();
+        check_copy_buffers(&decoded, &input, compression, copy_buffers);
+    }
+
+    /// Copies are allocated aligned, so they pass `require_alignment` whatever the
+    /// alignment of the input.
+    #[test]
+    fn test_copy_buffers_satisfy_require_alignment() {
+        let batch = RecordBatch::try_from_iter(vec![(
+            "i32",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as _,
+        )])
+        .unwrap();
+        let (_, encoded) = IpcDataGenerator {}
+            .encode(
+                &batch,
+                &mut DictionaryTracker::new(false),
+                &Default::default(),
+                &mut Default::default(),
+            )
+            .unwrap();
+        let message = root_as_message(&encoded.ipc_message).unwrap();
+
+        let mut buffer = MutableBuffer::with_capacity(encoded.arrow_data.len() + 1);
+        buffer.push(0_u8);
+        buffer.extend_from_slice(&encoded.arrow_data);
+        let unaligned = Buffer::from(buffer).slice(1);
+        assert_ne!(unaligned.as_ptr().align_offset(8), 0);
+
+        let decoded = RecordBatchDecoder::try_new(
+            &unaligned,
+            message.header_as_record_batch().unwrap(),
+            batch.schema(),
+            &Default::default(),
+            &message.version(),
+        )
+        .unwrap()
+        .with_require_alignment(true)
+        .with_copy_buffers(true)
+        .read_record_batch()
+        .unwrap();
+        assert_eq!(decoded, batch);
     }
 }

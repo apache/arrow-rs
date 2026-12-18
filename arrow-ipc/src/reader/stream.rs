@@ -12,7 +12,7 @@ use arrow_data::UnsafeFlag;
 use arrow_schema::{ArrowError, SchemaRef};
 
 use crate::convert::MessageBuffer;
-use crate::reader::{MAX_PREALLOC_BYTES, RecordBatchDecoder, read_dictionary_impl};
+use crate::reader::{MAX_PREALLOC_BYTES, RecordBatchDecoder, read_dictionary_with_options};
 use crate::{CONTINUATION_MARKER, MessageHeader};
 
 /// A low-level interface for reading [`RecordBatch`] data from a stream of bytes
@@ -30,6 +30,8 @@ pub struct StreamDecoder {
     buf: MutableBuffer,
     /// Whether or not array data in input buffers are required to be aligned
     require_alignment: bool,
+    /// Whether buffers stored uncompressed are copied into allocations of their own
+    copy_buffers: bool,
     /// Should validation be skipped when reading data? Defaults to false.
     ///
     /// See [`StreamDecoder::with_skip_validation`] for details.
@@ -92,6 +94,12 @@ impl StreamDecoder {
     /// [`arrow_data::ArrayData`].
     pub fn with_require_alignment(mut self, require_alignment: bool) -> Self {
         self.require_alignment = require_alignment;
+        self
+    }
+
+    /// See [`RecordBatchDecoder::with_copy_buffers`] (default: false)
+    pub fn with_copy_buffers(mut self, copy_buffers: bool) -> Self {
+        self.copy_buffers = copy_buffers;
         self
     }
 
@@ -249,6 +257,7 @@ impl StreamDecoder {
                                 &version,
                             )?
                             .with_require_alignment(self.require_alignment)
+                            .with_copy_buffers(self.copy_buffers)
                             .with_skip_validation(self.skip_validation.clone())
                             .read_record_batch()?;
                             self.state = DecoderState::default();
@@ -259,13 +268,14 @@ impl StreamDecoder {
                             let schema = self.schema.as_deref().ok_or_else(|| {
                                 ArrowError::IpcError("Missing schema".to_string())
                             })?;
-                            read_dictionary_impl(
+                            read_dictionary_with_options(
                                 &body,
                                 dictionary,
                                 schema,
                                 &mut self.dictionaries,
                                 &version,
                                 self.require_alignment,
+                                self.copy_buffers,
                                 self.skip_validation.clone(),
                             )?;
                             self.state = DecoderState::default();

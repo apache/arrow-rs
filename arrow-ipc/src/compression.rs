@@ -273,10 +273,14 @@ impl CompressionCodec {
     /// [8 bytes]:         uncompressed length
     /// [remaining bytes]: compressed data stream
     /// ```
+    ///
+    /// Data stored uncompressed is returned as a slice of `input`, or copied into a
+    /// buffer of its own if `copy_uncompressed` is true.
     pub(crate) fn decompress_to_buffer(
         &self,
         input: &Buffer,
         context: &mut DecompressionContext,
+        copy_uncompressed: bool,
     ) -> Result<Buffer, ArrowError> {
         // read the first 8 bytes to determine if the data is
         // compressed
@@ -286,7 +290,12 @@ impl CompressionCodec {
             Buffer::from([])
         } else if decompressed_length == LENGTH_NO_COMPRESSED_DATA {
             // no compression
-            input.slice(LENGTH_OF_PREFIX_DATA as usize)
+            let data = input.slice(LENGTH_OF_PREFIX_DATA as usize);
+            if copy_uncompressed {
+                Buffer::from_slice_ref(data.as_slice())
+            } else {
+                data
+            }
         } else if let Ok(decompressed_length) = usize::try_from(decompressed_length) {
             // decompress data using the codec
             let input_data = &input[(LENGTH_OF_PREFIX_DATA as usize)..];
