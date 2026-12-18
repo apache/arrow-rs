@@ -5,9 +5,10 @@
 //! Codec for Mapping Avro and Arrow types.
 
 use crate::schema::{
-    AVRO_ENUM_SYMBOLS_METADATA_KEY, AVRO_FIELD_DEFAULT_METADATA_KEY, AVRO_NAME_METADATA_KEY,
-    AVRO_NAMESPACE_METADATA_KEY, Array, Attributes, ComplexType, Enum, Fixed, Map, Nullability,
-    PrimitiveType, Record, Schema, Type, TypeName, make_full_name,
+    AVRO_DOC_METADATA_KEY, AVRO_ENUM_SYMBOLS_METADATA_KEY, AVRO_FIELD_DEFAULT_METADATA_KEY,
+    AVRO_NAME_METADATA_KEY, AVRO_NAMESPACE_METADATA_KEY, Array, Attributes, ComplexType, Enum,
+    Fixed, Map, Nullability, PrimitiveType, Record, SCHEMA_METADATA_KEY, Schema, Type, TypeName,
+    make_full_name,
 };
 use arrow_schema::{
     ArrowError, DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType, Field, Fields,
@@ -1389,11 +1390,41 @@ fn union_first_duplicate<'a>(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolverTarget {
+    Reader,
+    Writer,
+}
+
+fn is_decimal_codec(codec: &Codec) -> bool {
+    match codec {
+        Codec::Decimal(..) => true,
+        #[cfg(feature = "avro_custom_types")]
+        Codec::RunEndEncoded(values, _) => is_decimal_codec(values.codec()),
+        _ => false,
+    }
+}
+
+fn is_reserved_field_attribute(key: &str, codec: &Codec) -> bool {
+    matches!(
+        key,
+        AVRO_NAME_METADATA_KEY
+            | AVRO_NAMESPACE_METADATA_KEY
+            | AVRO_DOC_METADATA_KEY
+            | AVRO_FIELD_DEFAULT_METADATA_KEY
+            | AVRO_ENUM_SYMBOLS_METADATA_KEY
+            | SCHEMA_METADATA_KEY
+            | "logicalType"
+    ) || key.starts_with("ARROW:")
+        || (key == "size" && is_decimal_codec(codec))
+}
+
 /// Resolves Avro type names to [`AvroDataType`]
 ///
 /// See <https://avro.apache.org/docs/1.11.1/specification/#names>
 struct Maker<'a> {
     resolver: Resolver<'a>,
+    writer_resolver: Resolver<'a>,
     use_utf8view: bool,
     strict_mode: bool,
     tz: Tz,
@@ -1403,6 +1434,7 @@ impl<'a> Maker<'a> {
     fn new(use_utf8view: bool, strict_mode: bool, tz: Tz) -> Self {
         Self {
             resolver: Default::default(),
+            writer_resolver: Default::default(),
             use_utf8view,
             strict_mode,
             tz,
@@ -1416,6 +1448,41 @@ impl<'a> Maker<'a> {
             let mut inner = (*values).clone();
             inner.nullability = Some(nb);
             dt.codec = Codec::RunEndEncoded(Arc::new(inner), bits);
+        }
+    }
+
+    fn merge_field_attributes(dt: &mut AvroDataType, field: &crate::schema::Field<'_>) {
+        for (k, v) in &field.additional {
+            if !is_reserved_field_attribute(k.as_ref(), &dt.codec)
+                && !dt.metadata.contains_key(k.as_ref())
+            {
+                dt.metadata.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+
+    fn resolve_named_type(
+        &self,
+        target: ResolverTarget,
+        name: &str,
+        namespace: Option<&'a str>,
+    ) -> Result<AvroDataType, ArrowError> {
+        match target {
+            ResolverTarget::Reader => self.resolver.resolve(name, namespace),
+            ResolverTarget::Writer => self.writer_resolver.resolve(name, namespace),
+        }
+    }
+
+    fn register_named_type(
+        &mut self,
+        target: ResolverTarget,
+        name: &'a str,
+        namespace: Option<&'a str>,
+        schema: AvroDataType,
+    ) {
+        match target {
+            ResolverTarget::Reader => self.resolver.register(name, namespace, schema),
+            ResolverTarget::Writer => self.writer_resolver.register(name, namespace, schema),
         }
     }
 
@@ -1448,20 +1515,39 @@ impl<'a> Maker<'a> {
         schema: &'s Schema<'a>,
         namespace: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
+        self.parse_type_with_resolver(schema, namespace, ResolverTarget::Reader)
+    }
+
+    fn parse_writer_type<'s>(
+        &mut self,
+        schema: &'s Schema<'a>,
+        namespace: Option<&'a str>,
+    ) -> Result<AvroDataType, ArrowError> {
+        self.parse_type_with_resolver(schema, namespace, ResolverTarget::Writer)
+    }
+
+    fn parse_type_with_resolver<'s>(
+        &mut self,
+        schema: &'s Schema<'a>,
+        namespace: Option<&'a str>,
+        target: ResolverTarget,
+    ) -> Result<AvroDataType, ArrowError> {
         match schema {
             Schema::TypeName(TypeName::Primitive(p)) => Ok(AvroDataType::new(
                 Codec::from(*p).with_utf8view(self.use_utf8view),
                 Default::default(),
                 None,
             )),
-            Schema::TypeName(TypeName::Ref(name)) => self.resolver.resolve(name, namespace),
+            Schema::TypeName(TypeName::Ref(name)) => {
+                self.resolve_named_type(target, name, namespace)
+            }
             Schema::Union(f) => {
                 let null = f
                     .iter()
                     .position(|x| x == &Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)));
                 match (f.len() == 2, null) {
                     (true, Some(0)) => {
-                        let mut field = self.parse_type(&f[1], namespace)?;
+                        let mut field = self.parse_type_with_resolver(&f[1], namespace, target)?;
                         field.nullability = Some(Nullability::NullFirst);
                         #[cfg(feature = "avro_custom_types")]
                         Self::propagate_nullability_into_ree(&mut field, Nullability::NullFirst);
@@ -1474,7 +1560,7 @@ impl<'a> Maker<'a> {
                                     .to_string(),
                             ));
                         }
-                        let mut field = self.parse_type(&f[0], namespace)?;
+                        let mut field = self.parse_type_with_resolver(&f[0], namespace, target)?;
                         field.nullability = Some(Nullability::NullSecond);
                         #[cfg(feature = "avro_custom_types")]
                         Self::propagate_nullability_into_ree(&mut field, Nullability::NullSecond);
@@ -1497,7 +1583,7 @@ impl<'a> Maker<'a> {
                 // Parse all branches
                 let children: Vec<AvroDataType> = f
                     .iter()
-                    .map(|s| self.parse_type(s, namespace))
+                    .map(|s| self.parse_type_with_resolver(s, namespace, target))
                     .collect::<Result<_, _>>()?;
                 // Build Arrow layout once here
                 let union_fields = build_union_fields(&children)?;
@@ -1515,9 +1601,12 @@ impl<'a> Maker<'a> {
                         .fields
                         .iter()
                         .map(|field| {
+                            let mut data_type =
+                                self.parse_type_with_resolver(&field.r#type, namespace, target)?;
+                            Self::merge_field_attributes(&mut data_type, field);
                             Ok(AvroField {
                                 name: field.name.to_string(),
-                                data_type: self.parse_type(&field.r#type, namespace)?,
+                                data_type,
                             })
                         })
                         .collect::<Result<_, ArrowError>>()?;
@@ -1531,11 +1620,12 @@ impl<'a> Maker<'a> {
                         metadata,
                         resolution: None,
                     };
-                    self.resolver.register(r.name, namespace, field.clone());
+                    self.register_named_type(target, r.name, namespace, field.clone());
                     Ok(field)
                 }
                 ComplexType::Array(a) => {
-                    let field = self.parse_type(a.items.as_ref(), namespace)?;
+                    let field =
+                        self.parse_type_with_resolver(a.items.as_ref(), namespace, target)?;
                     Ok(AvroDataType {
                         nullability: None,
                         metadata: a.attributes.field_metadata(),
@@ -1633,7 +1723,7 @@ impl<'a> Maker<'a> {
                             resolution: None,
                         },
                     };
-                    self.resolver.register(f.name, namespace, field.clone());
+                    self.register_named_type(target, f.name, namespace, field.clone());
                     Ok(field)
                 }
                 ComplexType::Enum(e) => {
@@ -1658,11 +1748,11 @@ impl<'a> Maker<'a> {
                         codec: Codec::Enum(symbols),
                         resolution: None,
                     };
-                    self.resolver.register(e.name, namespace, field.clone());
+                    self.register_named_type(target, e.name, namespace, field.clone());
                     Ok(field)
                 }
                 ComplexType::Map(m) => {
-                    let val = self.parse_type(&m.values, namespace)?;
+                    let val = self.parse_type_with_resolver(&m.values, namespace, target)?;
                     Ok(AvroDataType {
                         nullability: None,
                         metadata: m.attributes.field_metadata(),
@@ -1672,7 +1762,11 @@ impl<'a> Maker<'a> {
                 }
             },
             Schema::Type(t) => {
-                let mut field = self.parse_type(&Schema::TypeName(t.r#type.clone()), namespace)?;
+                let mut field = self.parse_type_with_resolver(
+                    &Schema::TypeName(t.r#type.clone()),
+                    namespace,
+                    target,
+                )?;
                 // https://avro.apache.org/docs/1.11.1/specification/#logical-types
                 match (t.attributes.logical_type, &mut field.codec) {
                     (Some("decimal"), c @ Codec::Binary) => {
@@ -1940,7 +2034,13 @@ impl<'a> Maker<'a> {
             (
                 Schema::Complex(ComplexType::Fixed(writer_fixed)),
                 Schema::Complex(ComplexType::Fixed(reader_fixed)),
-            ) => self.resolve_fixed(writer_fixed, reader_fixed, reader_schema, namespace),
+            ) => self.resolve_fixed(
+                writer_fixed,
+                reader_fixed,
+                writer_schema,
+                reader_schema,
+                namespace,
+            ),
             (
                 Schema::Complex(ComplexType::Record(writer_record)),
                 Schema::Complex(ComplexType::Record(reader_record)),
@@ -1948,7 +2048,13 @@ impl<'a> Maker<'a> {
             (
                 Schema::Complex(ComplexType::Enum(writer_enum)),
                 Schema::Complex(ComplexType::Enum(reader_enum)),
-            ) => self.resolve_enums(writer_enum, reader_enum, reader_schema, namespace),
+            ) => self.resolve_enums(
+                writer_enum,
+                reader_enum,
+                writer_schema,
+                reader_schema,
+                namespace,
+            ),
             (Schema::TypeName(TypeName::Ref(_)), _) => self.parse_type(reader_schema, namespace),
             (_, Schema::TypeName(TypeName::Ref(_))) => self.parse_type(reader_schema, namespace),
             _ => Err(ArrowError::NotYetImplemented(
@@ -2071,6 +2177,7 @@ impl<'a> Maker<'a> {
         &mut self,
         writer_fixed: &Fixed<'a>,
         reader_fixed: &Fixed<'a>,
+        writer_schema: &'s Schema<'a>,
         reader_schema: &'s Schema<'a>,
         namespace: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
@@ -2089,6 +2196,7 @@ impl<'a> Maker<'a> {
                 reader_fixed.name, writer_fixed.size, reader_fixed.size
             )));
         }
+        self.parse_writer_type(writer_schema, namespace)?;
         self.parse_type(reader_schema, namespace)
     }
 
@@ -2180,6 +2288,7 @@ impl<'a> Maker<'a> {
         &mut self,
         writer_enum: &Enum<'a>,
         reader_enum: &Enum<'a>,
+        writer_schema: &Schema<'a>,
         reader_schema: &Schema<'a>,
         namespace: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
@@ -2192,6 +2301,7 @@ impl<'a> Maker<'a> {
             reader_enum.namespace,
             &reader_enum.aliases,
         )?;
+        self.parse_writer_type(writer_schema, namespace)?;
         if writer_enum.symbols == reader_enum.symbols {
             return self.parse_type(reader_schema, namespace);
         }
@@ -2283,6 +2393,27 @@ impl<'a> Maker<'a> {
             named_type_namespace(writer_record.name, writer_record.namespace, namespace);
         let reader_ns =
             named_type_namespace(reader_record.name, reader_record.namespace, namespace);
+        // Parse writer field types against the dedicated writer resolver so writer-side named
+        // definitions cannot overwrite resolved reader definitions in `self.resolver`.
+        let writer_field_dts: Vec<AvroDataType> = writer_record
+            .fields
+            .iter()
+            .map(|writer_field| self.parse_writer_type(&writer_field.r#type, writer_ns))
+            .collect::<Result<_, _>>()?;
+        let writer_avro_fields: Arc<[AvroField]> = writer_record
+            .fields
+            .iter()
+            .zip(writer_field_dts.iter())
+            .map(|(f, dt)| AvroField {
+                name: f.name.to_string(),
+                data_type: dt.clone(),
+            })
+            .collect();
+        self.writer_resolver.register(
+            writer_record.name,
+            writer_ns,
+            AvroDataType::new(Codec::Struct(writer_avro_fields), Default::default(), None),
+        );
         let mut reader_md = reader_record.attributes.field_metadata();
         reader_md.insert(
             AVRO_NAME_METADATA_KEY.to_string(),
@@ -2319,7 +2450,8 @@ impl<'a> Maker<'a> {
             if let Some(wi) = match_idx {
                 if writer_to_reader[wi].is_none() {
                     let w_schema = &writer_record.fields[wi].r#type;
-                    let dt = self.make_data_type(w_schema, Some(&r_field.r#type), reader_ns)?;
+                    let mut dt = self.make_data_type(w_schema, Some(&r_field.r#type), reader_ns)?;
+                    Self::merge_field_attributes(&mut dt, r_field);
                     writer_to_reader[wi] = Some(reader_idx);
                     reader_fields.push(AvroField {
                         name: r_field.name.to_owned(),
@@ -2341,6 +2473,7 @@ impl<'a> Maker<'a> {
             }
             // No match (or conflicted in non-strict mode): attach default per Avro spec.
             let mut dt = self.parse_type(&r_field.r#type, reader_ns)?;
+            Self::merge_field_attributes(&mut dt, r_field);
             if let Some(default_json) = r_field.default.as_ref() {
                 dt.resolution = Some(ResolutionInfo::DefaultValue(
                     dt.parse_and_store_default(default_json)?,
@@ -2364,19 +2497,17 @@ impl<'a> Maker<'a> {
             });
         }
         // Build writer field map.
-        let writer_fields = writer_record
-            .fields
-            .iter()
+        let writer_fields: Arc<[ResolvedField]> = writer_field_dts
+            .into_iter()
             .enumerate()
-            .map(|(writer_index, writer_field)| {
-                let dt = self.parse_type(&writer_field.r#type, writer_ns)?;
+            .map(|(writer_index, dt)| {
                 if let Some(reader_index) = writer_to_reader[writer_index] {
-                    Ok(ResolvedField::ToReader(reader_index, dt))
+                    ResolvedField::ToReader(reader_index, dt)
                 } else {
-                    Ok(ResolvedField::Skip(dt))
+                    ResolvedField::Skip(dt)
                 }
             })
-            .collect::<Result<_, ArrowError>>()?;
+            .collect();
         let resolved = AvroDataType::new_with_resolution(
             Codec::Struct(Arc::from(reader_fields)),
             reader_md,
@@ -2624,8 +2755,10 @@ mod tests {
             name: "string_field",
             r#type: field_schema,
             default: None,
+            order: None,
             doc: None,
             aliases: vec![],
+            additional: Default::default(),
         };
 
         let record = Record {
@@ -2863,7 +2996,9 @@ mod tests {
                 doc: None,
                 r#type: mk_primitive(PrimitiveType::Int),
                 default: None,
+                order: None,
                 aliases: vec![],
+                additional: Default::default(),
             }],
             attributes: Attributes::default(),
         }));
@@ -2879,14 +3014,18 @@ mod tests {
                         doc: None,
                         r#type: mk_primitive(PrimitiveType::Int),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                     AvroFieldSchema {
                         name: "b",
                         doc: None,
                         r#type: mk_primitive(PrimitiveType::Int),
                         default: Some(Value::Number(serde_json::Number::from(42))),
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                 ],
                 attributes: Attributes::default(),
@@ -2959,7 +3098,9 @@ mod tests {
                     doc: None,
                     r#type: mk_primitive(PrimitiveType::Int),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 }],
                 attributes: Attributes::default(),
             })),
@@ -2976,14 +3117,18 @@ mod tests {
                         doc: None,
                         r#type: mk_primitive(PrimitiveType::Int),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                     AvroFieldSchema {
                         name: "b",
                         doc: None,
                         r#type: mk_primitive(PrimitiveType::Int),
                         default: Some(Value::Number(serde_json::Number::from(42))),
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                 ],
                 attributes: Attributes::default(),
@@ -3801,21 +3946,27 @@ mod tests {
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::Int)),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
                 crate::schema::Field {
                     name: "skipme",
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::String)),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
                 crate::schema::Field {
                     name: "b",
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::Long)),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
             ],
             attributes: Attributes::default(),
@@ -3831,21 +3982,27 @@ mod tests {
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::Long)),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
                 crate::schema::Field {
                     name: "a",
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::Long)),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
                 crate::schema::Field {
                     name: "name",
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::String)),
                     default: Some(json_string("anon")),
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
                 crate::schema::Field {
                     name: "opt",
@@ -3855,7 +4012,9 @@ mod tests {
                         Schema::TypeName(TypeName::Primitive(PrimitiveType::Int)),
                     ]),
                     default: None, // should default to null because NullFirst
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
             ],
             attributes: Attributes::default(),
@@ -3919,14 +4078,18 @@ mod tests {
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::String)),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
                 AvroFieldSchema {
                     name: "age",
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::Int)),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
             ],
             attributes: Attributes::default(),
@@ -4001,5 +4164,369 @@ mod tests {
         maker
             .make_data_type(&writer_schema, Some(&reader_schema), None)
             .expect("fixed alias resolution should succeed");
+    }
+
+    #[test]
+    fn test_record_field_extra_attributes_to_arrow_metadata() {
+        let schema: Schema = serde_json::from_str(
+            r#"{
+                "type": "record",
+                "name": "ManifestList",
+                "fields": [
+                    {
+                        "name": "manifest_path",
+                        "type": "string",
+                        "doc": "Location URI with FS scheme",
+                        "order": "descending",
+                        "aliases": ["path"],
+                        "default": "",
+                        "field-id": 500
+                    },
+                    {
+                        "name": "nullable_tag",
+                        "type": ["null", "string"],
+                        "default": null,
+                        "field-id": 501,
+                        "custom": "abc",
+                        "flag": true
+                    },
+                    {
+                        "name": "partitions",
+                        "type": ["null", {
+                            "type": "array",
+                            "element-id": 508,
+                            "items": {
+                                "type": "record",
+                                "name": "r508",
+                                "fields": [
+                                    {"name": "contains_null", "type": "boolean", "field-id": 509}
+                                ]
+                            }
+                        }],
+                        "default": null,
+                        "field-id": 507
+                    },
+                    {
+                        "name": "first",
+                        "field-id": 600,
+                        "shared-tag": "from-field",
+                        "avro.name": "Other",
+                        "type": {
+                            "type": "record",
+                            "name": "Shared",
+                            "shared-tag": "from-type",
+                            "fields": [
+                                {"name": "v", "type": "int", "field-id": 602}
+                            ]
+                        }
+                    },
+                    {
+                        "name": "second",
+                        "field-id": 601,
+                        "type": "Shared"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let root = AvroField::try_from(&schema).unwrap().field();
+        let DataType::Struct(fields) = root.data_type() else {
+            panic!("expected struct");
+        };
+
+        assert_eq!(
+            fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "500".to_string())])
+        );
+
+        assert!(fields[1].is_nullable());
+        assert_eq!(
+            fields[1].metadata(),
+            &HashMap::from([
+                ("field-id".to_string(), "501".to_string()),
+                ("custom".to_string(), "\"abc\"".to_string()),
+                ("flag".to_string(), "true".to_string()),
+            ])
+        );
+
+        assert!(fields[2].is_nullable());
+        assert_eq!(
+            fields[2].metadata(),
+            &HashMap::from([
+                ("field-id".to_string(), "507".to_string()),
+                ("element-id".to_string(), "508".to_string()),
+            ])
+        );
+        let DataType::List(item_field) = fields[2].data_type() else {
+            panic!("expected list");
+        };
+        let DataType::Struct(item_fields) = item_field.data_type() else {
+            panic!("expected struct item");
+        };
+        assert_eq!(
+            item_fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "509".to_string())])
+        );
+
+        assert_eq!(
+            fields[3].metadata(),
+            &HashMap::from([
+                (AVRO_NAME_METADATA_KEY.to_string(), "Shared".to_string()),
+                ("shared-tag".to_string(), "\"from-type\"".to_string()),
+                ("field-id".to_string(), "600".to_string()),
+            ])
+        );
+        assert_eq!(
+            fields[4].metadata(),
+            &HashMap::from([
+                (AVRO_NAME_METADATA_KEY.to_string(), "Shared".to_string()),
+                ("shared-tag".to_string(), "\"from-type\"".to_string()),
+                ("field-id".to_string(), "601".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_resolve_records_keeps_reader_field_extra_attributes() {
+        let writer: Schema = serde_json::from_str(
+            r#"{
+                "type": "record",
+                "name": "R",
+                "fields": [
+                    {"name": "a", "type": "int", "field-id": 1},
+                    {"name": "old_b", "type": "string", "field-id": 2}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let reader: Schema = serde_json::from_str(
+            r#"{
+                "type": "record",
+                "name": "R",
+                "fields": [
+                    {"name": "a", "type": "long", "field-id": 10},
+                    {"name": "b", "type": "string", "aliases": ["old_b"], "field-id": 20},
+                    {"name": "added", "type": "string", "default": "fallback", "field-id": 30},
+                    {"name": "added_null", "type": ["null", "int"], "field-id": 40}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let root = AvroFieldBuilder::new(&writer)
+            .with_reader_schema(&reader)
+            .build()
+            .unwrap()
+            .field();
+        let DataType::Struct(fields) = root.data_type() else {
+            panic!("expected struct");
+        };
+
+        assert_eq!(
+            fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "10".to_string())])
+        );
+        assert_eq!(
+            fields[1].metadata(),
+            &HashMap::from([("field-id".to_string(), "20".to_string())])
+        );
+        assert_eq!(
+            fields[2].metadata(),
+            &HashMap::from([
+                ("field-id".to_string(), "30".to_string()),
+                (
+                    AVRO_FIELD_DEFAULT_METADATA_KEY.to_string(),
+                    "\"fallback\"".to_string()
+                ),
+            ])
+        );
+        assert_eq!(
+            fields[3].metadata(),
+            &HashMap::from([
+                ("field-id".to_string(), "40".to_string()),
+                (
+                    AVRO_FIELD_DEFAULT_METADATA_KEY.to_string(),
+                    "null".to_string()
+                ),
+            ])
+        );
+
+        let nested_writer: Schema = serde_json::from_str(
+            r#"{
+                "type": "record",
+                "name": "R",
+                "fields": [
+                    {
+                        "name": "a",
+                        "type": {
+                            "type": "record",
+                            "name": "Box",
+                            "fields": [
+                                {
+                                    "name": "v",
+                                    "type": {
+                                        "type": "record",
+                                        "name": "Item",
+                                        "fields": [
+                                            {"name": "x", "type": "int", "field-id": 1}
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    {"name": "b", "type": "Item"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let nested_reader: Schema = serde_json::from_str(
+            r#"{
+                "type": "record",
+                "name": "R",
+                "fields": [
+                    {
+                        "name": "a",
+                        "type": {
+                            "type": "record",
+                            "name": "Box",
+                            "fields": [
+                                {
+                                    "name": "v",
+                                    "type": {
+                                        "type": "record",
+                                        "name": "Item",
+                                        "fields": [
+                                            {"name": "x", "type": "int", "field-id": 2}
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    {"name": "b", "type": "Item", "field-id": 99}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let nested_root = AvroFieldBuilder::new(&nested_writer)
+            .with_reader_schema(&nested_reader)
+            .build()
+            .unwrap()
+            .field();
+        let DataType::Struct(r_fields) = nested_root.data_type() else {
+            panic!("expected R struct");
+        };
+        let DataType::Struct(box_fields) = r_fields[0].data_type() else {
+            panic!("expected Box struct");
+        };
+        let DataType::Struct(a_item_fields) = box_fields[0].data_type() else {
+            panic!("expected a.v Item struct");
+        };
+        let DataType::Struct(b_item_fields) = r_fields[1].data_type() else {
+            panic!("expected b Item struct");
+        };
+
+        assert_eq!(
+            a_item_fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "2".to_string())])
+        );
+        assert_eq!(
+            b_item_fields[0].metadata(),
+            &HashMap::from([("field-id".to_string(), "2".to_string())])
+        );
+        assert_eq!(
+            r_fields[1].metadata(),
+            &HashMap::from([
+                (AVRO_NAME_METADATA_KEY.to_string(), "Item".to_string()),
+                ("field-id".to_string(), "99".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_record_field_reserved_attributes_ignored() {
+        let schema: Schema = serde_json::from_str(
+            r#"{
+                "type": "record",
+                "name": "ReservedAttrs",
+                "fields": [
+                    {
+                        "name": "plain",
+                        "type": "string",
+                        "avro.name": "FakeName",
+                        "avro.namespace": "fake.ns",
+                        "avro.doc": "fake doc",
+                        "avro.field.default": "fake",
+                        "avro.enum.symbols": ["A", "B"],
+                        "avro.schema": "{}",
+                        "logicalType": "uuid",
+                        "ARROW:extension:name": "arrow.uuid",
+                        "size": 42,
+                        "field-id": 1
+                    },
+                    {
+                        "name": "fixed16",
+                        "type": {"type": "fixed", "name": "Raw16", "size": 16},
+                        "logicalType": "uuid",
+                        "avro.namespace": "fake.ns",
+                        "field-id": 2
+                    },
+                    {
+                        "name": "dec",
+                        "type": ["null", {"type": "bytes", "logicalType": "decimal", "precision": 9, "scale": 2}],
+                        "default": null,
+                        "size": 1,
+                        "avro.name": "FakeFixed",
+                        "avro.namespace": "fake.ns",
+                        "field-id": 3
+                    },
+                    {
+                        "name": "real_uuid",
+                        "type": {"type": "fixed", "name": "Uuid16", "size": 16, "logicalType": "uuid"},
+                        "field-id": 4
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let root = AvroField::try_from(&schema).unwrap().field();
+        let DataType::Struct(fields) = root.data_type() else {
+            panic!("expected struct");
+        };
+
+        assert_eq!(
+            fields[0].metadata(),
+            &HashMap::from([
+                ("size".to_string(), "42".to_string()),
+                ("field-id".to_string(), "1".to_string()),
+            ])
+        );
+        assert_eq!(
+            fields[1].metadata(),
+            &HashMap::from([
+                (AVRO_NAME_METADATA_KEY.to_string(), "Raw16".to_string()),
+                ("field-id".to_string(), "2".to_string()),
+            ])
+        );
+        assert_eq!(
+            fields[2].metadata(),
+            &HashMap::from([
+                ("precision".to_string(), "9".to_string()),
+                ("scale".to_string(), "2".to_string()),
+                ("field-id".to_string(), "3".to_string()),
+            ])
+        );
+        assert_eq!(
+            fields[3].metadata(),
+            &HashMap::from([
+                (AVRO_NAME_METADATA_KEY.to_string(), "Uuid16".to_string()),
+                ("logicalType".to_string(), "uuid".to_string()),
+                ("field-id".to_string(), "4".to_string()),
+            ])
+        );
     }
 }
