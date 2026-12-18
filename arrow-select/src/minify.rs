@@ -1510,6 +1510,16 @@ mod tests {
     }
 
     #[test]
+    fn test_slice_at_zero_copies_offsets() {
+        let sliced = strings().slice(0, N / 4);
+        let minified = minify(sliced.as_ref()).unwrap();
+        assert_eq!(minified.to_data(), sliced.to_data());
+        assert!(!is_oversized(
+            minified.as_string::<i32>().offsets().inner().inner()
+        ));
+    }
+
+    #[test]
     fn test_byte_views() {
         check(string_views());
         let inline_only = BinaryViewArray::from_iter_values((0..N).map(|i| vec![i as u8; i % 12]));
@@ -1704,6 +1714,29 @@ mod tests {
     }
 
     #[test]
+    fn test_byte_views_copy_oversized_buffer() {
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.extend_from_slice(&[b'x'; 100]);
+        let array = byte_views(vec![Buffer::from_vec(bytes)], &[(0, 0, 100)]);
+        let minified = minify(&array).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        assert_eq!(minified.as_binary_view().data_buffers()[0].capacity(), 100);
+    }
+
+    #[test]
+    fn test_byte_views_drop_empty_buffer() {
+        let n = SMALL_VIEW_BUFFER as u32;
+        let buffers = vec![
+            Buffer::from_vec(vec![b'x'; n as usize]),
+            Buffer::from_vec(Vec::<u8>::new()),
+        ];
+        let array: ArrayRef = Arc::new(byte_views(buffers, &[(0, 0, n)]));
+        let minified = minify(array.as_ref()).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        assert_eq!(buffer_lens(&minified), [n as usize]);
+    }
+
+    #[test]
     fn test_aliased_struct_columns() {
         let s: ArrayRef = Arc::new(StringArray::from_iter_values(
             (0..10_000).map(|i| format!("{i:0100}")),
@@ -1852,6 +1885,25 @@ mod tests {
         assert_eq!(minified.values().len(), 4);
         assert_eq!(minified.offsets().as_ref(), &[2, 0]);
         assert_eq!(minified.to_data(), gaps.to_data());
+    }
+
+    #[test]
+    fn test_list_view_null_rows_get_empty_views() {
+        let field = Arc::new(Field::new_list_field(DataType::Int32, true));
+        let values = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let nulls = NullBuffer::from(vec![true, false]);
+        let array = ListViewArray::new(
+            field,
+            vec![0, 1].into(),
+            vec![3, 2].into(),
+            values,
+            Some(nulls),
+        );
+        let minified = minify(&array).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        let minified = minified.as_list_view::<i32>();
+        assert_eq!(minified.offsets().as_ref(), &[0, 0]);
+        assert_eq!(minified.sizes().as_ref(), &[3, 0]);
     }
 
     #[test]
