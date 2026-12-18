@@ -807,18 +807,19 @@ where
     ///
     /// ## Notes
     ///
-    /// ParquetRecordBatchStream should be used either as a `Stream` or with `next_row_group`; they should not be used simultaneously.
+    /// After reading batches via [`Stream`], [`Self::next_row_group`] returns a
+    /// reader for the remaining batches in the current row group.
     ///
     /// ## Returns
     ///
     /// - `Ok(None)` if the stream has ended.
     /// - `Err(error)` if the stream has errored. All subsequent calls will return `Ok(None)`.
-    /// - `Ok(Some(reader))` which holds all the data for the row group.
+    /// - `Ok(Some(reader))` holding the remaining batches in the row group.
     ///
     /// ## Example
     ///
-    /// Fetch row groups in one task and decode them on a blocking thread, so
-    /// the next row group is fetched while the current one is decoded.
+    /// Fetch row groups in one task so that I/O can overlap with decoding
+    /// on a blocking thread.
     ///
     /// ```
     /// # use std::io::Cursor;
@@ -856,6 +857,7 @@ where
     /// // fetch row groups from the input stream and send them to rx for decoding.
     /// let fetch_task = tokio::spawn(async move {
     ///     while let Some(reader) = stream.next_row_group().await? {
+    ///         // Stop fetching if the decoder has dropped the receiver.
     ///         if tx.send(reader).await.is_err() {
     ///             break;
     ///         }
@@ -870,7 +872,6 @@ where
     /// // runtime) to decode multiple row groups in parallel.
     /// let mut batches = vec![];
     /// while let Some(reader) = rx.recv().await {
-    ///     // Decoding is CPU bound, so keep it off the async runtime
     ///     let decoded = tokio::task::spawn_blocking(move || {
     ///         reader.collect::<Result<Vec<_>, _>>()
     ///     })
