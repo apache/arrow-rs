@@ -241,8 +241,27 @@ fn compute_suffix_mask(len: usize, lead_padding: usize) -> (u64, usize) {
 
 /// Iterates over an arbitrarily aligned byte buffer 64 bits at a time
 ///
-/// [`Self::iter`] yields iterator of `u64`, and a remainder. The first byte in the buffer
-/// will be the least significant byte in output u64
+/// [`Self::iter`] yields complete words in either direction, with the first
+/// bit of each word in its least significant position. [`Self::remainder_bits`]
+/// returns the final partial word, or zero if there is none.
+///
+/// # Example
+///
+/// Find the last set bit in a slice by checking the remainder first, then
+/// scanning complete words from the back.
+///
+/// ```
+/// # use arrow_bit_utils::bit_chunk_iterator::BitChunks;
+/// let mut buffer = [0_u8; 17];
+/// buffer[9] = 0b0010_0000;
+/// let chunks = BitChunks::new(&buffer, 3, 130);
+/// let last = chunks.iter().enumerate()
+///     .chain([(chunks.chunk_len(), chunks.remainder_bits())])
+///     .rev()
+///     .find(|&(_, word)| word != 0)
+///     .map(|(i, word)| i * 64 + (63 - word.leading_zeros() as usize));
+/// assert_eq!(last, Some(74));
+/// ```
 #[derive(Debug)]
 pub struct BitChunks<'a> {
     buffer: &'a [u8],
@@ -286,6 +305,7 @@ impl<'a> BitChunks<'a> {
 pub struct BitChunkIterator<'a> {
     buffer: &'a [u8],
     bit_offset: usize,
+    // The remaining complete chunks are index..chunk_len.
     chunk_len: usize,
     index: usize,
 }
@@ -476,6 +496,35 @@ impl Iterator for BitChunkIterator<'_> {
     }
 
     #[inline]
+    fn fold<B, F>(mut self, mut acc: B, mut f: F) -> B
+    where
+        F: FnMut(B, u64) -> B,
+    {
+        let shift = self.bit_offset;
+        if shift == 0 || self.index == self.chunk_len {
+            for word in self {
+                acc = f(acc, word);
+            }
+            return acc;
+        }
+        // A shifted final word needs only one more byte. Carry each full
+        // word into the next iteration instead of loading that byte twice.
+        let tail = self.buffer[self.chunk_len * 8] as u64;
+        self.bit_offset = 0;
+        let mut low = self.next().unwrap();
+        for high in self {
+            acc = f(acc, (low >> shift) | (high << (64 - shift)));
+            low = high;
+        }
+        f(acc, (low >> shift) | (tail << (64 - shift)))
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<u64> {
+        self.next_back()
+    }
+
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (
             self.chunk_len - self.index,
@@ -483,6 +532,53 @@ impl Iterator for BitChunkIterator<'_> {
         )
     }
 }
+
+impl DoubleEndedIterator for BitChunkIterator<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<u64> {
+        if self.index >= self.chunk_len {
+            return None;
+        }
+
+        self.chunk_len -= 1;
+        // Safety: the new end is below the original chunk count, so the
+        // constructor guaranteed all eight bytes and any extra offset byte.
+        Some(unsafe { read_chunk(self.buffer, self.bit_offset, self.chunk_len) })
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<u64> {
+        self.chunk_len = self.chunk_len.saturating_sub(n).max(self.index);
+        self.next_back()
+    }
+    #[inline]
+    fn rfold<B, F>(mut self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, u64) -> B,
+    {
+        let shift = self.bit_offset;
+        if shift == 0 || self.index == self.chunk_len {
+            let mut acc = init;
+            while let Some(word) = self.next_back() {
+                acc = f(acc, word);
+            }
+            return acc;
+        }
+
+        // Only the low byte of the following word contributes. The constructor
+        // guarantees this extra byte for every nonempty shifted range.
+        let mut high = self.buffer[self.chunk_len * 8] as u64;
+        self.bit_offset = 0;
+        let mut acc = init;
+        while let Some(low) = self.next_back() {
+            acc = f(acc, (low >> shift) | (high << (64 - shift)));
+            high = low;
+        }
+        acc
+    }
+}
+
+impl std::iter::FusedIterator for BitChunkIterator<'_> {}
 
 impl ExactSizeIterator for BitChunkIterator<'_> {
     #[inline]
@@ -639,6 +735,104 @@ mod tests {
     }
 
     #[test]
+    fn test_bit_chunk_iterator_reverse() {
+        #[cfg(not(miri))]
+        let cases = (0..128, 0..=260_usize);
+        #[cfg(miri)]
+        let cases = (
+            0..16,
+            [
+                0_usize, 1, 7, 8, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 260,
+            ],
+        );
+        for offset in cases.0 {
+            for len in cases.1.clone() {
+                // Allocate exactly enough bytes, including any shared boundary byte.
+                let input: Vec<_> = (0..(offset + len).div_ceil(8))
+                    .map(|i| (i as u8).wrapping_mul(37))
+                    .collect();
+                let chunks = BitChunks::new(&input, offset, len);
+                let words: Vec<_> = chunks.iter().collect();
+                assert_eq!(words.len(), len / 64);
+                assert!(chunks.iter().rev().eq(words.iter().rev().copied()));
+
+                let mut iter = chunks.iter();
+                let mut expected = words.iter().copied();
+                assert_eq!(iter.next(), expected.next());
+                assert_eq!(iter.nth_back(1), expected.nth_back(1));
+                assert_eq!(iter.last(), expected.next_back());
+                let mut iter = chunks.iter();
+                iter.next_back();
+                assert_eq!(
+                    iter.nth(1),
+                    words[..words.len().saturating_sub(1)].get(1).copied()
+                );
+                let mix = |a: u64, w| a.rotate_left(7) ^ w;
+                assert_eq!(
+                    chunks.iter().fold(0, mix),
+                    words.iter().copied().fold(0, mix)
+                );
+                assert_eq!(
+                    chunks.iter().rfold(0, mix),
+                    words.iter().copied().rfold(0, mix)
+                );
+
+                // Each bit chooses which end to consume at that step.
+                #[cfg(not(miri))]
+                let schedules = 0..1 << words.len();
+                #[cfg(miri)]
+                let schedules = [0b0101, 0b1010];
+                for schedule in schedules {
+                    let mut iter = (&chunks).into_iter();
+                    let mut expected = words.iter().copied();
+                    for step in 0..words.len() {
+                        assert_eq!(iter.len(), expected.len());
+                        assert_eq!(iter.size_hint(), expected.size_hint());
+                        if schedule & (1 << step) == 0 {
+                            assert_eq!(iter.next(), expected.next());
+                        } else {
+                            assert_eq!(iter.next_back(), expected.next_back());
+                        }
+                    }
+                    assert_eq!(iter.len(), 0);
+                    assert_eq!(iter.size_hint(), (0, Some(0)));
+                    assert_eq!(iter.next_back(), None);
+                    assert_eq!(iter.next(), None);
+                    assert_eq!(iter.next_back(), None);
+                }
+
+                let last = chunks
+                    .iter()
+                    .enumerate()
+                    .chain([(chunks.chunk_len(), chunks.remainder_bits())])
+                    .rev()
+                    .find(|&(_, word)| word != 0)
+                    .map(|(i, word)| i * 64 + (63 - word.leading_zeros() as usize));
+                assert_eq!(last, (0..len).rfind(|&i| get_bit(&input, offset + i)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_bit_chunk_iterator_skip_from_both_ends() {
+        let input: Vec<_> = (0..33).collect();
+        let chunks = BitChunks::new(&input, 7, 256);
+        let expected = chunks.chunk(2);
+        let mut iter = chunks.into_iter();
+        assert_eq!(iter.nth_back(1), Some(expected));
+        assert_eq!(iter.len(), 2);
+        assert_eq!(iter.nth(usize::MAX), None);
+        assert_eq!(iter.next_back(), None);
+        assert_eq!(iter.len(), 0);
+
+        let mut iter = BitChunks::new(&input, 7, 256).into_iter();
+        iter.next();
+        assert_eq!(iter.nth_back(usize::MAX), None);
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.len(), 0);
+    }
+
+    #[test]
     fn test_bit_chunk_iterator_nth() {
         let input: Vec<u8> = (0..26_u8).map(|i| i.wrapping_mul(13)).collect();
         for offset in [0, 3] {
@@ -688,6 +882,8 @@ mod tests {
         let bitchunks = BitChunks::new(&input, 57, ALLOC_SIZE * 8 - 57);
 
         assert_eq!(u64::MAX, bitchunks.iter().last().unwrap());
+        assert!(bitchunks.iter().all(|word| word == u64::MAX));
+        assert_eq!(bitchunks.iter().next_back(), Some(u64::MAX));
         assert_eq!(0x7F, bitchunks.remainder_bits());
     }
 
@@ -897,6 +1093,10 @@ mod tests {
         // `count_ones_words`. With all-ones input, this fails if the flush comes too
         // late and a u16 lane counter overflows. Random input (`None`) fails if a
         // lane counts the wrong bytes, which uniform input hides.
+        // Keep the large counter flush cases in the native suite.
+        #[cfg(miri)]
+        let sizes = [0, 7, 8, 65];
+        #[cfg(not(miri))]
         let sizes = [
             0, 1, 7, 8, 63, 64, 65, 72, 136, 131_008, 131_072, 131_136, 131_207,
         ];
@@ -929,7 +1129,7 @@ mod tests {
         let mut rng = rng();
 
         let uusize = UniformUsize::new(usize::MIN, usize::MAX).unwrap();
-        for _ in 0..100 {
+        for _ in 0..if cfg!(miri) { 4 } else { 100 } {
             let mask_len = rng.random_range(0..1024);
             let bools: Vec<_> = std::iter::from_fn(|| Some(rng.random()))
                 .take(mask_len)
