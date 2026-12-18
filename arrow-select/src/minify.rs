@@ -14,7 +14,6 @@
 //!
 //! [`minify`] returns a logically equal array without this unused memory.
 
-use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -34,9 +33,7 @@ use crate::take::take;
 /// Returns an array that is logically equal to `array` and whose buffers hold
 /// only the data that its rows reference.
 ///
-/// The result has an offset of zero, except when `minify` returns `array`
-/// unchanged because aliased buffers would make the result larger (see
-/// [Reuse policy](#reuse-policy)). `minify` applies itself recursively to
+/// The result has an offset of zero. `minify` applies itself recursively to
 /// child arrays, dictionary values and run-end encoded values.
 ///
 /// # Example
@@ -80,8 +77,8 @@ use crate::take::take;
 /// two struct columns over the same array, or in two dictionaries over the
 /// same values. Struct columns over the same rows of the same buffers share
 /// one minified column. In other cases `minify` can copy the buffer once per
-/// reference. If the result then uses more memory than `array` (beyond 64
-/// bytes per allocation), `minify` returns `array` unchanged.
+/// reference, so the result can use more memory than `array`. This is the
+/// same trade-off as for a buffer that other arrays share.
 ///
 /// # Null rows
 ///
@@ -106,43 +103,7 @@ use crate::take::take;
 ///
 /// `minify` does not deduplicate dictionary values or merge equal runs.
 pub fn minify(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
-    let minified = minify_inner(array)?;
-    // Buffers that `array` references more than once can be copied once per
-    // reference. Then `array` itself uses less memory. The slack of 64 bytes
-    // per allocation ignores the rounding of small allocations.
-    let (after, allocations) = allocated_memory(&minified.to_data());
-    let (before, _) = allocated_memory(&array.to_data());
-    if grew(before, after, allocations) {
-        return Ok(array.to_arc());
-    }
-    Ok(minified)
-}
-
-/// Returns `true` if `after` bytes in `allocations` allocations exceed
-/// `before` bytes by more than 64 bytes per allocation.
-fn grew(before: usize, after: usize, allocations: usize) -> bool {
-    after > before + 64 * allocations
-}
-
-/// Returns the capacity and the number of all distinct allocations that
-/// `data` and its children reference.
-fn allocated_memory(data: &ArrayData) -> (usize, usize) {
-    fn visit(data: &ArrayData, seen: &mut HashSet<*const u8>, total: &mut usize) {
-        let buffers = data
-            .buffers()
-            .iter()
-            .chain(data.nulls().map(|n| n.buffer()));
-        for b in buffers {
-            if seen.insert(b.data_ptr().as_ptr()) {
-                *total += b.capacity();
-            }
-        }
-        data.child_data().iter().for_each(|c| visit(c, seen, total));
-    }
-    let mut total = 0;
-    let mut seen = HashSet::new();
-    visit(data, &mut seen, &mut total);
-    (total, seen.len())
+    minify_inner(array)
 }
 
 // This module uses `::new_unchecked` constructors (matching `take`, `filter`,
@@ -1326,8 +1287,30 @@ mod tests {
     use arrow_buffer::IntervalMonthDayNano;
     use arrow_data::ArrayData;
     use arrow_schema::{Field, Fields, IntervalUnit, TimeUnit, UnionFields};
+    use std::collections::HashSet;
 
     const N: usize = 200;
+
+    /// Returns the capacity and the number of all distinct allocations that
+    /// `data` and its children reference.
+    fn allocated_memory(data: &ArrayData) -> (usize, usize) {
+        fn visit(data: &ArrayData, seen: &mut HashSet<*const u8>, total: &mut usize) {
+            let buffers = data
+                .buffers()
+                .iter()
+                .chain(data.nulls().map(|n| n.buffer()));
+            for b in buffers {
+                if seen.insert(b.data_ptr().as_ptr()) {
+                    *total += b.capacity();
+                }
+            }
+            data.child_data().iter().for_each(|c| visit(c, seen, total));
+        }
+        let mut total = 0;
+        let mut seen = HashSet::new();
+        visit(data, &mut seen, &mut total);
+        (total, seen.len())
+    }
 
     /// Sums the capacity of all distinct allocations, including children.
     fn allocated(data: &ArrayData) -> usize {
@@ -1747,7 +1730,6 @@ mod tests {
             (0..10_000).map(|i| format!("{i:0100}")),
         ));
         let field = |name| Arc::new(Field::new(name, DataType::Utf8, false));
-        let before_bytes = allocated(&s.to_data());
 
         // Equal columns share one minified column
         let array = StructArray::from(vec![(field("x"), s.clone()), (field("y"), s.clone())])
@@ -1759,14 +1741,45 @@ mod tests {
         // 999900 value bytes rounded up to 64, and 10000 offsets
         assert_eq!(allocated(&minified.to_data()), 999_936 + 40_000);
 
-        // Different slices of the same buffer are not copied twice
+        // Different slices of the same buffer are copied once per column.
+        // Each column copies 900000 value bytes, rounded up to 64. Column `x`
+        // starts at offset zero and copies its 9001 offsets with the same
+        // rounding. Column `y` rebases its offsets into an exact-size buffer.
         let array = StructArray::from(vec![
             (field("x"), s.slice(0, 9_000)),
             (field("y"), s.slice(1_000, 9_000)),
         ]);
         let minified = minify(&array).unwrap();
         assert_eq!(minified.to_data(), array.to_data());
-        assert_eq!(allocated(&minified.to_data()), before_bytes);
+        assert_eq!(
+            allocated(&minified.to_data()),
+            2 * 900_032 + 36_032 + 36_004
+        );
+    }
+
+    #[test]
+    fn test_aliased_columns_empty_null_ranges() {
+        // Exact-size buffers, with a null row every 50 rows
+        let valid = StringArray::from_iter_values((0..N).map(|i| format!("{i:0100}")));
+        let (offsets, values, _) = valid.into_parts();
+        let offsets = OffsetBuffer::new(offsets.iter().copied().collect::<Vec<_>>().into());
+        let values = Buffer::from_vec(values.to_vec());
+        let s: ArrayRef = Arc::new(StringArray::new(offsets, values, Some(nulls_every(50))));
+        let field = |name| Arc::new(Field::new(name, DataType::Utf8, true));
+        let array = StructArray::from(vec![
+            (field("x"), s.slice(0, N - 1)),
+            (field("y"), s.slice(1, N - 1)),
+        ]);
+        let minified = minify(&array).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        for c in minified.as_struct().columns() {
+            let c = c.as_string::<i32>();
+            assert!(
+                (0..c.len())
+                    .filter(|i| c.is_null(*i))
+                    .all(|i| c.value_length(i) == 0)
+            );
+        }
     }
 
     #[test]
@@ -1794,10 +1807,12 @@ mod tests {
                 Arc::new(DictionaryArray::new(keys(1), values.clone())) as ArrayRef,
             ),
         ]);
-        let before = allocated(&array.to_data());
         let minified = minify(&array).unwrap();
         assert_eq!(minified.to_data(), array.to_data());
-        assert_eq!(allocated(&minified.to_data()), before);
+        // Each dictionary copies its 9999 used values: 9999 rebased keys,
+        // 10000 offsets, and 999900 value bytes rounded up to 64
+        let dictionary = 39_996 + 40_000 + 999_936;
+        assert_eq!(allocated(&minified.to_data()), 2 * dictionary);
     }
 
     #[test]
@@ -2592,7 +2607,7 @@ mod tests {
         assert_eq!(minified.as_ref(), &list as &dyn Array);
         let data = minified.to_data();
         assert_eq!(run_count(&data), 1);
-        // The result is compacted, not the input returned by the fallback
+        // The child holds only the rows of the 500 valid list rows
         assert_eq!(data.child_data()[0].len(), 500);
 
         // Dense union rows that reference every other row of the run, out of order
@@ -2626,14 +2641,6 @@ mod tests {
             }]
         );
         assert_eq!(data.referenced, [20]);
-    }
-
-    #[test]
-    fn test_fallback_threshold() {
-        assert!(!grew(100, 164, 1));
-        assert!(grew(100, 165, 1));
-        assert!(!grew(100, 292, 3));
-        assert!(grew(100, 293, 3));
     }
 
     #[test]
