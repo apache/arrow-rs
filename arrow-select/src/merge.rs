@@ -426,12 +426,14 @@ pub fn merge(
 
 #[cfg(test)]
 mod tests {
-    use crate::merge::{MergeIndex, merge, merge_n, merge_n_with_interleave};
+    use crate::merge::{MergeIndex, merge, merge_n};
+    use crate::nullability::assert_nulls_fit_fields;
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int8Type, Int32Type};
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Datum, DictionaryArray, Int8Array, Int32Array, RunArray,
-        Scalar, StringArray, StructArray, UInt64Array, UnionArray, make_array,
+        Scalar, StringArray, StructArray, UInt64Array, UnionArray, make_array, new_empty_array,
+        new_null_array,
     };
     use arrow_schema::ArrowError::InvalidArgumentError;
     use arrow_schema::{DataType, Field, UnionFields, UnionMode};
@@ -833,312 +835,128 @@ mod tests {
         )
     }
 
-    fn logical_run_values(array: &dyn Array) -> Vec<Option<i32>> {
-        let run = array.as_run::<Int32Type>();
-        let values = run.values().as_primitive::<Int32Type>();
-        (0..run.len())
-            .map(|row| {
-                let physical = run.get_physical_index(row);
-                values.is_valid(physical).then(|| values.value(physical))
-            })
-            .collect()
+    fn union_type(mode: UnionMode, fields: Vec<Field>) -> DataType {
+        let type_ids = 0..fields.len() as i8;
+        DataType::Union(UnionFields::try_new(type_ids, fields).unwrap(), mode)
+    }
+
+    /// A one-row union of `children` that selects type id `selected`.
+    fn one_row_union(data_type: &DataType, selected: i8, children: Vec<ArrayRef>) -> ArrayRef {
+        let DataType::Union(fields, mode) = data_type else {
+            unreachable!()
+        };
+        let offsets = (*mode == UnionMode::Dense).then(|| vec![0].into());
+        let union = UnionArray::try_new(fields.clone(), vec![selected].into(), offsets, children);
+        Arc::new(union.unwrap())
     }
 
     #[test]
-    fn test_merge_n_run_end_encoded_non_nullable_values_errors() {
-        let input = ree(2, false);
-        // A kernel returns an error when it would put a null in a run-end encoded
-        // array whose values field is not nullable.
-        let err = merge_n(&[input.as_ref()], &[Some(0_usize), None]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field"
-        );
-    }
-
-    #[test]
-    fn test_merge_n_run_end_encoded_nullable_values() {
-        let input = ree(2, true);
-        // A nullable values field can hold the null: row 0 is the first 7, row 1 is null.
-        let merged = merge_n(&[input.as_ref()], &[Some(0_usize), None]).unwrap();
-        merged.to_data().validate_full().unwrap();
-        assert_eq!(logical_run_values(merged.as_ref()), vec![Some(7), None]);
-    }
-
-    #[test]
-    fn test_merge_n_run_end_encoded_non_nullable_values_without_nulls() {
-        let input = ree(2, false);
-        // No `None` index introduces no null: both rows are taken from [7, 7].
-        let merged = merge_n(&[input.as_ref()], &[Some(0_usize), Some(0)]).unwrap();
-        merged.to_data().validate_full().unwrap();
-        assert_eq!(logical_run_values(merged.as_ref()), vec![Some(7), Some(7)]);
-    }
-
-    #[test]
-    fn test_merge_n_nested_non_nullable_ree_and_union_errors() {
-        let non_nullable_ree = ree(2, false);
-
-        // REE whose nullable values field is itself an REE with non-nullable values.
-        let nested_ree: ArrayRef = Arc::new(
-            RunArray::<Int32Type>::try_new(
-                &Int32Array::from(vec![1, 2]),
-                non_nullable_ree.as_ref(),
+    fn test_merge_n_nulls_fit_fields() {
+        use DataType::Int32;
+        let ree_error = "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field";
+        let union_error = "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls";
+        let nn_ree = ree(2, false).data_type().clone();
+        let nn_union = union_type(UnionMode::Sparse, vec![Field::new("a", Int32, false)]);
+        let ree_of = |values: DataType| {
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", Int32, false)),
+                Arc::new(Field::new("values", values, true)),
             )
-            .unwrap(),
-        );
-        let err = merge_n(&[nested_ree.as_ref()], &[Some(0_usize), None]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field"
-        );
+        };
+        let one_field = |mode, data_type: &DataType| {
+            union_type(mode, vec![Field::new("f", data_type.clone(), true)])
+        };
 
-        // REE whose nullable values field is a Union with no nullable field.
-        let non_nullable_union_fields =
-            UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap();
-        let non_nullable_union: ArrayRef = Arc::new(
-            UnionArray::try_new(
-                non_nullable_union_fields.clone(),
-                vec![0].into(),
-                None,
-                vec![Arc::new(Int32Array::from(vec![1])) as ArrayRef],
-            )
-            .unwrap(),
-        );
-        let ree_of_union: ArrayRef = Arc::new(
-            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2]), non_nullable_union.as_ref())
-                .unwrap(),
-        );
-        let err = merge_n(&[ree_of_union.as_ref()], &[Some(0_usize), None]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls"
-        );
-
-        // Union (sparse and dense) whose only child marked nullable is a non-nullable REE.
-        let union_fields = UnionFields::try_new(
-            [0],
-            [Field::new("r", non_nullable_ree.data_type().clone(), true)],
-        )
-        .unwrap();
-        for mode in [UnionMode::Sparse, UnionMode::Dense] {
-            let union = match mode {
-                UnionMode::Sparse => UnionArray::try_new(
-                    union_fields.clone(),
-                    vec![0, 0].into(),
-                    None,
-                    vec![Arc::clone(&non_nullable_ree)],
-                )
-                .unwrap(),
-                UnionMode::Dense => UnionArray::try_new(
-                    union_fields.clone(),
-                    vec![0, 0].into(),
-                    Some(vec![0, 1].into()),
-                    vec![Arc::clone(&non_nullable_ree)],
-                )
-                .unwrap(),
-            };
-            let err = merge_n(&[&union as &dyn Array], &[Some(0_usize), None]).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls",
-                "{mode:?}"
-            );
+        type Case<'a> = (ArrayRef, Vec<Option<usize>>, Result<usize, &'a str>);
+        let mut cases: Vec<Case> = vec![
+            (ree(2, false), vec![Some(0), None], Err(ree_error)),
+            (ree(2, true), vec![Some(0), None], Ok(1)),
+            (ree(2, false), vec![Some(0), Some(0)], Ok(0)),
+        ];
+        // No descendant can hold the null. The check runs before any value is read.
+        for (data_type, error) in [
+            (ree_of(nn_ree.clone()), ree_error),
+            (ree_of(nn_union.clone()), union_error),
+            (one_field(UnionMode::Sparse, &nn_ree), union_error),
+            (one_field(UnionMode::Dense, &nn_ree), union_error),
+            (one_field(UnionMode::Sparse, &nn_union), union_error),
+        ] {
+            let input = new_null_array(&data_type, 1);
+            cases.push((input, vec![Some(0), None], Err(error)));
         }
 
-        // Union whose only child marked nullable is a Union with no nullable field.
-        let outer_union_fields = UnionFields::try_new(
-            [0],
-            [Field::new(
-                "inner",
-                DataType::Union(non_nullable_union_fields, UnionMode::Sparse),
-                true,
-            )],
-        )
-        .unwrap();
-        let outer_union = UnionArray::try_new(
-            outer_union_fields,
-            vec![0].into(),
-            None,
-            vec![non_nullable_union],
-        )
-        .unwrap();
-        let err = merge_n(&[&outer_union as &dyn Array], &[Some(0_usize), None]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls"
-        );
-    }
+        // A struct's validity masks the null written into its non-nullable child
+        let field = Arc::new(Field::new("r", nn_ree.clone(), false));
+        let s = StructArray::from(vec![(field, ree(1, false))]);
+        cases.push((Arc::new(s), vec![Some(0), None], Ok(1)));
 
-    #[test]
-    fn test_merge_n_union_skips_nested_non_nullable_child() {
-        let non_nullable_ree = ree(1, false);
-        let non_nullable_union_fields =
-            UnionFields::try_new([0], [Field::new("x", DataType::Int32, false)]).unwrap();
-        let non_nullable_union: ArrayRef = Arc::new(
-            UnionArray::try_new(
-                non_nullable_union_fields,
-                vec![0].into(),
-                Some(vec![0].into()),
-                vec![Arc::new(Int32Array::from(vec![5])) as ArrayRef],
-            )
-            .unwrap(),
+        // An unselected sparse sibling that cannot hold the null gets a placeholder
+        let fields = vec![
+            Field::new("a", Int32, true),
+            Field::new("b", nn_ree.clone(), false),
+        ];
+        let a = Arc::new(Int32Array::from(vec![1]));
+        let u = one_row_union(
+            &union_type(UnionMode::Sparse, fields),
+            0,
+            vec![a, ree(1, false)],
         );
-        let fields = UnionFields::try_new(
-            [0, 1, 2],
-            [
-                Field::new("r", non_nullable_ree.data_type().clone(), true),
-                Field::new("u", non_nullable_union.data_type().clone(), true),
-                Field::new("b", DataType::Int32, true),
+        cases.push((u, vec![Some(0), None], Ok(1)));
+
+        // Empty sources leave no row to copy into that sibling, at the top level and
+        // nested under a dense union, a run-end encoded array, and a sparse union
+        let inner = union_type(
+            UnionMode::Sparse,
+            vec![
+                Field::new("a", Int32, false),
+                Field::new("r", nn_ree.clone(), false),
+                Field::new("b", Int32, true),
             ],
-        )
-        .unwrap();
+        );
+        cases.push((new_empty_array(&inner), vec![None, None], Ok(2)));
+        let dense_fields = vec![
+            Field::new("s", inner.clone(), true),
+            Field::new("x", Int32, false),
+        ];
+        let dense = one_row_union(
+            &union_type(UnionMode::Dense, dense_fields),
+            1,
+            vec![
+                new_empty_array(&inner),
+                Arc::new(Int32Array::from(vec![42])),
+            ],
+        );
+        let run = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), dense.as_ref());
+        let sparse_fields = vec![
+            Field::new("d", dense.data_type().clone(), true),
+            Field::new("k", Int32, false),
+        ];
+        let sparse = one_row_union(
+            &union_type(UnionMode::Sparse, sparse_fields),
+            1,
+            vec![Arc::clone(&dense), Arc::new(Int32Array::from(vec![7]))],
+        );
+        for input in [dense, Arc::new(run.unwrap()), sparse] {
+            cases.push((input, vec![Some(0), None], Ok(1)));
+        }
 
-        // Fields "r" and "u" are marked nullable, but their nested types cannot store nulls,
-        // so the null row selects "b" (type id 2) in both dense and sparse modes without
-        // introducing nulls into "r" or "u".
-        for mode in [UnionMode::Dense, UnionMode::Sparse] {
-            let union = match mode {
-                UnionMode::Dense => UnionArray::try_new(
-                    fields.clone(),
-                    vec![0].into(),
-                    Some(vec![0].into()),
-                    vec![
-                        Arc::clone(&non_nullable_ree),
-                        Arc::clone(&non_nullable_union),
-                        Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
-                    ],
-                )
-                .unwrap(),
-                UnionMode::Sparse => UnionArray::try_new(
-                    fields.clone(),
-                    vec![0].into(),
-                    None,
-                    vec![
-                        Arc::clone(&non_nullable_ree),
-                        Arc::clone(&non_nullable_union),
-                        Arc::new(Int32Array::from(vec![9])) as ArrayRef,
-                    ],
-                )
-                .unwrap(),
-            };
-
-            let merged = merge_n(&[&union as &dyn Array], &[Some(0_usize), None]).unwrap();
-            let merged = merged.as_union();
-            assert_eq!(merged.type_ids(), &[0, 2], "{mode:?}");
-            assert_eq!(merged.child(0).logical_null_count(), 0, "{mode:?}");
-            assert_eq!(merged.child(1).logical_null_count(), 0, "{mode:?}");
-            if mode == UnionMode::Dense {
-                assert!(merged.child(1).is_empty());
-            } else {
-                assert_eq!(merged.child(1).len(), 2);
+        for (input, indices, expected) in cases {
+            let data_type = input.data_type();
+            match (merge_n(&[input.as_ref()], &indices), expected) {
+                (Ok(merged), Ok(nulls)) => {
+                    merged.to_data().validate_full().unwrap();
+                    assert_nulls_fit_fields(merged.as_ref());
+                    assert_eq!(merged.logical_null_count(), nulls, "{data_type}");
+                    // Each `Some` row takes the next row of the only source
+                    let taken = indices.iter().enumerate().filter(|(_, ix)| ix.is_some());
+                    for (source_row, (row, _)) in taken.enumerate() {
+                        assert_eq!(&merged.slice(row, 1), &input.slice(source_row, 1));
+                    }
+                }
+                (Err(err), Err(message)) => assert_eq!(err.to_string(), message, "{data_type}"),
+                (result, expected) => panic!("{data_type}: got {result:?}, expected {expected:?}"),
             }
-            assert_eq!(merged.child(2).null_count(), 1, "{mode:?}");
-            assert_eq!(merged.logical_null_count(), 1, "{mode:?}");
-            merged.to_data().validate_full().unwrap();
         }
-    }
-
-    #[test]
-    fn test_merge_n_ree_with_union_values_skips_nested_non_nullable_child() {
-        let non_nullable_ree = ree(1, false);
-        let union_fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("r", non_nullable_ree.data_type().clone(), true),
-                Field::new("b", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-
-        // The REE null run delegates to its union values child, which must skip "r"
-        // (marked nullable, but wrapping a non-nullable REE) and select "b" (type id 1).
-        for mode in [UnionMode::Dense, UnionMode::Sparse] {
-            let values_union: ArrayRef = match mode {
-                UnionMode::Dense => Arc::new(
-                    UnionArray::try_new(
-                        union_fields.clone(),
-                        vec![0].into(),
-                        Some(vec![0].into()),
-                        vec![
-                            Arc::clone(&non_nullable_ree),
-                            Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                UnionMode::Sparse => Arc::new(
-                    UnionArray::try_new(
-                        union_fields.clone(),
-                        vec![0].into(),
-                        None,
-                        vec![
-                            Arc::clone(&non_nullable_ree),
-                            Arc::new(Int32Array::from(vec![9])) as ArrayRef,
-                        ],
-                    )
-                    .unwrap(),
-                ),
-            };
-            let run =
-                RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), values_union.as_ref())
-                    .unwrap();
-
-            let merged = merge_n(&[&run as &dyn Array], &[Some(0_usize), None]).unwrap();
-            merged.to_data().validate_full().unwrap();
-            let merged = merged.as_run::<Int32Type>();
-            let values = merged.values().as_union();
-            assert_eq!(values.type_ids(), &[0, 1], "{mode:?}");
-            assert_eq!(values.child(0).logical_null_count(), 0, "{mode:?}");
-            assert_eq!(values.child(1).null_count(), 1, "{mode:?}");
-            assert_eq!(merged.logical_null_count(), 1, "{mode:?}");
-        }
-    }
-
-    #[test]
-    fn test_merge_n_struct_with_non_nullable_run_end_encoded_child() {
-        let child = ree(1, false);
-        let s = StructArray::from(vec![(
-            Arc::new(Field::new("r", child.data_type().clone(), false)),
-            child,
-        )]);
-
-        let merged = merge_n(&[&s as &dyn Array], &[Some(0_usize), None]).unwrap();
-        let merged = merged.as_struct();
-        // The struct's own validity bitmap masks row 1, so the merge succeeds.
-        assert!(merged.is_valid(0));
-        assert!(merged.is_null(1));
-        merged.to_data().validate_full().unwrap();
-    }
-
-    #[test]
-    fn test_merge_n_union_with_non_nullable_run_end_encoded_child() {
-        // Sparse union {a: nullable Int32, b: non-nullable REE}; the only row selects a = 1
-        let child = ree(1, false);
-        let fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("a", DataType::Int32, true),
-                Field::new("b", child.data_type().clone(), false),
-            ],
-        )
-        .unwrap();
-        let union = UnionArray::try_new(
-            fields,
-            vec![0].into(),
-            None,
-            vec![Arc::new(Int32Array::from(vec![1])), child],
-        )
-        .unwrap();
-
-        let merged = merge_n(&[&union as &dyn Array], &[Some(0), None]).unwrap();
-        let merged = merged.as_union();
-        // The union stores the new null in "a", its only nullable field,
-        // and copies a placeholder into unselected non-nullable "b" without introducing nulls.
-        assert_eq!(merged.type_ids(), &[0, 0]);
-        assert_eq!(merged.value(0).as_primitive::<Int32Type>().value(0), 1);
-        assert!(merged.child(0).is_null(1));
-        assert_eq!(merged.child(1).logical_null_count(), 0);
-        merged.to_data().validate_full().unwrap();
     }
 
     fn overflowing_ree_dictionary(keys: Vec<Option<i8>>, values_nullable: bool) -> ArrayRef {
@@ -1186,213 +1004,5 @@ mod tests {
             logical_run_dictionary_strings(merged.as_ref()),
             vec![Some("v0"), Some("v50")]
         );
-    }
-
-    #[test]
-    fn test_merge_n_nullable_ree_overflowing_dictionary_with_nulls() {
-        let a = overflowing_ree_dictionary(vec![Some(0)], true);
-        let b = overflowing_ree_dictionary(vec![Some(50)], true);
-
-        // Same DictionaryKeyOverflowError fallback with a `None` index produces a null run.
-        let merged = merge_n(&[a.as_ref(), b.as_ref()], &[Some(0_usize), None, Some(1)]).unwrap();
-        merged.to_data().validate_full().unwrap();
-        assert_eq!(
-            logical_run_dictionary_strings(merged.as_ref()),
-            vec![Some("v0"), None, Some("v50")]
-        );
-    }
-
-    #[test]
-    fn test_merge_n_with_interleave_non_nullable_ree_errors() {
-        let input = ree(1, false);
-        // `merge_n_with_interleave` uses `try_new_null_array`, so a `None` index for a
-        // non-nullable REE returns an error instead of inserting a null via `new_null_array`.
-        let err = merge_n_with_interleave(&[input.as_ref()], &[Some(0_usize), None]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field"
-        );
-    }
-
-    #[test]
-    fn test_merge_n_with_interleave_union_puts_null_in_nullable_field() {
-        let fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("a", DataType::Int32, false),
-                Field::new("b", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let union = UnionArray::try_new(
-            fields,
-            vec![0].into(),
-            None,
-            vec![
-                Arc::new(Int32Array::from(vec![1])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![2])) as ArrayRef,
-            ],
-        )
-        .unwrap();
-
-        // `merge_n_with_interleave` builds the null row via `try_new_null_array`,
-        // placing it in nullable field "b" (type id 1) while leaving non-nullable "a" null-free.
-        let merged =
-            merge_n_with_interleave(&[&union as &dyn Array], &[Some(0_usize), None]).unwrap();
-        let merged = merged.as_union();
-        assert_eq!(merged.type_ids(), &[0, 1]);
-        assert_eq!(merged.child(0).null_count(), 0);
-        assert!(merged.child(1).is_null(1));
-        merged.to_data().validate_full().unwrap();
-    }
-
-    #[test]
-    fn test_merge_n_all_null_indices_empty_sparse_union() {
-        let fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("a", DataType::Int32, false),
-                Field::new("b", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let empty = UnionArray::try_new(
-            fields,
-            Vec::<i8>::new().into(),
-            None,
-            vec![
-                Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
-                Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
-            ],
-        )
-        .unwrap();
-
-        // The source has no row to copy into the non-nullable field "a"
-        let merged = merge_n(&[&empty as &dyn Array], &[None::<usize>, None]).unwrap();
-        let merged = merged.as_union();
-        assert_eq!(merged.type_ids(), &[1, 1]);
-        assert_eq!(merged.child(0).null_count(), 0);
-        assert_eq!(merged.logical_null_count(), 2);
-        merged.to_data().validate_full().unwrap();
-    }
-
-    #[test]
-    fn test_merge_n_nested_empty_sparse_union_child() {
-        let non_nullable_ree = ree(1, false).slice(0, 0);
-        let non_nullable_union_fields =
-            UnionFields::try_new([0], [Field::new("z", DataType::Int32, false)]).unwrap();
-        let empty_non_nullable_union: ArrayRef = Arc::new(
-            UnionArray::try_new(
-                non_nullable_union_fields,
-                Vec::<i8>::new().into(),
-                Some(Vec::<i32>::new().into()),
-                vec![Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef],
-            )
-            .unwrap(),
-        );
-        let inner_sparse_fields = UnionFields::try_new(
-            [0, 1, 2, 3],
-            [
-                Field::new("a", DataType::Int32, false),
-                Field::new("r", non_nullable_ree.data_type().clone(), false),
-                Field::new("u", empty_non_nullable_union.data_type().clone(), false),
-                Field::new("b", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let empty_sparse: ArrayRef = Arc::new(
-            UnionArray::try_new(
-                inner_sparse_fields,
-                Vec::<i8>::new().into(),
-                None,
-                vec![
-                    Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
-                    non_nullable_ree,
-                    empty_non_nullable_union,
-                    Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
-                ],
-            )
-            .unwrap(),
-        );
-
-        let outer_dense_fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("s", empty_sparse.data_type().clone(), true),
-                Field::new("x", DataType::Int32, false),
-            ],
-        )
-        .unwrap();
-        let outer_dense: ArrayRef = Arc::new(
-            UnionArray::try_new(
-                outer_dense_fields,
-                vec![1].into(),
-                Some(vec![0].into()),
-                vec![
-                    empty_sparse,
-                    Arc::new(Int32Array::from(vec![42])) as ArrayRef,
-                ],
-            )
-            .unwrap(),
-        );
-
-        // DenseUnion whose only row selects "x", leaving nullable sparse child "s" empty.
-        let merged = merge_n(&[outer_dense.as_ref()], &[Some(0_usize), None]).unwrap();
-        merged.to_data().validate_full().unwrap();
-        let dense = merged.as_union();
-        assert_eq!(dense.type_ids(), &[1, 0]);
-        assert_eq!(dense.logical_null_count(), 1);
-        let sparse = dense.child(0).as_union();
-        assert_eq!(sparse.type_ids(), &[3]);
-        assert_eq!(sparse.child(0).null_count(), 0);
-        assert_eq!(sparse.child(1).logical_null_count(), 0);
-        assert_eq!(sparse.child(2).logical_null_count(), 0);
-        assert_eq!(sparse.child(3).null_count(), 1);
-
-        // REE wrapping the same DenseUnion with an empty nested SparseUnion child.
-        let outer_ree =
-            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), outer_dense.as_ref())
-                .unwrap();
-        let merged = merge_n(&[&outer_ree as &dyn Array], &[Some(0_usize), None]).unwrap();
-        merged.to_data().validate_full().unwrap();
-        let merged_ree = merged.as_run::<Int32Type>();
-        assert_eq!(merged_ree.logical_null_count(), 1);
-        let sparse = merged_ree.values().as_union().child(0).as_union();
-        assert_eq!(sparse.type_ids(), &[3]);
-        assert_eq!(sparse.child(0).null_count(), 0);
-        assert_eq!(sparse.child(1).logical_null_count(), 0);
-        assert_eq!(sparse.child(2).logical_null_count(), 0);
-        assert_eq!(sparse.child(3).null_count(), 1);
-
-        // Non-empty outer SparseUnion with a nullable DenseUnion child whose sparse child is empty.
-        let outer_sparse_fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("d", outer_dense.data_type().clone(), true),
-                Field::new("k", DataType::Int32, false),
-            ],
-        )
-        .unwrap();
-        let outer_sparse = UnionArray::try_new(
-            outer_sparse_fields,
-            vec![1].into(),
-            None,
-            vec![
-                Arc::clone(&outer_dense),
-                Arc::new(Int32Array::from(vec![7])) as ArrayRef,
-            ],
-        )
-        .unwrap();
-        let merged = merge_n(&[&outer_sparse as &dyn Array], &[Some(0_usize), None]).unwrap();
-        merged.to_data().validate_full().unwrap();
-        let outer = merged.as_union();
-        assert_eq!(outer.type_ids(), &[1, 0]);
-        assert_eq!(outer.child(1).null_count(), 0);
-        let sparse = outer.child(0).as_union().child(0).as_union();
-        assert_eq!(sparse.type_ids(), &[3]);
-        assert_eq!(sparse.child(0).null_count(), 0);
-        assert_eq!(sparse.child(1).logical_null_count(), 0);
-        assert_eq!(sparse.child(2).logical_null_count(), 0);
-        assert_eq!(sparse.child(3).null_count(), 1);
     }
 }

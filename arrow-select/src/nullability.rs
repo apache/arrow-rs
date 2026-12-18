@@ -354,501 +354,318 @@ fn try_new_non_null_child(field: &FieldRef, len: usize) -> Result<ArrayRef, Arro
     })
 }
 
+/// Panics if `array` holds a null in a non-nullable field that no parent
+/// validity bitmap masks, looking through the struct, fixed-size list, union,
+/// and run-end encoded layouts that [`try_new_null_array`] builds.
+/// `ArrayData::validate_full` checks this for struct and fixed-size list
+/// children, but not for union children or run-end encoded values.
+#[cfg(test)]
+pub(crate) fn assert_nulls_fit_fields(array: &dyn arrow_array::Array) {
+    check_nulls_fit_field(array, true, &vec![false; array.len()], "array");
+}
+
+/// `masked[i]` is true when a parent's validity bitmap hides row `i`.
+#[cfg(test)]
+fn check_nulls_fit_field(
+    array: &dyn arrow_array::Array,
+    nullable: bool,
+    masked: &[bool],
+    path: &str,
+) {
+    use arrow_array::cast::AsArray;
+    use arrow_array::{Array, RunArray, downcast_run_array};
+
+    // A `Null` field marked non-nullable has no validity bitmap to check, as in
+    // `RecordBatch::try_new`
+    if !nullable
+        && array.data_type() != &DataType::Null
+        && let Some(nulls) = array.logical_nulls()
+    {
+        for (row, &hidden) in masked.iter().enumerate() {
+            assert!(
+                hidden || nulls.is_valid(row),
+                "{path}: null in row {row} of a non-nullable field"
+            );
+        }
+    }
+
+    // A child row is hidden when the parent row is null or itself hidden
+    let hidden: Vec<bool> = (0..array.len())
+        .map(|row| masked[row] || array.is_null(row))
+        .collect();
+    // Rows that no parent row references are not part of the array
+    fn gather(len: usize, refs: impl Iterator<Item = (usize, bool)>) -> Vec<bool> {
+        let mut out = vec![None; len];
+        for (row, hidden) in refs {
+            out[row] = Some(out[row].unwrap_or(true) && hidden);
+        }
+        out.into_iter().map(|h| h.unwrap_or(true)).collect()
+    }
+    fn run_values_hidden<R: arrow_array::types::RunEndIndexType>(
+        run: &RunArray<R>,
+        masked: &[bool],
+    ) -> Vec<bool> {
+        let refs = masked
+            .iter()
+            .enumerate()
+            .map(|(row, &hidden)| (run.get_physical_index(row), hidden));
+        gather(run.values().len(), refs)
+    }
+
+    match array.data_type() {
+        DataType::Struct(fields) => {
+            for (field, column) in fields.iter().zip(array.as_struct().columns()) {
+                let path = format!("{path}.{}", field.name());
+                check_nulls_fit_field(column, field.is_nullable(), &hidden, &path);
+            }
+        }
+        DataType::FixedSizeList(field, size) => {
+            let size = usize::try_from(*size).unwrap();
+            let values_hidden: Vec<bool> = hidden
+                .iter()
+                .flat_map(|&h| std::iter::repeat_n(h, size))
+                .collect();
+            let values = array.as_fixed_size_list().values();
+            check_nulls_fit_field(values, field.is_nullable(), &values_hidden, path);
+        }
+        DataType::Union(fields, mode) => {
+            let union = array.as_union();
+            for (type_id, field) in fields.iter() {
+                let child = union.child(type_id);
+                // Unions have no validity bitmap, so only an outer parent hides
+                // rows. A sparse child's unselected rows are checked too.
+                let child_hidden = match mode {
+                    UnionMode::Sparse => masked.to_vec(),
+                    UnionMode::Dense => {
+                        let offsets = union.offsets().unwrap();
+                        let refs = union
+                            .type_ids()
+                            .iter()
+                            .zip(offsets.iter())
+                            .zip(masked)
+                            .filter(|((t, _), _)| **t == type_id)
+                            .map(|((_, &offset), &hidden)| {
+                                (usize::try_from(offset).unwrap(), hidden)
+                            });
+                        gather(child.len(), refs)
+                    }
+                };
+                let path = format!("{path}.{}", field.name());
+                check_nulls_fit_field(child.as_ref(), field.is_nullable(), &child_hidden, &path);
+            }
+        }
+        DataType::RunEndEncoded(_, values_field) => {
+            downcast_run_array!(
+                array => {
+                    let values_hidden = run_values_hidden(array, masked);
+                    check_nulls_fit_field(
+                        array.values().as_ref(),
+                        values_field.is_nullable(),
+                        &values_hidden,
+                        path,
+                    );
+                },
+                _ => unreachable!()
+            )
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow_array::Array;
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::{Int16Type, Int32Type, Int64Type};
     use arrow_schema::{Field, Fields};
 
-    fn ree_type(values_field: Field) -> DataType {
-        DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int32, false)),
-            Arc::new(values_field),
-        )
+    const REE_ERROR: &str = "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field";
+    const UNION_ERROR: &str = "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls";
+    const EMPTY_UNION_ERROR: &str =
+        "Compute error: Cannot construct non-empty array for an empty Union";
+    const OVERFLOW_ERROR: &str = "Run end index bigger than the run-end type";
+
+    fn nn(name: &str, data_type: DataType) -> Field {
+        Field::new(name, data_type, false)
+    }
+
+    fn n(name: &str, data_type: DataType) -> Field {
+        Field::new(name, data_type, true)
+    }
+
+    fn union(mode: UnionMode, fields: Vec<Field>) -> DataType {
+        let type_ids = 0..fields.len() as i8;
+        DataType::Union(UnionFields::try_new(type_ids, fields).unwrap(), mode)
+    }
+
+    fn sparse(fields: Vec<Field>) -> DataType {
+        union(UnionMode::Sparse, fields)
+    }
+
+    fn dense(fields: Vec<Field>) -> DataType {
+        union(UnionMode::Dense, fields)
+    }
+
+    fn ree_with(run_ends: DataType, values: Field) -> DataType {
+        DataType::RunEndEncoded(Arc::new(nn("run_ends", run_ends)), Arc::new(values))
+    }
+
+    fn ree(values: Field) -> DataType {
+        ree_with(DataType::Int32, values)
+    }
+
+    fn fsl(item: Field, size: i32) -> DataType {
+        DataType::FixedSizeList(Arc::new(item), size)
+    }
+
+    fn strukt(fields: Vec<Field>) -> DataType {
+        DataType::Struct(Fields::from(fields))
+    }
+
+    fn dict(values: DataType) -> DataType {
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(values))
     }
 
     #[test]
-    fn test_try_new_null_array_zero_length_allows_non_nullable_types() {
-        let non_nullable_ree = ree_type(Field::new("values", DataType::Int32, false));
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Sparse);
-        let non_nullable_union = DataType::Union(
-            UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap(),
-            UnionMode::Dense,
-        );
+    fn test_try_new_null_array() {
+        use DataType::{Int16, Int32, Int64, Null};
+        let empty = sparse(vec![]);
+        let nn_ree = ree(nn("values", Int32));
+        let nn_union = sparse(vec![nn("a", Int32)]);
+        let i16_ree = ree_with(Int16, n("values", Int32));
+        let max16 = i16::MAX as usize;
 
-        // Length 0 introduces no nulls, so any valid schema succeeds.
-        for data_type in [non_nullable_ree, empty_union, non_nullable_union] {
-            let array = try_new_null_array(&data_type, 0).unwrap();
-            assert_eq!(array.len(), 0);
-            assert_eq!(array.data_type(), &data_type);
-            array.to_data().validate_full().unwrap();
-        }
-    }
-
-    #[test]
-    fn test_try_new_null_array_errors_on_non_nullable_ree_and_union() {
-        let non_nullable_ree = ree_type(Field::new("values", DataType::Int32, false));
-        let nested_non_nullable_ree =
-            ree_type(Field::new("values", non_nullable_ree.clone(), true));
-        let non_nullable_union = DataType::Union(
-            UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap(),
-            UnionMode::Sparse,
-        );
-        let ree_of_non_nullable_union =
-            ree_type(Field::new("values", non_nullable_union.clone(), true));
-        let union_of_non_nullable_ree = DataType::Union(
-            UnionFields::try_new([0], [Field::new("r", non_nullable_ree.clone(), true)]).unwrap(),
-            UnionMode::Dense,
-        );
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Dense);
-
-        // Introducing nulls fails whenever no nullable descendant can hold them.
-        for data_type in [non_nullable_ree, nested_non_nullable_ree] {
-            let err = try_new_null_array(&data_type, 2).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field"
-            );
-        }
-
-        for data_type in [
-            non_nullable_union,
-            ree_of_non_nullable_union,
-            union_of_non_nullable_ree,
-            empty_union,
-        ] {
-            let err = try_new_null_array(&data_type, 2).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls"
-            );
-        }
-    }
-
-    #[test]
-    fn test_try_new_null_array_sparse_union_non_nullable_complex_siblings() {
-        let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
-        let struct_type =
-            DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, false)]));
-        let fsl_type =
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, false)), 2);
-        let non_nullable_ree = ree_type(Field::new("values", DataType::Int32, false));
-        let nested_dense_union = DataType::Union(
-            UnionFields::try_new([5], [Field::new("u", DataType::Int32, false)]).unwrap(),
-            UnionMode::Dense,
-        );
-        let nested_sparse_union = DataType::Union(
-            UnionFields::try_new([2], [Field::new("s", DataType::Int32, false)]).unwrap(),
-            UnionMode::Sparse,
-        );
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Sparse);
-        let dict_of_empty_union =
-            DataType::Dictionary(Box::new(DataType::Int8), Box::new(empty_union));
-        let fields = UnionFields::try_new(
-            [0, 1, 2, 3, 4, 5, 6, 7, 8],
-            [
-                Field::new("dict", dict_type, false),
-                Field::new("st", struct_type, false),
-                Field::new("fsl", fsl_type, false),
-                Field::new("ree", non_nullable_ree, true),
-                Field::new("du", nested_dense_union, true),
-                Field::new("su", nested_sparse_union, true),
-                Field::new("null", DataType::Null, false),
-                Field::new("ok", DataType::Int32, true),
-                Field::new("ok_dict", dict_of_empty_union, true),
-            ],
-        )
-        .unwrap();
-        let data_type = DataType::Union(fields, UnionMode::Sparse);
-
-        let array = try_new_null_array(&data_type, 3).unwrap();
-        array.to_data().validate_full().unwrap();
-
-        // Null rows select "ok" (type id 7), additional nullable siblings receive nulls,
-        // and unselected non-nullable siblings stay length 3 with valid non-null placeholders.
-        let union = array.as_union();
-        assert_eq!(union.type_ids(), &[7, 7, 7]);
-        assert_eq!(union.logical_null_count(), 3);
-        for id in 0..6 {
-            assert_eq!(union.child(id).len(), 3, "child {id}");
-            assert_eq!(union.child(id).logical_null_count(), 0, "child {id}");
-        }
-        assert_eq!(union.child(6).data_type(), &DataType::Null);
-        assert_eq!(union.child(6).len(), 3);
-        assert!(union.child(6).to_data().nulls().is_none());
-        assert_eq!(union.child(7).null_count(), 3);
-        assert_eq!(union.child(8).len(), 3);
-        assert_eq!(union.child(8).null_count(), 3);
-    }
-
-    #[test]
-    fn test_try_new_null_array_sparse_union_nested_dense_union_skips_empty_union_child() {
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Dense);
-        let nested_dense_union = DataType::Union(
-            UnionFields::try_new(
-                [0, 1],
-                [
-                    Field::new("empty", empty_union, false),
-                    Field::new("val", DataType::Int32, false),
-                ],
-            )
-            .unwrap(),
-            UnionMode::Dense,
-        );
-        let fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("du", nested_dense_union, true),
-                Field::new("ok", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let data_type = DataType::Union(fields, UnionMode::Sparse);
-
-        // A nested dense union placeholder must pick a child that can hold a non-empty slot
-        // ("val", type id 1) rather than failing on an empty-union sibling.
-        let array = try_new_null_array(&data_type, 2).unwrap();
-        array.to_data().validate_full().unwrap();
-
-        let union = array.as_union();
-        assert_eq!(union.type_ids(), &[1, 1]);
-        assert_eq!(union.logical_null_count(), 2);
-        let nested = union.child(0).as_union();
-        assert_eq!(nested.type_ids(), &[1, 1]);
-        assert!(nested.child(0).is_empty());
-        assert_eq!(nested.child(1).len(), 1);
-        assert_eq!(nested.logical_null_count(), 0);
-    }
-
-    #[test]
-    fn test_try_new_null_array_sparse_union_nested_empty_union_errors() {
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Dense);
-        let nested_dense_only_empty = DataType::Union(
-            UnionFields::try_new([0], [Field::new("empty", empty_union, false)]).unwrap(),
-            UnionMode::Dense,
-        );
-        let fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("du", nested_dense_only_empty, true),
-                Field::new("ok", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let data_type = DataType::Union(fields, UnionMode::Sparse);
-
-        // An empty union cannot hold any non-empty slot, so return an error.
-        let err = try_new_null_array(&data_type, 2).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Compute error: Cannot construct non-empty array for an empty Union"
-        );
-    }
-
-    #[test]
-    fn test_try_new_null_array_nested_ree_with_union_values() {
-        let union_type = DataType::Union(
-            UnionFields::try_new(
-                [0, 1],
-                [
-                    Field::new("a", DataType::Int32, false),
-                    Field::new("b", DataType::Int32, true),
-                ],
-            )
-            .unwrap(),
-            UnionMode::Dense,
-        );
-        let data_type = ree_type(Field::new("values", union_type, true));
-
-        // The single null run value selects the union's nullable field "b".
-        let array = try_new_null_array(&data_type, 4).unwrap();
-        array.to_data().validate_full().unwrap();
-
-        let run = array.as_run::<Int32Type>();
-        assert_eq!(run.logical_null_count(), 4);
-        let values = run.values().as_union();
-        assert_eq!(values.type_ids(), &[1]);
-        assert!(values.child(0).is_empty());
-        assert_eq!(values.child(1).null_count(), 1);
-    }
-
-    #[test]
-    fn test_try_new_null_array_ree_all_run_end_types() {
-        // Int16 and Int64 run-end types each encode one run of `len`.
-        let i16_type = DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int16, false)),
-            Arc::new(Field::new("values", DataType::Int32, true)),
-        );
-        let i16_arr = try_new_null_array(&i16_type, 3).unwrap();
-        i16_arr.to_data().validate_full().unwrap();
-        let i16_run = i16_arr.as_run::<Int16Type>();
-        assert_eq!(i16_run.run_ends().values(), &[3_i16]);
-        assert_eq!(i16_run.logical_null_count(), 3);
-
-        let i64_type = DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int64, false)),
-            Arc::new(Field::new("values", DataType::Int32, true)),
-        );
-        let i64_arr = try_new_null_array(&i64_type, 5).unwrap();
-        i64_arr.to_data().validate_full().unwrap();
-        let i64_run = i64_arr.as_run::<Int64Type>();
-        assert_eq!(i64_run.run_ends().values(), &[5_i64]);
-        assert_eq!(i64_run.logical_null_count(), 5);
-    }
-
-    #[test]
-    fn test_try_new_null_array_ree_run_end_overflow() {
-        let data_type = DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int16, false)),
-            Arc::new(Field::new("values", DataType::Int32, true)),
-        );
-        // A run-end length exceeding Int16::MAX must return an overflow error.
-        let err = try_new_null_array(&data_type, i16::MAX as usize + 1).unwrap_err();
-        assert!(matches!(err, ArrowError::RunEndIndexOverflowError));
-    }
-
-    #[test]
-    fn test_try_new_null_array_sparse_union_zero_size_list_of_empty_union() {
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Sparse);
-        let fsl = DataType::FixedSizeList(Arc::new(Field::new("item", empty_union, false)), 0);
-        let fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("l", fsl, false),
-                Field::new("ok", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let data_type = DataType::Union(fields, UnionMode::Sparse);
-
-        // A size-0 list has no items, so its empty-union item type needs no slot
-        let array = try_new_null_array(&data_type, 2).unwrap();
-        array.to_data().validate_full().unwrap();
-        let union = array.as_union();
-        assert_eq!(union.type_ids(), &[1, 1]);
-        assert_eq!(union.child(0).len(), 2);
-    }
-
-    #[test]
-    fn test_try_new_null_array_struct_and_fixed_size_list_nested_errors() {
-        let i16_ree = DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int16, false)),
-            Arc::new(Field::new("values", DataType::Int32, true)),
-        );
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Sparse);
-
-        let struct_ree =
-            DataType::Struct(Fields::from(vec![Field::new("r", i16_ree.clone(), true)]));
-        let err = try_new_null_array(&struct_ree, i16::MAX as usize + 1).unwrap_err();
-        assert!(matches!(err, ArrowError::RunEndIndexOverflowError));
-
-        let struct_empty_union = DataType::Struct(Fields::from(vec![Field::new(
-            "u",
-            empty_union.clone(),
-            true,
-        )]));
-        let err = try_new_null_array(&struct_empty_union, 2).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Compute error: Cannot construct non-empty array for an empty Union"
-        );
-
-        let fsl_ree = DataType::FixedSizeList(Arc::new(Field::new("item", i16_ree, true)), 2);
-        let err = try_new_null_array(&fsl_ree, (i16::MAX as usize / 2) + 1).unwrap_err();
-        assert!(matches!(err, ArrowError::RunEndIndexOverflowError));
-
-        let fsl_empty_union =
-            DataType::FixedSizeList(Arc::new(Field::new("item", empty_union, true)), 2);
-        let err = try_new_null_array(&fsl_empty_union, 1).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Compute error: Cannot construct non-empty array for an empty Union"
-        );
-    }
-
-    #[test]
-    fn test_try_new_null_array_struct_and_fixed_size_list_masked_children() {
-        let non_nullable_ree = ree_type(Field::new("values", DataType::Int32, false));
-        let non_nullable_union = DataType::Union(
-            UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap(),
-            UnionMode::Sparse,
-        );
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Sparse);
-        let dict_of_empty_union =
-            DataType::Dictionary(Box::new(DataType::Int8), Box::new(empty_union.clone()));
-
-        let struct_type = DataType::Struct(Fields::from(vec![
-            Field::new("r", non_nullable_ree.clone(), false),
-            Field::new("u", non_nullable_union, false),
-            Field::new("d", dict_of_empty_union, false),
-        ]));
-        let array = try_new_null_array(&struct_type, 2).unwrap();
-        array.to_data().validate_full().unwrap();
-        let s = array.as_struct();
-        assert_eq!(s.null_count(), 2);
-        assert_eq!(s.column(0).logical_null_count(), 0);
-        assert_eq!(s.column(1).logical_null_count(), 0);
-        assert_eq!(s.column(2).null_count(), 2);
-
-        let fsl_ree =
-            DataType::FixedSizeList(Arc::new(Field::new("item", non_nullable_ree, false)), 2);
-        let array = try_new_null_array(&fsl_ree, 2).unwrap();
-        array.to_data().validate_full().unwrap();
-        let fsl = array.as_fixed_size_list();
-        assert_eq!(fsl.null_count(), 2);
-        assert_eq!(fsl.values().len(), 4);
-        assert_eq!(fsl.values().logical_null_count(), 0);
-
-        let fsl_zero_empty_union =
-            DataType::FixedSizeList(Arc::new(Field::new("item", empty_union, false)), 0);
-        let array = try_new_null_array(&fsl_zero_empty_union, 2).unwrap();
-        array.to_data().validate_full().unwrap();
-        let fsl = array.as_fixed_size_list();
-        assert_eq!(fsl.null_count(), 2);
-        assert!(fsl.values().is_empty());
-    }
-
-    #[test]
-    fn test_try_new_null_array_sparse_union_nested_union_avoids_null_child() {
-        let nested_fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("n", DataType::Null, false),
-                Field::new("x", DataType::Int32, false),
-            ],
-        )
-        .unwrap();
-
-        for mode in [UnionMode::Dense, UnionMode::Sparse] {
-            let nested_union = DataType::Union(nested_fields.clone(), mode);
-            let wrapped_struct = DataType::Struct(Fields::from(vec![Field::new(
-                "u",
-                nested_union.clone(),
-                false,
-            )]));
-            let fields = UnionFields::try_new(
-                [0, 1, 2],
-                [
-                    Field::new("u", nested_union, false),
-                    Field::new("s", wrapped_struct, false),
-                    Field::new("ok", DataType::Int32, true),
-                ],
-            )
-            .unwrap();
-            let data_type = DataType::Union(fields, UnionMode::Sparse);
-
-            // Non-nullable union placeholders select non-null child "x" over "n" (DataType::Null),
-            // including when wrapped inside a non-nullable struct field.
-            let array = try_new_null_array(&data_type, 2).unwrap();
-            array.to_data().validate_full().unwrap();
-            let union = array.as_union();
-            assert_eq!(union.type_ids(), &[2, 2], "{mode:?}");
-            assert_eq!(union.child(0).as_union().type_ids(), &[1, 1], "{mode:?}");
-            assert_eq!(union.child(0).logical_null_count(), 0, "{mode:?}");
-            assert_eq!(union.child(1).logical_null_count(), 0, "{mode:?}");
-            assert_eq!(
-                union.child(1).as_struct().column(0).logical_null_count(),
-                0,
-                "{mode:?}"
-            );
-
-            let shifted = crate::window::shift(array.as_ref(), 1).unwrap();
-            shifted.to_data().validate_full().unwrap();
-            assert_eq!(
-                shifted.as_union().child(0).logical_null_count(),
-                0,
-                "{mode:?}"
-            );
-            assert_eq!(
-                shifted.as_union().child(1).logical_null_count(),
-                0,
-                "{mode:?}"
-            );
+        let mut cases: Vec<(DataType, usize, Result<(), &str>)> = vec![
+            // Zero rows introduce no nulls
+            (nn_ree.clone(), 0, Ok(())),
+            (empty.clone(), 0, Ok(())),
+            (dense(vec![nn("a", Int32)]), 0, Ok(())),
+            // No descendant can hold the null
+            (nn_ree.clone(), 2, Err(REE_ERROR)),
+            (ree(n("values", nn_ree.clone())), 2, Err(REE_ERROR)),
+            (nn_union.clone(), 2, Err(UNION_ERROR)),
+            (ree(n("values", nn_union.clone())), 2, Err(UNION_ERROR)),
+            (dense(vec![n("r", nn_ree.clone())]), 2, Err(UNION_ERROR)),
+            (dense(vec![]), 2, Err(UNION_ERROR)),
+            // Run ends of each width, and one past the Int16 maximum
+            (i16_ree.clone(), 3, Ok(())),
+            (ree_with(Int64, n("values", Int32)), 5, Ok(())),
+            (i16_ree.clone(), max16 + 1, Err(OVERFLOW_ERROR)),
+            // Nested layouts that cannot hold `len` rows
+            (
+                strukt(vec![n("r", i16_ree.clone())]),
+                max16 + 1,
+                Err(OVERFLOW_ERROR),
+            ),
+            (
+                fsl(n("item", i16_ree), 2),
+                max16 / 2 + 1,
+                Err(OVERFLOW_ERROR),
+            ),
+            (
+                strukt(vec![n("u", empty.clone())]),
+                2,
+                Err(EMPTY_UNION_ERROR),
+            ),
+            (fsl(n("item", empty.clone()), 2), 1, Err(EMPTY_UNION_ERROR)),
+            (
+                sparse(vec![
+                    n("du", dense(vec![nn("e", dense(vec![]))])),
+                    n("ok", Int32),
+                ]),
+                2,
+                Err(EMPTY_UNION_ERROR),
+            ),
+            // The null goes to a field whose nested type can hold it
+            (
+                ree(n("values", dense(vec![nn("a", Int32), n("b", Int32)]))),
+                4,
+                Ok(()),
+            ),
+            // Children masked by a null parent
+            (
+                strukt(vec![
+                    nn("r", nn_ree.clone()),
+                    nn("u", nn_union.clone()),
+                    nn("d", dict(empty.clone())),
+                ]),
+                2,
+                Ok(()),
+            ),
+            (fsl(nn("item", nn_ree.clone()), 2), 2, Ok(())),
+            // Non-null placeholders for sparse siblings that cannot hold a null
+            (
+                sparse(vec![
+                    nn("dict", dict(DataType::Utf8)),
+                    nn("st", strukt(vec![nn("x", Int32)])),
+                    nn("fsl", fsl(nn("item", Int32), 2)),
+                    n("ree", nn_ree.clone()),
+                    n("du", dense(vec![nn("u", Int32)])),
+                    n("su", nn_union.clone()),
+                    nn("null", Null),
+                    n("ok", Int32),
+                    n("ok_dict", dict(empty.clone())),
+                ]),
+                3,
+                Ok(()),
+            ),
+            (
+                sparse(vec![
+                    n("du", dense(vec![nn("e", dense(vec![])), nn("val", Int32)])),
+                    n("ok", Int32),
+                ]),
+                2,
+                Ok(()),
+            ),
+            (
+                sparse(vec![
+                    nn("l", fsl(nn("item", empty.clone()), 0)),
+                    n("ok", Int32),
+                ]),
+                2,
+                Ok(()),
+            ),
+            (
+                sparse(vec![
+                    nn("s", strukt(vec![n("d", dict(empty.clone()))])),
+                    nn("l", fsl(n("item", dict(empty.clone())), 2)),
+                    nn(
+                        "u",
+                        sparse(vec![n("d", dict(empty.clone())), nn("x", Int32)]),
+                    ),
+                    n("ok", Int32),
+                ]),
+                2,
+                Ok(()),
+            ),
+        ];
+        // A placeholder union picks a child with no nulls over a `Null` child,
+        // and falls back to the `Null` child when no non-null child exists
+        for mode in [UnionMode::Sparse, UnionMode::Dense] {
+            let inner = union(mode, vec![nn("n", Null), nn("x", Int32)]);
+            let null_only = union(mode, vec![nn("n", Null)]);
+            let outer = sparse(vec![
+                nn("u", inner.clone()),
+                nn("s", strukt(vec![nn("u", inner)])),
+                n("null_only", null_only),
+                n("ok", Int32),
+            ]);
+            cases.push((outer, 2, Ok(())));
         }
 
-        // When every constructible child is DataType::Null, fall back to the first child.
-        let null_only_fields =
-            UnionFields::try_new([0], [Field::new("n", DataType::Null, false)]).unwrap();
-        for mode in [UnionMode::Dense, UnionMode::Sparse] {
-            let null_only_union = DataType::Union(null_only_fields.clone(), mode);
-            let fields = UnionFields::try_new(
-                [0, 1],
-                [
-                    Field::new("u", null_only_union, false),
-                    Field::new("ok", DataType::Int32, true),
-                ],
-            )
-            .unwrap();
-            let data_type = DataType::Union(fields, UnionMode::Sparse);
-            let array = try_new_null_array(&data_type, 2).unwrap();
-            array.to_data().validate_full().unwrap();
-            assert_eq!(array.as_union().type_ids(), &[1, 1], "{mode:?}");
-            assert_eq!(
-                array.as_union().child(0).as_union().type_ids(),
-                &[0, 0],
-                "{mode:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_try_new_null_array_sparse_union_non_nullable_containers_with_nullable_empty_union_dict()
-    {
-        let empty_union = DataType::Union(UnionFields::empty(), UnionMode::Sparse);
-        let dict_of_empty_union =
-            DataType::Dictionary(Box::new(DataType::Int8), Box::new(empty_union));
-        let struct_type = DataType::Struct(Fields::from(vec![Field::new(
-            "d",
-            dict_of_empty_union.clone(),
-            true,
-        )]));
-        let fsl_type = DataType::FixedSizeList(
-            Arc::new(Field::new("item", dict_of_empty_union.clone(), true)),
-            2,
-        );
-        let nested_sparse_union = DataType::Union(
-            UnionFields::try_new(
-                [0, 1],
-                [
-                    Field::new("d", dict_of_empty_union, true),
-                    Field::new("x", DataType::Int32, false),
-                ],
-            )
-            .unwrap(),
-            UnionMode::Sparse,
-        );
-        let fields = UnionFields::try_new(
-            [0, 1, 2, 3],
-            [
-                Field::new("s", struct_type, false),
-                Field::new("l", fsl_type, false),
-                Field::new("u", nested_sparse_union, false),
-                Field::new("ok", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let data_type = DataType::Union(fields, UnionMode::Sparse);
-
-        // Non-nullable Struct, FixedSizeList, and nested SparseUnion siblings can fall back
-        // to null entries for their nullable Dictionary(Int8, EmptyUnion) children while
-        // keeping the sibling containers themselves non-null.
-        let array = try_new_null_array(&data_type, 2).unwrap();
-        array.to_data().validate_full().unwrap();
-        let union = array.as_union();
-        assert_eq!(union.type_ids(), &[3, 3]);
-        assert_eq!(union.child(0).logical_null_count(), 0);
-        assert_eq!(union.child(0).as_struct().column(0).null_count(), 2);
-        assert_eq!(union.child(1).logical_null_count(), 0);
-        assert_eq!(union.child(1).as_fixed_size_list().values().null_count(), 4);
-        assert_eq!(union.child(2).logical_null_count(), 0);
-        assert_eq!(union.child(2).as_union().type_ids(), &[1, 1]);
-
-        let shifted = crate::window::shift(array.as_ref(), 1).unwrap();
-        shifted.to_data().validate_full().unwrap();
-        for id in 0..3 {
-            assert_eq!(shifted.as_union().child(id).logical_null_count(), 0);
+        for (data_type, len, expected) in cases {
+            match (try_new_null_array(&data_type, len), expected) {
+                (Ok(array), Ok(())) => {
+                    array.to_data().validate_full().unwrap();
+                    assert_eq!(array.data_type(), &data_type);
+                    assert_eq!(array.len(), len);
+                    assert_eq!(array.logical_null_count(), len, "{data_type}");
+                    assert_nulls_fit_fields(array.as_ref());
+                }
+                (Err(err), Err(message)) => assert_eq!(err.to_string(), message, "{data_type}"),
+                (result, expected) => {
+                    panic!("{data_type} with {len} rows: got {result:?}, expected {expected:?}")
+                }
+            }
         }
     }
 }

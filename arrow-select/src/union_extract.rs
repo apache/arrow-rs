@@ -424,14 +424,14 @@ mod tests {
     use super::{
         BoolValue, eq_scalar_inner, is_sequential_generic, union_extract, union_extract_by_id,
     };
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::Int32Type;
+    use crate::nullability::assert_nulls_fit_fields;
+    use arrow_array::types::{Int16Type, Int32Type};
     use arrow_array::{
-        Array, ArrayRef, Int32Array, NullArray, RunArray, StringArray, UnionArray, make_array,
-        new_null_array,
+        Array, ArrayRef, Int16Array, Int32Array, NullArray, RunArray, StringArray, StructArray,
+        UnionArray, make_array, new_null_array,
     };
-    use arrow_buffer::{BooleanBuffer, ScalarBuffer};
-    use arrow_schema::{ArrowError, DataType, Field, UnionFields, UnionMode};
+    use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
+    use arrow_schema::{ArrowError, DataType, Field, Fields, UnionFields, UnionMode};
     use std::sync::Arc;
 
     #[test]
@@ -1369,9 +1369,6 @@ mod tests {
         );
     }
 
-    const REE_NULL_ERROR: &str = "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field";
-    const UNION_NULL_ERROR: &str = "Compute error: Cannot introduce nulls into a Union array with no field that can represent nulls";
-
     /// A run-end encoded array of `len` sevens.
     fn ree(len: usize, values_nullable: bool) -> ArrayRef {
         let run = if len == 0 {
@@ -1399,81 +1396,26 @@ mod tests {
         )
     }
 
-    /// Fields "a" (type id 0, nullable Int32) and "b" (type id 1, of `b_type`).
-    fn int_and(b_type: DataType) -> UnionFields {
-        UnionFields::try_new(
+    /// A union of a nullable Int32 field "a" (type id 0) and a non-nullable
+    /// field "b" (type id 1) holding `b`. A dense union's "a" rows all read
+    /// offset 0.
+    fn union_with_b(b: ArrayRef, type_ids: Vec<i8>, offsets: Option<Vec<i32>>) -> UnionArray {
+        let fields = UnionFields::try_new(
             [0, 1],
             [
                 Field::new("a", DataType::Int32, true),
-                Field::new("b", b_type, false),
+                Field::new("b", b.data_type().clone(), false),
             ],
         )
-        .unwrap()
-    }
-
-    // A kernel returns an error when it would put a null in a run-end encoded
-    // array whose values field is not nullable.
-    #[test]
-    fn sparse_ree_target_cannot_hold_null() {
-        let child = ree(2, false);
-        // [0, 0] selects no "b" row (case 3.2), [1, 0] selects one of two (case 4.2)
-        for type_ids in [vec![0, 0], vec![1, 0]] {
-            let union = UnionArray::try_new(
-                int_and(child.data_type().clone()),
-                ScalarBuffer::from(type_ids),
-                None,
-                vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::clone(&child)],
-            )
-            .unwrap();
-            let err = union_extract(&union, "b").unwrap_err();
-            assert_eq!(err.to_string(), REE_NULL_ERROR);
-        }
-    }
-
-    #[test]
-    fn dense_ree_target_cannot_hold_null() {
-        // An empty "b" child is case 2, a non-empty unselected one is case 5.1.
-        for child in [ree(0, false), ree(2, false)] {
-            let union = UnionArray::try_new(
-                int_and(child.data_type().clone()),
-                ScalarBuffer::from(vec![0]),
-                Some(ScalarBuffer::from(vec![0])),
-                vec![Arc::new(Int32Array::from(vec![1])), child],
-            )
-            .unwrap();
-            let err = union_extract(&union, "b").unwrap_err();
-            assert_eq!(err.to_string(), REE_NULL_ERROR);
-        }
-    }
-
-    // A union null must be stored in a nullable field, and a kernel returns an
-    // error when the union has none.
-    #[test]
-    fn dense_union_target_cannot_hold_null() {
-        let target_fields =
-            UnionFields::try_new([0], [Field::new("x", DataType::Int32, false)]).unwrap();
-        let target_type = DataType::Union(target_fields.clone(), UnionMode::Sparse);
-        let target = UnionArray::try_new(
-            target_fields,
-            ScalarBuffer::from(vec![]),
-            None,
-            vec![Arc::new(Int32Array::from(Vec::<i32>::new()))],
-        )
         .unwrap();
-        let union = UnionArray::try_new(
-            int_and(target_type),
-            ScalarBuffer::from(vec![0]),
-            Some(ScalarBuffer::from(vec![0])),
-            vec![Arc::new(Int32Array::from(vec![1])), Arc::new(target)],
-        )
-        .unwrap();
-        let err = union_extract(&union, "b").unwrap_err();
-        assert_eq!(err.to_string(), UNION_NULL_ERROR);
+        let a_len = if offsets.is_some() { 1 } else { type_ids.len() };
+        let a = Arc::new(Int32Array::from(vec![1; a_len]));
+        UnionArray::try_new(fields, type_ids.into(), offsets.map(Into::into), vec![a, b]).unwrap()
     }
 
     #[test]
-    fn sparse_union_target_puts_nulls_in_nullable_field() {
-        // "x" (type id 0) cannot hold a null, "y" (type id 1) can
+    fn test_union_extract_nulls_fit_fields() {
+        let ree_error = "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field";
         let target_fields = UnionFields::try_new(
             [0, 1],
             [
@@ -1482,200 +1424,81 @@ mod tests {
             ],
         )
         .unwrap();
-        let target_type = DataType::Union(target_fields.clone(), UnionMode::Sparse);
-        let target = UnionArray::try_new(
-            target_fields,
-            ScalarBuffer::from(vec![0, 0]),
-            None,
-            vec![
-                Arc::new(Int32Array::from(vec![5, 6])),
-                Arc::new(Int32Array::from(vec![8, 9])),
-            ],
-        )
-        .unwrap();
-        // [1, 0] selects "b" in row 0 only (case 4.2), and [0, 0] in no row (case 3.2)
-        for (type_ids, expected_ids) in [(vec![1, 0], vec![0, 1]), (vec![0, 0], vec![1, 1])] {
-            let union = UnionArray::try_new(
-                int_and(target_type.clone()),
-                ScalarBuffer::from(type_ids),
+        let union_target: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                target_fields,
+                vec![0, 0].into(),
                 None,
                 vec![
-                    Arc::new(Int32Array::from(vec![1, 2])),
-                    Arc::new(target.clone()),
+                    Arc::new(Int32Array::from(vec![5, 6])),
+                    Arc::new(Int32Array::from(vec![8, 9])),
                 ],
             )
-            .unwrap();
-            let extracted = union_extract(&union, "b").unwrap();
-            let extracted = extracted.as_union();
-            // Unselected rows select "y", the only field that can hold a null, and
-            // "x" keeps no nulls because it is not nullable.
-            assert_eq!(extracted.type_ids(), &expected_ids[..]);
-            assert_eq!(extracted.child(0).null_count(), 0);
-            let nulls = extracted.logical_nulls().unwrap();
-            for (row, &type_id) in expected_ids.iter().enumerate() {
-                assert_eq!(nulls.is_null(row), type_id == 1);
-            }
-            if expected_ids[0] == 0 {
-                assert_eq!(extracted.value(0).as_primitive::<Int32Type>().value(0), 5);
-            }
-            extracted.to_data().validate_full().unwrap();
-        }
-    }
-
-    #[test]
-    fn sparse_nullable_ree_target_some_match() {
-        let target = ree(2, true);
-        let union = UnionArray::try_new(
-            int_and(target.data_type().clone()),
-            ScalarBuffer::from(vec![1, 0]),
-            None,
-            vec![Arc::new(Int32Array::from(vec![1, 2])), target],
-        )
-        .unwrap();
-        let extracted = union_extract(&union, "b").unwrap();
-        let extracted = extracted.as_run::<Int32Type>();
-        // The target is [7, 7] and only row 0 selects "b" (case 4.2), so the result is [7, null].
-        let values = extracted.values().as_primitive::<Int32Type>();
-        let logical = (0..extracted.len())
-            .map(|i| {
-                let physical = extracted.get_physical_index(i);
-                values.is_valid(physical).then(|| values.value(physical))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(logical, vec![Some(7), None]);
-    }
-
-    #[test]
-    fn dense_union_target_puts_nulls_in_nullable_field() {
-        // "x" (type id 0) cannot hold a null, "y" (type id 1) can
-        let target_fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("x", DataType::Int32, false),
-                Field::new("y", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let target_type = DataType::Union(target_fields.clone(), UnionMode::Dense);
-        let target = UnionArray::try_new(
-            target_fields,
-            ScalarBuffer::from(vec![]),
-            Some(ScalarBuffer::from(vec![])),
-            vec![
-                Arc::new(Int32Array::from(Vec::<i32>::new())),
-                Arc::new(Int32Array::from(Vec::<i32>::new())),
-            ],
-        )
-        .unwrap();
-        // The only row selects "a", so "b" is null in it (case 2)
-        let union = UnionArray::try_new(
-            int_and(target_type),
-            ScalarBuffer::from(vec![0]),
-            Some(ScalarBuffer::from(vec![0])),
-            vec![Arc::new(Int32Array::from(vec![1])), Arc::new(target)],
-        )
-        .unwrap();
-        let extracted = union_extract(&union, "b").unwrap();
-        let extracted = extracted.as_union();
-        // A union null is stored in a nullable field, here "y" (type id 1),
-        // and "x" stays empty.
-        assert_eq!(extracted.type_ids(), &[1]);
-        assert!(extracted.child(0).is_empty());
-        assert_eq!(extracted.child(1).null_count(), 1);
-        assert!(extracted.logical_nulls().unwrap().is_null(0));
-        extracted.to_data().validate_full().unwrap();
-    }
-
-    #[test]
-    fn sparse_nested_ree_target_cannot_hold_null() {
-        let inner_ree = ree(2, false);
-        let nested_ree: ArrayRef = Arc::new(
-            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2]), inner_ree.as_ref())
-                .unwrap(),
+            .unwrap(),
         );
-        // Outer REE values is nullable, but inner REE values is not.
-        // [0, 0] hits case 3.2, [1, 0] hits case 4.2.
-        for type_ids in [vec![0, 0], vec![1, 0]] {
-            let union = UnionArray::try_new(
-                int_and(nested_ree.data_type().clone()),
-                ScalarBuffer::from(type_ids),
-                None,
-                vec![
-                    Arc::new(Int32Array::from(vec![1, 2])),
-                    Arc::clone(&nested_ree),
-                ],
-            )
-            .unwrap();
-            let err = union_extract(&union, "b").unwrap_err();
-            assert_eq!(err.to_string(), REE_NULL_ERROR);
+        let run =
+            RunArray::<Int16Type>::try_new(&Int16Array::from(vec![1]), &Int32Array::from(vec![7]));
+        let run: ArrayRef = Arc::new(run.unwrap());
+        let fields = Fields::from(vec![Field::new("r", run.data_type().clone(), true)]);
+        let null_struct = StructArray::try_new(fields, vec![run], Some(NullBuffer::new_null(1)));
+        let null_struct: ArrayRef = Arc::new(null_struct.unwrap());
+        let rows = i16::MAX as usize + 1;
+        let mut type_ids = vec![0; rows];
+        type_ids[0] = 1;
+
+        // The comments name the case in `extract_sparse` or `extract_dense` that builds the nulls
+        let cases = [
+            // case 3.2 and case 4.2
+            (
+                union_with_b(ree(2, false), vec![0, 0], None),
+                Err(ree_error),
+            ),
+            (
+                union_with_b(ree(2, false), vec![1, 0], None),
+                Err(ree_error),
+            ),
+            // case 2 and case 5.1
+            (
+                union_with_b(ree(0, false), vec![0], Some(vec![0])),
+                Err(ree_error),
+            ),
+            (
+                union_with_b(ree(2, false), vec![0], Some(vec![0])),
+                Err(ree_error),
+            ),
+            // case 4.2 and case 3.2
+            (
+                union_with_b(Arc::clone(&union_target), vec![1, 0], None),
+                Ok(1),
+            ),
+            (union_with_b(union_target, vec![0, 0], None), Ok(2)),
+            (union_with_b(ree(2, true), vec![1, 0], None), Ok(1)),
+            // case 3.1, where the result needs more rows than Int16 run ends can count
+            (
+                union_with_b(null_struct, type_ids, Some(vec![0; rows])),
+                Err("Run end index bigger than the run-end type"),
+            ),
+        ];
+        for (union, expected) in cases {
+            let b = union.child(1);
+            match (union_extract(&union, "b"), expected) {
+                (Ok(extracted), Ok(nulls)) => {
+                    extracted.to_data().validate_full().unwrap();
+                    assert_nulls_fit_fields(extracted.as_ref());
+                    assert_eq!(
+                        extracted.logical_null_count(),
+                        nulls,
+                        "{:?}",
+                        union.type_ids()
+                    );
+                    // A sparse row that selects "b" keeps its value
+                    if union.offsets().is_none() && union.type_id(0) == 1 {
+                        assert_eq!(&extracted.slice(0, 1), &b.slice(0, 1));
+                    }
+                }
+                (Err(err), Err(message)) => assert_eq!(err.to_string(), message),
+                (result, expected) => panic!("got {result:?}, expected {expected:?}"),
+            }
         }
-    }
-
-    #[test]
-    fn union_target_skips_nested_non_nullable_child() {
-        let inner_ree = ree(2, false);
-        let target_fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("r", inner_ree.data_type().clone(), true),
-                Field::new("y", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-
-        // Sparse target inside sparse outer union: covers case 3.2 ([0, 0]) and case 4.2 ([1, 0]).
-        let sparse_target = UnionArray::try_new(
-            target_fields.clone(),
-            ScalarBuffer::from(vec![0, 0]),
-            None,
-            vec![
-                Arc::clone(&inner_ree),
-                Arc::new(Int32Array::from(vec![8, 9])),
-            ],
-        )
-        .unwrap();
-        for (type_ids, expected_ids) in [(vec![0, 0], vec![1, 1]), (vec![1, 0], vec![0, 1])] {
-            let union = UnionArray::try_new(
-                int_and(sparse_target.data_type().clone()),
-                ScalarBuffer::from(type_ids),
-                None,
-                vec![
-                    Arc::new(Int32Array::from(vec![1, 2])),
-                    Arc::new(sparse_target.clone()),
-                ],
-            )
-            .unwrap();
-            let extracted = union_extract(&union, "b").unwrap();
-            let extracted = extracted.as_union();
-            // Field "r" is nullable, but its REE values field is not, so nulls go to "y".
-            assert_eq!(extracted.type_ids(), &expected_ids[..]);
-            assert_eq!(extracted.child(0).logical_null_count(), 0);
-            extracted.to_data().validate_full().unwrap();
-        }
-
-        // Empty dense target inside dense outer union (case 2).
-        let dense_target = UnionArray::try_new(
-            target_fields,
-            ScalarBuffer::from(Vec::<i8>::new()),
-            Some(ScalarBuffer::from(Vec::<i32>::new())),
-            vec![
-                inner_ree.slice(0, 0),
-                Arc::new(Int32Array::from(Vec::<i32>::new())),
-            ],
-        )
-        .unwrap();
-        let union = UnionArray::try_new(
-            int_and(dense_target.data_type().clone()),
-            ScalarBuffer::from(vec![0]),
-            Some(ScalarBuffer::from(vec![0])),
-            vec![Arc::new(Int32Array::from(vec![1])), Arc::new(dense_target)],
-        )
-        .unwrap();
-        let extracted = union_extract(&union, "b").unwrap();
-        let extracted = extracted.as_union();
-        assert_eq!(extracted.type_ids(), &[1]);
-        assert!(extracted.child(0).is_empty());
-        assert_eq!(extracted.child(1).null_count(), 1);
-        extracted.to_data().validate_full().unwrap();
     }
 }
