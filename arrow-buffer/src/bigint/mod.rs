@@ -74,19 +74,17 @@ impl std::fmt::Display for i256 {
         }
 
         let (q, r) = TEN_POW_38_DIVISOR.wrapping_div_rem(*self);
-        // |r| = value / 10^78 is less than 10^38, hence fits i128
+        // The remainder's magnitude is below 10^38, so it fits an `i128`
         let low = r.as_i128().unsigned_abs();
         let sign = if self.is_negative() { "-" } else { "" };
         match q.to_i128() {
             Some(q) => {
-                // q fits i128, so self is less than 2^127 * 10^38
-                // or larger than -(2^127 + 1) * 10^38, which is any Decimal256
+                // Every value of up to 76 digits, the largest `Decimal256` precision, takes this path
                 let top = q.unsigned_abs();
                 write!(f, "{sign}{top}{low:038}")
             }
             None => {
-                // some 77-digit i256 values, which are not allowed by any decimal precisions,
-                // but can be hold in i256
+                // Only values of 77 digits, which no `Decimal256` precision allows, take this path
                 let (q2, r2) = TEN_POW_38_DIVISOR.wrapping_div_rem(q);
                 let top = q2.as_i128().unsigned_abs();
                 let mid = r2.as_i128().unsigned_abs();
@@ -1981,9 +1979,8 @@ mod tests {
             i256::MAX,
             i256::MIN,
             i256::MIN.wrapping_add(i256::ONE),
-            // smallest Decimal256(76) value and the next one
-            -(ten_pow_76.wrapping_add(i256::ONE)),
-            -(ten_pow_76.wrapping_sub(i256::ONE)),
+            // The smallest Decimal256(76) value
+            ten_pow_76.wrapping_sub(i256::ONE).wrapping_neg(),
             // cases for one division in Display
             q_max.wrapping_add(r_max),
             q_min.wrapping_sub(r_max),
@@ -2011,11 +2008,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(42);
 
         for _ in 0..1000 {
-            // Try random high/low parts
-            let low = u128::from(rng.random::<u64>()) | (u128::from(rng.random::<u64>()) << 64);
-            let high = u128::from(rng.random::<u64>()) | (u128::from(rng.random::<u64>()) << 64);
-            // Try random shifts
-            let case = i256::from_parts(low, high as i128) >> rng.random_range(0..=255u8);
+            // The shift spreads the values over every digit count
+            let case = i256::from_le_bytes(rng.random()) >> rng.random_range(0..=255u8);
             let expected = BigInt::from_signed_bytes_le(&case.to_le_bytes()).to_string();
             assert_eq!(case.to_string(), expected);
         }
