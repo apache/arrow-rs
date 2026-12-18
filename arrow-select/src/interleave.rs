@@ -243,13 +243,16 @@ fn interleave_bytes<T: ByteArrayType>(
 ) -> Result<ArrayRef, ArrowError> {
     let interleaved = Interleave::<'_, GenericByteArray<T>>::new(values, indices);
 
-    let mut capacity = 0;
+    let mut capacity = 0usize;
     let mut offsets = Vec::with_capacity(indices.len() + 1);
     offsets.push(T::Offset::from_usize(0).unwrap());
     for (a, b) in indices {
         let o = interleaved.arrays[*a].value_offsets();
         let element_len = o[*b + 1].as_usize() - o[*b].as_usize();
-        capacity += element_len;
+        capacity = capacity
+            .checked_add(element_len)
+            .filter(|&c| isize::try_from(c).is_ok())
+            .ok_or_else(|| ArrowError::OffsetOverflowError(capacity.saturating_add(element_len)))?;
         offsets.push(
             T::Offset::from_usize(capacity)
                 .ok_or_else(|| ArrowError::OffsetOverflowError(capacity))?,
@@ -1221,6 +1224,46 @@ mod tests {
         let vc = v.downcast_dict::<StringArray>().unwrap();
         let collected: Vec<_> = vc.into_iter().map(Option::unwrap).collect();
         assert_eq!(&collected, &["c", "c", "c"]);
+    }
+
+    #[test]
+    fn test_interleave_large_binary_dictionaries_merges_shared_values() {
+        let shared = vec![7u8; 4 * 1024];
+        let unused = vec![9u8; 4 * 1024];
+        let make = |keys: Vec<Option<i32>>| {
+            DictionaryArray::<Int32Type>::new(
+                Int32Array::from(keys),
+                Arc::new(LargeBinaryArray::from_iter_values([
+                    shared.as_slice(),
+                    unused.as_slice(),
+                ])),
+            )
+        };
+        let a = make(vec![Some(0), None, Some(0), Some(0)]);
+        let b = make(vec![Some(0), Some(0), None, Some(0)]);
+
+        // total_values = 4 < indices.len() = 16, but total_bytes = 16 KiB >> 16 * 64.
+        let indices: Vec<(usize, usize)> = (0..16).map(|i| (i % 2, (i / 2) % 4)).collect();
+        let out = interleave(&[&a, &b], &indices).unwrap();
+        let out_dict = out.as_dictionary::<Int32Type>();
+        assert_eq!(out_dict.values().len(), 1);
+        let decoded: Vec<_> = out_dict
+            .downcast_dict::<LargeBinaryArray>()
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected: Vec<_> = indices
+            .iter()
+            .map(|&(src, row)| {
+                let d = if src == 0 { &a } else { &b };
+                d.is_valid(row).then_some(shared.as_slice())
+            })
+            .collect();
+        assert_eq!(decoded, expected);
+
+        // Sparse selection referencing only source 0 drops source 1 and unused entries.
+        let sparse = interleave(&[&a, &b], &vec![(0, 0); 16]).unwrap();
+        assert_eq!(sparse.as_dictionary::<Int32Type>().values().len(), 1);
     }
 
     #[test]

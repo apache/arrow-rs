@@ -1578,6 +1578,38 @@ mod tests {
     }
 
     #[test]
+    fn test_concat_large_binary_dictionaries_merges_shared_values() {
+        let shared = vec![7u8; 4 * 1024];
+        let unused = vec![9u8; 4 * 1024];
+        let make = |keys: Vec<Option<i32>>| {
+            DictionaryArray::<Int32Type>::new(
+                Int32Array::from(keys),
+                Arc::new(LargeBinaryArray::from_iter_values([
+                    shared.as_slice(),
+                    unused.as_slice(),
+                ])),
+            )
+        };
+        let a = make(vec![Some(0), None, Some(0), Some(0), Some(0), Some(0)]);
+        let b = make(vec![Some(0), Some(0), None, Some(0), Some(0), Some(0)]);
+
+        // output_len = 12 > total_values = 4, but total_bytes = 16 KiB >> 12 * 64.
+        let out = concat(&[&a, &b]).unwrap();
+        let out_dict = out.as_dictionary::<Int32Type>();
+        assert_eq!(out_dict.values().len(), 1);
+        let decoded: Vec<_> = out_dict
+            .downcast_dict::<LargeBinaryArray>()
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected: Vec<_> = (0..6)
+            .map(|i| a.is_valid(i).then_some(shared.as_slice()))
+            .chain((0..6).map(|i| b.is_valid(i).then_some(shared.as_slice())))
+            .collect();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
     fn test_concat_sparse_primitive_dictionaries_with_nulls() {
         let values_len = 3 * crate::dictionary::MAX_DENSE_MAPPING_VALUES_PER_ROW + 1;
         let last = values_len as i32 - 1;

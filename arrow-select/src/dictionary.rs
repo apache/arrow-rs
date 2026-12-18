@@ -16,10 +16,10 @@ use arrow_array::types::{
 };
 use arrow_array::{
     AnyDictionaryArray, Array, ArrayRef, ArrowNativeTypeOp, BooleanArray, DictionaryArray,
-    GenericByteArray, PrimitiveArray, downcast_dictionary_array,
+    GenericByteArray, OffsetSizeTrait, PrimitiveArray, downcast_dictionary_array,
 };
 use arrow_array::{cast::AsArray, downcast_primitive};
-use arrow_buffer::{ArrowNativeType, BooleanBuffer, ScalarBuffer, ToByteSlice};
+use arrow_buffer::{ArrowNativeType, BooleanBuffer, ScalarBuffer, ToByteSlice, bit_util};
 use arrow_schema::{ArrowError, DataType};
 
 /// Garbage collects a [DictionaryArray] by removing unreferenced values.
@@ -216,6 +216,32 @@ pub(crate) fn child_values_ptr_eq(left: &ArrayRef, right: &ArrayRef) -> bool {
 /// A type-erased function that compares two array for pointer equality
 type PtrEq = fn(&dyn Array, &dyn Array) -> bool;
 
+/// Byte-volume heuristic per output row for merging variable-length byte dictionaries.
+///
+/// Limits memory amplification when distinct dictionaries contain large values even if
+/// `total_values < len`.
+const MERGE_VALUE_BYTES_PER_ROW: usize = 64;
+
+fn should_merge_byte_values<K: ArrowDictionaryKeyType, T: ByteArrayType>(
+    dictionaries: &[&DictionaryArray<K>],
+    len: usize,
+) -> bool {
+    let total_bytes = dictionaries.iter().try_fold(0usize, |acc, dict| {
+        let offsets = dict.values().as_bytes::<T>().offsets();
+        acc.checked_add((offsets.last() - offsets.first()).as_usize())
+    });
+    let Some(total_bytes) = total_bytes else {
+        return true;
+    };
+    if total_bytes > T::Offset::MAX_OFFSET.min(isize::MAX as usize) {
+        return true;
+    }
+    let mask_bytes = dictionaries.iter().fold(0usize, |acc, d| {
+        acc.saturating_add(bit_util::ceil(d.len(), 8))
+    });
+    total_bytes.saturating_sub(mask_bytes) / MERGE_VALUE_BYTES_PER_ROW >= len
+}
+
 /// A weak heuristic of whether to merge dictionary values that aims to only
 /// perform the expensive merge computation when it is likely to yield at least
 /// some return over the naive approach used by MutableArrayData
@@ -266,13 +292,18 @@ pub(crate) fn should_merge_dictionary_values<K: ArrowDictionaryKeyType>(
     }
 
     let overflow = K::Native::from_usize(total_values).is_none();
-    let values_exceed_length = total_values >= len;
+    let mut should_merge = !single_dictionary && (overflow || total_values >= len);
+    if !single_dictionary && !should_merge {
+        should_merge = match first_values.data_type() {
+            Utf8 => should_merge_byte_values::<K, Utf8Type>(dictionaries, len),
+            LargeUtf8 => should_merge_byte_values::<K, LargeUtf8Type>(dictionaries, len),
+            Binary => should_merge_byte_values::<K, BinaryType>(dictionaries, len),
+            LargeBinary => should_merge_byte_values::<K, LargeBinaryType>(dictionaries, len),
+            _ => false,
+        };
+    }
 
-    (
-        !single_dictionary && (overflow || values_exceed_length),
-        overflow,
-        single_dictionary,
-    )
+    (should_merge, overflow, single_dictionary)
 }
 
 /// Given an array of dictionaries and an optional key mask compute a values array
@@ -549,8 +580,8 @@ mod tests {
     use arrow_array::cast::as_string_array;
     use arrow_array::types::{Int8Type, Int32Type, UInt8Type};
     use arrow_array::{
-        ArrayRef, DictionaryArray, Int8Array, Int32Array, ListArray, NullArray, RunArray,
-        StringArray, StringViewArray, UInt8Array,
+        ArrayRef, BinaryArray, DictionaryArray, Int8Array, Int32Array, LargeBinaryArray,
+        LargeStringArray, ListArray, NullArray, RunArray, StringArray, StringViewArray, UInt8Array,
     };
     use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer};
     use arrow_schema::Field;
@@ -914,5 +945,137 @@ mod tests {
             result,
             Err(ArrowError::DictionaryKeyOverflowError)
         ));
+    }
+
+    #[test]
+    fn test_should_merge_dictionary_values_byte_size_heuristic() {
+        let keys = Int32Array::from_iter_values([0]);
+        let payload = "x".repeat(4 * 1024);
+
+        // Large distinct values merge across all four byte types; shared values still reuse.
+        let value_pairs: [(ArrayRef, ArrayRef); 4] = [
+            (
+                Arc::new(StringArray::from_iter_values([payload.as_str()])),
+                Arc::new(StringArray::from_iter_values([payload.as_str()])),
+            ),
+            (
+                Arc::new(LargeStringArray::from_iter_values([payload.as_str()])),
+                Arc::new(LargeStringArray::from_iter_values([payload.as_str()])),
+            ),
+            (
+                Arc::new(BinaryArray::from_iter_values([payload.as_bytes()])),
+                Arc::new(BinaryArray::from_iter_values([payload.as_bytes()])),
+            ),
+            (
+                Arc::new(LargeBinaryArray::from_iter_values([payload.as_bytes()])),
+                Arc::new(LargeBinaryArray::from_iter_values([payload.as_bytes()])),
+            ),
+        ];
+        for (vals_a, vals_b) in value_pairs {
+            let a = DictionaryArray::<Int32Type>::new(keys.clone(), Arc::clone(&vals_a));
+            let b = DictionaryArray::<Int32Type>::new(keys.clone(), vals_b);
+            assert_eq!(
+                should_merge_dictionary_values(&[&a, &b], 100),
+                (true, false, false)
+            );
+            let shared = DictionaryArray::<Int32Type>::new(keys.clone(), vals_a);
+            assert_eq!(
+                should_merge_dictionary_values(&[&a, &shared], 100),
+                (false, false, true)
+            );
+        }
+
+        // Exact boundary around MERGE_VALUE_BYTES_PER_ROW (accounting for 2 bytes of masks).
+        let make_dict = |n| {
+            let buf = vec![1u8; n];
+            DictionaryArray::<Int32Type>::new(
+                keys.clone(),
+                Arc::new(BinaryArray::from_iter_values([buf.as_slice()])),
+            )
+        };
+        let half = 10 * MERGE_VALUE_BYTES_PER_ROW / 2 + 1;
+        assert_eq!(
+            should_merge_dictionary_values(&[&make_dict(half - 1), &make_dict(half)], 10),
+            (false, false, false)
+        );
+        assert_eq!(
+            should_merge_dictionary_values(&[&make_dict(half), &make_dict(half)], 10),
+            (true, false, false)
+        );
+
+        // Active slice bytes (not backing buffer size) govern the heuristic.
+        let backing = BinaryArray::from_iter_values([payload.as_bytes(), b"a", b"b"]);
+        let slice_a =
+            DictionaryArray::<Int32Type>::new(keys.clone(), Arc::new(backing.slice(1, 1)));
+        let slice_b = DictionaryArray::<Int32Type>::new(keys, Arc::new(backing.slice(2, 1)));
+        assert_eq!(
+            should_merge_dictionary_values(&[&slice_a, &slice_b], 100),
+            (false, false, false)
+        );
+
+        // Sparse selection over long inputs must not merge when masks exceed value bytes.
+        let long_keys = Int32Array::new_null(16 * 1024);
+        let small_blob = vec![1u8; 1024];
+        let long_a = DictionaryArray::<Int32Type>::new(
+            long_keys.clone(),
+            Arc::new(BinaryArray::from_iter_values([small_blob.as_slice()])),
+        );
+        let long_b = DictionaryArray::<Int32Type>::new(
+            long_keys,
+            Arc::new(BinaryArray::from_iter_values([small_blob.as_slice()])),
+        );
+        assert_eq!(
+            should_merge_dictionary_values(&[&long_a, &long_b], 10),
+            (false, false, false)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Allocates multi-MiB buffers
+    fn test_binary_dictionary_avoids_spurious_offset_overflow() {
+        // 2,048 x 1 MiB = 2 GiB (i32::MAX + 1), while only 1 MiB is unique.
+        let blob = vec![42u8; 1024 * 1024];
+        let shared: ArrayRef = Arc::new(BinaryArray::from_iter_values([blob.as_slice()]));
+        let distinct: ArrayRef = Arc::new(BinaryArray::from_iter_values([blob.as_slice()]));
+
+        let active_a =
+            DictionaryArray::<Int32Type>::new(Int32Array::from(vec![Some(0)]), Arc::clone(&shared));
+        let null_mid =
+            DictionaryArray::<Int32Type>::new(Int32Array::from(vec![None, None]), shared);
+        let active_b = DictionaryArray::<Int32Type>::new(Int32Array::from(vec![Some(0)]), distinct);
+
+        let mut dicts: Vec<&DictionaryArray<Int32Type>> = Vec::with_capacity(2048);
+        dicts.push(&active_a);
+        dicts.resize(2047, &null_mid);
+        dicts.push(&active_b);
+
+        // Huge `len` ensures the mandatory offset-overflow check triggers independently.
+        assert_eq!(
+            should_merge_dictionary_values(&dicts, usize::MAX / 2),
+            (true, false, false)
+        );
+
+        let arrays: Vec<&dyn Array> = dicts.iter().map(|d| *d as &dyn Array).collect();
+        let concatenated = crate::concat::concat(&arrays).unwrap();
+        let concat_dict = concatenated.as_dictionary::<Int32Type>();
+        assert_eq!(concat_dict.len(), 4094);
+        assert_eq!(concat_dict.null_count(), 4092);
+        assert_eq!(concat_dict.values().len(), 1);
+        assert_eq!(
+            concat_dict.values().as_binary::<i32>().value(0),
+            blob.as_slice()
+        );
+
+        let indices: Vec<(usize, usize)> = (0..2049)
+            .map(|i| if i % 2 == 0 { (0, 0) } else { (2047, 0) })
+            .collect();
+        let interleaved = interleave(&arrays, &indices).unwrap();
+        let interleave_dict = interleaved.as_dictionary::<Int32Type>();
+        assert_eq!(interleave_dict.len(), 2049);
+        assert_eq!(interleave_dict.values().len(), 1);
+        assert_eq!(
+            interleave_dict.values().as_binary::<i32>().value(0),
+            blob.as_slice()
+        );
     }
 }
