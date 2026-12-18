@@ -31,6 +31,24 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// `repeated_no_annotation.parquet` declares zero rows in its file metadata and
+/// six in its only row group.
+#[test]
+fn test_file_row_count_of_zero() {
+    let path = PathBuf::from(parquet_test_data()).join("repeated_no_annotation.parquet");
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap()).unwrap();
+    assert_eq!(builder.metadata().file_metadata().num_rows(), 0);
+    assert_eq!(builder.metadata().row_group(0).num_rows(), 6);
+
+    let rows = |reader: ParquetRecordBatchReader| -> usize {
+        reader.map(|batch| batch.unwrap().num_rows()).sum()
+    };
+    assert_eq!(rows(builder.build().unwrap()), 6);
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap()).unwrap();
+    assert_eq!(rows(builder.with_batch_size(4).build().unwrap()), 6);
+}
+
 /// The ALP test data file has 8 columns, each containing the same 9032 values.
 ///
 /// The float_plain and double_plain columns are encoded with `PLAIN` + zstd
