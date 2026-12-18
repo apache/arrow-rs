@@ -5,7 +5,9 @@
 mod alp;
 pub mod decoding;
 pub mod encoding;
+pub(crate) mod fastlanes;
 pub mod levels;
+pub(crate) mod pfor;
 
 // Keep this module declaration explicit so rustfmt discovers its source file.
 // See the comment in the crate root.
