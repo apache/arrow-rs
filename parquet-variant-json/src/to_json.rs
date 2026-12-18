@@ -5,7 +5,7 @@
 //! Module for converting Variant data to JSON format
 use arrow_schema::ArrowError;
 use base64::{Engine as _, engine::general_purpose};
-use chrono::Timelike;
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use parquet_variant::{Variant, VariantList, VariantObject};
 use serde_json::Value;
 use std::io::Write;
@@ -154,7 +154,76 @@ pub trait VariantToJson {
 
 impl VariantToJson for Variant<'_, '_> {
     fn to_json(&self, buffer: &mut impl Write) -> Result<(), ArrowError> {
-        match self {
+        VariantToJsonOptions::default().to_json(self, buffer)
+    }
+
+    fn to_json_string(&self) -> Result<String, ArrowError> {
+        VariantToJsonOptions::default().to_json_string(self)
+    }
+
+    fn to_json_value(&self) -> Result<Value, ArrowError> {
+        VariantToJsonOptions::default().to_json_value(self)
+    }
+}
+
+/// Options for converting a [`Variant`] to JSON.
+///
+/// The default preserves UTC output with a `+00:00` suffix. A supplied timezone
+/// applies only to timestamps that represent instants, including nested values.
+/// Strings, dates, times and timestamps without a timezone are unchanged.
+#[derive(Clone, Debug)]
+pub struct VariantToJsonOptions<Tz = Utc> {
+    timezone: Option<Tz>,
+}
+
+impl Default for VariantToJsonOptions<Utc> {
+    fn default() -> Self {
+        Self { timezone: None }
+    }
+}
+
+impl<Tz: TimeZone> VariantToJsonOptions<Tz> {
+    /// Use a resolved timezone to display timestamp instants.
+    ///
+    /// Callers can supply a [`chrono::FixedOffset`] or Arrow's parsed
+    /// `arrow_array::timezone::Tz`. Named `Tz` values require Arrow's
+    /// `chrono-tz` or `jiff` feature.
+    ///
+    /// The offset is evaluated at each instant. UTC is used instead if the
+    /// offset has sub-minute precision or the local datetime is out of range.
+    /// If the UTC year is in `0000..=9999`, UTC is also used when the local
+    /// year would fall outside this interval, preserving strict RFC 3339.
+    /// Instants whose UTC year is already outside the interval retain
+    /// expanded-year formatting when needed and may not produce strict RFC 3339.
+    ///
+    /// ```
+    /// # use arrow_schema::ArrowError;
+    /// use chrono::{DateTime, FixedOffset};
+    /// use parquet_variant::Variant;
+    /// use parquet_variant_json::VariantToJsonOptions;
+    ///
+    /// let input = Variant::TimestampMicros(DateTime::UNIX_EPOCH);
+    /// let offset: FixedOffset = "+05:30".parse().unwrap();
+    /// let options = VariantToJsonOptions::with_timezone(offset);
+    /// assert_eq!(
+    ///     options.to_json_string(&input)?,
+    ///     r#""1970-01-01T05:30:00+05:30""#
+    /// );
+    /// # Ok::<(), ArrowError>(())
+    /// ```
+    pub fn with_timezone(timezone: Tz) -> Self {
+        Self {
+            timezone: Some(timezone),
+        }
+    }
+
+    /// Writes a [`Variant`] as JSON to the given writer.
+    pub fn to_json(
+        &self,
+        variant: &Variant<'_, '_>,
+        buffer: &mut impl Write,
+    ) -> Result<(), ArrowError> {
+        match variant {
             Variant::Null => write!(buffer, "null")?,
             Variant::BooleanTrue => write!(buffer, "true")?,
             Variant::BooleanFalse => write!(buffer, "false")?,
@@ -169,7 +238,7 @@ impl VariantToJson for Variant<'_, '_> {
             Variant::Decimal16(decimal) => write!(buffer, "{decimal}")?,
             Variant::Date(date) => write!(buffer, "\"{}\"", format_date_string(date))?,
             Variant::TimestampMicros(ts) | Variant::TimestampNanos(ts) => {
-                write!(buffer, "\"{}\"", ts.to_rfc3339())?
+                write!(buffer, "\"{}\"", self.format_timestamp(ts))?
             }
             Variant::TimestampNtzMicros(ts) => {
                 write!(buffer, "\"{}\"", format_timestamp_ntz_string(ts, 6))?
@@ -198,24 +267,26 @@ impl VariantToJson for Variant<'_, '_> {
                 write!(buffer, "\"{uuid}\"")?;
             }
             Variant::Object(obj) => {
-                convert_object_to_json(buffer, obj)?;
+                convert_object_to_json(buffer, obj, self)?;
             }
             Variant::List(arr) => {
-                convert_array_to_json(buffer, arr)?;
+                convert_array_to_json(buffer, arr, self)?;
             }
         }
         Ok(())
     }
 
-    fn to_json_string(&self) -> Result<String, ArrowError> {
+    /// Converts a [`Variant`] to a JSON string.
+    pub fn to_json_string(&self, variant: &Variant<'_, '_>) -> Result<String, ArrowError> {
         let mut buffer = Vec::new();
-        self.to_json(&mut buffer)?;
+        self.to_json(variant, &mut buffer)?;
         String::from_utf8(buffer)
             .map_err(|e| ArrowError::InvalidArgumentError(format!("UTF-8 conversion error: {e}")))
     }
 
-    fn to_json_value(&self) -> Result<Value, ArrowError> {
-        match self {
+    /// Converts a [`Variant`] to a JSON [`Value`].
+    pub fn to_json_value(&self, variant: &Variant<'_, '_>) -> Result<Value, ArrowError> {
+        match variant {
             Variant::Null => Ok(Value::Null),
             Variant::BooleanTrue => Ok(Value::Bool(true)),
             Variant::BooleanFalse => Ok(Value::Bool(false)),
@@ -287,7 +358,7 @@ impl VariantToJson for Variant<'_, '_> {
             }
             Variant::Date(date) => Ok(Value::String(format_date_string(date))),
             Variant::TimestampMicros(ts) | Variant::TimestampNanos(ts) => {
-                Ok(Value::String(ts.to_rfc3339()))
+                Ok(Value::String(self.format_timestamp(ts)))
             }
             Variant::TimestampNtzMicros(ts) => {
                 Ok(Value::String(format_timestamp_ntz_string(ts, 6)))
@@ -301,18 +372,37 @@ impl VariantToJson for Variant<'_, '_> {
             Variant::Object(obj) => {
                 let map = obj
                     .iter()
-                    .map(|(k, v)| v.to_json_value().map(|json_val| (k.to_string(), json_val)))
+                    .map(|(k, v)| {
+                        self.to_json_value(&v)
+                            .map(|json_val| (k.to_string(), json_val))
+                    })
                     .collect::<Result<_, _>>()?;
                 Ok(Value::Object(map))
             }
             Variant::List(arr) => {
                 let vec = arr
                     .iter()
-                    .map(|element| element.to_json_value())
+                    .map(|element| self.to_json_value(&element))
                     .collect::<Result<_, _>>()?;
                 Ok(Value::Array(vec))
             }
         }
+    }
+
+    fn format_timestamp(&self, ts: &DateTime<Utc>) -> String {
+        if let Some(timezone) = &self.timezone {
+            let local = ts.with_timezone(timezone).fixed_offset();
+            let offset = *local.offset();
+            let rfc3339_years = 0..=9999;
+            if offset.local_minus_utc() % 60 == 0
+                && let Some(local_naive) = ts.naive_utc().checked_add_offset(offset)
+                && (!rfc3339_years.contains(&ts.year())
+                    || rfc3339_years.contains(&local_naive.year()))
+            {
+                return local.to_rfc3339();
+            }
+        }
+        ts.to_rfc3339()
     }
 }
 
@@ -357,7 +447,11 @@ fn json_encoding_error(context: &str, error: serde_json::Error) -> ArrowError {
 }
 
 /// Convert object fields to JSON
-fn convert_object_to_json(buffer: &mut impl Write, obj: &VariantObject) -> Result<(), ArrowError> {
+fn convert_object_to_json<Tz: TimeZone>(
+    buffer: &mut impl Write,
+    obj: &VariantObject,
+    options: &VariantToJsonOptions<Tz>,
+) -> Result<(), ArrowError> {
     write!(buffer, "{{")?;
 
     // Get all fields from the object
@@ -375,7 +469,7 @@ fn convert_object_to_json(buffer: &mut impl Write, obj: &VariantObject) -> Resul
         write!(buffer, ":")?;
 
         // Recursively convert the value
-        value.to_json(buffer)?;
+        options.to_json(&value, buffer)?;
     }
 
     write!(buffer, "}}")?;
@@ -383,7 +477,11 @@ fn convert_object_to_json(buffer: &mut impl Write, obj: &VariantObject) -> Resul
 }
 
 /// Convert array elements to JSON
-fn convert_array_to_json(buffer: &mut impl Write, arr: &VariantList) -> Result<(), ArrowError> {
+fn convert_array_to_json<Tz: TimeZone>(
+    buffer: &mut impl Write,
+    arr: &VariantList,
+    options: &VariantToJsonOptions<Tz>,
+) -> Result<(), ArrowError> {
     write!(buffer, "[")?;
 
     let mut first = true;
@@ -393,7 +491,7 @@ fn convert_array_to_json(buffer: &mut impl Write, arr: &VariantList) -> Result<(
         }
         first = false;
 
-        element.to_json(buffer)?;
+        options.to_json(&element, buffer)?;
     }
 
     write!(buffer, "]")?;
@@ -403,8 +501,116 @@ fn convert_array_to_json(buffer: &mut impl Write, arr: &VariantList) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
-    use parquet_variant::{VariantDecimal4, VariantDecimal8, VariantDecimal16};
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Utc};
+    use parquet_variant::{VariantBuilder, VariantDecimal4, VariantDecimal8, VariantDecimal16};
+
+    #[test]
+    fn test_timezone_applies_only_to_nested_instants() -> Result<(), ArrowError> {
+        let instant_micros = DateTime::from_timestamp_micros(123_456).unwrap();
+        let instant_nanos = DateTime::from_timestamp_nanos(123_456_789);
+        let mut builder = VariantBuilder::new();
+        let mut list = builder.new_list();
+        list.append_value(Variant::TimestampMicros(instant_micros));
+        list.new_object()
+            .with_field("instant", Variant::TimestampNanos(instant_nanos))
+            .with_field(
+                "civil",
+                Variant::TimestampNtzNanos(instant_nanos.naive_utc()),
+            )
+            .with_field("date", Variant::Date(instant_micros.date_naive()))
+            .with_field("time", Variant::Time(instant_micros.time()))
+            .with_field("string", instant_nanos.to_rfc3339().as_str())
+            .finish();
+        list.finish();
+        let (metadata, data) = builder.finish();
+        let variant = Variant::try_new(&metadata, &data)?;
+
+        let utc = r#"["1970-01-01T00:00:00.123456+00:00",{"civil":"1970-01-01T00:00:00.123456789","date":"1970-01-01","instant":"1970-01-01T00:00:00.123456789+00:00","string":"1970-01-01T00:00:00.123456789+00:00","time":"00:00:00.123456"}]"#;
+        assert_eq!(variant.to_json_string()?, utc);
+        assert_eq!(
+            VariantToJsonOptions::default().to_json_string(&variant)?,
+            utc
+        );
+
+        let localized = r#"["1970-01-01T05:30:00.123456+05:30",{"civil":"1970-01-01T00:00:00.123456789","date":"1970-01-01","instant":"1970-01-01T05:30:00.123456789+05:30","string":"1970-01-01T00:00:00.123456789+00:00","time":"00:00:00.123456"}]"#;
+        let timezone: FixedOffset = "+05:30".parse().unwrap();
+        let options = VariantToJsonOptions::with_timezone(timezone);
+        assert_eq!(options.to_json_string(&variant)?, localized);
+        assert_eq!(
+            options.to_json_value(&variant)?,
+            serde_json::from_str::<Value>(localized).unwrap()
+        );
+
+        let mut buffer = b"prefix:".to_vec();
+        options.to_json(&variant, &mut buffer)?;
+        assert_eq!(buffer, format!("prefix:{localized}").as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn test_timezone_falls_back_to_utc_without_losing_the_instant() -> Result<(), ArrowError> {
+        let timestamp = DateTime::from_timestamp_nanos(123_456_789);
+        let input = Variant::TimestampNanos(timestamp);
+        let options = VariantToJsonOptions::with_timezone(FixedOffset::west_opt(25).unwrap());
+        let value = options.to_json_value(&input)?;
+        let value = value.as_str().unwrap();
+        assert_eq!(value, "1970-01-01T00:00:00.123456789+00:00");
+        assert_eq!(DateTime::parse_from_rfc3339(value).unwrap(), timestamp);
+        assert_eq!(options.to_json_string(&input)?, input.to_json_string()?);
+
+        let input = Variant::TimestampMicros(DateTime::<Utc>::MAX_UTC);
+        let options = VariantToJsonOptions::with_timezone(FixedOffset::east_opt(3600).unwrap());
+        assert_eq!(options.to_json_string(&input)?, input.to_json_string()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_timezone_preserves_rfc3339_year_boundaries() -> Result<(), ArrowError> {
+        let cases = [
+            (
+                "9999-12-31T23:59:59.123456+00:00",
+                "+00:01",
+                "9999-12-31T23:59:59.123456+00:00",
+            ),
+            (
+                "9999-12-31T23:58:59.123456+00:00",
+                "+00:01",
+                "9999-12-31T23:59:59.123456+00:01",
+            ),
+            (
+                "0000-01-01T00:00:00.123456+00:00",
+                "-00:01",
+                "0000-01-01T00:00:00.123456+00:00",
+            ),
+            (
+                "0000-01-01T00:01:00.123456+00:00",
+                "-00:01",
+                "0000-01-01T00:00:00.123456-00:01",
+            ),
+        ];
+        for (utc, offset, expected) in cases {
+            let timestamp = DateTime::parse_from_rfc3339(utc).unwrap().to_utc();
+            let input = Variant::TimestampMicros(timestamp);
+            let options =
+                VariantToJsonOptions::with_timezone(offset.parse::<FixedOffset>().unwrap());
+            assert_eq!(input.to_json_string()?, format!("\"{utc}\""));
+            let value = options.to_json_value(&input)?;
+            let formatted = value.as_str().unwrap();
+            assert_eq!(formatted, expected);
+            assert_eq!(DateTime::parse_from_rfc3339(formatted).unwrap(), timestamp);
+            assert_eq!(options.to_json_string(&input)?, format!("\"{expected}\""));
+        }
+
+        let expanded = Utc.with_ymd_and_hms(10_000, 1, 1, 0, 0, 0).unwrap();
+        let input = Variant::TimestampMicros(expanded);
+        let options = VariantToJsonOptions::with_timezone(FixedOffset::east_opt(60).unwrap());
+        assert_eq!(input.to_json_string()?, r#""+10000-01-01T00:00:00+00:00""#);
+        assert_eq!(
+            options.to_json_string(&input)?,
+            r#""+10000-01-01T00:01:00+00:01""#
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_decimal_edge_cases() -> Result<(), ArrowError> {
