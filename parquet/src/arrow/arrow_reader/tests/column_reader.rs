@@ -41,7 +41,7 @@ fn test_truncated_definition_level_bitpacked_run_returns_error() {
     assert!(
         error
             .to_string()
-            .contains("unexpected end of file whilst decoding definition levels bit-packed run"),
+            .contains("unexpected end of file whilst decoding bit-packed run"),
         "{error}"
     );
 }
