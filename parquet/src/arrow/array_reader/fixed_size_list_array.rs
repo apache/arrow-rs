@@ -114,7 +114,11 @@ impl ArrayReader for FixedSizeListArrayReader {
                 }
 
                 boundary_defs.push(d);
-                current_row_len = (d >= self.def_level).then_some(1);
+                // At d == self.def_level - 1 the list is empty, not null: validate
+                // its zero length rather than silently padding it to fixed_size.
+                // Lower levels represent null lists or absent ancestors.
+                current_row_len =
+                    (d + 1 >= self.def_level).then_some(usize::from(d >= self.def_level));
             } else if r == self.rep_level {
                 if let Some(row_len) = current_row_len.as_mut() {
                     *row_len += 1;
@@ -343,6 +347,22 @@ mod tests {
             err.to_string(),
             "Parquet error: Encountered misaligned row with length 1 (expected length 2)"
         );
+    }
+
+    #[test]
+    fn empty_non_null_list_rejects_positive_fixed_size() {
+        let item_reader = make_int32_page_reader(&[], &[1], &[0], 2, 1, Some(1));
+        let mut reader = FixedSizeListArrayReader::new(
+            item_reader,
+            2,
+            ArrowType::FixedSizeList(Arc::new(Field::new("element", ArrowType::Int32, false)), 2),
+            2,
+            1,
+            true,
+            None,
+        );
+        let error = reader.next_batch(1).unwrap_err();
+        assert!(error.to_string().contains("length 0 (expected length 2)"));
     }
 
     #[test]
