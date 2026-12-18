@@ -238,18 +238,19 @@ impl<R: AsyncFileReader> ReaderBuilder<R> {
             FingerprintAlgorithm::Rabin,
         );
         let header_len = header_info.header_len();
-        let range = match self.range {
-            Some(r) => {
-                // If this PartitionedFile's range starts at 0, we need to skip the header bytes.
-                // But then we need to seek back 16 bytes to include the sync marker for the first block,
-                // as the logic in this reader searches the data for the first sync marker(after which a block starts),
-                // then reads blocks from the count, size etc.
-                let start = r.start.max(header_len.checked_sub(16).ok_or(AvroError::ParseError("Avro header length overflow, header was not long enough to contain avro bytes".to_string()))?);
-                let end = r.end.max(start).min(self.file_size); // Ensure end is not less than start, worst case range is empty
-                start..end
-            }
-            None => 0..self.file_size,
-        };
+        let r = self.range.unwrap_or(0..self.file_size);
+        // If this PartitionedFile's range starts at 0, we need to skip the header bytes.
+        // But then we need to seek back 16 bytes to include the sync marker for the first block,
+        // as the logic in this reader searches the data for the first sync marker(after which a block starts),
+        // then reads blocks from the count, size etc.
+        let start = r.start.max(
+            header_len.checked_sub(16).ok_or(AvroError::ParseError(
+                "Avro header length overflow, header was not long enough to contain avro bytes"
+                    .to_string(),
+            ))?,
+        );
+        let end = r.end.max(start).min(self.file_size); // Ensure end is not less than start, worst case range is empty
+        let range = start..end;
 
         // Determine if there is actually data to fetch
         let reader_state = if range.start == range.end {

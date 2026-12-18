@@ -143,6 +143,14 @@ impl BlockDecoder {
         self.bytes_remaining
     }
 
+    /// The object count of the block being decoded, once its varint is read
+    pub(crate) fn count(&self) -> Option<usize> {
+        match self.state {
+            BlockDecoderState::Count => None,
+            _ => Some(self.in_progress.count),
+        }
+    }
+
     /// Returns true if no bytes of the next block have been consumed
     pub(crate) fn is_between_blocks(&self) -> bool {
         matches!(self.state, BlockDecoderState::Count) && !self.vlq_decoder.is_in_progress()
