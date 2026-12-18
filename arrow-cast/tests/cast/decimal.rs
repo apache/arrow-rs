@@ -2425,17 +2425,28 @@ fn test_cast_decimal256_extreme_scale_difference() {
     let input = Decimal256Array::from(vec![Some(i256::ONE), Some(i256::MINUS_ONE), None])
         .with_precision_and_scale(76, i8::MIN)
         .unwrap();
-    for safe in [true, false] {
-        let options = CastOptions {
-            safe,
-            ..Default::default()
-        };
-        let error = cast_with_options(&input, &DataType::Decimal256(76, 76), &options).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Cast error: Cannot cast to Decimal256(76, 76). Value overflows for output scale"
-        );
-    }
+
+    let safe_options = CastOptions {
+        safe: true,
+        ..Default::default()
+    };
+    let safe_result =
+        cast_with_options(&input, &DataType::Decimal256(76, 76), &safe_options).unwrap();
+    let expected_safe = Decimal256Array::from(vec![None, None, None])
+        .with_precision_and_scale(76, 76)
+        .unwrap();
+    assert_eq!(safe_result.as_primitive::<Decimal256Type>(), &expected_safe);
+
+    let strict_options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let error =
+        cast_with_options(&input, &DataType::Decimal256(76, 76), &strict_options).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Cast error: Cannot cast to Decimal256(76, 76). Overflowing on 1"
+    );
 
     let input = input.with_precision_and_scale(76, 76).unwrap();
     let expected = Decimal256Array::from(vec![Some(i256::ZERO), Some(i256::ZERO), None])
@@ -2450,6 +2461,140 @@ fn test_cast_decimal256_extreme_scale_difference() {
             cast_with_options(&input, &DataType::Decimal256(76, i8::MIN), &options).unwrap();
         assert_eq!(result.as_primitive::<Decimal256Type>(), &expected);
     }
+}
+
+#[test]
+fn test_cast_decimal_extreme_scale_increase() {
+    let safe_opts = CastOptions {
+        safe: true,
+        ..Default::default()
+    };
+    let strict_opts = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+
+    // 1. Decimal128: delta_scale = 40 (exceeds table length 39)
+    let mixed = Decimal128Array::from(vec![Some(0), Some(1), Some(-1), None])
+        .with_precision_and_scale(5, -2)
+        .unwrap();
+    let res = cast_with_options(&mixed, &DataType::Decimal128(38, 38), &safe_opts).unwrap();
+    let expected = Decimal128Array::from(vec![Some(0), None, None, None])
+        .with_precision_and_scale(38, 38)
+        .unwrap();
+    assert_eq!(res.as_primitive::<Decimal128Type>(), &expected);
+
+    let err = cast_with_options(&mixed, &DataType::Decimal128(38, 38), &strict_opts).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Cast error: Cannot cast to Decimal128(38, 38). Overflowing on 1"
+    );
+
+    // All zeros: succeeds for both safe and strict
+    let zeros = Decimal128Array::from(vec![Some(0), Some(0)])
+        .with_precision_and_scale(5, -2)
+        .unwrap();
+    for opts in [&safe_opts, &strict_opts] {
+        let res = cast_with_options(&zeros, &DataType::Decimal128(38, 38), opts).unwrap();
+        let expected = Decimal128Array::from(vec![Some(0), Some(0)])
+            .with_precision_and_scale(38, 38)
+            .unwrap();
+        assert_eq!(res.as_primitive::<Decimal128Type>(), &expected);
+    }
+
+    // All nulls and empty arrays
+    let nulls = Decimal128Array::from(vec![None, None] as Vec<Option<i128>>)
+        .with_precision_and_scale(5, -2)
+        .unwrap();
+    for opts in [&safe_opts, &strict_opts] {
+        let res = cast_with_options(&nulls, &DataType::Decimal128(38, 38), opts).unwrap();
+        let expected = Decimal128Array::from(vec![None, None] as Vec<Option<i128>>)
+            .with_precision_and_scale(38, 38)
+            .unwrap();
+        assert_eq!(res.as_primitive::<Decimal128Type>(), &expected);
+    }
+
+    let empty = Decimal128Array::from(vec![] as Vec<i128>)
+        .with_precision_and_scale(5, -2)
+        .unwrap();
+    for opts in [&safe_opts, &strict_opts] {
+        let res = cast_with_options(&empty, &DataType::Decimal128(38, 38), opts).unwrap();
+        assert_eq!(res.len(), 0);
+    }
+
+    // 2. Decimal32: delta_scale = 19 (exceeds table length 10)
+    let d32 = Decimal32Array::from(vec![Some(0), Some(1), None])
+        .with_precision_and_scale(3, -10)
+        .unwrap();
+    let res = cast_with_options(&d32, &DataType::Decimal32(9, 9), &safe_opts).unwrap();
+    let expected = Decimal32Array::from(vec![Some(0), None, None])
+        .with_precision_and_scale(9, 9)
+        .unwrap();
+    assert_eq!(res.as_primitive::<Decimal32Type>(), &expected);
+    let err = cast_with_options(&d32, &DataType::Decimal32(9, 9), &strict_opts).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Cast error: Cannot cast to Decimal32(9, 9). Overflowing on 1"
+    );
+
+    // 3. Decimal64: delta_scale = 33 (exceeds table length 19)
+    let d64 = Decimal64Array::from(vec![Some(0), Some(-1), None])
+        .with_precision_and_scale(5, -15)
+        .unwrap();
+    let res = cast_with_options(&d64, &DataType::Decimal64(18, 18), &safe_opts).unwrap();
+    let expected = Decimal64Array::from(vec![Some(0), None, None])
+        .with_precision_and_scale(18, 18)
+        .unwrap();
+    assert_eq!(res.as_primitive::<Decimal64Type>(), &expected);
+    let err = cast_with_options(&d64, &DataType::Decimal64(18, 18), &strict_opts).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Cast error: Cannot cast to Decimal64(18, 18). Overflowing on -1"
+    );
+
+    // 4. Decimal256: delta_scale = 152 (exceeds table length 77)
+    let d256 = Decimal256Array::from(vec![Some(i256::ZERO), Some(i256::ONE), None])
+        .with_precision_and_scale(10, -76)
+        .unwrap();
+    let res = cast_with_options(&d256, &DataType::Decimal256(76, 76), &safe_opts).unwrap();
+    let expected = Decimal256Array::from(vec![Some(i256::ZERO), None, None])
+        .with_precision_and_scale(76, 76)
+        .unwrap();
+    assert_eq!(res.as_primitive::<Decimal256Type>(), &expected);
+
+    // 5. Cross-type: Decimal32 -> Decimal64 (delta_scale = 33, exceeds Decimal64 table length 19)
+    let cross_d32 = Decimal32Array::from(vec![Some(0), Some(5)])
+        .with_precision_and_scale(3, -15)
+        .unwrap();
+    let res = cast_with_options(&cross_d32, &DataType::Decimal64(18, 18), &safe_opts).unwrap();
+    let expected = Decimal64Array::from(vec![Some(0), None])
+        .with_precision_and_scale(18, 18)
+        .unwrap();
+    assert_eq!(res.as_primitive::<Decimal64Type>(), &expected);
+
+    // 6. Boundary transition: immediately within (delta_scale = 38) vs immediately beyond (delta_scale = 39)
+    let boundary_in = Decimal128Array::from(vec![Some(0), Some(1)])
+        .with_precision_and_scale(1, 0)
+        .unwrap();
+    let res_in =
+        cast_with_options(&boundary_in, &DataType::Decimal128(38, 38), &safe_opts).unwrap();
+    let expected_in = Decimal128Array::from(vec![Some(0), None])
+        .with_precision_and_scale(38, 38)
+        .unwrap();
+    assert_eq!(res_in.as_primitive::<Decimal128Type>(), &expected_in);
+
+    let boundary_out = Decimal128Array::from(vec![Some(0), Some(1)])
+        .with_precision_and_scale(1, -1)
+        .unwrap();
+    let res_out =
+        cast_with_options(&boundary_out, &DataType::Decimal128(38, 38), &safe_opts).unwrap();
+    assert_eq!(res_out.as_primitive::<Decimal128Type>(), &expected_in);
+    let err_out =
+        cast_with_options(&boundary_out, &DataType::Decimal128(38, 38), &strict_opts).unwrap_err();
+    assert_eq!(
+        err_out.to_string(),
+        "Cast error: Cannot cast to Decimal128(38, 38). Overflowing on 1"
+    );
 }
 
 #[test]
@@ -3775,6 +3920,118 @@ fn test_cast_decimal_to_float_is_correctly_rounded() {
     }
 }
 
+// The f16 nearest each decimal's exact value, ties to even. Rounding through
+// f32 or f64 first gets the values just off a midpoint wrong.
+#[test]
+fn test_cast_decimal_to_float16_is_correctly_rounded() {
+    for (unscaled, scale, bits) in [
+        (100048829i128, 8i8, 0x3c01u16),
+        (10004882812500000000000000000000000001, 37, 0x3c01),
+        (-10004882812500000000000000000000000001, 37, 0xbc01),
+        (10004882812499999999999999999999999999, 37, 0x3c00),
+        (100048828125, 11, 0x3c00), // the midpoint of 0x3c00 and 0x3c01
+        (65519999999999999999999999999999999999, 33, 0x7bff),
+        (6552, -1, 0x7c00), // the midpoint of f16::MAX and 2^16 rounds to infinity
+        (6551, -1, 0x7bff),
+        (298023223876953125, 25, 0x0000), // 2^-25
+        (298023223876953125000000000001, 37, 0x0001),
+        // Small enough to convert by one f64 division, which lands on a midpoint
+        (9005069732666016, 19, 0x1361),
+        (9000301361083984, 19, 0x135f),
+        // Midpoints that are the decimal's exact value, at each sign of the scale
+        (2049, 0, 0x6800),
+        (2051, 0, 0x6802),
+        (15005, 1, 0x65dc),
+        (826, -1, 0x7008),
+        (827, -1, 0x700a),
+        // Too many digits for one f64 division
+        (1500500000000000000000000000000000, 30, 0x65dc),
+        (1500500000000000000000000000000001, 30, 0x65dd),
+        (-1500500000000000000000000000000001, 30, 0xe5dd),
+    ] {
+        let out = cast(&decimal128(unscaled, 38, scale), &DataType::Float16).unwrap();
+        assert_eq!(
+            out.as_primitive::<Float16Type>().value(0).to_bits(),
+            bits,
+            "Decimal128({unscaled}, scale={scale}) -> Float16"
+        );
+    }
+
+    // The other widths
+    let f16_bits = |array: &dyn Array| {
+        let out = cast(array, &DataType::Float16).unwrap();
+        out.as_primitive::<Float16Type>().value(0).to_bits()
+    };
+    let d32 = |v, s| Decimal32Array::from(vec![v]).with_precision_and_scale(9, s);
+    let d64 = |v, s| Decimal64Array::from(vec![v]).with_precision_and_scale(18, s);
+    let d256 = |v: &str, s| {
+        let v = i256::from_string(v).unwrap();
+        Decimal256Array::from(vec![v]).with_precision_and_scale(76, s)
+    };
+    let wide = |last: &str| format!("1000488281250{}{last}", "0".repeat(62));
+    assert_eq!(f16_bits(&d256(&wide("1"), 75).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d256(&wide("0"), 75).unwrap()), 0x3c00);
+    assert_eq!(f16_bits(&d256("2049", 0).unwrap()), 0x6800);
+    assert_eq!(f16_bits(&d64(100048828125000001, 17).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d64(826, -1).unwrap()), 0x7008);
+    assert_eq!(f16_bits(&d32(100048829, 8).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d32(2051, 0).unwrap()), 0x6802);
+}
+
+// Midpoints at every offset within the 64-value blocks and 256-value chunks
+// the cast works in, with nulls, at each kind of scale.
+#[test]
+fn test_cast_long_decimal_array_to_float16_with_midpoints() {
+    let n = 1000;
+    // Repeats every 5, which no block or chunk length is a multiple of
+    const PATTERN: [Option<usize>; 5] = [Some(0), Some(1), Some(2), None, Some(0)];
+    for (scale, values, bits) in [
+        // One f64 division, which lands on midpoints, and a midpoint with too
+        // many digits for it
+        (
+            19i8,
+            [
+                9005069732666016i128,
+                9000301361083984,
+                100048828125 * 10i128.pow(8),
+            ],
+            [0x1361u16, 0x135f, 0x3c00],
+        ),
+        (0, [2049, 2051, 2050], [0x6800, 0x6802, 0x6801]),
+        (-1, [826, 827, 6552], [0x7008, 0x700a, 0x7c00]),
+        // Text path: too many digits, and a scale with no exact power of ten
+        (
+            30,
+            [
+                1500500000000000000000000000000001,
+                1500500000000000000000000000000000,
+                -1500500000000000000000000000000001,
+            ],
+            [0x65dd, 0x65dc, 0xe5dd],
+        ),
+        (
+            25,
+            [298023223876953125, 298023223876953126, 0],
+            [0x0000, 0x0001, 0x0000],
+        ),
+    ] {
+        let array: Decimal128Array = (0..n).map(|i| PATTERN[i % 5].map(|k| values[k])).collect();
+        let array = array.with_precision_and_scale(38, scale).unwrap();
+        let sliced = array.slice(3, n - 5);
+        let out = cast(&sliced, &DataType::Float16).unwrap();
+        let out = out.as_primitive::<Float16Type>();
+        assert_eq!(out.len(), n - 5);
+        for i in 0..out.len() {
+            let actual = out.is_valid(i).then(|| out.value(i).to_bits());
+            assert_eq!(
+                actual,
+                PATTERN[(i + 3) % 5].map(|k| bits[k]),
+                "scale {scale}, index {i}"
+            );
+        }
+    }
+}
+
 // Both sides of every boundary the conversion switches on.
 #[test]
 fn test_cast_decimal_to_float_matches_parsing_its_own_text() {
@@ -3782,16 +4039,24 @@ fn test_cast_decimal_to_float_matches_parsing_its_own_text() {
         (9007199254740991i128, 38u8, 6i8), // last integer exact in an f64
         (9007199254740992, 38, 6),         // 2^53, the first that is not
         (9007199254740993, 38, 6),         // one past that
-        (16777215, 38, 3),                 // last integer exact in an f32
-        (16777216, 38, 3),                 // 2^24, the first that is not
-        (16777217, 38, 3),                 // one past that
-        (123456789, 38, 10),               // last exact power of ten for an f32
-        (123456789, 38, 11),               // one past it
-        (123456789, 38, 22),               // last exact power of ten for an f64
-        (123456789, 38, 23),               // one past it
-        (12345, 38, 0),                    // lowest scale the division handles
-        (12345, 38, -1),                   // one below it: negative scales
-        (12345, 38, -23),                  //   are all rescaled as text
+        (-9007199254740991, 38, 6),
+        (-9007199254740992, 38, 6),
+        (i64::MAX as i128, 38, 6), // values past `i64` convert as `i128`
+        (i64::MAX as i128 + 1, 38, 6),
+        (i64::MIN as i128, 38, 6),
+        (i64::MIN as i128 - 1, 38, 6),
+        ((1 << 64) + 1, 38, 6), // a truncating conversion would see 1
+        (-(1 << 64) - 1, 38, 6),
+        (16777215, 38, 3),   // last integer exact in an f32
+        (16777216, 38, 3),   // 2^24, the first that is not
+        (16777217, 38, 3),   // one past that
+        (123456789, 38, 10), // last exact power of ten for an f32
+        (123456789, 38, 11), // one past it
+        (123456789, 38, 22), // last exact power of ten for an f64
+        (123456789, 38, 23), // one past it
+        (12345, 38, 0),      // lowest scale the division handles
+        (12345, 38, -1),     // one below it: negative scales
+        (12345, 38, -23),    //   are all rescaled as text
         // only the upper bound of a scale is validated, so this is legal
         (i128::MAX, 38, i8::MIN),
         (999999999999999, 15, 3), // widest value precision 15 allows
@@ -3830,6 +4095,15 @@ fn test_cast_decimal256_to_float_is_correctly_rounded() {
         ("10000000000000000000000000000000000000", 37),
         ("13631072500000000514758830", 18),
         ("123456", 3),
+        ("-16777217", 3),
+        ("9007199254740991", 6),
+        ("-9007199254740992", 6),
+        ("9223372036854775807", 6),
+        ("9223372036854775808", 6),
+        ("-9223372036854775809", 6),
+        ("18446744073709551617", 6), // 2^64 + 1 and 2^128 + 1: a truncating
+        ("340282366920938463463374607431768211457", 6), // conversion would see 1
+        ("-340282366920938463463374607431768211457", 6),
     ] {
         let value = i256::from_string(unscaled).unwrap();
         let array = Decimal256Array::from(vec![value])

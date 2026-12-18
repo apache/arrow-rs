@@ -24,6 +24,27 @@
 //!
 //! [Flight SQL]: https://arrow.apache.org/docs/format/FlightSql.html
 //!
+//! # gRPC Reflection
+//!
+//! Enable the `reflection` feature to expose `FILE_DESCRIPTOR_SET` and enable the
+//! optional `tonic-reflection` dependency. This feature is disabled by default.
+//!
+//! ```no_run
+//! # #[cfg(feature = "reflection")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let reflection = arrow_flight::tonic_reflection::server::Builder::configure()
+//!     .register_encoded_file_descriptor_set(arrow_flight::FILE_DESCRIPTOR_SET)
+//!     .build_v1()?;
+//! let server = tonic::transport::Server::builder().add_service(reflection);
+//! // Add your Flight service and call serve on the server.
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "reflection"))]
+//! # fn main() {}
+//! ```
+//!
+//! Enabling the `reflection` feature does not automatically register a reflection service.
+//!
 //! # Platform Support
 //!
 //! Only little-endian platforms are officially supported and tested in CI.
@@ -58,6 +79,16 @@ mod r#gen {
     #![allow(missing_docs)]
     include!("arrow.flight.protocol.rs");
 }
+
+/// Encoded protobuf file descriptor set for the Flight service.
+#[cfg(feature = "reflection")]
+#[cfg_attr(docsrs, doc(cfg(feature = "reflection")))]
+pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("flight_descriptor.bin");
+
+/// Re-export of tonic-reflection for building a gRPC reflection service.
+#[cfg(feature = "reflection")]
+#[cfg_attr(docsrs, doc(cfg(feature = "reflection")))]
+pub use tonic_reflection;
 
 /// Defines a `Flight` for generation or retrieval.
 pub mod flight_descriptor {
@@ -825,6 +856,7 @@ mod tests {
     use super::*;
     use arrow_ipc::MetadataVersion;
     use arrow_schema::{DataType, Field, TimeUnit};
+    use rstest::rstest;
 
     struct TestVector(Vec<u8>, usize);
 
@@ -869,8 +901,11 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    #[test]
-    fn ser_deser_schema_result() {
+    #[rstest]
+    // V5 writes the continuation marker; legacy V4 omits it.
+    #[case::default_v5(IpcWriteOptions::default())]
+    #[case::legacy_v4(IpcWriteOptions::try_new(8, true, MetadataVersion::V4).unwrap())]
+    fn ser_deser_schema_result(#[case] option: IpcWriteOptions) {
         let schema = Schema::new(vec![
             Field::new("c1", DataType::Utf8, false),
             Field::new("c2", DataType::Float64, true),
@@ -879,17 +914,6 @@ mod tests {
             Field::new("c5", DataType::Timestamp(TimeUnit::Millisecond, None), true),
             Field::new("c6", DataType::Time32(TimeUnit::Second), false),
         ]);
-        // V5 with write_legacy_ipc_format = false
-        // this will write the continuation marker
-        let option = IpcWriteOptions::default();
-        let schema_ipc = SchemaAsIpc::new(&schema, &option);
-        let result: SchemaResult = schema_ipc.try_into().unwrap();
-        let des_schema: Schema = (&result).try_into().unwrap();
-        assert_eq!(schema, des_schema);
-
-        // V4 with write_legacy_ipc_format = true
-        // this will not write the continuation marker
-        let option = IpcWriteOptions::try_new(8, true, MetadataVersion::V4).unwrap();
         let schema_ipc = SchemaAsIpc::new(&schema, &option);
         let result: SchemaResult = schema_ipc.try_into().unwrap();
         let des_schema: Schema = (&result).try_into().unwrap();

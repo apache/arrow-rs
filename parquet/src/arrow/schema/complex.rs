@@ -8,12 +8,13 @@ use std::sync::Arc;
 use crate::arrow::schema::extension::try_add_extension_type;
 use crate::arrow::schema::primitive::convert_primitive;
 use crate::arrow::schema::virtual_type::{RowGroupIndex, RowNumber};
+use crate::arrow::schema::{ArrowListType, ArrowSchemaOptions, ParquetToArrowSchemaOptions};
 use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use crate::basic::{ConvertedType, Repetition};
 use crate::errors::ParquetError;
 use crate::errors::Result;
 use crate::schema::types::{SchemaDescriptor, Type, TypePtr};
-use arrow_schema::{DataType, Field, Fields, SchemaBuilder, extension::ExtensionType};
+use arrow_schema::{DataType, Field, SchemaBuilder, extension::ExtensionType};
 
 fn get_repetition(t: &Type) -> Repetition {
     let info = t.get_basic_info();
@@ -48,12 +49,19 @@ impl ParquetField {
     /// Converts `self` into an arrow list, with its current type as the field type
     ///
     /// This is used to convert repeated columns, into their arrow representation
-    fn into_list(self, name: &str) -> Self {
+    fn into_list(self, name: &str, list_type_override: Option<&ArrowListType>) -> Self {
+        let item_field = Arc::new(Field::new(name, self.arrow_type.clone(), false));
+        let arrow_type = if let Some(list_type_override) = list_type_override {
+            list_type_override.apply_override(item_field)
+        } else {
+            DataType::List(item_field)
+        };
+
         ParquetField {
             rep_level: self.rep_level,
             def_level: self.def_level,
             nullable: false,
-            arrow_type: DataType::List(Arc::new(Field::new(name, self.arrow_type.clone(), false))),
+            arrow_type,
             field_type: ParquetFieldType::Group {
                 children: vec![self],
             },
@@ -69,9 +77,10 @@ impl ParquetField {
     fn into_list_with_arrow_list_hint(
         self,
         parquet_field_type: &Type,
-        list_data_type: Option<DataType>,
+        list_data_type_hint: Option<DataType>,
+        list_data_type_override: Option<&ArrowListType>,
     ) -> Result<Self, ParquetError> {
-        let arrow_field = match &list_data_type {
+        let arrow_field = match &list_data_type_hint {
             Some(
                 DataType::List(field_hint)
                 | DataType::LargeList(field_hint)
@@ -79,7 +88,7 @@ impl ParquetField {
             ) => Some(field_hint.as_ref()),
             Some(_) => {
                 return Err(general_err!(
-                    "Internal error: should be validated earlier that list_data_type is only a type of list"
+                    "Internal error: should be validated earlier that list_data_type_hint is only a type of list"
                 ));
             }
             None => None,
@@ -94,18 +103,24 @@ impl ParquetField {
         )?
         .with_nullable(false);
 
-        Ok(ParquetField {
-            rep_level: self.rep_level,
-            def_level: self.def_level,
-            nullable: false,
-            arrow_type: match list_data_type {
+        let arrow_type = if let Some(list_type_override) = list_data_type_override {
+            list_type_override.apply_override(Arc::new(arrow_field))
+        } else {
+            match list_data_type_hint {
                 Some(DataType::List(_)) => DataType::List(Arc::new(arrow_field)),
                 Some(DataType::LargeList(_)) => DataType::LargeList(Arc::new(arrow_field)),
                 Some(DataType::FixedSizeList(_, len)) => {
                     DataType::FixedSizeList(Arc::new(arrow_field), len)
                 }
                 _ => DataType::List(Arc::new(arrow_field)),
-            },
+            }
+        };
+
+        Ok(ParquetField {
+            rep_level: self.rep_level,
+            def_level: self.def_level,
+            nullable: false,
+            arrow_type,
             field_type: ParquetFieldType::Group {
                 children: vec![self],
             },
@@ -148,7 +163,7 @@ pub enum ParquetFieldType {
 }
 
 /// Encodes the context of the parent of the field currently under consideration
-struct VisitorContext {
+struct VisitorContext<'a> {
     rep_level: i16,
     def_level: i16,
     /// An optional [`DataType`] sourced from the embedded arrow schema
@@ -164,9 +179,11 @@ struct VisitorContext {
     ///
     /// [1]: https://github.com/apache/parquet-format/blob/38818fa0e7efd54b535001a4448030a40619c2a3/LogicalTypes.md?plain=1#L718-L806
     treat_repeated_as_list_arrow_hint: bool,
+
+    arrow_schema_options: &'a ArrowSchemaOptions,
 }
 
-impl VisitorContext {
+impl VisitorContext<'_> {
     /// Compute the resulting definition level, repetition level and nullability
     /// for a child field with the given [`Repetition`]
     fn levels(&self, repetition: Repetition) -> (i16, i16, bool) {
@@ -227,7 +244,11 @@ impl Visitor {
             _ => context.data_type.clone(),
         };
 
-        let arrow_type = convert_primitive(primitive_type, primitive_arrow_data_type)?;
+        let arrow_type = convert_primitive(
+            primitive_type,
+            primitive_arrow_data_type,
+            context.arrow_schema_options,
+        )?;
 
         let primitive_field = ParquetField {
             rep_level,
@@ -240,11 +261,17 @@ impl Visitor {
             },
         };
 
+        let list_type_override = &context.arrow_schema_options.list_override;
         Ok(Some(match repetition {
-            Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => {
-                primitive_field.into_list_with_arrow_list_hint(primitive_type, context.data_type)?
+            Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => primitive_field
+                .into_list_with_arrow_list_hint(
+                    primitive_type,
+                    context.data_type,
+                    list_type_override.as_ref(),
+                )?,
+            Repetition::REPEATED => {
+                primitive_field.into_list(primitive_type.name(), list_type_override.as_ref())
             }
-            Repetition::REPEATED => primitive_field.into_list(primitive_type.name()),
             _ => primitive_field,
         }))
     }
@@ -334,6 +361,8 @@ impl Visitor {
                 // not its children. A repeated child's arrow hint will be List<...>
                 // and needs to be unwrapped accordingly.
                 treat_repeated_as_list_arrow_hint: true,
+
+                arrow_schema_options: context.arrow_schema_options,
             };
 
             if let Some(child) = self.dispatch(parquet_field, child_ctx)? {
@@ -356,11 +385,18 @@ impl Visitor {
             field_type: ParquetFieldType::Group { children },
         };
 
+        let list_type_override = &context.arrow_schema_options.list_override;
+
         Ok(Some(match repetition {
-            Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => {
-                struct_field.into_list_with_arrow_list_hint(struct_type, context.data_type)?
+            Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => struct_field
+                .into_list_with_arrow_list_hint(
+                    struct_type,
+                    context.data_type,
+                    list_type_override.as_ref(),
+                )?,
+            Repetition::REPEATED => {
+                struct_field.into_list(struct_type.name(), list_type_override.as_ref())
             }
-            Repetition::REPEATED => struct_field.into_list(struct_type.name()),
             _ => struct_field,
         }))
     }
@@ -456,6 +492,8 @@ impl Visitor {
                 data_type: arrow_key.map(|x| x.data_type().clone()),
                 // Key is not repeated
                 treat_repeated_as_list_arrow_hint: false,
+
+                arrow_schema_options: context.arrow_schema_options,
             };
 
             self.dispatch(map_key, context)?
@@ -468,6 +506,8 @@ impl Visitor {
                 data_type: arrow_value.map(|x| x.data_type().clone()),
                 // Value type can be repeated
                 treat_repeated_as_list_arrow_hint: true,
+
+                arrow_schema_options: context.arrow_schema_options,
             };
 
             self.dispatch(map_value, context)?
@@ -566,6 +606,7 @@ impl Visitor {
                 def_level,
                 data_type: arrow_field.map(|f| f.data_type().clone()),
                 treat_repeated_as_list_arrow_hint: false,
+                arrow_schema_options: context.arrow_schema_options,
             };
 
             return match self.visit_primitive(repeated_field, context) {
@@ -598,6 +639,7 @@ impl Visitor {
                 def_level,
                 data_type: arrow_field.map(|f| f.data_type().clone()),
                 treat_repeated_as_list_arrow_hint: false,
+                arrow_schema_options: context.arrow_schema_options,
             };
 
             return match self.visit_struct(repeated_field, context) {
@@ -619,6 +661,7 @@ impl Visitor {
             rep_level,
             data_type: arrow_field.map(|f| f.data_type().clone()),
             treat_repeated_as_list_arrow_hint: true,
+            arrow_schema_options: context.arrow_schema_options,
         };
 
         match self.dispatch(item_type, new_context) {
@@ -635,6 +678,9 @@ impl Visitor {
                     Some(DataType::LargeListView(_)) => DataType::LargeListView(item_field),
                     _ => DataType::List(item_field),
                 };
+
+                // Applies the type override if present.
+                let arrow_type = context.arrow_schema_options.apply_list_override(arrow_type);
 
                 Ok(Some(ParquetField {
                     rep_level,
@@ -765,14 +811,14 @@ fn convert_field(
 }
 
 /// Computes the [`ParquetField`] for the provided [`SchemaDescriptor`] with `leaf_columns` listing
-/// the indexes of leaf columns to project, and `embedded_arrow_schema` the optional
-/// [`Fields`] embedded in the parquet metadata
+/// the indexes of leaf columns to project, and `parquet_to_arrow_schema_options`
+/// the embedded fields in the parquet metadata and arrow type overrides.
 ///
 /// Note: This does not support out of order column projection
 pub fn convert_schema(
     schema: &SchemaDescriptor,
     mask: ProjectionMask,
-    embedded_arrow_schema: Option<&Fields>,
+    parquet_to_arrow_schema_options: &ParquetToArrowSchemaOptions,
 ) -> Result<Option<ParquetField>> {
     let mut visitor = Visitor {
         next_col_idx: 0,
@@ -782,8 +828,11 @@ pub fn convert_schema(
     let context = VisitorContext {
         rep_level: 0,
         def_level: 0,
-        data_type: embedded_arrow_schema.map(|fields| DataType::Struct(fields.clone())),
+        data_type: parquet_to_arrow_schema_options
+            .fields_hint
+            .map(|fields| DataType::Struct(fields.clone())),
         treat_repeated_as_list_arrow_hint: true,
+        arrow_schema_options: &parquet_to_arrow_schema_options.arrow_schema_options,
     };
 
     visitor.dispatch(&schema.root_schema_ptr(), context)
@@ -802,6 +851,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
         data_type: None,
         // We might be inside list
         treat_repeated_as_list_arrow_hint: false,
+        arrow_schema_options: &ArrowSchemaOptions::default(),
     };
 
     Ok(visitor.dispatch(parquet_type, context)?.unwrap())
@@ -809,6 +859,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
 
 #[cfg(test)]
 mod tests {
+    use crate::arrow::schema::ParquetToArrowSchemaOptions;
     use crate::arrow::schema::complex::convert_schema;
     use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
     use crate::schema::parser::parse_message_type;
@@ -830,16 +881,17 @@ mod tests {
     fn test_roundtrip(message_type: &str) -> crate::errors::Result<()> {
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
-
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let options = ParquetToArrowSchemaOptions::default();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
         };
 
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(schema_fields));
+
         // Should be able to convert the same thing
-        let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields))?.unwrap();
+        let converted_again = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         // Assert that we changed to Utf8
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
@@ -855,8 +907,9 @@ mod tests {
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1130,8 +1183,9 @@ mod tests {
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1168,8 +1222,9 @@ mod tests {
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1205,13 +1260,11 @@ mod tests {
             .with_metadata(schema_fields[0].metadata().clone()),
         )]);
 
+        let options =
+            ParquetToArrowSchemaOptions::default().with_fields_hint(Some(&utf8_instead_of_binary));
+
         // Should be able to convert the same thing
-        let converted_again = convert_schema(
-            &schema,
-            ProjectionMask::all(),
-            Some(&utf8_instead_of_binary),
-        )?
-        .unwrap();
+        let converted_again = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         // Assert that we changed to Utf8
         assert_eq!(
@@ -1233,8 +1286,8 @@ mod tests {
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
-
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let options = ParquetToArrowSchemaOptions::default();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1271,13 +1324,11 @@ mod tests {
             .with_metadata(schema_fields[0].metadata().clone()),
         )]);
 
+        let options =
+            ParquetToArrowSchemaOptions::default().with_fields_hint(Some(&utf8_instead_of_binary));
+
         // Should be able to convert the same thing
-        let converted_again = convert_schema(
-            &schema,
-            ProjectionMask::all(),
-            Some(&utf8_instead_of_binary),
-        )?
-        .unwrap();
+        let converted_again = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         // Assert that we changed to Utf8
         assert_eq!(
@@ -1324,18 +1375,19 @@ mod tests {
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
         };
 
         assert_eq!(schema_fields.len(), 1);
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(schema_fields));
 
         // Should be able to convert the same thing
-        let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields))?.unwrap();
+        let converted_again = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         // Assert that we changed to Utf8
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
@@ -1360,8 +1412,9 @@ message schema {
 
         let parsed_input_schema = Arc::new(parse_message_type(message_type)?);
         let schema = SchemaDescriptor::new(parsed_input_schema);
+        let options = ParquetToArrowSchemaOptions::default();
 
-        let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
+        let converted = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         let DataType::Struct(schema_fields) = &converted.arrow_type else {
             panic!("Expected struct from convert_schema");
@@ -1441,8 +1494,8 @@ message schema {
         assert_eq!(converted.arrow_type, expected_schema);
 
         // Test conversion with inferred schema
-        let converted_again =
-            convert_schema(&schema, ProjectionMask::all(), Some(schema_fields))?.unwrap();
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(schema_fields));
+        let converted_again = convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         assert_eq!(converted_again.arrow_type, converted.arrow_type);
 
@@ -1520,12 +1573,11 @@ message schema {
             .with_field_id(1),
         )]);
 
-        let converted_with_modified = convert_schema(
-            &schema,
-            ProjectionMask::all(),
-            Some(&modified_schema_fields),
-        )?
-        .unwrap();
+        let options =
+            ParquetToArrowSchemaOptions::default().with_fields_hint(Some(&modified_schema_fields));
+
+        let converted_with_modified =
+            convert_schema(&schema, ProjectionMask::all(), &options)?.unwrap();
 
         assert_eq!(
             converted_with_modified.arrow_type,
