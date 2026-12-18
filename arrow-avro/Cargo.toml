@@ -116,5 +116,9 @@ harness = false
 name = "project_record"
 harness = false
 
+[[bench]]
+name = "iceberg"
+harness = false
+
 [lints]
 workspace = true
