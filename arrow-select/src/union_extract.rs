@@ -4,10 +4,10 @@
 
 //! Defines union_extract kernel for [UnionArray]
 
+use crate::nullability::try_new_null_array;
 use crate::take::take;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int32Array, Scalar, UnionArray, make_array, new_empty_array,
-    new_null_array,
 };
 use arrow_buffer::{BooleanBuffer, MutableBuffer, NullBuffer, ScalarBuffer, bit_util};
 use arrow_data::layout;
@@ -147,7 +147,7 @@ fn extract_sparse(
                     Ok(make_array(data))
                 } else {
                     // case 3.2: target can't contain a null mask
-                    Ok(new_null_array(target.data_type(), target.len()))
+                    try_new_null_array(target.data_type(), target.len())
                 }
             }
             // case 4: some but not all type_id matches our target
@@ -179,7 +179,7 @@ fn extract_sparse(
                     Ok(crate::zip::zip(
                         &BooleanArray::new(selected, None),
                         target,
-                        &Scalar::new(new_null_array(target.data_type(), 1)),
+                        &Scalar::new(try_new_null_array(target.data_type(), 1)?),
                     )?)
                 }
             }
@@ -206,12 +206,12 @@ fn extract_dense(
         }
     } else if target.is_empty() {
         // case 2: the union is not empty but the target is, which implies that none type_id points to it. The result is a null array
-        Ok(new_null_array(target.data_type(), union_array.len()))
+        try_new_null_array(target.data_type(), union_array.len())
     } else if target.null_count() == target.len() || target.data_type().is_null() {
         // case 3: since all values on our target are null, regardless of selected type ids and offsets, the result is a null array
         match target.len().cmp(&union_array.len()) {
             // case 3.1: since the target is smaller than the union, allocate a new correctly sized null array
-            Ordering::Less => Ok(new_null_array(target.data_type(), union_array.len())),
+            Ordering::Less => try_new_null_array(target.data_type(), union_array.len()),
             // case 3.2: target equals the union len, return it directly
             Ordering::Equal => Ok(Arc::clone(target)),
             // case 3.3: target len is bigger than the union len, slice it
@@ -241,7 +241,7 @@ fn extract_dense(
                 match (target.len().cmp(&union_array.len()), layout(target.data_type()).can_contain_null_mask) {
                     (Ordering::Less, _) // case 5.1A: our target is smaller than the parent union, allocate a new correctly sized null array
                     | (_, false) => { // case 5.1B: target array can't contain a null mask
-                        Ok(new_null_array(target.data_type(), union_array.len()))
+                        try_new_null_array(target.data_type(), union_array.len())
                     }
                     // case 5.2: target and parent union lengths are equal, and the target can contain a null mask, let's set it to a all-null null-buffer
                     (Ordering::Equal, true) => {
@@ -424,9 +424,14 @@ mod tests {
     use super::{
         BoolValue, eq_scalar_inner, is_sequential_generic, union_extract, union_extract_by_id,
     };
-    use arrow_array::{Array, Int32Array, NullArray, StringArray, UnionArray, new_null_array};
-    use arrow_buffer::{BooleanBuffer, ScalarBuffer};
-    use arrow_schema::{ArrowError, DataType, Field, UnionFields, UnionMode};
+    use crate::nullability::assert_nulls_fit_fields;
+    use arrow_array::types::{Int16Type, Int32Type};
+    use arrow_array::{
+        Array, ArrayRef, Int16Array, Int32Array, NullArray, RunArray, StringArray, StructArray,
+        UnionArray, make_array, new_null_array,
+    };
+    use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
+    use arrow_schema::{ArrowError, DataType, Field, Fields, UnionFields, UnionMode};
     use std::sync::Arc;
 
     #[test]
@@ -1362,5 +1367,138 @@ mod tests {
             union_extract_by_id(&union, 5).unwrap_err().to_string(),
             ArrowError::InvalidArgumentError("type_id 5 not found on union".into()).to_string()
         );
+    }
+
+    /// A run-end encoded array of `len` sevens.
+    fn ree(len: usize, values_nullable: bool) -> ArrayRef {
+        let run = if len == 0 {
+            RunArray::<Int32Type>::try_new(
+                &Int32Array::from(Vec::<i32>::new()),
+                &Int32Array::from(Vec::<i32>::new()),
+            )
+        } else {
+            RunArray::<Int32Type>::try_new(
+                &Int32Array::from(vec![len as i32]),
+                &Int32Array::from(vec![7]),
+            )
+        }
+        .unwrap();
+        let data_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Int32, values_nullable)),
+        );
+        make_array(
+            run.into_data()
+                .into_builder()
+                .data_type(data_type)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// A union of a nullable Int32 field "a" (type id 0) and a non-nullable
+    /// field "b" (type id 1) holding `b`. A dense union's "a" rows all read
+    /// offset 0.
+    fn union_with_b(b: ArrayRef, type_ids: Vec<i8>, offsets: Option<Vec<i32>>) -> UnionArray {
+        let fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", b.data_type().clone(), false),
+            ],
+        )
+        .unwrap();
+        let a_len = if offsets.is_some() { 1 } else { type_ids.len() };
+        let a = Arc::new(Int32Array::from(vec![1; a_len]));
+        UnionArray::try_new(fields, type_ids.into(), offsets.map(Into::into), vec![a, b]).unwrap()
+    }
+
+    #[test]
+    fn test_union_extract_nulls_fit_fields() {
+        let ree_error = "Compute error: Cannot introduce nulls into a RunEndEncoded array with a non-nullable values field";
+        let target_fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("x", DataType::Int32, false),
+                Field::new("y", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+        let union_target: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                target_fields,
+                vec![0, 0].into(),
+                None,
+                vec![
+                    Arc::new(Int32Array::from(vec![5, 6])),
+                    Arc::new(Int32Array::from(vec![8, 9])),
+                ],
+            )
+            .unwrap(),
+        );
+        let run =
+            RunArray::<Int16Type>::try_new(&Int16Array::from(vec![1]), &Int32Array::from(vec![7]));
+        let run: ArrayRef = Arc::new(run.unwrap());
+        let fields = Fields::from(vec![Field::new("r", run.data_type().clone(), true)]);
+        let null_struct = StructArray::try_new(fields, vec![run], Some(NullBuffer::new_null(1)));
+        let null_struct: ArrayRef = Arc::new(null_struct.unwrap());
+        let rows = i16::MAX as usize + 1;
+        let mut type_ids = vec![0; rows];
+        type_ids[0] = 1;
+
+        // The comments name the case in `extract_sparse` or `extract_dense` that builds the nulls
+        let cases = [
+            // case 3.2 and case 4.2
+            (
+                union_with_b(ree(2, false), vec![0, 0], None),
+                Err(ree_error),
+            ),
+            (
+                union_with_b(ree(2, false), vec![1, 0], None),
+                Err(ree_error),
+            ),
+            // case 2 and case 5.1
+            (
+                union_with_b(ree(0, false), vec![0], Some(vec![0])),
+                Err(ree_error),
+            ),
+            (
+                union_with_b(ree(2, false), vec![0], Some(vec![0])),
+                Err(ree_error),
+            ),
+            // case 4.2 and case 3.2
+            (
+                union_with_b(Arc::clone(&union_target), vec![1, 0], None),
+                Ok(1),
+            ),
+            (union_with_b(union_target, vec![0, 0], None), Ok(2)),
+            (union_with_b(ree(2, true), vec![1, 0], None), Ok(1)),
+            // case 3.1, where the result needs more rows than Int16 run ends can count
+            (
+                union_with_b(null_struct, type_ids, Some(vec![0; rows])),
+                Err("Run end index bigger than the run-end type"),
+            ),
+        ];
+        for (union, expected) in cases {
+            let b = union.child(1);
+            match (union_extract(&union, "b"), expected) {
+                (Ok(extracted), Ok(nulls)) => {
+                    extracted.to_data().validate_full().unwrap();
+                    assert_nulls_fit_fields(extracted.as_ref());
+                    assert_eq!(
+                        extracted.logical_null_count(),
+                        nulls,
+                        "{:?}",
+                        union.type_ids()
+                    );
+                    // A sparse row that selects "b" keeps its value
+                    if union.offsets().is_none() && union.type_id(0) == 1 {
+                        assert_eq!(&extracted.slice(0, 1), &b.slice(0, 1));
+                    }
+                }
+                (Err(err), Err(message)) => assert_eq!(err.to_string(), message),
+                (result, expected) => panic!("got {result:?}, expected {expected:?}"),
+            }
+        }
     }
 }

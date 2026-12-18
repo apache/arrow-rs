@@ -6,11 +6,24 @@ use super::{_MutableArrayData, Extend};
 use crate::ArrayData;
 use arrow_schema::{ArrowError, DataType};
 
+fn field_can_represent_null(field: &arrow_schema::FieldRef) -> bool {
+    field.is_nullable()
+        && match field.data_type() {
+            DataType::RunEndEncoded(_, values) => field_can_represent_null(values),
+            DataType::Union(fields, _) => fields
+                .iter()
+                .any(|(_, child)| field_can_represent_null(child)),
+            _ => true,
+        }
+}
+
 fn nullable_union_field(fields: &arrow_schema::UnionFields) -> Result<(usize, i8), ArrowError> {
     fields
         .iter()
         .enumerate()
-        .find_map(|(index, (type_id, field))| field.is_nullable().then_some((index, type_id)))
+        .find_map(|(index, (type_id, field))| {
+            field_can_represent_null(field).then_some((index, type_id))
+        })
         .ok_or_else(|| {
             ArrowError::InvalidArgumentError(if fields.is_empty() {
                 "Cannot extend a union with no fields with nulls".to_owned()
@@ -122,9 +135,22 @@ pub(super) fn extend_nulls_sparse(
         .try_extend_from_slice(&vec![null_type_id; len])
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
 
-    // Sparse: extend nulls in ALL children
-    for child in &mut mutable.child_data {
-        child.try_extend_nulls(len)?;
+    // Sparse: extend all children, copying a source placeholder for unselected
+    // non-nullable siblings when available instead of writing nulls into them.
+    for ((_, field), child) in fields.iter().zip(&mut mutable.child_data) {
+        if field_can_represent_null(field) {
+            child.try_extend_nulls(len)?;
+        } else if let Some(src_idx) = child.arrays.iter().position(|a| !a.is_empty()) {
+            let src_len = child.arrays[src_idx].len();
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk = remaining.min(src_len);
+                child.try_extend(src_idx, 0, chunk)?;
+                remaining -= chunk;
+            }
+        } else {
+            child.try_extend_nulls(len)?;
+        }
     }
     Ok(())
 }
