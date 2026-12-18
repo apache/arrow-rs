@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::coalesce::{InProgressArray, append_gathered_nulls, check_filter_len};
+use crate::coalesce::{InProgressArray, append_gathered_nulls, check_filter_len, should_shrink};
 use crate::filter::{FilterPredicate, FilterSelection};
 use arrow_array::cast::AsArray;
 use arrow_array::types::ByteViewType;
@@ -931,7 +931,10 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         self.finish_current();
         assert!(self.current.is_none());
         let buffers = std::mem::take(&mut self.completed);
-        let views = std::mem::take(&mut self.views);
+        let mut views = std::mem::take(&mut self.views);
+        if should_shrink(views.len(), views.capacity()) {
+            views.shrink_to_fit();
+        }
         let nulls = self.nulls.finish();
         self.nulls = NullBufferBuilder::new(self.batch_size);
 
