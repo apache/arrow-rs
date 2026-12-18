@@ -699,7 +699,7 @@ impl<'a> StructVariantToArrowRowBuilder<'a> {
 
 /// Builder for converting variant values into a [`UnionArray`].
 ///
-/// Each value is dispatched to the union field that most exactly represents its runtime type
+/// Each value is dispatched to the union field that most exactly represents its canonical type
 /// (see [`union_child_rank`]), with ties broken by declaration order. Unions have no top-level
 /// null buffer, so null rows -- and, in safe mode, values no field can represent -- become a
 /// null in the [`DataType::Null`] child if the union declares one, otherwise in the first child.
@@ -778,8 +778,13 @@ impl<'a> UnionVariantToArrowRowBuilder<'a> {
             self.append_null()?;
             return Ok(false);
         }
-        match self.select_child(value) {
-            Some(index) => self.append_to_child(index, Some(value)),
+        let canonical = match value {
+            // Preserve signed zeros and NaN payloads in the output.
+            Variant::Float(_) | Variant::Double(_) => value.clone(),
+            _ => value.canonical_primitive(),
+        };
+        match self.select_child(&canonical) {
+            Some(index) => self.append_to_child(index, Some(&canonical)),
             None if self.cast_options.safe => {
                 self.append_null()?;
                 Ok(false)
@@ -856,11 +861,8 @@ impl<'a> UnionVariantToArrowRowBuilder<'a> {
     }
 }
 
-/// Ranks how exactly a union child of type `data_type` can represent a variant value's runtime
-/// type: 0 is the value's natural Arrow type and higher ranks allow lossless conversions.
-/// For signed integers, widenings (1–3) precede checked narrowings (4–6), with closer widths
-/// ranked first within each group. Every pair admitted here must be convertible by the
-/// corresponding row builder.
+/// Ranks a union child against the value's canonical type. Rank 0 is the natural Arrow type,
+/// followed by widenings and an exact decimal fallback for integers.
 fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8> {
     use DataType::*;
     let rank = match (value, data_type) {
@@ -879,12 +881,10 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
         (Variant::Int32(_), Int32) => 0,
         (Variant::Int32(_), Int64) => 1,
         (Variant::Int64(_), Int64) => 0,
-        (Variant::Int16(_), Int8) if value.as_int8().is_some() => 4,
-        (Variant::Int32(_), Int16) if value.as_int16().is_some() => 4,
-        (Variant::Int32(_), Int8) if value.as_int8().is_some() => 5,
-        (Variant::Int64(_), Int32) if value.as_int32().is_some() => 4,
-        (Variant::Int64(_), Int16) if value.as_int16().is_some() => 5,
-        (Variant::Int64(_), Int8) if value.as_int8().is_some() => 6,
+        (
+            Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_),
+            Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..),
+        ) if variant_fits_decimal(value, data_type) => 4,
         (Variant::Float(_), Float32) => 0,
         (Variant::Float(_), Float64) => 1,
         (Variant::Double(_), Float64) => 0,
@@ -923,25 +923,27 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
 }
 
 fn variant_fits_decimal(value: &Variant<'_, '_>, data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Decimal32(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal32Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal64(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal64Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal128(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal128Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal256(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal256Type>(value, *precision, *scale)
-                .is_some()
-        }
-        _ => false,
+    let (DataType::Decimal32(precision, scale)
+    | DataType::Decimal64(precision, scale)
+    | DataType::Decimal128(precision, scale)
+    | DataType::Decimal256(precision, scale)) = *data_type
+    else {
+        return false;
+    };
+    let Some(decimal) = value.as_decimal16() else {
+        return false;
+    };
+    let unscaled = decimal.integer();
+    if unscaled == 0 {
+        return true;
     }
+    let shift = i16::from(scale) - i16::from(decimal.scale());
+    let digits = unscaled.unsigned_abs().ilog10() as i16 + 1;
+    digits + shift <= i16::from(precision)
+        && (shift >= 0
+            || 10_i128
+                .checked_pow(u32::from(shift.unsigned_abs()))
+                .is_some_and(|divisor| unscaled % divisor == 0))
 }
 
 /// Builder for converting variant objects into Arrow `MapArray`s.
