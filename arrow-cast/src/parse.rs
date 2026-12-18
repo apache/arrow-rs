@@ -2027,17 +2027,31 @@ mod tests {
 
     #[test]
     fn string_to_timestamp_extended_year() {
+        let datetime = |y, m, d, h, min, s, milli| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_milli_opt(h, min, s, milli)
+                .unwrap()
+        };
         let cases = [
-            ("+10999-12-31T00:00:00", "+10999-12-31T00:00:00"),
-            ("+10999-12-31 23:59:59.123Z", "+10999-12-31T23:59:59.123"),
-            ("-0001-01-01T00:00:00.123", "-0001-01-01T00:00:00.123"),
-            ("-0001-01-01T00:00:00-05:00", "-0001-01-01T05:00:00"),
-            ("+57216-08-06T00:59:13Z", "+57216-08-06T00:59:13"),
-            ("+10000-01-01T09:26 +01:00", "+10000-01-01T08:26:00"),
-            ("-0001-01-01", "-0001-01-01T00:00:00"),
+            ("+10999-12-31T00:00:00", datetime(10999, 12, 31, 0, 0, 0, 0)),
+            (
+                "+10999-12-31 23:59:59.123Z",
+                datetime(10999, 12, 31, 23, 59, 59, 123),
+            ),
+            ("-0001-01-01T00:00:00.123", datetime(-1, 1, 1, 0, 0, 0, 123)),
+            ("-0001-01-01T00:00:00-05:00", datetime(-1, 1, 1, 5, 0, 0, 0)),
+            (
+                "+57216-08-06T00:59:13Z",
+                datetime(57216, 8, 6, 0, 59, 13, 0),
+            ),
+            (
+                "+10000-01-01T09:26 +01:00",
+                datetime(10000, 1, 1, 8, 26, 0, 0),
+            ),
+            ("-0001-01-01", datetime(-1, 1, 1, 0, 0, 0, 0)),
         ];
         for (case, expected) in cases {
-            let expected = NaiveDateTime::parse_from_str(expected, "%Y-%m-%dT%H:%M:%S%.f").unwrap();
             let custom = string_to_datetime(&Utc, case).unwrap();
             assert_eq!(expected, custom.naive_utc(), "{case}");
         }
