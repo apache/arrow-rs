@@ -4,9 +4,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 use arrow_schema::ArrowError;
-use indexmap::IndexSet;
+use indexmap::{
+    IndexMap,
+    map::{RawEntryApiV1, raw_entry_v1::RawEntryMut},
+};
 
 use crate::{VARIANT_SPEC_VERSION, VariantMetadata, int_size};
 
@@ -194,7 +198,7 @@ impl MetadataBuilder for ReadOnlyMetadataBuilder<'_> {
 /// [`VariantBuilder`]: crate::VariantBuilder
 #[derive(Default, Debug)]
 pub struct WritableMetadataBuilder {
-    pub(crate) field_names: IndexSet<String>,
+    pub(crate) field_names: IndexMap<String, ()>,
 
     pub(crate) is_sorted: bool,
 
@@ -205,9 +209,15 @@ pub struct WritableMetadataBuilder {
 impl WritableMetadataBuilder {
     /// Upsert field name to dictionary, return its ID
     pub fn upsert_field_name(&mut self, field_name: &str) -> u32 {
-        let (id, new_entry) = self.field_names.insert_full(field_name.to_string());
+        let hash = self.field_names.hasher().hash_one(field_name);
+        let entry = self
+            .field_names
+            .raw_entry_mut_v1()
+            .from_key_hashed_nocheck(hash, field_name);
+        let id = entry.index();
 
-        if new_entry {
+        if let RawEntryMut::Vacant(entry) = entry {
+            entry.insert_hashed_nocheck(hash, field_name.to_string(), ());
             let n = self.num_field_names();
 
             // Dictionary sort order tracking:
@@ -215,7 +225,7 @@ impl WritableMetadataBuilder {
             // - A single-entry dictionary is trivially sorted
             // - Otherwise, an already-sorted dictionary becomes unsorted if the new entry breaks order
             self.is_sorted =
-                n == 1 || self.is_sorted && (self.field_names[n - 2] < self.field_names[n - 1]);
+                n == 1 || self.is_sorted && (self.field_name(n - 2) < self.field_name(n - 1));
         }
 
         id as u32
@@ -240,11 +250,11 @@ impl WritableMetadataBuilder {
     }
 
     fn field_name(&self, i: usize) -> &str {
-        &self.field_names[i]
+        self.field_names.get_index(i).unwrap().0
     }
 
     fn metadata_size(&self) -> usize {
-        self.field_names.iter().map(|k| k.len()).sum()
+        self.field_names.keys().map(|k| k.len()).sum()
     }
 
     /// Finalizes the metadata dictionary and appends its serialized bytes to the underlying buffer,
@@ -279,7 +289,7 @@ impl WritableMetadataBuilder {
 
         // Write offsets
         let mut cur_offset = 0;
-        for key in &field_names {
+        for key in field_names.keys() {
             write_offset(metadata_buffer, cur_offset, offset_size);
             cur_offset += key.len();
         }
@@ -287,7 +297,7 @@ impl WritableMetadataBuilder {
         write_offset(metadata_buffer, cur_offset, offset_size);
 
         // Write string data
-        for key in field_names {
+        for (key, ()) in field_names {
             metadata_buffer.extend_from_slice(key.as_bytes());
         }
 
@@ -331,6 +341,27 @@ mod test {
             object::ObjectBuilder,
         },
     };
+
+    #[test]
+    fn test_metadata_builder_upsert_field_name() {
+        let mut builder = WritableMetadataBuilder::default();
+        for (names, sorted) in [
+            (["", "apple", "banana"], true),
+            (["banana", "", "apple"], false),
+        ] {
+            for (id, name) in names.iter().enumerate() {
+                assert_eq!(builder.upsert_field_name(name), id as u32);
+            }
+            for (id, name) in names.iter().enumerate().rev() {
+                assert_eq!(builder.upsert_field_name(name), id as u32);
+            }
+            let start = builder.offset();
+            let end = builder.finish();
+            let metadata = VariantMetadata::try_new(&builder.metadata_buffer[start..end]).unwrap();
+            assert_eq!(metadata.iter().collect::<Vec<_>>(), names);
+            assert_eq!(metadata.is_sorted(), sorted);
+        }
+    }
 
     #[test]
     fn test_metadata_builder_from_iter() {
