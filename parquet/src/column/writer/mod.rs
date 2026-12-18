@@ -1360,18 +1360,10 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
     /// Determine if we should allow truncating min/max values for this column's statistics
     fn can_truncate_value(&self) -> bool {
         match self.descr.physical_type() {
-            // Don't truncate for Float16 and Decimal because their sort order is different
-            // from that of FIXED_LEN_BYTE_ARRAY sort order.
-            // So truncation of those types could lead to inaccurate min/max statistics
-            Type::FIXED_LEN_BYTE_ARRAY
-                if !is_decimal_descr(self.descr.get_basic_info())
-                    && !matches!(self.descr.logical_type_ref(), Some(&LogicalType::Float16)) =>
-            {
-                true
-            }
-            // As with FIXED_LEN_BYTE_ARRAY, do not truncate Decimal values
+            // Only variable-length BYTE_ARRAY (excluding Decimal, whose signed sort order differs
+            // from unsigned byte order) may be truncated. Truncating FIXED_LEN_BYTE_ARRAY produces
+            // bounds shorter than `type_length`, which are not valid values of the column's type.
             Type::BYTE_ARRAY if !is_decimal_descr(self.descr.get_basic_info()) => true,
-            // Truncation only applies for fba/binary physical types
             _ => false,
         }
     }
@@ -4603,12 +4595,12 @@ mod tests {
         // and check the offset index and column index
         let page_writer = get_test_page_writer();
         let props = WriterProperties::builder()
-            .set_statistics_truncate_length(None) // disable column index truncation
+            .set_statistics_truncate_length(None) // disable statistics truncation
             .build()
             .into();
-        let mut writer = get_test_column_writer::<FixedLenByteArrayType>(page_writer, 0, 0, props);
+        let mut writer = get_test_column_writer::<ByteArrayType>(page_writer, 0, 0, props);
 
-        let mut data = vec![FixedLenByteArray::default(); 3];
+        let mut data = vec![ByteArray::default(); 3];
         // This is the expected min value - "aaa..."
         data[0].set_data(Bytes::from(vec![97_u8; 200]));
         // This is the expected max value - "ZZZ..."
@@ -4623,7 +4615,7 @@ mod tests {
         let column_index = r.column_index.unwrap();
         let offset_index = r.offset_index.unwrap();
 
-        let ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) = column_index else {
+        let ColumnIndexMetaData::BYTE_ARRAY(column_index) = column_index else {
             panic!("wrong stats type")
         };
 
@@ -4639,7 +4631,7 @@ mod tests {
         if let Some(stats) = r.metadata.statistics() {
             assert_eq!(stats.null_count_opt(), Some(0));
             assert_eq!(stats.distinct_count_opt(), None);
-            if let Statistics::FixedLenByteArray(stats) = stats {
+            if let Statistics::ByteArray(stats) = stats {
                 let column_index_min_value = column_index.min_value(0).unwrap();
                 let column_index_max_value = column_index.max_value(0).unwrap();
 
@@ -4663,7 +4655,7 @@ mod tests {
                     *column_index_max_value.first().unwrap() + 1
                 );
             } else {
-                panic!("expecting Statistics::FixedLenByteArray");
+                panic!("expecting Statistics::ByteArray");
             }
         } else {
             panic!("metadata missing statistics");
@@ -4679,9 +4671,9 @@ mod tests {
         // Truncate values at 1 byte
         let builder = WriterProperties::builder().set_column_index_truncate_length(Some(1));
         let props = Arc::new(builder.build());
-        let mut writer = get_test_column_writer::<FixedLenByteArrayType>(page_writer, 0, 0, props);
+        let mut writer = get_test_column_writer::<ByteArrayType>(page_writer, 0, 0, props);
 
-        let mut data = vec![FixedLenByteArray::default(); 1];
+        let mut data = vec![ByteArray::default(); 1];
         // This is the expected min value
         data[0].set_data(Bytes::from(String::from("Blart Versenwald III")));
 
@@ -4693,7 +4685,7 @@ mod tests {
         let column_index = r.column_index.unwrap();
         let offset_index = r.offset_index.unwrap();
 
-        let ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) = column_index else {
+        let ColumnIndexMetaData::BYTE_ARRAY(column_index) = column_index else {
             panic!("wrong stats type")
         };
 
@@ -4709,7 +4701,7 @@ mod tests {
         if let Some(stats) = r.metadata.statistics() {
             assert_eq!(stats.null_count_opt(), Some(0));
             assert_eq!(stats.distinct_count_opt(), None);
-            if let Statistics::FixedLenByteArray(_stats) = stats {
+            if let Statistics::ByteArray(_stats) = stats {
                 let column_index_min_value = column_index.min_value(0).unwrap();
                 let column_index_max_value = column_index.max_value(0).unwrap();
 
@@ -4722,7 +4714,7 @@ mod tests {
                 assert_ne!(column_index_min_value, stats.min_bytes_opt().unwrap());
                 assert_ne!(column_index_max_value, stats.max_bytes_opt().unwrap());
             } else {
-                panic!("expecting Statistics::FixedLenByteArray");
+                panic!("expecting Statistics::ByteArray");
             }
         } else {
             panic!("metadata missing statistics");
@@ -4996,99 +4988,91 @@ mod tests {
     }
 
     #[test]
-    fn test_statistics_truncating_fixed_len_byte_array() {
+    fn test_statistics_not_truncating_fixed_len_byte_array() {
         let page_writer = get_test_page_writer();
 
-        const TEST_TRUNCATE_LENGTH: usize = 1;
-
-        // Truncate values at 1 byte
-        let builder =
-            WriterProperties::builder().set_statistics_truncate_length(Some(TEST_TRUNCATE_LENGTH));
-        let props = Arc::new(builder.build());
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_statistics_truncate_length(Some(1))
+                .set_column_index_truncate_length(Some(1))
+                .build(),
+        );
         let mut writer = get_test_column_writer::<FixedLenByteArrayType>(page_writer, 0, 0, props);
 
-        let mut data = vec![FixedLenByteArray::default(); 1];
-
-        const PSEUDO_DECIMAL_VALUE: i128 = 6541894651216648486512564456564654;
-        const PSEUDO_DECIMAL_BYTES: [u8; 16] = PSEUDO_DECIMAL_VALUE.to_be_bytes();
-
-        const EXPECTED_MIN: [u8; TEST_TRUNCATE_LENGTH] = [PSEUDO_DECIMAL_BYTES[0]]; // parquet specifies big-endian order for decimals
-        const EXPECTED_MAX: [u8; TEST_TRUNCATE_LENGTH] =
-            [PSEUDO_DECIMAL_BYTES[0].overflowing_add(1).0];
-
-        // This is the expected min value
-        data[0].set_data(Bytes::from(PSEUDO_DECIMAL_BYTES.as_slice()));
+        const VALUE_BYTES: [u8; 16] = 6541894651216648486512564456564654i128.to_be_bytes();
+        let data = vec![FixedLenByteArray::from(ByteArray::from(
+            VALUE_BYTES.as_slice(),
+        ))];
 
         writer.write_batch(&data, None, None).unwrap();
-
         writer.flush_data_pages().unwrap();
 
         let r = writer.close().unwrap();
-
         assert_eq!(1, r.rows_written);
 
         let stats = r.metadata.statistics().expect("statistics");
         assert_eq!(stats.null_count_opt(), Some(0));
         assert_eq!(stats.distinct_count_opt(), None);
         if let Statistics::FixedLenByteArray(stats) = stats {
-            let min_value = stats.min_opt().unwrap();
-            let max_value = stats.max_opt().unwrap();
-
-            assert!(!stats.min_is_exact());
-            assert!(!stats.max_is_exact());
-
-            assert_eq!(min_value.len(), TEST_TRUNCATE_LENGTH);
-            assert_eq!(max_value.len(), TEST_TRUNCATE_LENGTH);
-
-            assert_eq!(EXPECTED_MIN.as_slice(), min_value.as_bytes());
-            assert_eq!(EXPECTED_MAX.as_slice(), max_value.as_bytes());
-
-            let reconstructed_min = i128::from_be_bytes([
-                min_value.as_bytes()[0],
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ]);
-
-            let reconstructed_max = i128::from_be_bytes([
-                max_value.as_bytes()[0],
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ]);
-
-            // check that the inner value is correctly bounded by the min/max
-            println!("min: {reconstructed_min} {PSEUDO_DECIMAL_VALUE}");
-            assert!(reconstructed_min <= PSEUDO_DECIMAL_VALUE);
-            println!("max {reconstructed_max} {PSEUDO_DECIMAL_VALUE}");
-            assert!(reconstructed_max >= PSEUDO_DECIMAL_VALUE);
+            assert!(stats.min_is_exact());
+            assert!(stats.max_is_exact());
+            assert_eq!(stats.min_bytes_opt().unwrap(), VALUE_BYTES.as_slice());
+            assert_eq!(stats.max_bytes_opt().unwrap(), VALUE_BYTES.as_slice());
         } else {
             panic!("expecting Statistics::FixedLenByteArray");
         }
+
+        let ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) = r.column_index.unwrap()
+        else {
+            panic!("expecting ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY");
+        };
+        assert_eq!(column_index.min_value(0).unwrap(), VALUE_BYTES.as_slice());
+        assert_eq!(column_index.max_value(0).unwrap(), VALUE_BYTES.as_slice());
+    }
+
+    #[test]
+    fn test_fixed_len_byte_array_no_statistics_or_column_index_truncation() {
+        use crate::file::reader::{FileReader, SerializedFileReader};
+        use crate::file::serialized_reader::ReadOptionsBuilder;
+
+        let schema = Arc::new(
+            parse_message_type("message m { required fixed_len_byte_array(100) v; }").unwrap(),
+        );
+        let props = Arc::new(WriterProperties::builder().build());
+        let mut buf = Vec::new();
+        {
+            let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+            let mut row_group = writer.next_row_group().unwrap();
+            let mut column = row_group.next_column().unwrap().unwrap();
+            let values: Vec<FixedLenByteArray> = (0u8..4)
+                .map(|i| FixedLenByteArray::from(ByteArray::from(vec![b'a' + i; 100])))
+                .collect();
+            column
+                .typed::<FixedLenByteArrayType>()
+                .write_batch(&values, None, None)
+                .unwrap();
+            column.close().unwrap();
+            row_group.close().unwrap();
+            writer.close().unwrap();
+        }
+
+        let options = ReadOptionsBuilder::new().with_page_index().build();
+        let reader = SerializedFileReader::new_with_options(Bytes::from(buf), options).unwrap();
+        let metadata = reader.metadata();
+        let stats = metadata.row_group(0).column(0).statistics().unwrap();
+        let expected_min = vec![b'a'; 100];
+        let expected_max = vec![b'd'; 100];
+        assert_eq!(stats.min_bytes_opt().unwrap(), expected_min.as_slice());
+        assert_eq!(stats.max_bytes_opt().unwrap(), expected_max.as_slice());
+        assert!(stats.min_is_exact());
+        assert!(stats.max_is_exact());
+
+        let column_index = metadata.page_index().unwrap().column_index(0, 0).unwrap();
+        let ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) = column_index else {
+            panic!("expecting ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY");
+        };
+        assert_eq!(column_index.min_value(0).unwrap(), expected_min.as_slice());
+        assert_eq!(column_index.max_value(0).unwrap(), expected_max.as_slice());
     }
 
     #[test]
