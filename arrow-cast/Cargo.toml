@@ -92,3 +92,7 @@ harness = false
 [[bench]]
 name = "format_boolean"
 harness = false
+
+[[bench]]
+name = "cast_list"
+harness = false

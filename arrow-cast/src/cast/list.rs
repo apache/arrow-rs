@@ -242,7 +242,8 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
         .ok_or_else(|| ArrowError::MemoryError("fixed-size list capacity overflow".into()))?;
     let mut mutable = MutableArrayData::try_new(vec![&values], nullable, cap)?;
 
-    for idx in 0..array.len() {
+    let mut idx = 0;
+    while idx < array.len() {
         let offset = array.value_offset(idx).as_usize();
         let len = array.value_size(idx).as_usize();
 
@@ -259,10 +260,19 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
                 )));
             }
         } else {
+            let mut end = offset + len;
+            while idx + 1 < array.len()
+                && array.value_offset(idx + 1).as_usize() == end
+                && array.value_size(idx + 1).as_usize() == size_usize
+            {
+                idx += 1;
+                end += size_usize;
+            }
             mutable
-                .try_extend(0, offset, offset + len)
+                .try_extend(0, offset, end)
                 .map_err(|e| ArrowError::CastError(e.to_string()))?;
         }
+        idx += 1;
     }
 
     let values = make_array(mutable.freeze());
