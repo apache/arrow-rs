@@ -7,16 +7,16 @@ use crate::bigint::div::div_rem;
 use num_bigint::BigInt;
 use num_traits::{
     Bounded, CheckedAdd, CheckedDiv, CheckedMul, CheckedNeg, CheckedRem, CheckedShl, CheckedShr,
-    CheckedSub, ConstOne, ConstZero, FromPrimitive, MulAdd, MulAddAssign, Num, One, SaturatingAdd,
-    SaturatingMul, SaturatingSub, Signed, ToPrimitive, WrappingAdd, WrappingMul, WrappingNeg,
-    WrappingShl, WrappingShr, WrappingSub, Zero, cast::AsPrimitive,
+    CheckedSub, ConstOne, ConstZero, FromBytes, FromPrimitive, MulAdd, MulAddAssign, Num, One,
+    SaturatingAdd, SaturatingMul, SaturatingSub, Signed, ToBytes, ToPrimitive, WrappingAdd,
+    WrappingMul, WrappingNeg, WrappingShl, WrappingShr, WrappingSub, Zero, cast::AsPrimitive,
 };
 use std::cmp::Ordering;
 use std::num::ParseIntError;
 use std::ops::{BitAnd, BitOr, BitXor, Neg, Not, Shl, Shr};
 use std::str::FromStr;
 
-mod div;
+pub(crate) mod div;
 
 /// An opaque error similar to [`std::num::ParseIntError`]
 #[derive(Debug)]
@@ -262,14 +262,11 @@ impl i256 {
     /// Converts this `i256` into an `i128` returning `None` if this would result
     /// in truncation/overflow
     pub const fn to_i128(self) -> Option<i128> {
-        let as_i128 = self.low as i128;
-
-        let high_negative = self.high < 0;
-        let low_negative = as_i128 < 0;
-        let high_valid = self.high == -1 || self.high == 0;
-
-        if (high_negative == low_negative) && high_valid {
-            Some(self.low as i128)
+        let low = self.low as i128;
+        // It fits when `high` is the sign extension of `low`. Testing that directly
+        // compiles without a branch on the sign, which mixed-sign input mispredicts.
+        if self.high == low >> 127 {
+            Some(low)
         } else {
             None
         }
@@ -332,9 +329,7 @@ impl i256 {
     /// Computes the absolute value of this i256
     #[inline]
     pub const fn wrapping_abs(self) -> Self {
-        // -1 if negative, otherwise 0
-        let sa = self.high >> 127;
-        let sa = Self::from_parts(sa as u128, sa);
+        let sa = self.sign_mask();
 
         // Inverted if negative
         Self::from_parts(self.low ^ sa.low, self.high ^ sa.high).wrapping_sub(sa)
@@ -416,6 +411,13 @@ impl i256 {
     /// Const helper to check equality of two `i256` instances
     const fn is_eq(&self, other: Self) -> bool {
         (self.high == other.high) && (self.low == other.low)
+    }
+
+    /// Returns -1 if `self` is negative, otherwise 0
+    #[inline]
+    pub(crate) const fn sign_mask(self) -> Self {
+        let s = self.high >> 127;
+        Self::from_parts(s as u128, s)
     }
 
     /// Performs checked multiplication
@@ -509,7 +511,7 @@ impl i256 {
     }
 
     /// Interpret this [`i256`] as 4 `u64` digits, least significant first
-    fn as_digits(self) -> [u64; 4] {
+    pub(crate) fn as_digits(self) -> [u64; 4] {
         [
             self.low as u64,
             (self.low >> 64) as u64,
@@ -519,7 +521,7 @@ impl i256 {
     }
 
     /// Interpret 4 `u64` digits, least significant first, as a [`i256`]
-    fn from_digits(digits: [u64; 4]) -> Self {
+    pub(crate) fn from_digits(digits: [u64; 4]) -> Self {
         Self::from_parts(
             digits[0] as u128 | ((digits[1] as u128) << 64),
             digits[2] as i128 | ((digits[3] as i128) << 64),
@@ -910,7 +912,7 @@ const fn split_array<const N: usize, const M: usize>(vals: [u8; N]) -> ([u8; M],
 ///
 /// This mirrors the x86 mulx instruction but for 128-bit types
 #[inline]
-const fn mulx(a: u128, b: u128) -> (u128, u128) {
+pub(crate) const fn mulx(a: u128, b: u128) -> (u128, u128) {
     const fn split(a: u128) -> (u128, u128) {
         (a & (u64::MAX as u128), a >> 64)
     }
@@ -1165,8 +1167,29 @@ impl ToPrimitive for i256 {
         }
     }
 
+    fn to_f32(&self) -> Option<f32> {
+        // `u128 as f32` rounds once; a magnitude of 2^128 or more overflows `f32` to infinity.
+        let (low, high) = self.wrapping_abs().to_parts();
+        let magnitude = if high == 0 { low as f32 } else { f32::INFINITY };
+        Some(if *self < i256::ZERO {
+            -magnitude
+        } else {
+            magnitude
+        })
+    }
+
     fn to_u64(&self) -> Option<u64> {
         u64::try_from(i256::to_i128(*self)?).ok()
+    }
+
+    // num-traits' defaults for the 128-bit methods go through `to_i64` and `to_u64`
+    fn to_i128(&self) -> Option<i128> {
+        i256::to_i128(*self)
+    }
+
+    fn to_u128(&self) -> Option<u128> {
+        let (low, high) = self.to_parts();
+        (high == 0).then_some(low)
     }
 }
 
@@ -1387,6 +1410,59 @@ impl Not for i256 {
     }
 }
 
+impl ToBytes for i256 {
+    type Bytes = [u8; 32];
+
+    fn to_be_bytes(&self) -> Self::Bytes {
+        (*self).to_be_bytes()
+    }
+
+    fn to_le_bytes(&self) -> Self::Bytes {
+        (*self).to_le_bytes()
+    }
+}
+
+impl FromBytes for i256 {
+    type Bytes = [u8; 32];
+
+    fn from_be_bytes(bytes: &Self::Bytes) -> Self {
+        i256::from_be_bytes(*bytes)
+    }
+
+    fn from_le_bytes(bytes: &Self::Bytes) -> Self {
+        i256::from_le_bytes(*bytes)
+    }
+}
+
+impl FromPrimitive for i256 {
+    // Use default implementations, based on 64-bit cast, for
+    // from_isize, from_i8, from_i16, from_i32 and their unsigned counterparts
+
+    fn from_i64(n: i64) -> Option<Self> {
+        Some(i256::from(n))
+    }
+
+    fn from_i128(n: i128) -> Option<Self> {
+        Some(i256::from(n))
+    }
+
+    fn from_u64(n: u64) -> Option<Self> {
+        Some(i256::from_parts(n as u128, 0))
+    }
+
+    fn from_u128(n: u128) -> Option<Self> {
+        Some(i256::from_parts(n, 0))
+    }
+
+    fn from_f32(n: f32) -> Option<Self> {
+        i256::from_f64(f64::from(n))
+    }
+
+    fn from_f64(n: f64) -> Option<Self> {
+        i256::from_f64(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1412,6 +1488,13 @@ mod tests {
             BigInt::from_i128(i128::MIN).unwrap(),
             BigInt::from_u128(u128::MIN).unwrap(),
             BigInt::from_u128(u128::MAX).unwrap(),
+            // One past each bound, where the high half is 0 or -1 with the wrong sign
+            BigInt::from(1u8) << 127u32,
+            -(BigInt::from(1u8) << 127u32) - 1,
+            -(BigInt::from(1u8) << 128u32),
+            // A high half just past 0 or -1
+            BigInt::from(1u8) << 128u32,
+            -(BigInt::from(1u8) << 128u32) - 1,
         ];
 
         for v in vals {
@@ -1435,9 +1518,17 @@ mod tests {
         assert_eq!(i256::from_le_bytes(ir.to_le_bytes()), ir);
         assert_eq!(i256::from_be_bytes(ir.to_be_bytes()), ir);
 
+        // Conversions via num_traits
+        assert_eq!(<i256 as FromBytes>::from_le_bytes(&il.to_le_bytes()), il);
+        assert_eq!(<i256 as FromBytes>::from_be_bytes(&il.to_be_bytes()), il);
+        assert_eq!(<i256 as ToBytes>::to_le_bytes(&il), il.to_le_bytes());
+        assert_eq!(<i256 as ToBytes>::to_be_bytes(&il), il.to_be_bytes());
+
         // To i128
         assert_eq!(il.to_i128(), bl.to_i128(), "{bl}");
         assert_eq!(ir.to_i128(), br.to_i128(), "{br}");
+        assert_eq!(ToPrimitive::to_i128(&il), bl.to_i128(), "{bl}");
+        assert_eq!(ToPrimitive::to_u128(&il), bl.to_u128(), "{bl}");
 
         // Absolute value
         let (abs, overflow) = i256::from_bigint_with_overflow(bl.abs());
@@ -1810,6 +1901,33 @@ mod tests {
         let a = i256::from_parts(u64::MAX as u128 + 5, 0);
         assert!(a.to_i64().is_none());
         assert!(a.to_u64().is_none());
+
+        // `to_i128` and `to_u128` at and one past each bound of the 64- and 128-bit types,
+        // and `-u128::MAX`, whose high half is -1 and low half is 1
+        // https://github.com/apache/arrow-rs/issues/12646
+        let vals = [
+            BigInt::from(0),
+            BigInt::from(-1),
+            BigInt::from(i64::MAX),
+            BigInt::from(i64::MAX) + 1,
+            BigInt::from(i64::MIN),
+            BigInt::from(i64::MIN) - 1,
+            BigInt::from(u64::MAX),
+            BigInt::from(u64::MAX) + 1,
+            BigInt::from(i128::MAX),
+            BigInt::from(i128::MAX) + 1,
+            BigInt::from(i128::MIN),
+            BigInt::from(i128::MIN) - 1,
+            BigInt::from(u128::MAX),
+            BigInt::from(u128::MAX) + 1,
+            -BigInt::from(u128::MAX),
+        ];
+        for v in vals {
+            let (a, overflow) = i256::from_bigint_with_overflow(v.clone());
+            assert!(!overflow);
+            assert_eq!(ToPrimitive::to_i128(&a), v.to_i128(), "{v}");
+            assert_eq!(ToPrimitive::to_u128(&a), v.to_u128(), "{v}");
+        }
     }
 
     #[test]
@@ -2004,6 +2122,41 @@ mod tests {
     }
 
     #[test]
+    fn test_i256_to_f32_midpoint_rounding() {
+        // One above a binary32 midpoint: rounding via `f64` first picks the wrong `f32`.
+        let integer = (1_i128 << 53) + (1 << 29) + 1;
+        assert_eq!(
+            i256::from_i128(integer).to_f32().unwrap().to_bits(),
+            (integer as f32).to_bits()
+        );
+
+        let two = i256::from(2);
+        // The tie sits 2^(e-24) above 2^e. Start at e = 24 (below it the tie is not an integer)
+        // and stop at 254 (2^255 overflows `i256`). Past 2^128 the result is infinity.
+        for exponent in 24..=254 {
+            let midpoint = two.wrapping_pow(exponent) + two.wrapping_pow(exponent - 24);
+            for delta in -2_i64..=2 {
+                for value in [
+                    midpoint + i256::from(delta),
+                    -(midpoint + i256::from(delta)),
+                ] {
+                    let expected: f32 = value.to_string().parse().unwrap();
+                    assert_eq!(
+                        value.to_f32().unwrap().to_bits(),
+                        expected.to_bits(),
+                        "i256 {value} should round to nearest"
+                    );
+                }
+            }
+        }
+
+        for value in [i256::MIN, i256::MAX, i256::MINUS_ONE, i256::ZERO, i256::ONE] {
+            let expected: f32 = value.to_string().parse().unwrap();
+            assert_eq!(value.to_f32().unwrap().to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
     fn test_i256_to_f64_fuzz() {
         // `to_string().parse::<f64>()` is a correctly rounded decimal-to-binary oracle.
         for value in [i256::MIN, i256::MAX, i256::MINUS_ONE, i256::ZERO, i256::ONE] {
@@ -2161,6 +2314,51 @@ mod tests {
         assert_eq!(!i256::ZERO, i256::MINUS_ONE);
         assert_eq!(!i256::MINUS_ONE, i256::ZERO);
         assert_eq!(!i256::ONE, i256::from_parts(u128::MAX - 1, -1));
+    }
+
+    #[test]
+    fn test_from_primitive() {
+        let actual: [Option<i256>; 14] = [
+            FromPrimitive::from_i8(10),
+            FromPrimitive::from_i16(10),
+            FromPrimitive::from_i32(10),
+            FromPrimitive::from_i64(10),
+            FromPrimitive::from_i128(10),
+            FromPrimitive::from_isize(10),
+            FromPrimitive::from_u8(10),
+            FromPrimitive::from_u16(10),
+            FromPrimitive::from_u32(10),
+            FromPrimitive::from_u64(10),
+            FromPrimitive::from_u128(10),
+            FromPrimitive::from_usize(10),
+            FromPrimitive::from_f32(10.0),
+            FromPrimitive::from_f64(10.0),
+        ];
+        assert_eq!(actual, [Some(i256::from_i128(10)); 14]);
+    }
+
+    #[test]
+    fn test_from_primitive_larger_64bit() {
+        // Test that a default num_traits 64-bit implementation doesn't take over
+        // `i256` custom 256-bit implementation
+        let actual: [Option<i256>; 6] = [
+            FromPrimitive::from_i128(i128::MIN),
+            FromPrimitive::from_i128(i128::MAX),
+            FromPrimitive::from_u128(u128::MAX),
+            FromPrimitive::from_f32(1e30),
+            FromPrimitive::from_f64(1e30),
+            FromPrimitive::from_f64(-1e30),
+        ];
+        let expected = [
+            i256::from_i128(i128::MIN),
+            i256::from_i128(i128::MAX),
+            i256::from_parts(u128::MAX, 0),
+            i256::from_i128(1e30_f32 as i128),
+            i256::from_i128(1e30_f64 as i128),
+            i256::from_i128(-1e30_f64 as i128),
+        ]
+        .map(Some);
+        assert_eq!(actual, expected);
     }
 
     #[should_panic(expected = "rhs overflow for shift")]

@@ -103,6 +103,14 @@ impl<T: ParquetValueType> PrimitiveColumnIndex<T> {
     ) -> Result<Self> {
         let len = null_pages.len();
 
+        if let Some(ref nc) = nan_counts
+            && nc.len() != len
+        {
+            return Err(ParquetError::General(format!(
+                "ColumnIndex nan_counts length mismatch: expected {len}, got {}",
+                nc.len()
+            )));
+        }
         if min_bytes.len() != len || max_bytes.len() != len {
             return Err(ParquetError::General(format!(
                 "ColumnIndex min/max length mismatch: expected {len}, got min={} max={}",
@@ -322,6 +330,14 @@ impl ByteArrayColumnIndex {
     ) -> Result<Self> {
         let len = null_pages.len();
 
+        if let Some(ref nc) = nan_counts
+            && nc.len() != len
+        {
+            return Err(ParquetError::General(format!(
+                "ColumnIndex nan_counts length mismatch: expected {len}, got {}",
+                nc.len()
+            )));
+        }
         if min_values.len() != len || max_values.len() != len {
             return Err(ParquetError::General(format!(
                 "ColumnIndex min/max length mismatch: expected {len}, got min={} max={}",
@@ -801,6 +817,59 @@ mod tests {
             err.to_string(),
             "Parquet error: error converting value, expected 4 bytes got 0"
         );
+    }
+
+    fn column_index_with_nan_counts(nan_counts: Option<Vec<i64>>) -> ThriftColumnIndex<'static> {
+        ThriftColumnIndex {
+            null_pages: vec![false, false],
+            min_values: vec![&[0, 0, 0, 0]; 2],
+            max_values: vec![&[0, 0, 128, 63]; 2],
+            boundary_order: BoundaryOrder::UNORDERED,
+            null_counts: None,
+            nan_counts,
+            repetition_level_histograms: None,
+            definition_level_histograms: None,
+        }
+    }
+
+    #[test]
+    fn test_column_index_rejects_mismatched_nan_counts() {
+        // Valid bounds for two pages isolate the optional nan_counts length check.
+        for nan_counts in [vec![], vec![0], vec![0, 1, 0]] {
+            let primitive_error = PrimitiveColumnIndex::<f32>::try_from_thrift(
+                column_index_with_nan_counts(Some(nan_counts.clone())),
+            )
+            .unwrap_err();
+            let byte_array_error = ByteArrayColumnIndex::try_from_thrift(
+                column_index_with_nan_counts(Some(nan_counts)),
+            )
+            .unwrap_err();
+            for err in [primitive_error, byte_array_error] {
+                assert!(
+                    err.to_string().contains("nan_counts length mismatch"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_column_index_preserves_optional_nan_counts() {
+        for nan_counts in [None, Some(vec![0, 1])] {
+            let primitive = PrimitiveColumnIndex::<f32>::try_from_thrift(
+                column_index_with_nan_counts(nan_counts.clone()),
+            )
+            .unwrap();
+            let byte_array = ByteArrayColumnIndex::try_from_thrift(column_index_with_nan_counts(
+                nan_counts.clone(),
+            ))
+            .unwrap();
+            for page in 0..2 {
+                let expected = nan_counts.as_ref().map(|counts| counts[page]);
+                assert_eq!(primitive.nan_count(page), expected);
+                assert_eq!(byte_array.nan_count(page), expected);
+            }
+        }
     }
 
     #[test]

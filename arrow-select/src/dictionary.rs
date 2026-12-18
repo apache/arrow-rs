@@ -222,13 +222,15 @@ type PtrEq = fn(&dyn Array, &dyn Array) -> bool;
 ///
 /// `len` is the total length of the merged output
 ///
-/// Returns `(should_merge, has_overflow)` where:
+/// Returns `(should_merge, has_overflow, shared_values)` where:
 /// - `should_merge`: whether dictionary values should be merged
 /// - `has_overflow`: whether the combined dictionary values would overflow the key type
+/// - `shared_values`: whether every dictionary's values array has the same length and buffers as
+///   the first one's, compared by buffers for byte and primitive values and by [`Arc`] otherwise
 pub(crate) fn should_merge_dictionary_values<K: ArrowDictionaryKeyType>(
     dictionaries: &[&DictionaryArray<K>],
     len: usize,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     use DataType::*;
     let first_values = dictionaries[0].values().as_ref();
     let ptr_eq: PtrEq = match first_values.data_type() {
@@ -238,10 +240,15 @@ pub(crate) fn should_merge_dictionary_values<K: ArrowDictionaryKeyType>(
         LargeBinary => bytes_ptr_eq::<LargeBinaryType>,
         dt => {
             if !dt.is_primitive() {
+                let first_values = dictionaries[0].values();
                 return (
                     false,
                     K::Native::from_usize(dictionaries.iter().map(|d| d.values().len()).sum())
                         .is_none(),
+                    dictionaries
+                        .iter()
+                        .skip(1)
+                        .all(|d| Arc::ptr_eq(first_values, d.values())),
                 );
             }
             |a, b| a.to_data().ptr_eq(&b.to_data())
@@ -264,6 +271,7 @@ pub(crate) fn should_merge_dictionary_values<K: ArrowDictionaryKeyType>(
     (
         !single_dictionary && (overflow || values_exceed_length),
         overflow,
+        single_dictionary,
     )
 }
 

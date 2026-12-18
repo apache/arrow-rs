@@ -813,7 +813,7 @@ fn err(b: u8, ctx: &str) -> ArrowError {
 fn char_from_surrogate_pair(low: u16, high: u16) -> Result<char, ArrowError> {
     match (low, high) {
         (0xDC00..=0xDFFF, 0xD800..=0xDBFF) => {
-            let n = (((high - 0xD800) as u32) << 10) | ((low - 0xDC00) as u32 + 0x1_0000);
+            let n = (((high - 0xD800) as u32) << 10) + ((low - 0xDC00) as u32 + 0x1_0000);
             char::from_u32(n)
                 .ok_or_else(|| ArrowError::JsonError(format!("Invalid UTF-16 surrogate pair {n}")))
         }
@@ -846,6 +846,7 @@ fn parse_hex(b: u8) -> Result<u8, ArrowError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
     /// Helper method to create a `TapeDecoder` with sensible defaults
     fn tape_decoder() -> TapeDecoder {
@@ -988,91 +989,90 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid() {
-        // Test invalid
+    fn test_surrogate_pairs() {
         let mut decoder = tape_decoder();
-        let err = decoder.decode(b"hello").unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected 'h' whilst parsing value"
-        );
+        decoder
+            .decode(
+                br#"{"v": [
+                    "\ud800\udc00",
+                    "\ud83d\ude00",
+                    "\ud840\udc00",
+                    "\udbff\udfff",
+                    "\uD840\uDC00",
+                    "a\ud840\udc00b"
+                ]}"#,
+            )
+            .unwrap();
+        let tape = decoder.finish().unwrap();
 
-        let mut decoder = tape_decoder();
-        let err = decoder.decode(b"{\"hello\": }").unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected '}' whilst parsing value"
-        );
+        // String 0 is the key "v"
+        assert_eq!(tape.get_string(1), "\u{10000}"); // lowest supplementary
+        assert_eq!(tape.get_string(2), "\u{1F600}"); // emoji
+        assert_eq!(tape.get_string(3), "\u{20000}");
+        assert_eq!(tape.get_string(4), "\u{10FFFF}");
+        assert_eq!(tape.get_string(5), "\u{20000}"); // uppercase hex
+        assert_eq!(tape.get_string(6), "a\u{20000}b"); // surrounded by ASCII
+    }
 
+    #[rstest]
+    #[case::invalid_value(
+        b"hello",
+        "Json error: Encountered unexpected 'h' whilst parsing value"
+    )]
+    #[case::missing_value(
+        b"{\"hello\": }",
+        "Json error: Encountered unexpected '}' whilst parsing value"
+    )]
+    #[case::invalid_literal(
+        b"{\"hello\": [ false, tru ]}",
+        "Json error: Encountered unexpected ' ' whilst parsing literal"
+    )]
+    #[case::incomplete_unicode_escape(
+        b"{\"hello\": \"\\ud8\"}",
+        "Json error: Encountered unexpected '\"' whilst unicode escape"
+    )]
+    #[case::missing_surrogate_pair(
+        b"{\"hello\": \"\\ud83d\"}",
+        "Json error: Encountered unexpected '\"' whilst parsing surrogate pair escape"
+    )]
+    fn test_invalid_decode(#[case] input: &[u8], #[case] expected: &str) {
         let mut decoder = tape_decoder();
-        let err = decoder
-            .decode(b"{\"hello\": [ false, tru ]}")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected ' ' whilst parsing literal"
-        );
+        let err = decoder.decode(input).unwrap_err().to_string();
+        assert_eq!(err, expected);
+    }
 
+    #[rstest]
+    #[case::string(b"{\"he", "Json error: Truncated record whilst reading string")]
+    #[case::value(b"{\"hello\" : ", "Json error: Truncated record whilst reading value")]
+    #[case::list(b"{\"hello\" : [", "Json error: Truncated record whilst reading list")]
+    #[case::true_literal(
+        b"{\"hello\" : tru",
+        "Json error: Truncated record whilst reading true"
+    )]
+    #[case::null_literal(b"{\"hello\" : nu", "Json error: Truncated record whilst reading null")]
+    fn test_truncated_record(#[case] input: &[u8], #[case] expected: &str) {
         let mut decoder = tape_decoder();
-        let err = decoder
-            .decode(b"{\"hello\": \"\\ud8\"}")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected '\"' whilst unicode escape"
-        );
-
-        // Missing surrogate pair
-        let mut decoder = tape_decoder();
-        let err = decoder
-            .decode(b"{\"hello\": \"\\ud83d\"}")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected '\"' whilst parsing surrogate pair escape"
-        );
-
-        // Test truncation
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"he").unwrap();
+        decoder.decode(input).unwrap();
         assert!(decoder.has_partial_row());
         assert_eq!(decoder.num_buffered_rows(), 1);
         let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading string");
+        assert_eq!(err, expected);
+    }
 
+    #[rstest]
+    #[case::invalid_byte(
+        b"{\"hello\" : \"world\xFF\"}",
+        "Json error: Encountered non-UTF-8 data"
+    )]
+    #[case::truncated_sequence(
+        b"{\"\xe2\" : \"\x96\xa1\"}",
+        "Json error: Encountered truncated UTF-8 sequence"
+    )]
+    fn test_invalid_utf8(#[case] input: &[u8], #[case] expected: &str) {
         let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : ").unwrap();
+        decoder.decode(input).unwrap();
         let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading value");
-
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : [").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading list");
-
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : tru").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading true");
-
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : nu").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading null");
-
-        // Test invalid UTF-8
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : \"world\xFF\"}").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Encountered non-UTF-8 data");
-
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"\xe2\" : \"\x96\xa1\"}").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Encountered truncated UTF-8 sequence");
+        assert_eq!(err, expected);
     }
 
     #[test]

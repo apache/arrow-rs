@@ -27,7 +27,7 @@ use arrow_data::{ArrayData, ArrayDataBuilder, BufferSpec, layout};
 use arrow_schema::*;
 
 use crate::CONTINUATION_MARKER;
-use crate::compression::CompressionCodec;
+use crate::compression::{CompressionCodec, Lz4BlockSize};
 #[expect(deprecated)]
 pub use crate::compression::{CompressionContext, IpcWriteContext};
 use crate::convert::IpcSchemaEncoder;
@@ -54,6 +54,8 @@ pub struct IpcWriteOptions {
     batch_compression_type: Option<crate::CompressionType>,
     // Compression level
     batch_compression_level: Option<i32>,
+    /// The lz4 frame block size; `None` selects 256 KiB.
+    batch_lz4_block_size: Option<Lz4BlockSize>,
     /// How to handle updating dictionaries in IPC messages
     dictionary_handling: DictionaryHandling,
 }
@@ -87,12 +89,13 @@ impl EncodedBuffer {
 }
 /// Accumulates the IPC metadata produced by [`write_array_data`].
 ///
-/// `nodes` and `buffers` are serialised into the flatbuffer `RecordBatch` (or `DictionaryBatch`)
+/// `nodes`, `buffers` and `variadic_buffer_counts` are serialised into the flatbuffer `RecordBatch` (or `DictionaryBatch`)
 /// header. The companion [`IpcBodySink`] holds the actual encoded bytes.
 #[derive(Default)]
 struct IpcMetadataBuilder {
     nodes: Vec<crate::FieldNode>,
     buffers: Vec<crate::Buffer>,
+    variadic_buffer_counts: Vec<i64>,
 }
 
 /// Destination for the raw Arrow data bytes (the IPC message body) produced by [`write_array_data`].
@@ -127,14 +130,17 @@ struct MetadataLayout {
 }
 
 impl MetadataLayout {
-    fn new(metadata_len: usize, write_options: &IpcWriteOptions) -> MetadataLayout {
+    /// Lays out the header of a message that starts `offset` bytes past an alignment
+    /// boundary, padding the metadata so that the header ends on the next boundary.
+    fn new(offset: usize, metadata_len: usize, write_options: &IpcWriteOptions) -> MetadataLayout {
         let prefix_size = if write_options.write_legacy_ipc_format {
             4
         } else {
             8
         };
         let alignment_mask = usize::from(write_options.alignment - 1);
-        let padded_header_len = (metadata_len + prefix_size + alignment_mask) & !alignment_mask;
+        let padded_header_len =
+            ((offset + metadata_len + prefix_size + alignment_mask) & !alignment_mask) - offset;
         let padded_metadata_len = padded_header_len - prefix_size;
         let metadata_padding = padded_metadata_len - metadata_len;
 
@@ -215,11 +221,13 @@ trait IpcMessageSinkExt: IpcMessageSink {
     /// Writes an already encoded IPC message with optional contiguous body data.
     ///
     /// This is used for schema and dictionary messages represented by [`EncodedData`].
+    /// The message starts `offset` bytes past an alignment boundary of the output.
     /// Returns the padded metadata length and body length written.
     fn write_encoded_data(
         &mut self,
         encoded: EncodedData,
         write_options: &IpcWriteOptions,
+        offset: usize,
     ) -> Result<(usize, usize), ArrowError> {
         let arrow_data_len = encoded.arrow_data.len();
         if !arrow_data_len.is_multiple_of(usize::from(write_options.alignment)) {
@@ -230,7 +238,7 @@ trait IpcMessageSinkExt: IpcMessageSink {
 
         let metadata = encoded.ipc_message;
         let metadata_len = metadata.len();
-        let layout = MetadataLayout::new(metadata_len, write_options);
+        let layout = MetadataLayout::new(offset, metadata_len, write_options);
 
         self.write_continuation(write_options, layout.padded_metadata_len as i32)?;
         self.write_vec(metadata)?;
@@ -277,7 +285,7 @@ trait IpcRecordBatchSink: IpcMessageSinkExt {
         write_options: &IpcWriteOptions,
     ) -> Result<(usize, usize), ArrowError> {
         let alignment = write_options.alignment;
-        let layout = MetadataLayout::new(metadata.len(), write_options);
+        let layout = MetadataLayout::new(0, metadata.len(), write_options);
 
         self.write_continuation(write_options, layout.padded_metadata_len as i32)?;
         self.write_slice(metadata)?;
@@ -316,7 +324,7 @@ where
         write_options: &IpcWriteOptions,
     ) -> Result<(usize, usize), ArrowError> {
         let alignment = write_options.alignment;
-        let layout = MetadataLayout::new(metadata.len(), write_options);
+        let layout = MetadataLayout::new(0, metadata.len(), write_options);
 
         self.write_continuation(write_options, layout.padded_metadata_len as i32)?;
         self.write_all(metadata)?;
@@ -390,6 +398,14 @@ impl IpcWriteOptions {
         mut self,
         batch_compression_type: Option<crate::CompressionType>,
     ) -> Result<Self, ArrowError> {
+        if matches!(batch_compression_type, Some(crate::CompressionType::ZSTD))
+            && self.batch_lz4_block_size.is_some()
+        {
+            return Err(ArrowError::InvalidArgumentError(
+                "lz4 frame block size does not apply to ZSTD compression".to_string(),
+            ));
+        }
+
         self.batch_compression_type = batch_compression_type;
 
         if self.batch_compression_type.is_some()
@@ -434,6 +450,53 @@ impl IpcWriteOptions {
         }
 
         Ok(self)
+    }
+
+    /// Configures the lz4 frame block size used when compressing batches with
+    /// [`crate::CompressionType::LZ4_FRAME`].
+    ///
+    /// `None` restores the default of 256 KiB, which balances compression throughput against the
+    /// buffers retained by the reusable encoder. The LZ4 frame header can only describe the
+    /// block sizes 64 KiB, 256 KiB, 1 MiB and 4 MiB; any other value returns an
+    /// [`ArrowError::InvalidArgumentError`]. Like the other compression settings this requires
+    /// metadata version V5 or newer, and it has no effect when another compression codec is
+    /// selected.
+    pub fn try_with_lz4_block_size(
+        mut self,
+        block_size: Option<usize>,
+    ) -> Result<Self, ArrowError> {
+        let block_size = block_size.map(|bytes| {
+            Lz4BlockSize::from_bytes(bytes).ok_or_else(|| {
+                ArrowError::InvalidArgumentError(format!(
+                    "Unsupported lz4 block size {bytes}, must be one of 65536, 262144, 1048576, or 4194304 bytes"
+                ))
+            })
+        }).transpose()?;
+
+        if block_size.is_some() {
+            if self.metadata_version < crate::MetadataVersion::V5 {
+                return Err(ArrowError::InvalidArgumentError(
+                    "Compression only supported in metadata v5 and above".to_string(),
+                ));
+            }
+
+            if matches!(
+                self.batch_compression_type,
+                Some(crate::CompressionType::ZSTD)
+            ) {
+                return Err(ArrowError::InvalidArgumentError(
+                    "lz4 frame block size does not apply to ZSTD compression".to_string(),
+                ));
+            }
+        }
+
+        self.batch_lz4_block_size = block_size;
+        Ok(self)
+    }
+
+    /// The lz4 frame block size to compress with, in bytes.
+    pub(crate) fn lz4_block_size(&self) -> Lz4BlockSize {
+        self.batch_lz4_block_size.unwrap_or(Lz4BlockSize::DEFAULT)
     }
 
     #[cfg(not(feature = "zstd"))]
@@ -487,6 +550,7 @@ impl IpcWriteOptions {
                 metadata_version,
                 batch_compression_type: None,
                 batch_compression_level: None,
+                batch_lz4_block_size: None,
                 dictionary_handling: DictionaryHandling::default(),
             }),
             crate::MetadataVersion::V5 => {
@@ -501,6 +565,7 @@ impl IpcWriteOptions {
                         metadata_version,
                         batch_compression_type: None,
                         batch_compression_level: None,
+                        batch_lz4_block_size: None,
                         dictionary_handling: DictionaryHandling::default(),
                     })
                 }
@@ -526,6 +591,7 @@ impl Default for IpcWriteOptions {
             metadata_version: crate::MetadataVersion::V5,
             batch_compression_type: None,
             batch_compression_level: None,
+            batch_lz4_block_size: None,
             dictionary_handling: DictionaryHandling::default(),
         }
     }
@@ -1165,6 +1231,10 @@ impl IpcDataGenerator {
     ) -> Result<EncodedRecordBatchMeta, ArrowError> {
         let batch_compression_type = write_options.batch_compression_type;
 
+        // Keep the reusable lz4 encoder cached in `ipc_write_context` in sync with these
+        // options: the context may outlive a single writer or option set.
+        ipc_write_context.set_lz4_block_size(write_options.lz4_block_size());
+
         let compression = batch_compression_type.map(|batch_compression_type| {
             let fbb = ipc_write_context.mut_fbb();
             let mut c = crate::BodyCompressionBuilder::new(fbb);
@@ -1184,7 +1254,6 @@ impl IpcDataGenerator {
             .transpose()?;
 
         let mut meta = IpcMetadataBuilder::default();
-        let mut variadic_buffer_counts: Vec<i64> = vec![];
         let mut offset = 0i64;
 
         for array_data in columns {
@@ -1197,7 +1266,6 @@ impl IpcDataGenerator {
                 ipc_write_context,
                 write_options,
             )?;
-            append_variadic_buffer_counts(&mut variadic_buffer_counts, &array_data);
         }
 
         // Each buffer is padded to the alignment as it is written, so `offset` is
@@ -1208,10 +1276,10 @@ impl IpcDataGenerator {
         let fbb = ipc_write_context.mut_fbb();
         let buffers = fbb.create_vector(&meta.buffers);
         let nodes = fbb.create_vector(&meta.nodes);
-        let variadic_buffer = if variadic_buffer_counts.is_empty() {
+        let variadic_buffer = if meta.variadic_buffer_counts.is_empty() {
             None
         } else {
-            Some(fbb.create_vector(&variadic_buffer_counts))
+            Some(fbb.create_vector(&meta.variadic_buffer_counts))
         };
 
         let mut batch_builder = crate::RecordBatchBuilder::new(fbb);
@@ -1271,25 +1339,6 @@ fn ensure_supported_ipc_data_type(
             ensure_supported_ipc_data_type(field.name(), field.data_type())
         }),
         _ => Ok(()),
-    }
-}
-
-fn append_variadic_buffer_counts(counts: &mut Vec<i64>, array: &ArrayData) {
-    match array.data_type() {
-        DataType::BinaryView | DataType::Utf8View => {
-            // The spec documents the counts only includes the variadic buffers, not the view/null buffers.
-            // https://arrow.apache.org/docs/format/Columnar.html#variadic-buffers
-            counts.push(array.buffers().len() as i64 - 1);
-        }
-        DataType::Dictionary(_, _) => {
-            // Do nothing
-            // Dictionary values are handled in special dictionary messages
-        }
-        _ => {
-            for child in array.child_data() {
-                append_variadic_buffer_counts(counts, child)
-            }
-        }
     }
 }
 
@@ -1700,8 +1749,8 @@ impl<W: Write> FileWriter<W> {
         ensure_supported_ipc_schema(schema)?;
 
         let data_gen = IpcDataGenerator::default();
-        // write magic to header aligned on alignment boundary
-        let pad_len = pad_to_alignment(write_options.alignment, super::ARROW_MAGIC.len());
+        // The IPC stream starts right after the magic and its padding to 8 bytes
+        let pad_len = pad_to_alignment(8, super::ARROW_MAGIC.len());
         let header_size = super::ARROW_MAGIC.len() + pad_len;
         writer.write_all(&super::ARROW_MAGIC)?;
         writer.write_all(&PADDING[..pad_len])?;
@@ -1712,7 +1761,10 @@ impl<W: Write> FileWriter<W> {
             &mut dictionary_tracker,
             &write_options,
         );
-        let (meta, data) = write_message(&mut writer, encoded_message, &write_options)?;
+        // Pad the schema message so that the messages after it start at a multiple of
+        // the alignment in the file
+        let (meta, data) =
+            writer.write_encoded_data(encoded_message, &write_options, header_size)?;
         Ok(Self {
             writer,
             write_options,
@@ -1978,7 +2030,7 @@ impl StreamEncoder {
                 &self.write_options,
             );
             let mut sink = Buffers { out };
-            sink.write_encoded_data(encoded_message, &self.write_options)?;
+            sink.write_encoded_data(encoded_message, &self.write_options, 0)?;
             self.schema_encoded = true;
         }
         Ok(())
@@ -2252,7 +2304,7 @@ pub fn write_message<W: Write>(
     encoded: EncodedData,
     write_options: &IpcWriteOptions,
 ) -> Result<(usize, usize), ArrowError> {
-    writer.write_encoded_data(encoded, write_options)
+    writer.write_encoded_data(encoded, write_options, 0)
 }
 
 /// In V4, null and run end encoded types have no validity bitmap
@@ -2405,7 +2457,7 @@ fn get_or_truncate_buffer(array_data: &ArrayData) -> Buffer {
 /// Recursively encodes `array_data` into its IPC representation.
 ///
 /// Output goes to two separate channels:
-/// - `meta`: accumulates IPC metadata (`nodes` and `buffers`) for the flatbuffer header.
+/// - `meta`: accumulates IPC metadata (`nodes`, `buffers` and `variadic_buffer_counts`) for the flatbuffer header.
 /// - `sink`: the raw Arrow data bytes that form the IPC message body.
 fn write_array_data(
     array_data: &ArrayData,
@@ -2477,6 +2529,10 @@ fn write_array_data(
             write_options.alignment,
         )?;
 
+        // The spec documents the counts only includes the variadic buffers, not the view/null buffers.
+        // https://arrow.apache.org/docs/format/Columnar.html#variadic-buffers
+        meta.variadic_buffer_counts
+            .push(array_data.buffers().len() as i64 - 1);
         for buffer in array_data.buffers().iter().skip(1) {
             offset = encode_sink_buffer(
                 buffer.clone(),
@@ -2839,6 +2895,7 @@ mod tests {
     use arrow_array::builder::{PrimitiveRunBuilder, UInt32Builder};
     use arrow_array::types::*;
     use arrow_buffer::ScalarBuffer;
+    use rstest::rstest;
 
     use crate::MetadataVersion;
     use crate::convert::try_fb_to_schema;
@@ -2847,8 +2904,15 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn test_roundtrip_sliced_list_of_union() {
+    #[rstest]
+    #[case::full_slice(0, 2)]
+    #[case::suffix_slice(1, 1)]
+    #[case::empty_at_end(2, 0)]
+    fn test_roundtrip_sliced_list_of_union(
+        #[case] offset: usize,
+        #[case] len: usize,
+        #[values(UnionMode::Dense, UnionMode::Sparse)] mode: UnionMode,
+    ) {
         fn decoded(array: &ArrayRef) -> Vec<Vec<Option<i32>>> {
             (0..array.len())
                 .map(|row| {
@@ -2868,53 +2932,50 @@ mod tests {
                 .collect()
         }
 
-        for mode in [UnionMode::Dense, UnionMode::Sparse] {
-            let fields = UnionFields::try_new(
-                [3, 7],
-                [
-                    Field::new("a", DataType::Int32, true),
-                    Field::new("b", DataType::Int32, true),
+        let fields = UnionFields::try_new(
+            [3, 7],
+            [
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+        let offsets = (mode == UnionMode::Dense).then(|| vec![2, 0, 1].into());
+        let union: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                fields,
+                vec![3_i8, 7, 3].into(),
+                offsets,
+                vec![
+                    Arc::new(Int32Array::from(vec![Some(11), None, Some(33)])),
+                    Arc::new(Int32Array::from(vec![Some(101), Some(202), None])),
                 ],
             )
-            .unwrap();
-            let offsets = (mode == UnionMode::Dense).then(|| vec![2, 0, 1].into());
-            let union: ArrayRef = Arc::new(
-                UnionArray::try_new(
-                    fields,
-                    vec![3_i8, 7, 3].into(),
-                    offsets,
-                    vec![
-                        Arc::new(Int32Array::from(vec![Some(11), None, Some(33)])),
-                        Arc::new(Int32Array::from(vec![Some(101), Some(202), None])),
-                    ],
-                )
-                .unwrap(),
-            );
-            let item = Arc::new(Field::new("item", union.data_type().clone(), true));
-            let list: ArrayRef = Arc::new(ListArray::new(
-                item,
-                arrow_buffer::OffsetBuffer::from_lengths([1, 2]),
-                union,
-                None,
-            ));
-            for (offset, len) in [(0, 2), (1, 1), (2, 0)] {
-                let array = list.slice(offset, len);
-                array.to_data().validate_full().unwrap();
-                let expected = decoded(&array);
-                let schema = Arc::new(Schema::new(vec![Field::new(
-                    "v",
-                    array.data_type().clone(),
-                    true,
-                )]));
-                let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
-                for output in [
-                    deserialize_file(serialize_file(&batch)),
-                    deserialize_stream(serialize_stream(&batch)),
-                ] {
-                    output.column(0).to_data().validate_full().unwrap();
-                    assert_eq!(decoded(output.column(0)), expected);
-                }
-            }
+            .unwrap(),
+        );
+        let item = Arc::new(Field::new("item", union.data_type().clone(), true));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            item,
+            arrow_buffer::OffsetBuffer::from_lengths([1, 2]),
+            union,
+            None,
+        ));
+
+        let array = list.slice(offset, len);
+        array.to_data().validate_full().unwrap();
+        let expected = decoded(&array);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            array.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
+        for output in [
+            deserialize_file(serialize_file(&batch)),
+            deserialize_stream(serialize_stream(&batch)),
+        ] {
+            output.column(0).to_data().validate_full().unwrap();
+            assert_eq!(decoded(output.column(0)), expected);
         }
     }
 
@@ -3142,6 +3203,151 @@ mod tests {
         }
     }
 
+    /// Batch exercising nulls, a dictionary column, and enough bytes that lz4 emits several
+    /// blocks even at the smallest configurable block size.
+    fn lz4_block_size_batch() -> RecordBatch {
+        let schema = Schema::new(vec![
+            Field::new("ints", DataType::Int32, true),
+            Field::new(
+                "words",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+        ]);
+        let ints = Int32Array::from(
+            (0..30_000)
+                .map(|i| if i % 13 == 0 { None } else { Some(i) })
+                .collect::<Vec<Option<i32>>>(),
+        );
+        let keys = Int32Array::from((0..30_000).map(|i| i % 5).collect::<Vec<i32>>());
+        let values = StringArray::from(vec!["zero", "one", "two", "three", "four"]);
+        let words = DictionaryArray::new(keys, Arc::new(values));
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(ints), Arc::new(words)]).unwrap()
+    }
+
+    #[test]
+    fn test_lz4_block_size_options() {
+        let options = || IpcWriteOptions::try_new(8, false, MetadataVersion::V5).unwrap();
+
+        assert_eq!(options().lz4_block_size(), Lz4BlockSize::DEFAULT);
+        assert_eq!(
+            options()
+                .try_with_lz4_block_size(None)
+                .unwrap()
+                .lz4_block_size(),
+            Lz4BlockSize::DEFAULT
+        );
+        assert_eq!(
+            options()
+                .try_with_lz4_block_size(Some(1024 * 1024))
+                .unwrap()
+                .lz4_block_size(),
+            Lz4BlockSize::Max1MiB
+        );
+
+        for block_size in [0, 32 * 1024, 128 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024] {
+            let err = options()
+                .try_with_lz4_block_size(Some(block_size))
+                .expect_err("unsupported block size must be rejected");
+            assert!(
+                err.to_string().contains("Unsupported lz4 block size"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let options = IpcWriteOptions::try_new(8, false, MetadataVersion::V4).unwrap();
+        let err = options
+            .try_with_lz4_block_size(Some(64 * 1024))
+            .expect_err("block size below metadata V5 must be rejected");
+        assert!(
+            err.to_string().contains("metadata v5"),
+            "unexpected error: {err}"
+        );
+
+        let options = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)
+            .unwrap()
+            .try_with_compression(Some(crate::CompressionType::ZSTD))
+            .unwrap();
+        let err = options
+            .try_with_lz4_block_size(Some(64 * 1024))
+            .expect_err("lz4 block size must be rejected for ZSTD");
+        assert!(err.to_string().contains("ZSTD"), "unexpected error: {err}");
+
+        let err = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)
+            .unwrap()
+            .try_with_lz4_block_size(Some(64 * 1024))
+            .unwrap()
+            .try_with_compression(Some(crate::CompressionType::ZSTD))
+            .expect_err("ZSTD must be rejected after setting an lz4 block size");
+        assert!(err.to_string().contains("ZSTD"), "unexpected error: {err}");
+    }
+
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_lz4_block_size_configurable_end_to_end() {
+        let batch = lz4_block_size_batch();
+        let schema = batch.schema();
+        let data_gen = IpcDataGenerator::default();
+        let mut ipc_write_context = IpcWriteContext::default();
+
+        let sizes: [Option<usize>; 5] = [
+            None,
+            Some(64 * 1024),
+            Some(256 * 1024),
+            Some(1024 * 1024),
+            Some(4 * 1024 * 1024),
+        ];
+        let mut outputs = Vec::with_capacity(sizes.len());
+        for block_size in sizes {
+            let options = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)
+                .unwrap()
+                .try_with_compression(Some(crate::CompressionType::LZ4_FRAME))
+                .unwrap()
+                .try_with_lz4_block_size(block_size)
+                .unwrap();
+
+            let mut dictionary_tracker = DictionaryTracker::new(false);
+            let mut encoded = Vec::new();
+            let schema_data = data_gen.schema_to_bytes_with_dictionary_tracker(
+                &schema,
+                &mut dictionary_tracker,
+                &options,
+            );
+            write_message(&mut encoded, schema_data, &options).unwrap();
+
+            let (encoded_dictionaries, encoded_batch) = data_gen
+                .encode(
+                    &batch,
+                    &mut dictionary_tracker,
+                    &options,
+                    &mut ipc_write_context,
+                )
+                .unwrap();
+            for dictionary in encoded_dictionaries {
+                write_message(&mut encoded, dictionary, &options).unwrap();
+            }
+            write_message(&mut encoded, encoded_batch, &options).unwrap();
+
+            // Reading must not depend on the block size the writer chose.
+            let mut reader = StreamReader::try_new(Cursor::new(encoded.as_slice()), None).unwrap();
+            assert_eq!(reader.next().unwrap().unwrap(), batch, "{block_size:?}");
+            assert!(reader.next().is_none());
+
+            outputs.push(encoded);
+        }
+
+        // The option must reach the encoder: an explicitly configured default is byte
+        // identical to the untouched default, while every other size changes the frame
+        // header and therefore the output.
+        assert_eq!(
+            outputs[0], outputs[2],
+            "explicit 256 KiB must match the default"
+        );
+        assert_ne!(outputs[0], outputs[1], "64 KiB must differ from default");
+        assert_ne!(outputs[0], outputs[3], "1 MiB must differ from default");
+        assert_ne!(outputs[0], outputs[4], "4 MiB must differ from default");
+    }
+
     #[test]
     #[cfg(feature = "zstd")]
     fn test_write_file_with_zstd_compression() {
@@ -3226,58 +3432,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_empty_utf8_ipc_writes_nonempty_offsets_buffer() {
-        let name = StringArray::from(Vec::<String>::new());
-        let [offsets, values] = get_byte_array_buffers::<i32>(&name.to_data());
+    #[rstest]
+    #[case::utf8(StringArray::from(Vec::<String>::new()))]
+    #[case::large_utf8(LargeStringArray::from(Vec::<String>::new()))]
+    fn test_empty_utf8_ipc_writes_nonempty_offsets_buffer<O: OffsetSizeTrait>(
+        #[case] name: GenericStringArray<O>,
+    ) {
+        let [offsets, values] = get_byte_array_buffers::<O>(&name.to_data());
 
         assert_eq!(name.len(), 0);
         assert_eq!(
             offsets.len(),
-            std::mem::size_of::<i32>(),
-            "offsets buffer should contain one zero i32 offset"
+            std::mem::size_of::<O>(),
+            "offsets buffer should contain one zero offset"
         );
         assert_eq!(values.len(), 0, "values buffer should remain empty");
     }
 
-    #[test]
-    fn test_empty_large_utf8_ipc_writes_nonempty_offsets_buffer() {
-        let name = LargeStringArray::from(Vec::<String>::new());
-        let [offsets, values] = get_byte_array_buffers::<i64>(&name.to_data());
-
-        assert_eq!(name.len(), 0);
-        assert_eq!(
-            offsets.len(),
-            std::mem::size_of::<i64>(),
-            "offsets buffer should contain one zero i64 offset"
-        );
-        assert_eq!(values.len(), 0, "values buffer should remain empty");
-    }
-
-    #[test]
-    fn test_empty_list_ipc_writes_nonempty_offsets_buffer() {
-        let list = GenericListBuilder::<i32, _>::new(UInt32Builder::new()).finish();
-        let (offsets, child_data) = get_list_array_buffers::<i32>(&list.to_data());
+    #[rstest]
+    #[case::list(GenericListBuilder::<i32, _>::new(UInt32Builder::new()).finish())]
+    #[case::large_list(GenericListBuilder::<i64, _>::new(UInt32Builder::new()).finish())]
+    fn test_empty_list_ipc_writes_nonempty_offsets_buffer<O: OffsetSizeTrait>(
+        #[case] list: GenericListArray<O>,
+    ) {
+        let (offsets, child_data) = get_list_array_buffers::<O>(&list.to_data());
 
         assert_eq!(list.len(), 0);
         assert_eq!(
             offsets.len(),
-            std::mem::size_of::<i32>(),
-            "offsets buffer should contain one zero i32 offset"
-        );
-        assert_eq!(child_data.len(), 0, "child data should remain empty");
-    }
-
-    #[test]
-    fn test_empty_large_list_ipc_writes_nonempty_offsets_buffer() {
-        let list = GenericListBuilder::<i64, _>::new(UInt32Builder::new()).finish();
-        let (offsets, child_data) = get_list_array_buffers::<i64>(&list.to_data());
-
-        assert_eq!(list.len(), 0);
-        assert_eq!(
-            offsets.len(),
-            std::mem::size_of::<i64>(),
-            "offsets buffer should contain one zero i64 offset"
+            std::mem::size_of::<O>(),
+            "offsets buffer should contain one zero offset"
         );
         assert_eq!(child_data.len(), 0, "child data should remain empty");
     }
@@ -4581,8 +4765,20 @@ mod tests {
         assert_eq!(sliced_batch, output_batch);
     }
 
-    #[test]
-    fn test_roundtrip_dense_union_of_dict() {
+    #[rstest]
+    #[case::dense(
+        UnionMode::Dense,
+        Some(vec![0, 1, 0, 2, 1, 3, 4].into()),
+        vec![100, 200],
+        1
+    )]
+    #[case::sparse(UnionMode::Sparse, None, vec![0, 0, 100, 0, 200, 0, 0], 2)]
+    fn test_roundtrip_union_of_dict(
+        #[case] mode: UnionMode,
+        #[case] offsets: Option<ScalarBuffer<i32>>,
+        #[case] int_values: Vec<i32>,
+        #[case] dict_id: i64,
+    ) {
         let values = StringArray::from(vec![Some("alpha"), None, Some("beta"), Some("gamma")]);
         let keys = Int32Array::from_iter_values([0, 0, 1, 2, 3, 0, 2]);
         let dict_array = DictionaryArray::new(keys, Arc::new(values));
@@ -4592,51 +4788,7 @@ mod tests {
             "dict",
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
             true,
-            1,
-            false,
-        ));
-        let int_field = Arc::new(Field::new("int", DataType::Int32, false));
-        let union_fields = UnionFields::try_new(vec![0, 1], vec![dict_field, int_field]).unwrap();
-
-        let types = ScalarBuffer::from(vec![0i8, 0, 1, 0, 1, 0, 0]);
-        let offsets = ScalarBuffer::from(vec![0i32, 1, 0, 2, 1, 3, 4]);
-
-        let int_array = Int32Array::from(vec![100, 200]);
-
-        let union = UnionArray::try_new(
-            union_fields.clone(),
-            types,
-            Some(offsets),
-            vec![Arc::new(dict_array), Arc::new(int_array)],
-        )
-        .unwrap();
-
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "union",
-            DataType::Union(union_fields, UnionMode::Dense),
-            false,
-        )]));
-        let input_batch = RecordBatch::try_new(schema, vec![Arc::new(union)]).unwrap();
-
-        let output_batch = deserialize_file(serialize_file(&input_batch));
-        assert_eq!(input_batch, output_batch);
-
-        let output_batch = deserialize_stream(serialize_stream(&input_batch));
-        assert_eq!(input_batch, output_batch);
-    }
-
-    #[test]
-    fn test_roundtrip_sparse_union_of_dict() {
-        let values = StringArray::from(vec![Some("alpha"), None, Some("beta"), Some("gamma")]);
-        let keys = Int32Array::from_iter_values([0, 0, 1, 2, 3, 0, 2]);
-        let dict_array = DictionaryArray::new(keys, Arc::new(values));
-
-        #[expect(deprecated)]
-        let dict_field = Arc::new(Field::new_dict(
-            "dict",
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-            true,
-            2,
+            dict_id,
             false,
         ));
         let int_field = Arc::new(Field::new("int", DataType::Int32, false));
@@ -4644,19 +4796,19 @@ mod tests {
 
         let types = ScalarBuffer::from(vec![0i8, 0, 1, 0, 1, 0, 0]);
 
-        let int_array = Int32Array::from(vec![0, 0, 100, 0, 200, 0, 0]);
+        let int_array = Int32Array::from(int_values);
 
         let union = UnionArray::try_new(
             union_fields.clone(),
             types,
-            None,
+            offsets,
             vec![Arc::new(dict_array), Arc::new(int_array)],
         )
         .unwrap();
 
         let schema = Arc::new(Schema::new(vec![Field::new(
             "union",
-            DataType::Union(union_fields, UnionMode::Sparse),
+            DataType::Union(union_fields, mode),
             false,
         )]));
         let input_batch = RecordBatch::try_new(schema, vec![Arc::new(union)]).unwrap();
@@ -4927,6 +5079,52 @@ mod tests {
             "Invalid argument error: Misaligned buffers[0] in array of type Decimal128(38, 10), \
              offset from expected alignment of 16 by 8"
         );
+    }
+
+    #[test]
+    fn test_file_embeds_stream() {
+        let dict = DictionaryArray::<Int32Type>::from_iter(["a", "b", "a"]);
+        let decimal = Decimal128Array::from(vec![Some(1), None, Some(3)]);
+        let batch = RecordBatch::try_from_iter([
+            ("dict", Arc::new(dict) as ArrayRef),
+            ("decimal", Arc::new(decimal) as ArrayRef),
+        ])
+        .unwrap();
+
+        for (alignment, legacy, version) in [
+            (8, false, MetadataVersion::V5),
+            (16, false, MetadataVersion::V5),
+            (32, false, MetadataVersion::V5),
+            (64, false, MetadataVersion::V5),
+            (64, true, MetadataVersion::V4),
+        ] {
+            let options = IpcWriteOptions::try_new(alignment, legacy, version).unwrap();
+            let mut writer =
+                FileWriter::try_new_with_options(vec![], batch.schema_ref(), options).unwrap();
+            writer.write(&batch).unwrap();
+            writer.write(&batch).unwrap();
+            let file = writer.into_inner().unwrap();
+
+            // An IPC file is `ARROW1`, padding to 8 bytes, then an IPC stream
+            let stream = StreamReader::try_new(&file[8..], None).unwrap();
+            let from_stream = stream.collect::<Result<Vec<_>, _>>().unwrap();
+            let reader = FileReader::try_new(Cursor::new(&file), None).unwrap();
+            let from_file = reader.collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(from_stream, [batch.clone(), batch.clone()]);
+            assert_eq!(from_file, from_stream);
+
+            // The dictionary and record batch messages, and so their bodies, stay aligned
+            let trailer_start = file.len() - 10;
+            let footer_len = read_footer_length(file[trailer_start..].try_into().unwrap()).unwrap();
+            let footer = root_as_footer(&file[trailer_start - footer_len..trailer_start]).unwrap();
+            let dictionaries = footer.dictionaries().unwrap();
+            let record_batches = footer.recordBatches().unwrap();
+            assert_eq!((dictionaries.len(), record_batches.len()), (1, 2));
+            for block in dictionaries.iter().chain(record_batches.iter()) {
+                assert_eq!(block.offset() as usize % alignment, 0);
+                assert_eq!(block.metaDataLength() as usize % alignment, 0);
+            }
+        }
     }
 
     #[test]
