@@ -685,7 +685,11 @@ fn minify_list_child<O: OffsetSizeTrait>(
             ))
         }
         Some(nulls) => {
-            let (offsets, ranges) = gather_offsets(offsets, Some(nulls), &[0..offsets.len() - 1]);
+            let (offsets, ranges) = gather_offsets(
+                offsets,
+                Some(nulls),
+                std::slice::from_ref(&(0..offsets.len() - 1)),
+            );
             Ok((offsets, gather_ranges(values, &ranges)?))
         }
     }
@@ -707,7 +711,11 @@ fn minify_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> GenericByteArr
             (offsets, values)
         }
         Some(nulls) => {
-            let (offsets, ranges) = gather_offsets(array.offsets(), Some(nulls), &[0..array.len()]);
+            let (offsets, ranges) = gather_offsets(
+                array.offsets(),
+                Some(nulls),
+                std::slice::from_ref(&(0..array.len())),
+            );
             let bytes = array.values().as_slice();
             let mut values = Vec::with_capacity(offsets[offsets.len() - 1].as_usize());
             for r in ranges {
