@@ -729,11 +729,7 @@ fn interleave_run_end<R: RunEndIndexType>(
     }
 
     let n = indices.len();
-    R::Native::from_usize(n).ok_or_else(|| {
-        ArrowError::ComputeError(format!(
-            "interleave_run_end: output length {n} does not fit run-end type"
-        ))
-    })?;
+    let final_run_end = R::Native::from_usize(n).ok_or(ArrowError::RunEndIndexOverflowError)?;
 
     let runs: Vec<&RunArray<R>> = values.iter().map(|a| a.as_run::<R>()).collect();
     let value_arrays: Vec<&dyn Array> = runs.iter().map(|r| r.values().as_ref()).collect();
@@ -773,7 +769,7 @@ fn interleave_run_end<R: RunEndIndexType>(
             dedup_pairs.push(phys_pairs[i]);
         }
     }
-    run_ends_buf.push(R::Native::from_usize(n).unwrap());
+    run_ends_buf.push(final_run_end);
 
     let taken_values = interleave(&value_arrays, &dedup_pairs)?;
     let run_ends = PrimitiveArray::<R>::from_iter_values(run_ends_buf);
@@ -2211,6 +2207,22 @@ mod tests {
             actual.push(value);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_interleave_run_end_index_overflow() {
+        let array = RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![20_000]),
+            &Int32Array::from(vec![7]),
+        )
+        .unwrap();
+        let indices = vec![(0, 0); 40_000];
+
+        let err = interleave(&[&array], &indices).unwrap_err();
+        assert!(
+            matches!(err, ArrowError::RunEndIndexOverflowError),
+            "{err:?}"
+        );
     }
 
     #[test]
