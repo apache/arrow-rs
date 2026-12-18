@@ -707,8 +707,7 @@ fn minify_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> GenericByteArr
             (offsets, values)
         }
         Some(nulls) => {
-            let (offsets, ranges) =
-                gather_offsets(array.offsets(), Some(nulls), &[0..array.len()]);
+            let (offsets, ranges) = gather_offsets(array.offsets(), Some(nulls), &[0..array.len()]);
             let bytes = array.values().as_slice();
             let mut values = Vec::with_capacity(offsets[offsets.len() - 1].as_usize());
             for r in ranges {
@@ -871,7 +870,13 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
     let copied: Vec<usize> = (0..merged.len())
         .filter(|i| !kept[merged[*i].buffer as usize])
         .collect();
-    let mut moved = vec![MovedRange { buffer: 0, offset: 0 }; merged.len()];
+    let mut moved = vec![
+        MovedRange {
+            buffer: 0,
+            offset: 0
+        };
+        merged.len()
+    ];
     let mut start = 0;
     while start < copied.len() {
         // A view offset is a `u32`. `gc` limits a buffer to `i32::MAX` bytes.
