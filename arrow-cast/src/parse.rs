@@ -205,6 +205,7 @@ pub fn string_to_datetime<T: TimeZone>(timezone: &T, s: &str) -> Result<DateTime
     let (extended_date, skip) = match bytes[0] {
         b'+' | b'-' => {
             let (date, len) = parse_extended_date(s).ok_or_else(|| err("error parsing date"))?;
+            // len("YYYY-MM-DD") = 10, so skip bytes beyond this format
             (Some(date), len - 10)
         }
         _ => (None, 0),
