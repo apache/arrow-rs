@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! PFOR encoder. See [`crate::encodings::pfor`] for the wire format, and [`super::pfor_plan`]
+//! for how each vector's frame of reference and bit width are chosen.
+
+use std::marker::PhantomData;
+
+use bytes::Bytes;
+
+use super::Encoder;
+use super::pfor_plan::choose_frame_and_width;
+use crate::basic::Encoding;
+use crate::data_type::DataType;
+use crate::encodings::pfor::{
+    DEFAULT_VECTOR_SIZE, HEADER_SIZE, OFFSET_SIZE, PACKING_MODE_FOR_BIT_PACK, POSITION_SIZE,
+    PforHeader, PforInt, PforVectorInfo, low_mask, validate_vector_size,
+};
+use crate::errors::{ParquetError, Result};
+use crate::util::bit_util::BitWriter;
+
+/// Scratch space for encoding one vector, kept across vectors so that a page allocates once.
+struct VectorScratch<V> {
+    residuals: Vec<u64>,
+    exception_positions: Vec<u16>,
+    exception_values: Vec<V>,
+}
+
+/// Encode one vector onto the end of `out`.
+fn encode_vector<V: PforInt>(values: &[V], scratch: &mut VectorScratch<V>, out: &mut Vec<u8>) {
+    debug_assert!(!values.is_empty());
+    let plan = choose_frame_and_width(values);
+
+    // Unsigned modular residuals put values on either side of the packed window in the same
+    // exception path.
+    let frame_bits = plan.frame_of_reference.to_bits();
+    let mask = low_mask(plan.bit_width);
+    let VectorScratch {
+        residuals,
+        exception_positions,
+        exception_values,
+    } = scratch;
+    residuals.clear();
+    exception_positions.clear();
+    exception_values.clear();
+
+    for (i, &value) in values.iter().enumerate() {
+        let mut residual = value.residual_from(frame_bits);
+        if residual > mask {
+            exception_positions.push(i as u16);
+            exception_values.push(value);
+            residual = 0;
+        }
+        residuals.push(residual);
+    }
+
+    let info = PforVectorInfo::<V> {
+        frame_of_reference: plan.frame_of_reference,
+        bit_width: plan.bit_width,
+        // Serialize the count produced by this pass, not an earlier estimate.
+        num_exceptions: exception_positions.len() as u16,
+    };
+    info.write(out);
+
+    if plan.bit_width > 0 {
+        // `consume` flushes to a byte boundary, which is where the packed section ends.
+        let mut writer = BitWriter::new_from_buf(std::mem::take(out));
+        for &residual in residuals.iter() {
+            writer.put_value(residual, plan.bit_width as usize);
+        }
+        *out = writer.consume();
+    }
+
+    for position in exception_positions.iter() {
+        out.extend_from_slice(&position.to_le_bytes());
+    }
+    for value in exception_values.iter() {
+        value.write_le(out);
+    }
+}
+
+/// Encoder for [`Encoding::PFOR`].
+///
+/// Each vector is encoded as soon as it is full, so the encoder holds at most one vector of raw
+/// values. [`Encoder::estimated_data_encoded_size`] is exact for full vectors and counts the
+/// pending tail at its unpacked size. The page itself is assembled at [`Encoder::flush_buffer`],
+/// because its offset array is sized by the number of vectors and so cannot be written before the
+/// last value has arrived.
+pub(crate) struct PforEncoder<T: DataType> {
+    /// Values put since the last full vector.
+    pending: Vec<T::T>,
+    /// The full vectors encoded so far, back to back.
+    encoded: Vec<u8>,
+    /// Where each vector starts in [`Self::encoded`].
+    vector_starts: Vec<usize>,
+    scratch: VectorScratch<T::T>,
+    /// Elements per vector.
+    vector_size: usize,
+    _phantom: PhantomData<T>,
+}
+
+impl<T: DataType> Default for PforEncoder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: DataType> PforEncoder<T> {
+    /// Creates an encoder at the default vector size.
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            encoded: Vec::new(),
+            vector_starts: Vec::new(),
+            scratch: VectorScratch {
+                residuals: Vec::new(),
+                exception_positions: Vec::new(),
+                exception_values: Vec::new(),
+            },
+            vector_size: DEFAULT_VECTOR_SIZE,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Sets the number of elements per vector, which must be a power of two the page header can
+    /// describe. Vectors are encoded as they fill, so the size cannot change once values have been
+    /// put.
+    #[cfg(test)]
+    pub(crate) fn with_vector_size(mut self, vector_size: usize) -> Result<Self> {
+        validate_vector_size(vector_size)?;
+        if self.num_values() > 0 {
+            return Err(general_err!(
+                "PFOR vector size cannot change while {} values are buffered",
+                self.num_values()
+            ));
+        }
+        self.vector_size = vector_size;
+        Ok(self)
+    }
+
+    fn num_values(&self) -> usize {
+        self.vector_starts.len() * self.vector_size + self.pending.len()
+    }
+}
+
+impl<T: DataType> PforEncoder<T>
+where
+    T::T: PforInt,
+{
+    fn encode_pending(&mut self) {
+        self.vector_starts.push(self.encoded.len());
+        encode_vector(&self.pending, &mut self.scratch, &mut self.encoded);
+        self.pending.clear();
+    }
+}
+
+impl<T: DataType> Encoder<T> for PforEncoder<T>
+where
+    T::T: PforInt,
+{
+    fn put(&mut self, mut values: &[T::T]) -> Result<()> {
+        while !values.is_empty() {
+            let take = std::cmp::min(self.vector_size - self.pending.len(), values.len());
+            self.pending.extend_from_slice(&values[..take]);
+            values = &values[take..];
+            if self.pending.len() == self.vector_size {
+                self.encode_pending();
+            }
+        }
+        Ok(())
+    }
+
+    fn encoding(&self) -> Encoding {
+        Encoding::PFOR
+    }
+
+    fn estimated_data_encoded_size(&self) -> usize {
+        if self.num_values() == 0 {
+            return 0;
+        }
+        // Full vectors are already encoded; the pending tail is counted at its unpacked size.
+        let num_vectors = self.vector_starts.len() + usize::from(!self.pending.is_empty());
+        HEADER_SIZE
+            + num_vectors * OFFSET_SIZE
+            + self.encoded.len()
+            + self.pending.len() * T::T::BYTE_WIDTH
+    }
+
+    fn estimated_memory_size(&self) -> usize {
+        self.pending.capacity() * std::mem::size_of::<T::T>()
+            + self.encoded.capacity()
+            + self.vector_starts.capacity() * std::mem::size_of::<usize>()
+            + self.scratch.residuals.capacity() * std::mem::size_of::<u64>()
+            + self.scratch.exception_positions.capacity() * POSITION_SIZE
+            + self.scratch.exception_values.capacity() * std::mem::size_of::<T::T>()
+    }
+
+    fn flush_buffer(&mut self) -> Result<Bytes> {
+        let num_values = self.num_values();
+        if num_values > i32::MAX as usize {
+            return Err(general_err!(
+                "PFOR page holds {} values, more than the {} its header can describe",
+                num_values,
+                i32::MAX
+            ));
+        }
+        if !self.pending.is_empty() {
+            self.encode_pending();
+        }
+
+        let log_vector_size = validate_vector_size(self.vector_size)?;
+        let header = PforHeader {
+            packing_mode: PACKING_MODE_FOR_BIT_PACK,
+            log_vector_size,
+            value_byte_width: T::T::BYTE_WIDTH as u8,
+            num_elements: num_values as i32,
+        };
+        let num_vectors = header.num_vectors();
+        debug_assert_eq!(num_vectors, self.vector_starts.len());
+
+        // Offsets count from the start of the offset array, which the vectors follow, and are
+        // stored in 32 bits.
+        let offset_array_size = num_vectors * OFFSET_SIZE;
+        if offset_array_size + self.encoded.len() > u32::MAX as usize {
+            return Err(general_err!(
+                "PFOR page of {} bytes is too large for its 32-bit vector offsets",
+                HEADER_SIZE + offset_array_size + self.encoded.len()
+            ));
+        }
+
+        let mut out = Vec::with_capacity(HEADER_SIZE + offset_array_size + self.encoded.len());
+        header.write(&mut out);
+        for &start in &self.vector_starts {
+            out.extend_from_slice(&((offset_array_size + start) as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&self.encoded);
+
+        self.encoded.clear();
+        self.vector_starts.clear();
+        Ok(out.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_type::{Int32Type, Int64Type};
+    use crate::encodings::pfor::test_util::{Rng, decode_page, encode_page};
+    use crate::encodings::pfor::{
+        MAX_LOG_VECTOR_SIZE, MIN_LOG_VECTOR_SIZE, max_compressed_size, read_offset,
+    };
+
+    fn round_trip<T: DataType>(values: &[T::T], vector_size: usize) -> Bytes
+    where
+        T::T: PforInt,
+    {
+        let page = encode_page::<T>(values, vector_size);
+        assert!(
+            page.len() <= max_compressed_size::<T::T>(values.len(), vector_size).unwrap(),
+            "page of {} bytes exceeds the bound of {}",
+            page.len(),
+            max_compressed_size::<T::T>(values.len(), vector_size).unwrap()
+        );
+        assert_eq!(decode_page::<T>(&page, values.len()).unwrap(), values);
+        page
+    }
+
+    fn vector_info<T: PforInt>(page: &[u8], v: usize) -> PforVectorInfo<T> {
+        let offsets = &page[HEADER_SIZE..];
+        let at = HEADER_SIZE + read_offset(offsets, v);
+        PforVectorInfo::<T>::read(&page[at..]).unwrap()
+    }
+
+    /// The planner's cost for each plan kind is the size of the vector the encoder writes. The
+    /// offset-table entry is not part of the vector and is left out.
+    #[test]
+    fn test_planned_size_matches_encoded_size() {
+        let uniform: Vec<i32> = (0..1024u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) & 0xFFF) as i32)
+            .collect();
+        let full_width: Vec<i32> = (0..1024)
+            .map(|i| if i % 2 == 0 { i32::MIN } else { i32::MAX })
+            .collect();
+        for (name, values) in [
+            ("frame", uniform),
+            ("width 0", vec![42; 1024]),
+            ("width 32", full_width),
+        ] {
+            let page = encode_page::<Int32Type>(&values, 1024);
+            let info = vector_info::<i32>(&page, 0);
+            assert_eq!(
+                info.bit_width,
+                choose_frame_and_width(&values).bit_width,
+                "{name}"
+            );
+            let packed_bytes = (values.len() * info.bit_width as usize).div_ceil(8);
+            let exception_bytes = info.num_exceptions as usize * (POSITION_SIZE + 4);
+            let vector_bytes = page.len() - HEADER_SIZE - OFFSET_SIZE;
+            assert_eq!(
+                vector_bytes,
+                <i32 as PforInt>::INFO_SIZE + packed_bytes + exception_bytes,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round_trip_shapes_i32() {
+        let mut rng = Rng(0x2545F491_4F6CDD1D);
+        let shapes: Vec<(&str, Vec<i32>)> = vec![
+            ("empty", vec![]),
+            ("single", vec![42]),
+            ("constant", vec![7; 100]),
+            ("constant zero", vec![0; 100]),
+            ("ramp", (0..1000).collect()),
+            ("descending ramp", (0..1000).rev().collect()),
+            ("negative ramp", (-1000..0).collect()),
+            // A cluster with outliers on both sides of it.
+            (
+                "two sided outliers",
+                (0..1000)
+                    .map(|i| match i % 100 {
+                        0 => -1_000_000,
+                        50 => 1_000_000,
+                        _ => 500 + (i % 7),
+                    })
+                    .collect(),
+            ),
+            ("random", (0..1000).map(|_| rng.next() as i32).collect()),
+            (
+                "small random",
+                (0..1000).map(|_| (rng.next() % 256) as i32).collect(),
+            ),
+            (
+                "extremes",
+                vec![i32::MIN, i32::MAX, 0, -1, 1, i32::MIN, i32::MAX],
+            ),
+            // A vector whose span covers the whole type, so the residuals need every bit.
+            (
+                "full span",
+                (0..64)
+                    .map(|i| {
+                        if i % 2 == 0 {
+                            i32::MIN + i
+                        } else {
+                            i32::MAX - i
+                        }
+                    })
+                    .collect(),
+            ),
+            ("sawtooth", (0..1000).map(|i| (i % 37) * 3).collect()),
+            // Steps: long runs of one value.
+            ("steps", (0..1000).map(|i| (i / 50) * 1_000_000).collect()),
+        ];
+
+        for (_name, values) in shapes {
+            for vector_size in [8usize, 64, 1024] {
+                round_trip::<Int32Type>(&values, vector_size);
+            }
+        }
+    }
+
+    #[test]
+    fn test_round_trip_shapes_i64() {
+        let mut rng = Rng(0x9E3779B9_7F4A7C15);
+        let shapes: Vec<(&str, Vec<i64>)> = vec![
+            ("empty", vec![]),
+            ("constant", vec![-9; 100]),
+            ("ramp", (0..1000).collect()),
+            ("wide ramp", (0..1000).map(|i| i * 1_000_000_007).collect()),
+            ("random", (0..1000).map(|_| rng.next() as i64).collect()),
+            (
+                "random needing every bit",
+                (0..1000).map(|_| rng.next() as i64 | i64::MIN).collect(),
+            ),
+            ("extremes", vec![i64::MIN, i64::MAX, 0, -1, 1]),
+            (
+                "full span",
+                (0..64)
+                    .map(|i| {
+                        if i % 2 == 0 {
+                            i64::MIN + i
+                        } else {
+                            i64::MAX - i
+                        }
+                    })
+                    .collect(),
+            ),
+        ];
+
+        for (_name, values) in shapes {
+            for vector_size in [8usize, 1024] {
+                round_trip::<Int64Type>(&values, vector_size);
+            }
+        }
+    }
+
+    #[test]
+    fn test_round_trip_every_vector_size() {
+        let values: Vec<i32> = (0..5000).map(|i| (i * 31) % 9973).collect();
+        for log_vector_size in MIN_LOG_VECTOR_SIZE..=MAX_LOG_VECTOR_SIZE {
+            round_trip::<Int32Type>(&values, 1 << log_vector_size);
+        }
+    }
+
+    #[test]
+    fn test_round_trip_inputs_across_bit_ranges() {
+        // Exercise inputs whose spans range from one bit through the full integer width.
+        for w in 1..=32u32 {
+            let span: u64 = if w == 32 {
+                u32::MAX as u64
+            } else {
+                (1u64 << w) - 1
+            };
+            let values: Vec<i32> = (0..64)
+                .map(|i| ((i as u64 * 2_654_435_761) % (span + 1)) as u32 as i32)
+                .collect();
+            let page = round_trip::<Int32Type>(&values, 64);
+            let info = vector_info::<i32>(&page, 0);
+            assert!(
+                u32::from(info.bit_width) <= w,
+                "width {} exceeds the {w}-bit span of the input",
+                info.bit_width
+            );
+        }
+        for w in 33..=64u32 {
+            let span: u64 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+            let values: Vec<i64> = (0..64)
+                .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) % span) as i64)
+                .collect();
+            let page = round_trip::<Int64Type>(&values, 64);
+            let info = vector_info::<i64>(&page, 0);
+            assert!(
+                u32::from(info.bit_width) <= w,
+                "width {} exceeds the {w}-bit span of the input",
+                info.bit_width
+            );
+        }
+    }
+
+    #[test]
+    fn test_constant_vector_packs_at_width_zero() {
+        let page = round_trip::<Int32Type>(&vec![777; 64], 64);
+        let info = vector_info::<i32>(&page, 0);
+        assert_eq!(info.bit_width, 0);
+        assert_eq!(info.num_exceptions, 0);
+        assert_eq!(info.frame_of_reference, 777);
+        assert_eq!(
+            page.len(),
+            HEADER_SIZE + OFFSET_SIZE + <i32 as PforInt>::INFO_SIZE
+        );
+    }
+
+    #[test]
+    fn test_frame_is_the_minimum() {
+        // A tight cluster with one value far below it. The frame sits at the minimum, so the
+        // cluster packs at the width of the gap and nothing is an exception.
+        let mut values: Vec<i32> = (0..1024).map(|i| 1_000_000 + (i % 16)).collect();
+        values[500] = -1_000_000;
+
+        let page = round_trip::<Int32Type>(&values, 1024);
+        let info = vector_info::<i32>(&page, 0);
+        assert_eq!(info.frame_of_reference, -1_000_000);
+        assert_eq!(info.num_exceptions, 0);
+        assert_eq!(info.bit_width, 21);
+    }
+
+    #[test]
+    fn test_outliers_above_the_cluster_become_exceptions() {
+        let mut values: Vec<i32> = (0..1024).map(|i| 500_000 + (i % 8)).collect();
+        values[100] = 2_000_000;
+        values[900] = 2_000_000;
+
+        let page = round_trip::<Int32Type>(&values, 1024);
+        let info = vector_info::<i32>(&page, 0);
+        assert_eq!(info.frame_of_reference, 500_000);
+        assert_eq!(info.num_exceptions, 2);
+        assert!(info.bit_width <= 3, "width {} is too wide", info.bit_width);
+    }
+
+    #[test]
+    fn test_page_with_a_partial_final_vector() {
+        // Not a multiple of the vector size, so the last vector is short. Its offset still has to
+        // land where the header says, and its element count comes from the header.
+        let values: Vec<i32> = (0..100).collect();
+        let page = round_trip::<Int32Type>(&values, 64);
+        let header = PforHeader::read::<i32>(&page).unwrap();
+        assert_eq!(header.num_vectors(), 2);
+        assert_eq!(header.num_elements, 100);
+    }
+
+    #[test]
+    fn test_empty_page_is_a_bare_header() {
+        let mut encoder = PforEncoder::<Int32Type>::new();
+        let page = encoder.flush_buffer().unwrap();
+        assert_eq!(page.len(), HEADER_SIZE);
+        let header = PforHeader::read::<i32>(&page).unwrap();
+        assert_eq!(header.num_elements, 0);
+        assert_eq!(header.num_vectors(), 0);
+    }
+
+    #[test]
+    fn test_encoder_is_reusable_after_a_flush() {
+        let mut encoder = PforEncoder::<Int32Type>::new().with_vector_size(8).unwrap();
+
+        let first: Vec<i32> = (0..20).collect();
+        encoder.put(&first).unwrap();
+        let page = encoder.flush_buffer().unwrap();
+        assert_eq!(PforHeader::read::<i32>(&page).unwrap().num_elements, 20);
+
+        // The buffer has to be empty again, not carrying the first page's values into the second.
+        assert_eq!(encoder.estimated_data_encoded_size(), 0);
+        let second: Vec<i32> = (100..105).collect();
+        encoder.put(&second).unwrap();
+        let page = encoder.flush_buffer().unwrap();
+        assert_eq!(PforHeader::read::<i32>(&page).unwrap().num_elements, 5);
+
+        assert_eq!(
+            decode_page::<Int32Type>(&page, second.len()).unwrap(),
+            second
+        );
+    }
+
+    #[test]
+    fn test_vector_size_is_fixed_once_values_are_buffered() {
+        let mut encoder = PforEncoder::<Int32Type>::new().with_vector_size(8).unwrap();
+        encoder.put(&[1, 2, 3]).unwrap();
+        assert!(encoder.with_vector_size(16).is_err());
+    }
+
+    #[test]
+    fn test_put_accumulates_across_calls() {
+        let mut encoder = PforEncoder::<Int32Type>::new().with_vector_size(8).unwrap();
+        let values: Vec<i32> = (0..20).collect();
+        for chunk in values.chunks(3) {
+            encoder.put(chunk).unwrap();
+        }
+        let page = encoder.flush_buffer().unwrap();
+
+        assert_eq!(
+            decode_page::<Int32Type>(&page, values.len()).unwrap(),
+            values
+        );
+    }
+
+    #[test]
+    fn test_estimated_sizes() {
+        let mut encoder = PforEncoder::<Int64Type>::new();
+        assert_eq!(encoder.encoding(), Encoding::PFOR);
+        assert_eq!(encoder.estimated_data_encoded_size(), 0);
+        // Below one vector the values are counted at their unpacked size.
+        encoder.put(&(0..100).collect::<Vec<i64>>()).unwrap();
+        assert_eq!(
+            encoder.estimated_data_encoded_size(),
+            HEADER_SIZE + OFFSET_SIZE + 800
+        );
+        assert!(encoder.estimated_memory_size() >= 800);
+
+        // Once a vector is full it is encoded, and the estimate is its encoded size.
+        encoder.put(&(100..1024).collect::<Vec<i64>>()).unwrap();
+        let estimate = encoder.estimated_data_encoded_size();
+        let page = encoder.flush_buffer().unwrap();
+        assert_eq!(estimate, page.len());
+        assert!(page.len() < 1024 * 8 / 4);
+    }
+
+    #[test]
+    fn test_rejects_a_vector_size_the_header_cannot_describe() {
+        assert!(
+            PforEncoder::<Int32Type>::new()
+                .with_vector_size(1000)
+                .is_err()
+        );
+        assert!(PforEncoder::<Int32Type>::new().with_vector_size(4).is_err());
+        assert!(
+            PforEncoder::<Int32Type>::new()
+                .with_vector_size(1 << 16)
+                .is_err()
+        );
+        assert!(PforEncoder::<Int32Type>::new().with_vector_size(8).is_ok());
+    }
+
+    #[test]
+    fn test_round_trip_a_page_of_many_vectors() {
+        // Many vectors, so the offset array has many entries, over a shape whose vectors do not
+        // all plan the same way.
+        let values: Vec<i32> = (0..10_000i32)
+            .map(|i| match i / 8 % 3 {
+                0 => i,                                  // a ramp
+                1 => 500,                                // a constant
+                _ => (i.wrapping_mul(2_654_435)) % 1024, // scattered
+            })
+            .collect();
+        let page = round_trip::<Int32Type>(&values, 8);
+        let header = PforHeader::read::<i32>(&page).unwrap();
+        assert_eq!(header.num_vectors(), 1250);
+    }
+
+    /// Check every `<name><suffix>` page in parquet-testing's `data/pfor` against its values,
+    /// `<name>.values` for INT32 and `<name>.i64.values` for INT64, both little-endian columns of
+    /// `T`. Each page has to decode to its values and, when `make_encoder` is given, an encoder it
+    /// makes has to reproduce the page byte for byte.
+    fn check_golden_pages<T: DataType>(suffix: &str, make_encoder: Option<fn() -> PforEncoder<T>>)
+    where
+        T::T: PforInt,
+    {
+        let dir = crate::util::test_common::file_util::get_test_path("pfor");
+        let values_suffix = if T::T::BYTE_WIDTH == 4 {
+            ".values"
+        } else {
+            ".i64.values"
+        };
+        let mut checked = 0;
+        let entries = std::fs::read_dir(&dir).unwrap_or_else(|err| {
+            panic!(
+                "no PFOR golden pages at {}, did you do `git submodule update`?: {err}",
+                dir.display()
+            )
+        });
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let Some(name) = path.to_str().and_then(|p| p.strip_suffix(values_suffix)) else {
+                continue;
+            };
+            if T::T::BYTE_WIDTH == 4 && name.rsplit('.').next() == Some("i64") {
+                continue;
+            }
+            let page_path = format!("{name}{suffix}");
+            let golden = std::fs::read(&page_path)
+                .unwrap_or_else(|err| panic!("golden page {page_path} could not be read: {err}"));
+            let values: Vec<T::T> = std::fs::read(&path)
+                .unwrap()
+                .chunks_exact(T::T::BYTE_WIDTH)
+                .map(T::T::read_le)
+                .collect();
+
+            assert_eq!(
+                decode_page::<T>(&golden, values.len()).unwrap(),
+                values,
+                "{page_path} decode"
+            );
+            if let Some(make_encoder) = make_encoder {
+                let mut encoder = make_encoder();
+                encoder.put(&values).unwrap();
+                let ours = encoder.flush_buffer().unwrap();
+                assert_eq!(ours[..], golden[..], "{page_path} encode");
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no {suffix} pages in {}", dir.display());
+    }
+
+    /// The golden pages this encoder writes, `.plain` for INT32 and INT64: each decodes to its
+    /// values, and the encoder reproduces it byte for byte.
+    #[test]
+    fn test_golden_pages_round_trip_byte_for_byte() {
+        check_golden_pages::<Int32Type>(".plain.page", Some(PforEncoder::new));
+        check_golden_pages::<Int64Type>(".i64.plain.page", Some(PforEncoder::new));
+    }
+
+    /// The `.raw` pages, whose frames of reference were searched rather than taken as the
+    /// minimum, so this encoder does not write them. They only have to decode.
+    #[test]
+    fn test_searched_frame_pages_decode() {
+        check_golden_pages::<Int32Type>(".raw.page", None);
+        check_golden_pages::<Int64Type>(".i64.raw.page", None);
+    }
+}
