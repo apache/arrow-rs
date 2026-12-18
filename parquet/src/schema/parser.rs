@@ -245,6 +245,12 @@ impl Parser<'_> {
                         Err(_) => Ok((None, upper.parse::<ConvertedType>()?)),
                     }
                 })?;
+            let type_ = if matches!(&type_.0, Some(LogicalType::FiniteVector(_))) {
+                let logical = self.parse_finite_vector()?;
+                (Some(logical), ConvertedType::LIST)
+            } else {
+                type_
+            };
             assert_token(self.tokenizer.next(), ")")?;
             type_
         } else {
@@ -269,6 +275,17 @@ impl Parser<'_> {
             builder = builder.with_repetition(rep);
         }
         builder.build()
+    }
+
+    fn parse_finite_vector(&mut self) -> Result<LogicalType> {
+        assert_token(self.tokenizer.next(), "(")?;
+        let num_elements = parse_i32(
+            self.tokenizer.next(),
+            "Expected num_elements, found None",
+            "Failed to parse num_elements for FINITE_VECTOR type",
+        )?;
+        assert_token(self.tokenizer.next(), ")")?;
+        Ok(LogicalType::finite_vector(num_elements))
     }
 
     fn add_primitive_type(
@@ -319,6 +336,13 @@ impl Parser<'_> {
             // Parse the concrete logical type
             if let Some(type_) = &logical {
                 match type_ {
+                    LogicalType::FiniteVector(_) => {
+                        // Reject the invalid placement before parsing an unused element count.
+                        return Err(general_err!(
+                            "FINITE_VECTOR cannot be applied to a primitive type for field '{}'",
+                            name
+                        ));
+                    }
                     LogicalType::Decimal { .. } => {
                         if self.tokenizer.next() == Some("(") {
                             precision = parse_i32(
@@ -1070,5 +1094,150 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(message, expected);
+    }
+
+    #[test]
+    fn test_parse_finite_vector() {
+        for repetition in ["required", "optional"] {
+            for element in [
+                "boolean element",
+                "float element",
+                "double element",
+                "int32 element",
+                "int64 element",
+                "int32 element (INTEGER(8,false))",
+                "int64 element (INTEGER(64,true))",
+                "int32 element (DECIMAL(9,2))",
+                "int64 element (DECIMAL(18,2))",
+                "fixed_len_byte_array(2) element (FLOAT16)",
+                "fixed_len_byte_array(8) element (DECIMAL(18,2))",
+                "int32 element (INT_16)",
+                "int64 element (UINT_64)",
+            ] {
+                let schema = format!(
+                    "message root {{ {repetition} group v (FINITE_VECTOR(3)) {{ repeated group list {{ required {element}; }} }} }}"
+                );
+                let parsed = parse_message_type(&schema).unwrap();
+                let vector = &parsed.get_fields()[0];
+                assert_eq!(
+                    vector.get_basic_info().logical_type_ref(),
+                    Some(&LogicalType::finite_vector(3))
+                );
+                assert_eq!(
+                    vector.get_basic_info().converted_type(),
+                    ConvertedType::LIST
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_finite_vector_on_primitive_rejected_before_parameters() {
+        for annotation in [
+            "FINITE_VECTOR(3)",
+            "FINITE_VECTOR",
+            "FINITE_VECTOR(invalid)",
+        ] {
+            let schema = format!("message root {{ required float v ({annotation}); }}");
+            let error = parse_message_type(&schema).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("FINITE_VECTOR cannot be applied to a primitive type for field 'v'"),
+                "{annotation}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_finite_vector_invalid_annotation() {
+        for (annotation, expected_error) in [
+            ("FINITE_VECTOR", "Expected '('"),
+            ("FINITE_VECTOR()", "Failed to parse num_elements"),
+            ("FINITE_VECTOR(2147483648)", "Failed to parse num_elements"),
+            ("FINITE_VECTOR(3,4)", "Expected ')'"),
+            ("FINITE_VECTOR(0)", "positive and non-zero num_elements"),
+        ] {
+            let schema = format!(
+                "message root {{
+                    optional group v ({annotation}) {{
+                        repeated group list {{ required float element; }}
+                    }}
+                }}"
+            );
+            let error = parse_message_type(&schema).unwrap_err();
+            assert!(
+                error.to_string().contains(expected_error),
+                "{annotation}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_finite_vector_invalid_structure() {
+        for (schema, expected_error) in [
+            (
+                "message root {
+                    repeated group v (FINITE_VECTOR(3)) {
+                        repeated group list { required float element; }
+                    }
+                }",
+                "must be REQUIRED or OPTIONAL",
+            ),
+            (
+                "message root {
+                    optional group v (FINITE_VECTOR(3)) {
+                        repeated group list (LIST) { required float element; }
+                    }
+                }",
+                "must contain an unannotated repeated group list",
+            ),
+            (
+                "message root {
+                    optional group v (FINITE_VECTOR(3)) {
+                        repeated group list {}
+                    }
+                }",
+                "must contain exactly one element",
+            ),
+            (
+                "message root {
+                    optional group v (FINITE_VECTOR(3)) {
+                        repeated group list { optional float element; }
+                    }
+                }",
+                "must have a required primitive element",
+            ),
+        ] {
+            let error = parse_message_type(schema).unwrap_err();
+            assert!(
+                error.to_string().contains(expected_error),
+                "{schema}\n{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_finite_vector_unsupported_elements() {
+        for element in [
+            "binary element",
+            "int32 element (DATE)",
+            "fixed_len_byte_array(2) element",
+        ] {
+            let schema = format!(
+                "message root {{
+                    optional group v (FINITE_VECTOR(3)) {{
+                        repeated group list {{ required {element}; }}
+                    }}
+                }}"
+            );
+            let error = parse_message_type(&schema).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unsupported FINITE_VECTOR element type"),
+                "{element}: {error}"
+            );
+        }
     }
 }
