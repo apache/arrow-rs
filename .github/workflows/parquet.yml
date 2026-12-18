@@ -113,7 +113,7 @@ jobs:
       - name: Check compilation --no-default-features --features file_experimental
         run: cargo check -p parquet --no-default-features --features file_experimental
       - name: Check compilation --no-default-features --features encodings_experimental
-        run: cargo check -p parquet --no-default-features --features encodings_experimental
+        run: cargo check -p parquet --no-default-features --features encodings_experimental --test encodings
       - name: Check compilation (parquet-variant)
         run: cargo check -p parquet-variant
       - name: Check compilation (parquet-variant-json)

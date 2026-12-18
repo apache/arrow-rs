@@ -197,6 +197,11 @@ required-features = ["arrow"]
 path = "./tests/encryption/mod.rs"
 
 [[test]]
+name = "encodings"
+required-features = ["encodings_experimental"]
+path = "./tests/encodings.rs"
+
+[[test]]
 name = "variant_integration"
 required-features = ["arrow", "variant_experimental", "serde"]
 path = "./tests/variant_integration.rs"
