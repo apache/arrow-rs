@@ -78,6 +78,37 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
+    // The decoders' default zero-copy reads against `with_copy_buffers`, which copies
+    // every buffer stored uncompressed, under each codec.
+    for (codec, compression) in [
+        ("", None),
+        ("/lz4", Some(CompressionType::LZ4_FRAME)),
+        ("/zstd", Some(CompressionType::ZSTD)),
+    ] {
+        for copy_buffers in [false, true] {
+            if compression.is_none() && !copy_buffers {
+                // StreamDecoder/read_10 above
+                continue;
+            }
+            let options = IpcWriteOptions::default()
+                .try_with_compression(compression)
+                .unwrap();
+            let copy = if copy_buffers { "/copy_buffers" } else { "" };
+            group.bench_function(format!("StreamDecoder{copy}/read_10{codec}"), |b| {
+                let buffer = Buffer::from_vec(ipc_stream(options.clone()));
+                b.iter(move || {
+                    let mut decoder = StreamDecoder::new().with_copy_buffers(copy_buffers);
+                    let mut buffer = buffer.clone();
+                    for _ in 0..10 {
+                        decoder.decode(&mut buffer).unwrap().unwrap();
+                    }
+                    assert!(decoder.decode(&mut buffer).unwrap().is_none());
+                    decoder.finish().unwrap();
+                })
+            });
+        }
+    }
+
     group.bench_function("BufferStreamReader/read_10", |b| {
         let buffer = Buffer::from_vec(ipc_stream(IpcWriteOptions::default()));
         b.iter(move || {
