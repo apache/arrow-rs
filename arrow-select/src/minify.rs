@@ -94,13 +94,17 @@ use crate::take::take;
 /// referenced range in one piece. Otherwise it copies the ranges of each run of
 /// valid rows.
 ///
+/// # Hidden rows
+///
+/// The child rows under a null struct or fixed size list row, and the rows
+/// of a sparse union child that the type ids do not select, are not visible
+/// through the parent. Their values in the result are unspecified. `minify`
+/// keeps their data today, and can replace them with empty values in a later
+/// release.
+///
 /// # Limitations
 ///
-/// * `minify` does not deduplicate dictionary values or merge equal runs.
-/// * Null rows of a struct or fixed size list array keep their child data.
-///   The child rows stay at the same positions, so `minify` cannot drop them.
-/// * The rows of a sparse union keep the data of all children, also of the
-///   children that their type ids do not select.
+/// `minify` does not deduplicate dictionary values or merge equal runs.
 pub fn minify(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     let minified = minify_inner(array)?;
     // Buffers that `array` references more than once can be copied once per
@@ -1095,8 +1099,9 @@ fn minify_list_view<O: OffsetSizeTrait>(
     }))
 }
 
-/// Dense unions keep only the child rows that a row references, in order of
-/// ascending order. Rows that reference the same child row keep sharing it. Sparse unions slice every child to the union's rows.
+/// Dense unions keep only the child rows that a row references, in ascending
+/// order. Rows that reference the same child row keep sharing it. Sparse
+/// unions slice every child to the union's rows.
 fn minify_union(
     array: &UnionArray,
     fields: &UnionFields,
