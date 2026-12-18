@@ -407,7 +407,7 @@ fn push_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
 fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef, ArrowError> {
     let len = ranges.iter().map(|r| r.len()).sum();
     if !gathers_parts(values.data_type()) {
-        return gather_ranges_copy(values, ranges, len);
+        return minify_inner(gather_ranges_copy(values, ranges, len)?.as_ref());
     }
     let gathered: ArrayRef = match values.data_type() {
         DataType::Union(fields, UnionMode::Dense) => Arc::new(select_dense_union(
@@ -490,7 +490,7 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
         },
         // `MutableArrayData` keeps the values of a dictionary, and `minify`
         // prunes them afterwards.
-        DataType::Dictionary(_, _) => return gather_ranges_copy(values, ranges, len),
+        DataType::Dictionary(_, _) => gather_ranges_copy(values, ranges, len)?,
         DataType::Null
         | DataType::Boolean
         | DataType::Int8
@@ -556,7 +556,7 @@ fn gather_ranges_copy(
     for r in ranges {
         mutable.try_extend(0, r.start, r.end)?;
     }
-    minify_inner(make_array(mutable.freeze()).as_ref())
+    Ok(make_array(mutable.freeze()))
 }
 
 /// Returns the offsets of `ranges` of rows back to back, plus the child
@@ -2715,12 +2715,12 @@ mod tests {
 
     #[test]
     fn test_gather_ranges_copy_exact_byte_capacity() {
-        // 128 bytes, so the gathered values need no rounding
-        let strings = StringArray::from_iter_values((0..8).map(|i| format!("{i:032}")));
-        let gathered = gather_ranges(&strings, &[0..2, 4..6]).unwrap();
-        assert_eq!(gathered.len(), 4);
+        // Without the exact capacity, the third range doubles the buffer
+        // from 128 to 256 bytes for 129 bytes of values
+        let strings = StringArray::from_iter_values(["a".repeat(64), "b".repeat(64), "c".into()]);
+        let gathered = gather_ranges_copy(&strings, &[0..1, 1..2, 2..3], 3).unwrap();
         let values = gathered.as_string::<i32>().values();
-        assert_eq!(values.len(), 128);
-        assert_eq!(values.capacity(), 128);
+        assert_eq!(values.len(), 129);
+        assert!(!is_oversized(values));
     }
 }
