@@ -156,9 +156,9 @@ impl TimestampParser {
 /// * `1997-01-31 09:26:56`             # close to RCF3339, no fractional seconds
 /// * `1997-01-31 092656`               # close to RCF3339, no fractional seconds
 /// * `1997-01-31 092656+04:00`         # close to RCF3339, no fractional seconds or time separator
-/// * `1883-11-18T12:00:00-07:52:58`   # offset with seconds, as written for local mean time
+/// * `1883-11-18T12:00:00-07:52:58`    # offset with seconds, as written for local mean time
 /// * `2023-01-01 04:05:06.789 +07:30:00` # space before an offset that includes seconds
-/// * `2023-01-01 040506 +07:30:00`    # compact time, then a space and an offset with seconds
+/// * `2023-01-01 040506 +07:30:00`     # compact time, then a space and an offset with seconds
 /// * `1997-01-31`                      # close to RCF3339, only date no time
 ///
 /// [IANA timezones] are only supported if the `arrow-array/chrono-tz` or `arrow-array/jiff` feature is enabled
