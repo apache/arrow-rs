@@ -8,6 +8,7 @@ mod stages;
 
 use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::{ArrayReaderBuilder, CacheOptions, RowGroupCache};
+use crate::arrow::arrow_reader::dictionary_pruning;
 use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use crate::arrow::arrow_reader::selection::{LoadedRowRanges, RowSelectionStrategy};
 use crate::arrow::arrow_reader::{
@@ -556,44 +557,55 @@ impl RowGroupReaderBuilder {
                     &mut self.buffers,
                 )?;
 
-                let cache_options = filter_info.cache_builder().producer();
-
-                let array_reader = ArrayReaderBuilder::new(&row_group, &self.metrics)
-                    .with_batch_size(plan_builder.batch_size())
-                    .with_cache_options(Some(&cache_options))
-                    .with_parquet_metadata(&self.metadata)
-                    .build_array_reader(self.fields.as_deref(), predicate.projection())?;
-
-                // Auto resolution and loaded ranges are projection-specific, so restore the
-                // configured policy before preparing each predicate.
-                plan_builder = plan_builder.with_row_selection_policy(self.row_selection_policy);
-
-                // Prepare selection execution for pages pruned during fetch.
-                plan_builder = prepare_selection_for_page_skipping(
+                plan_builder = match dictionary_pruning::try_prune(
                     plan_builder,
-                    predicate.projection(),
-                    self.row_group_offset_index(row_group_idx),
-                    self.metadata.file_metadata().schema_descr().num_columns(),
-                    row_count,
-                );
+                    &row_group,
+                    self.fields.as_deref(),
+                    filter_info.current_mut(),
+                )? {
+                    std::ops::ControlFlow::Break(plan_builder) => plan_builder,
+                    std::ops::ControlFlow::Continue(mut plan_builder) => {
+                        let cache_options = filter_info.cache_builder().producer();
+                        let projection = filter_info.current().projection();
+                        let array_reader = ArrayReaderBuilder::new(&row_group, &self.metrics)
+                            .with_batch_size(plan_builder.batch_size())
+                            .with_cache_options(Some(&cache_options))
+                            .with_parquet_metadata(&self.metadata)
+                            .build_array_reader(self.fields.as_deref(), projection)?;
 
-                // When this is the final predicate in the chain and an output
-                // limit is set, tell the filter evaluation to stop once enough
-                // matching rows have been accumulated.
-                let predicate_limit = filter_info
-                    .is_last()
-                    .then(|| budget.selected_row_limit())
-                    .flatten();
+                        // Auto resolution and loaded ranges are projection-specific, so restore the
+                        // configured policy before preparing each predicate.
+                        plan_builder =
+                            plan_builder.with_row_selection_policy(self.row_selection_policy);
 
-                // Evaluate the filter via `with_predicate_options`, opting into
-                // early termination when this is the final predicate and an
-                // output limit was set.
-                let mut predicate_options =
-                    PredicateOptions::new(array_reader, filter_info.current_mut());
-                if let Some(limit) = predicate_limit {
-                    predicate_options = predicate_options.with_limit(limit, row_count);
-                }
-                plan_builder = plan_builder.with_predicate_options(predicate_options)?;
+                        // Prepare selection execution for pages pruned during fetch.
+                        plan_builder = prepare_selection_for_page_skipping(
+                            plan_builder,
+                            projection,
+                            self.row_group_offset_index(row_group_idx),
+                            self.metadata.file_metadata().schema_descr().num_columns(),
+                            row_count,
+                        );
+
+                        // When this is the final predicate in the chain and an output
+                        // limit is set, tell the filter evaluation to stop once enough
+                        // matching rows have been accumulated.
+                        let predicate_limit = filter_info
+                            .is_last()
+                            .then(|| budget.selected_row_limit())
+                            .flatten();
+
+                        // Evaluate the filter via `with_predicate_options`, opting into
+                        // early termination when this is the final predicate and an
+                        // output limit was set.
+                        let mut predicate_options =
+                            PredicateOptions::new(array_reader, filter_info.current_mut());
+                        if let Some(limit) = predicate_limit {
+                            predicate_options = predicate_options.with_limit(limit, row_count);
+                        }
+                        plan_builder.with_predicate_options(predicate_options)?
+                    }
+                };
 
                 let row_group_info = RowGroupInfo {
                     row_group_idx,
