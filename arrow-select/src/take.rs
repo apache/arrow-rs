@@ -8,7 +8,7 @@ use std::fmt::Display;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-use arrow_array::builder::UInt32Builder;
+use arrow_array::builder::PrimitiveBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
@@ -1527,9 +1527,14 @@ fn take_fixed_size_list<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: b
             element_size,
             nulls.as_ref(),
         )?
+    } else if u32::try_from(child.len()).is_ok() {
+        let list_indices =
+            take_value_indices_from_fixed_size_list::<_, UInt32Type>(values, indices, length)?;
+        take_masked_child::<_, VALIDATE_INDICES>(child.as_ref(), &list_indices)?
     } else {
-        let list_indices = take_value_indices_from_fixed_size_list(values, indices, length)?;
-        take_masked_child::<UInt32Type, VALIDATE_INDICES>(child.as_ref(), &list_indices)?
+        let list_indices =
+            take_value_indices_from_fixed_size_list::<_, UInt64Type>(values, indices, length)?;
+        take_masked_child::<_, VALIDATE_INDICES>(child.as_ref(), &list_indices)?
     };
 
     FixedSizeListArray::try_new_with_length(
@@ -1946,15 +1951,17 @@ fn is_new_run_take(
 }
 
 /// Takes/filters a fixed size list array's inner data using the offsets of the list array.
-fn take_value_indices_from_fixed_size_list<IndexType>(
+fn take_value_indices_from_fixed_size_list<IndexType, ChildIndexType>(
     list: &FixedSizeListArray,
     indices: &PrimitiveArray<IndexType>,
     length: <UInt32Type as ArrowPrimitiveType>::Native,
-) -> Result<PrimitiveArray<UInt32Type>, ArrowError>
+) -> Result<PrimitiveArray<ChildIndexType>, ArrowError>
 where
     IndexType: ArrowPrimitiveType,
+    ChildIndexType: ArrowPrimitiveType,
 {
-    let mut values = UInt32Builder::with_capacity(length as usize * indices.len());
+    let mut values =
+        PrimitiveBuilder::<ChildIndexType>::with_capacity(length as usize * indices.len());
 
     for i in 0..indices.len() {
         if indices.is_valid(i) {
@@ -1962,13 +1969,19 @@ where
                 .value(i)
                 .to_usize()
                 .ok_or_else(|| ArrowError::ComputeError("Cast to usize failed".to_string()))?;
-            let start = u32::try_from(list.value_offset_at(index)).map_err(|_| {
-                ArrowError::ComputeError("FixedSizeList offset overflows u32".to_string())
-            })?;
+            let start = list.value_offset_at(index);
+            let end = start + length as usize;
+            if ChildIndexType::Native::from_usize(end).is_none() {
+                return Err(ArrowError::ComputeError(format!(
+                    "FixedSizeList offset overflows {}",
+                    ChildIndexType::DATA_TYPE
+                )));
+            }
 
-            // Safety: Range always has known length.
+            // Safety: Range always has known length, and `end` fits in the
+            // child index type so `usize_as` does not truncate.
             unsafe {
-                values.append_trusted_len_iter(start..start + length);
+                values.append_trusted_len_iter((start..end).map(ChildIndexType::Native::usize_as));
             }
         } else {
             values.append_nulls(length as usize);
@@ -4224,6 +4237,51 @@ mod tests {
             .into_iter()
             .collect::<Vec<_>>();
         assert_eq!(values, &[Some(0), Some(1), None, None])
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_take_fixed_size_list_child_offsets_past_u32() {
+        // Row `straddle` starts at child index u32::MAX and ends past it, the
+        // row after it starts past u32::MAX
+        let straddle = u32::MAX as usize / 3;
+        let child_len = (straddle + 2) * 3;
+        let start = straddle * 3;
+
+        // Use a RunEndEncoded child so the test exercises u64 child indices
+        // without allocating >500 MiB.
+        let run_ends = Int64Array::from(vec![
+            start as i64,
+            (start + 2) as i64,
+            (start + 4) as i64,
+            child_len as i64,
+        ]);
+        let run_values = Int32Array::from(vec![0, 1, 2, 3]);
+        let child = RunArray::<Int64Type>::try_new(&run_ends, &run_values).unwrap();
+        let field = Arc::new(Field::new_list_field(child.data_type().clone(), true));
+        let list = FixedSizeListArray::try_new(field, 3, Arc::new(child), None).unwrap();
+
+        let indices = UInt64Array::from(vec![
+            Some(straddle as u64),
+            Some(0),
+            None,
+            Some(straddle as u64 + 1),
+        ]);
+        let r = take(&list, &indices, None).unwrap();
+        let r = r.as_fixed_size_list();
+        assert_eq!(r.len(), 4);
+        assert!(r.is_null(2));
+        let row = |i: usize| {
+            r.value(i)
+                .as_run::<Int64Type>()
+                .downcast::<Int32Array>()
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(row(0), [Some(1), Some(1), Some(2)]);
+        assert_eq!(row(1), [Some(0), Some(0), Some(0)]);
+        assert_eq!(row(3), [Some(2), Some(3), Some(3)]);
     }
 
     #[test]
