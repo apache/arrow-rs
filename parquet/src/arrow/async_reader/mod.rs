@@ -818,9 +818,7 @@ where
     /// ## Example
     ///
     /// Fetch row groups in one task and decode them on a blocking thread, so
-    /// the next row group is fetched while the current one is decoded. The
-    /// channel needs Tokio's `sync` feature, which the `async` feature does
-    /// not enable.
+    /// the next row group is fetched while the current one is decoded.
     ///
     /// ```
     /// # use std::io::Cursor;
@@ -846,17 +844,18 @@ where
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> parquet::errors::Result<()> {
     /// # let data = write_data()?;
-    /// // `data` holds a parquet file in memory. Any `AsyncFileReader` works
-    /// // here, such as a reader for an object store
+    /// // In this example we read from a parquet file in memory, but
+    /// // the same thing works for any `AsyncFileReader` (e.g. for an
+    /// // object store).
     /// let builder = ParquetRecordBatchStreamBuilder::new(Cursor::new(data)).await?;
     /// let mut stream = builder.build()?;
     ///
     /// // Holds up to 2 fetched row groups that wait to be decoded
     /// let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     ///
+    /// // fetch row groups from the input stream and send them to rx for decoding.
     /// let fetch_task = tokio::spawn(async move {
     ///     while let Some(reader) = stream.next_row_group().await? {
-    ///         // The receiver is dropped when decoding fails, so stop fetching
     ///         if tx.send(reader).await.is_err() {
     ///             break;
     ///         }
@@ -864,6 +863,11 @@ where
     ///     Ok::<_, ParquetError>(())
     /// });
     ///
+    /// // Decode each row group sent from the fetch_task. Since decoding is CPU
+    /// // bound, we must be careful to not block a runtime that is also doing I/O.
+    /// // In this example, we use a blocking task for each row group, while a real
+    /// // application would likely use a thread pool (e.g. rayon or a separate tokio
+    /// // runtime) to decode multiple row groups in parallel.
     /// let mut batches = vec![];
     /// while let Some(reader) = rx.recv().await {
     ///     // Decoding is CPU bound, so keep it off the async runtime
@@ -874,6 +878,7 @@ where
     ///     .map_err(|e| ParquetError::External(Box::new(e)))??;
     ///     batches.extend(decoded);
     /// }
+    /// // drive the fetch_task to completion and check for errors
     /// fetch_task
     ///     .await
     ///     .map_err(|e| ParquetError::External(Box::new(e)))??;
