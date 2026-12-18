@@ -53,6 +53,7 @@ pub(crate) fn decode_dictionary_page(
     parquet_meta_data: &ParquetMetaData,
     row_group_idx: usize,
     column_idx: usize,
+    require_page_crc: bool,
 ) -> Result<ArrayRef> {
     let column_metadata = parquet_meta_data
         .row_group(row_group_idx)
@@ -72,6 +73,7 @@ pub(crate) fn decode_dictionary_page(
     // `SerializedPageReader` uses rather than parsing the header directly.
     let page_context = SerializedPageReaderContext {
         read_stats: true,
+        require_page_crc,
         #[cfg(feature = "encryption")]
         crypto_context: dictionary_page_crypto_context(
             parquet_meta_data,
@@ -101,7 +103,7 @@ pub(crate) fn decode_dictionary_page(
     )?;
     let compressed_size = header.compressed_page_size as usize;
     let page_buf = buffer.slice(consumed..consumed + compressed_size);
-    let page_buf = page_context.decrypt_page_data(page_buf, 0, true)?;
+    let page_buf = page_context.verify_and_decrypt_page_data(&header, page_buf, 0, true)?;
 
     let mut decompressor = create_codec(column_metadata.compression(), &CodecOptions::default())?;
     let page = decode_page(
@@ -225,7 +227,7 @@ mod tests {
         let end = column_metadata.data_page_offset() as u64;
         let buffer = data.get_bytes(start, (end - start) as usize).unwrap();
 
-        let array = decode_dictionary_page(buffer, metadata, 0, 0).unwrap();
+        let array = decode_dictionary_page(buffer, metadata, 0, 0, false).unwrap();
         let array = array.as_any().downcast_ref::<BinaryArray>().unwrap();
         let decoded: Vec<&[u8]> = array.iter().map(|v| v.unwrap()).collect();
         assert_eq!(decoded, distinct_values.map(str::as_bytes));
@@ -250,7 +252,7 @@ mod tests {
         // fetched. This must return an error rather than panic while
         // slicing (`Bytes::slice` panics on out-of-bounds ranges).
         let truncated = buffer.slice(..buffer.len() - 1);
-        let err = decode_dictionary_page(truncated, metadata, 0, 0).unwrap_err();
+        let err = decode_dictionary_page(truncated, metadata, 0, 0, false).unwrap_err();
         assert!(
             matches!(err, ParquetError::EOF(_)),
             "unexpected error: {err}"
@@ -269,6 +271,7 @@ mod tests {
         let buffer = data.get_bytes(start, (end - start) as usize).unwrap();
         let context = SerializedPageReaderContext {
             read_stats: true,
+            require_page_crc: false,
             #[cfg(feature = "encryption")]
             crypto_context: None,
         };
@@ -289,7 +292,7 @@ mod tests {
         let (buffer, metadata) = dictionary_page_with_header_change(&data, |header| {
             header.dictionary_page_header.as_mut().unwrap().num_values += 1;
         });
-        let err = decode_dictionary_page(buffer, &metadata, 0, 0).unwrap_err();
+        let err = decode_dictionary_page(buffer, &metadata, 0, 0, false).unwrap_err();
         assert!(err.to_string().contains("dictionary values"), "{err}");
     }
 
@@ -299,7 +302,7 @@ mod tests {
         let (buffer, metadata) = dictionary_page_with_header_change(&data, |header| {
             header.dictionary_page_header.as_mut().unwrap().encoding = Encoding::RLE_DICTIONARY;
         });
-        let err = decode_dictionary_page(buffer, &metadata, 0, 0).unwrap_err();
+        let err = decode_dictionary_page(buffer, &metadata, 0, 0, false).unwrap_err();
         assert!(err.to_string().contains("PLAIN"), "{err}");
     }
 
@@ -309,7 +312,7 @@ mod tests {
         let (buffer, metadata) = dictionary_page_with_header_change(&data, |header| {
             header.dictionary_page_header.as_mut().unwrap().encoding = Encoding::PLAIN_DICTIONARY;
         });
-        let array = decode_dictionary_page(buffer, &metadata, 0, 0).unwrap();
+        let array = decode_dictionary_page(buffer, &metadata, 0, 0, false).unwrap();
         let array = array.as_any().downcast_ref::<BinaryArray>().unwrap();
         let decoded: Vec<&[u8]> = array.iter().map(|v| v.unwrap()).collect();
         assert_eq!(decoded, [b"alpha".as_slice(), b"beta".as_slice()]);
@@ -331,8 +334,59 @@ mod tests {
         let reader = SerializedFileReader::new(data).unwrap();
         let metadata = reader.metadata();
 
-        let err = decode_dictionary_page(Bytes::new(), metadata, 0, 0).unwrap_err();
+        let err = decode_dictionary_page(Bytes::new(), metadata, 0, 0, false).unwrap_err();
         assert!(err.to_string().contains("BYTE_ARRAY"));
+    }
+
+    #[cfg(feature = "crc")]
+    #[test]
+    fn decode_dictionary_page_enforces_require_page_crc() {
+        let distinct_values = ["alpha", "beta", "gamma"];
+        let values: Vec<&str> = distinct_values.iter().copied().cycle().take(30).collect();
+
+        // File without PageHeader.crc fails closed when require_page_crc = true.
+        let un_crc_data = write_dictionary_encoded_strings(&values);
+        let reader = SerializedFileReader::new(un_crc_data.clone()).unwrap();
+        let metadata = reader.metadata();
+        let col = metadata.row_group(0).column(0);
+        let start = col.dictionary_page_offset().unwrap() as u64;
+        let end = col.data_page_offset() as u64;
+        let buf = un_crc_data
+            .get_bytes(start, (end - start) as usize)
+            .unwrap();
+        let err = decode_dictionary_page(buf, metadata, 0, 0, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Missing required page CRC checksum"),
+            "unexpected error: {err}"
+        );
+
+        // File with write_page_crc(true) succeeds when require_page_crc = true.
+        let schema = Arc::new(Schema::new(vec![Field::new("s", ArrowType::Utf8, false)]));
+        let array = Arc::new(StringArray::from_iter_values(values.iter().copied()));
+        let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_write_page_crc(true)
+            .build();
+        let mut crc_vec = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut crc_vec, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let crc_data = Bytes::from(crc_vec);
+        let reader = SerializedFileReader::new(crc_data.clone()).unwrap();
+        let metadata = reader.metadata();
+        let col = metadata.row_group(0).column(0);
+        let start = col.dictionary_page_offset().unwrap() as u64;
+        let end = col.data_page_offset() as u64;
+        let buf = crc_data.get_bytes(start, (end - start) as usize).unwrap();
+        let decoded = decode_dictionary_page(buf, metadata, 0, 0, true).unwrap();
+        let decoded = decoded.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let got: Vec<&[u8]> = decoded.iter().map(|v| v.unwrap()).collect();
+        assert_eq!(got, distinct_values.map(str::as_bytes));
     }
 
     #[test]
