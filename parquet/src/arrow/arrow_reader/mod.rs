@@ -9,7 +9,7 @@ use arrow_array::{BooleanArray, RecordBatch, RecordBatchReader};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType as ArrowType, FieldRef, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
-pub use filter::{ArrowPredicate, ArrowPredicateFn, RowFilter};
+pub use filter::{ArrowPredicate, ArrowPredicateFn, DictionaryPredicateResult, RowFilter};
 use selection::MaskCursor;
 pub use selection::{
     MaskRunIter, RowSelection, RowSelectionCursor, RowSelectionPolicy, RowSelector,
@@ -44,6 +44,7 @@ use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 // Exposed so integration tests and benchmarks can temporarily override the threshold.
 pub use read_plan::{PredicateOptions, ReadPlan, ReadPlanBuilder};
 
+pub(crate) mod dictionary_pruning;
 mod filter;
 pub mod metrics;
 mod read_plan;
@@ -1437,7 +1438,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
             ));
         }
 
-        let reader = ReaderRowGroups {
+        let mut reader = ReaderRowGroups {
             reader: Arc::new(input.0),
             metadata,
             row_groups,
@@ -1455,15 +1456,61 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
                     break;
                 }
 
-                let mut cache_projection = predicate.projection().clone();
-                cache_projection.intersect(&projection);
+                let projection = predicate.projection().clone();
+                let build = |groups: &dyn RowGroups| {
+                    ArrayReaderBuilder::new(groups, &metrics)
+                        .with_batch_size(batch_size)
+                        .with_parquet_metadata(&reader.metadata)
+                        .build_array_reader(fields.as_deref(), &projection)
+                };
+                if dictionary_pruning::target_field(predicate.as_ref(), fields.as_deref(), &reader)
+                    .is_none()
+                {
+                    plan_builder =
+                        plan_builder.with_predicate(build(&reader)?, predicate.as_mut())?;
+                    continue;
+                }
 
-                let array_reader = ArrayReaderBuilder::new(&reader, &metrics)
-                    .with_batch_size(batch_size)
-                    .with_parquet_metadata(&reader.metadata)
-                    .build_array_reader(fields.as_deref(), predicate.projection())?;
-
-                plan_builder = plan_builder.with_predicate(array_reader, predicate.as_mut())?;
+                // Each group has its own dictionary. Split any prior selection at group
+                // boundaries, prune fully skipped groups, and build ArrayReaders only on fallback.
+                use std::ops::ControlFlow::{Break, Continue};
+                let mut remaining = plan_builder.selection().cloned();
+                let mut kept = Vec::with_capacity(reader.row_groups.len());
+                let mut parts = Vec::with_capacity(reader.row_groups.len());
+                for &idx in &reader.row_groups {
+                    let group = ReaderRowGroups {
+                        reader: reader.reader.clone(),
+                        metadata: reader.metadata.clone(),
+                        row_groups: vec![idx],
+                    };
+                    let rows = group.num_rows();
+                    let plan = match dictionary_pruning::try_prune(
+                        ReadPlanBuilder::new(batch_size)
+                            .with_row_selection_policy(row_selection_policy)
+                            .with_selection(remaining.as_mut().map(|s| s.split_off(rows))),
+                        &group,
+                        fields.as_deref(),
+                        predicate.as_mut(),
+                    )? {
+                        Break(p) => p,
+                        Continue(p) => p.with_predicate(build(&group)?, predicate.as_mut())?,
+                    };
+                    if plan.selects_any() {
+                        kept.push(idx);
+                        parts.push((rows, plan.selection().cloned()));
+                    }
+                }
+                reader.row_groups = kept;
+                plan_builder = plan_builder.with_selection(if reader.row_groups.is_empty() {
+                    Some(Vec::new().into())
+                } else {
+                    parts.iter().any(|(_, s)| s.is_some()).then(|| {
+                        parts
+                            .into_iter()
+                            .map(|(r, s)| s.unwrap_or_else(|| vec![RowSelector::select(r)].into()))
+                            .collect()
+                    })
+                });
             }
         }
 

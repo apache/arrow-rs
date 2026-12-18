@@ -11,6 +11,18 @@ use arrow_schema::ArrowError;
 use arrow_select::filter::{SlicesIterator, filter_record_batch, prep_null_mask_filter};
 use std::fmt::{Debug, Formatter};
 
+/// Result of evaluating a predicate over all possible values in a column chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DictionaryPredicateResult {
+    /// Every row matches.
+    AllTrue,
+    /// No row matches.
+    AllFalse,
+    /// Evaluate the predicate on the selected rows.
+    Mixed,
+}
+
 /// A predicate operating on [`RecordBatch`]
 ///
 /// See also:
@@ -35,6 +47,29 @@ pub trait ArrowPredicate: Send + 'static {
     /// * `true`:the row should be returned
     /// * `false` or `null`: the row should not be returned
     fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError>;
+
+    /// Opt in for deterministic, row-local predicates without side effects.
+    fn supports_dictionary_pruning(&self) -> bool {
+        false
+    }
+
+    /// Evaluate distinct column values (plus null if needed) when pruning is enabled.
+    /// Overrides must return [`DictionaryPredicateResult::Mixed`] if unsure or empty.
+    fn evaluate_dictionary(
+        &mut self,
+        dictionary: RecordBatch,
+    ) -> Result<DictionaryPredicateResult, ArrowError> {
+        use DictionaryPredicateResult::*;
+        if dictionary.num_rows() == 0 {
+            return Ok(Mixed);
+        }
+        let f = evaluate_predicate(self, dictionary)?;
+        Ok(match f.true_count() {
+            0 => AllFalse,
+            n if n == f.len() => AllTrue,
+            _ => Mixed,
+        })
+    }
 }
 
 /// An [`ArrowPredicate`] created from an [`FnMut`] and a [`ProjectionMask`]
@@ -97,6 +132,7 @@ pub trait ArrowPredicate: Send + 'static {
 pub struct ArrowPredicateFn<F> {
     f: F,
     projection: ProjectionMask,
+    dictionary_pruning: bool,
 }
 
 impl<F> ArrowPredicateFn<F>
@@ -106,7 +142,17 @@ where
     /// Create a new [`ArrowPredicateFn`] that invokes `f` on the columns
     /// specified in `projection`.
     pub fn new(projection: ProjectionMask, f: F) -> Self {
-        Self { f, projection }
+        Self {
+            f,
+            projection,
+            dictionary_pruning: false,
+        }
+    }
+
+    /// Enable [dictionary pruning](ArrowPredicate::supports_dictionary_pruning).
+    pub fn with_dictionary_pruning(mut self) -> Self {
+        self.dictionary_pruning = true;
+        self
     }
 }
 
@@ -120,6 +166,10 @@ where
 
     fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError> {
         (self.f)(batch)
+    }
+
+    fn supports_dictionary_pruning(&self) -> bool {
+        self.dictionary_pruning
     }
 }
 
@@ -223,19 +273,19 @@ impl RowFilter {
     }
 }
 
-/// Restrict fusion to one top-level, non-repeated leaf to limit compaction costs.
 fn can_fuse_projection(projection: &ProjectionMask, parquet_schema: &SchemaDescriptor) -> bool {
-    let mut leaf_indices =
-        (0..parquet_schema.num_columns()).filter(|idx| projection.leaf_included(*idx));
-    let Some(leaf_idx) = leaf_indices.next() else {
-        return false;
-    };
-    if leaf_indices.next().is_some() {
-        return false;
-    }
+    single_leaf(projection, parquet_schema).is_some()
+}
 
-    let column = parquet_schema.column(leaf_idx);
-    column.path().parts().len() == 1 && column.max_rep_level() == 0
+pub(super) fn single_leaf(
+    projection: &ProjectionMask,
+    parquet_schema: &SchemaDescriptor,
+) -> Option<usize> {
+    let mut leaves = (0..parquet_schema.num_columns()).filter(|i| projection.leaf_included(*i));
+    let idx = leaves.next()?;
+    let col = parquet_schema.column(idx);
+    (leaves.next().is_none() && col.path().parts().len() == 1 && col.max_rep_level() == 0)
+        .then_some(idx)
 }
 
 /// Evaluate same-projection predicates in order on one decoded batch.
@@ -280,6 +330,12 @@ impl Debug for FusedPredicate {
 impl ArrowPredicate for FusedPredicate {
     fn projection(&self) -> &ProjectionMask {
         self.predicates[0].projection()
+    }
+
+    fn supports_dictionary_pruning(&self) -> bool {
+        self.predicates
+            .iter()
+            .all(|p| p.supports_dictionary_pruning())
     }
 
     fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError> {
@@ -329,7 +385,7 @@ impl ArrowPredicate for FusedPredicate {
 
 /// Validate the predicate result length and treat nulls as false.
 fn evaluate_predicate(
-    predicate: &mut dyn ArrowPredicate,
+    predicate: &mut (impl ArrowPredicate + ?Sized),
     batch: RecordBatch,
 ) -> Result<BooleanArray, ArrowError> {
     let input_rows = batch.num_rows();

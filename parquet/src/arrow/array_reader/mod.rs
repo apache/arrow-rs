@@ -47,6 +47,7 @@ pub use byte_array::make_byte_array_reader;
 // can PLAIN-decode a raw dictionary page without duplicating this logic.
 pub(crate) use byte_array::ByteArrayDecoderPlain;
 pub use byte_array_dictionary::make_byte_array_dictionary_reader;
+pub(crate) use byte_view_array::ByteViewArrayDecoderPlain;
 #[cfg_attr(not(feature = "experimental"), expect(unused_imports))]
 pub use byte_view_array::make_byte_view_array_reader;
 #[cfg_attr(not(feature = "experimental"), expect(unused_imports))]
