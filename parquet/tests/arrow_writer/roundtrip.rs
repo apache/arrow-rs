@@ -394,6 +394,60 @@ fn list_nested_nulls() {
 
 #[test]
 #[cfg_attr(miri, ignore)] // Takes too long
+fn list_converted_primitive_sliced() {
+    for precision in [9, 18] {
+        let limit = 10_i128.pow(u32::from(precision)) - 1;
+        let values = Decimal128Array::from(vec![
+            Some(999_999_999),
+            Some(17),
+            None,
+            Some(-limit),
+            Some(31),
+            None,
+            Some(limit),
+            Some(-999_999_999),
+        ])
+        .with_precision_and_scale(precision, 2)
+        .unwrap();
+        let item = Arc::new(Field::new_list_field(values.data_type().clone(), true));
+        let list = ListArray::new(
+            item,
+            OffsetBuffer::new(vec![0, 1, 4, 4, 6, 7, 8].into()),
+            Arc::new(values),
+            Some(vec![true, true, true, false, true, true].into()),
+        );
+        let sliced = list.slice(1, 4);
+        assert_eq!(sliced.values().len(), 8);
+        RoundTripTest::new(Arc::new(sliced)).run();
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Takes too long
+fn list_view_converted_primitive_overlapping() {
+    let item = Arc::new(Field::new_list_field(ArrowDataType::Int16, true));
+    let values = Arc::new(Int16Array::from(vec![
+        Some(-1),
+        None,
+        Some(3),
+        Some(4),
+        Some(-5),
+        Some(6),
+    ]));
+    let list = ListViewArray::new(
+        item,
+        vec![2, 0, 2, 1, 5, 0].into(),
+        vec![3, 3, 3, 0, 1, 2].into(),
+        values,
+        Some(vec![true, true, true, true, false, true].into()),
+    );
+    for array in [list.slice(0, 2), list] {
+        RoundTripTest::new(Arc::new(array)).run();
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Takes too long
 fn list_utf8_view_selective_padding_roundtrip() {
     let item = Arc::new(Field::new_list_field(ArrowDataType::Utf8View, true));
     let mut builder = ListBuilder::new(StringViewBuilder::new()).with_field(item);
