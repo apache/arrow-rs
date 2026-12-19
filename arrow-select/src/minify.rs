@@ -103,14 +103,20 @@ use crate::take::take;
 ///
 /// `minify` does not deduplicate dictionary values or merge equal runs.
 pub fn minify(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
-    minify_inner(array)
+    let minified = minify_inner(array)?;
+    // The `unsafe` constructors below skip validation. This check covers
+    // their preconditions in debug builds.
+    debug_assert!(minified.to_data().validate_full().is_ok());
+    Ok(minified)
 }
 
-// This module uses `::new_unchecked` constructors (matching `take`, `filter`,
-// and `interleave`) to avoid redundant O(n) / O(bytes) re-validation passes
-// (UTF-8, offset monotonicity, key/offset bounds, null counting) on data
-// derived from already-validated inputs. `RunArray::new_unchecked` is also
-// needed to preserve custom field names.
+// This module uses a `::new_unchecked` constructor only where the
+// `minify_kernels` benchmarks show a gain over the safe constructor. The
+// byte array and byte view constructors skip a check of the offsets or views
+// and of the UTF-8 bytes. `rebase_offsets` skips a check of offsets that it
+// reuses. `minify_union` skips a check of the dense union offsets that it
+// remaps. `RunArray::new_unchecked` keeps the field names of `data_type`,
+// which `RunArray::try_new` replaces with default names.
 fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     downcast_primitive_array! {
         array => Ok(Arc::new(minify_primitive(array))),
@@ -255,8 +261,7 @@ fn minify_bool_buffer(buffer: &BooleanBuffer) -> BooleanBuffer {
 fn minify_nulls(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
     let nulls = nulls.filter(|n| n.null_count() > 0)?;
     let buffer = minify_bool_buffer(nulls.inner());
-    // SAFETY: the bits and so the null count do not change
-    Some(unsafe { NullBuffer::new_unchecked(buffer, nulls.null_count()) })
+    Some(NullBuffer::new(buffer))
 }
 
 /// Returns offsets that start at zero, plus the child range that the
@@ -267,7 +272,8 @@ fn rebase_offsets<O: OffsetSizeTrait>(
     let start = offsets[0];
     let end = offsets[offsets.len() - 1];
     let offsets = if start == O::zero() {
-        // SAFETY: the offsets do not change
+        // SAFETY: `offsets` is a valid `OffsetBuffer`, and
+        // `minify_scalar_buffer` keeps its values
         unsafe { OffsetBuffer::new_unchecked(minify_scalar_buffer(offsets.inner())) }
     } else {
         offsets.clone().subtract(start)
@@ -375,7 +381,7 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
             values.as_union(),
             fields,
             ranges.iter().flat_map(|r| r.clone()),
-        )),
+        )?),
         // `take` keeps the child of a list view
         DataType::ListView(_) | DataType::LargeListView(_) => {
             let indices = ranges.iter().flat_map(|r| r.start as u64..r.end as u64);
@@ -436,8 +442,12 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
                 .iter()
                 .map(|(type_id, _)| gather_ranges(array.child(type_id).as_ref(), ranges))
                 .collect::<Result<Vec<_>, _>>()?;
-            // SAFETY: each row keeps its type id and its row in every child
-            Arc::new(unsafe { UnionArray::new_unchecked(fields.clone(), type_ids, None, children) })
+            Arc::new(UnionArray::try_new(
+                fields.clone(),
+                type_ids,
+                None,
+                children,
+            )?)
         }
         DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
             DataType::Int16 => gather_run(values.as_run::<Int16Type>(), ranges)?,
@@ -556,8 +566,7 @@ fn gather_offsets<O: OffsetSizeTrait>(
             }
         }
     }
-    // SAFETY: the offsets start at zero and never decrease
-    let offsets = unsafe { OffsetBuffer::new_unchecked(gathered.into()) };
+    let offsets = OffsetBuffer::new(gathered.into());
     (offsets, child_ranges)
 }
 
@@ -658,7 +667,7 @@ fn select_dense_union(
     array: &UnionArray,
     fields: &UnionFields,
     rows: impl Iterator<Item = usize> + Clone,
-) -> UnionArray {
+) -> Result<UnionArray, ArrowError> {
     let offsets = array.offsets().expect("dense union has offsets");
     let type_ids = rows.clone().map(|i| array.type_ids()[i]).collect();
     let offsets = rows.map(|i| offsets[i]).collect();
@@ -666,8 +675,7 @@ fn select_dense_union(
         .iter()
         .map(|(type_id, _)| Arc::clone(array.child(type_id)))
         .collect();
-    // SAFETY: each row keeps its type id and its offset into the same child
-    unsafe { UnionArray::new_unchecked(fields.clone(), type_ids, Some(offsets), children) }
+    UnionArray::try_new(fields.clone(), type_ids, Some(offsets), children)
 }
 
 /// Returns minified offsets and child for a list or map array.
@@ -724,7 +732,9 @@ fn minify_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> GenericByteArr
             (offsets, Buffer::from_vec(values))
         }
     };
-    // SAFETY: the offsets and values describe the same byte strings as before
+    // SAFETY: the offsets start at zero, never decrease and end at
+    // `values.len()`. Each valid row keeps its byte string from the valid
+    // input, and each null row has an empty range.
     unsafe { GenericByteArray::new_unchecked(offsets, values, minify_nulls(array.nulls())) }
 }
 
@@ -863,7 +873,8 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
     merge_small_view_buffers(old_buffers, &merged, &mut kept);
     if !null_views && kept.iter().all(|k| *k) {
         let views = minify_scalar_buffer(array.views());
-        // SAFETY: the views, data buffers and null bits stay the same
+        // SAFETY: the views, data buffers and null bits are those of the
+        // valid input
         return unsafe { GenericByteViewArray::new_unchecked(views, old_buffers.clone(), nulls) };
     }
 
@@ -1066,11 +1077,13 @@ fn minify_list_view<O: OffsetSizeTrait>(
             (offsets, sizes, values)
         }
     };
-    // SAFETY: every view of a valid row lies inside `values`, and null rows
-    // have an offset and a size of zero
-    Ok(Arc::new(unsafe {
-        GenericListViewArray::<O>::new_unchecked(Arc::clone(field), offsets, sizes, values, nulls)
-    }))
+    Ok(Arc::new(GenericListViewArray::<O>::try_new(
+        Arc::clone(field),
+        offsets,
+        sizes,
+        values,
+        nulls,
+    )?))
 }
 
 /// Dense unions keep only the child rows that a row references, in ascending
@@ -1089,10 +1102,12 @@ fn minify_union(
                 .iter()
                 .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref()))
                 .collect::<Result<Vec<_>, _>>()?;
-            // SAFETY: the type ids and the child rows they reference stay the same
-            Ok(Arc::new(unsafe {
-                UnionArray::new_unchecked(fields.clone(), type_ids, None, children)
-            }))
+            Ok(Arc::new(UnionArray::try_new(
+                fields.clone(),
+                type_ids,
+                None,
+                children,
+            )?))
         }
         UnionMode::Dense => {
             let old_offsets = array.offsets().expect("dense union has offsets");
@@ -1111,10 +1126,12 @@ fn minify_union(
                     .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref()))
                     .collect::<Result<Vec<_>, _>>()?;
                 let offsets = Some(minify_scalar_buffer(old_offsets));
-                // SAFETY: the type ids, offsets and child rows stay the same
-                return Ok(Arc::new(unsafe {
-                    UnionArray::new_unchecked(fields.clone(), type_ids, offsets, children)
-                }));
+                return Ok(Arc::new(UnionArray::try_new(
+                    fields.clone(),
+                    type_ids,
+                    offsets,
+                    children,
+                )?));
             }
             let children = fields
                 .iter()
@@ -1132,7 +1149,8 @@ fn minify_union(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let offsets = Some(ScalarBuffer::from(offsets));
-            // SAFETY: each offset indexes the child row that `gather_ranges` kept for it
+            // SAFETY: each row keeps its type id, and its new offset indexes
+            // the child row that `gather_ranges` copied for it
             Ok(Arc::new(unsafe {
                 UnionArray::new_unchecked(fields.clone(), type_ids, offsets, children)
             }))
@@ -1213,11 +1231,7 @@ fn minify_dictionary<K: ArrowDictionaryKeyType>(
     let array = garbage_collect_values(array)?;
     let keys = minify_primitive(array.keys());
     let values = minify_inner(array.values().as_ref())?;
-    // SAFETY: `garbage_collect_values` returns valid keys, and `minify`
-    // keeps the keys and the length of the values
-    Ok(Arc::new(unsafe {
-        DictionaryArray::<K>::new_unchecked(keys, values)
-    }))
+    Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
 }
 
 /// Like [`garbage_collect_dictionary`], but copies the values with
