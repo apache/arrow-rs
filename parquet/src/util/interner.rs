@@ -122,19 +122,26 @@ mod tests {
         fn check<T: ParquetValueType>(values: &[T], distinct: impl Fn(usize) -> T) {
             let mut interner = Interner::new(Values(Vec::new()));
             let capacity = interner.dedup.capacity();
+
+            // Each distinct bit pattern gets one key, in first-seen order.
             for (key, value) in values.iter().enumerate() {
                 assert_eq!(interner.intern(value), key);
                 assert_eq!(interner.intern(value), key);
             }
+
+            // Force a rehash by adding enough new values to exceed the initial capacity.
             for i in 1..=capacity {
                 assert_eq!(interner.intern(&distinct(i)), values.len() + i - 1);
             }
             assert!(interner.dedup.capacity() > capacity);
+
+            // Lookup must still find the original keys, even in reverse order.
             for (key, value) in values.iter().enumerate().rev() {
                 assert_eq!(interner.intern(value), key);
             }
         }
 
+        // Signed zeros and NaNs with different payloads must get distinct keys.
         check(
             &[
                 0.0,
@@ -153,8 +160,13 @@ mod tests {
             ],
             |i| i as f64,
         );
+
         check(&[i32::MIN, -1, 0, i32::MAX], |i| i as i32);
+
+        // Generate values that differ only in their upper 32 bits.
         check(&[i64::MIN, -1, 0, i64::MAX], |i| (i as i64) << 32);
+
+        // Byte arrays with a common prefix but different lengths must get distinct keys.
         check(
             &[0, 4, 8, 12, 16].map(|len| ByteArray::from(vec![0; len])),
             |i| ByteArray::from(i.to_le_bytes().to_vec()),
