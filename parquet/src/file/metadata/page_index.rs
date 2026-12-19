@@ -232,6 +232,16 @@ pub trait PageIndexProvider: Send + Sync + std::fmt::Debug {
         )
     }
 
+    /// Returns the number of bytes allocated on the heap by this provider.
+    ///
+    /// Exclude the provider itself and the `Arc` wrapper. [`ParquetMetaData::memory_size`]
+    /// already counts both. The default implementation returns `0`.
+    ///
+    /// [`ParquetMetaData::memory_size`]: crate::file::metadata::ParquetMetaData::memory_size
+    fn heap_size(&self) -> usize {
+        0
+    }
+
     /// Returns a reference to the trait object as `&dyn Any` for downcasting
     ///
     /// This allows downcasting to concrete types when needed (e.g., for serialization)
@@ -547,6 +557,10 @@ impl PageIndexProvider for PageIndex {
             .as_ref()?
             .get(row_group_idx, column_idx)
             .ok()?
+    }
+
+    fn heap_size(&self) -> usize {
+        HeapSize::heap_size(self)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
