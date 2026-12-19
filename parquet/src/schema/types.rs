@@ -1410,11 +1410,20 @@ fn check_logical_type(logical_type: Option<&LogicalType>) -> Result<()> {
 
 // The schema is decoded and later walked by recursion, so its depth bounds stack
 // use. Real schemas are far shallower; an untrusted footer can be much deeper.
-const MAX_SCHEMA_DEPTH: usize = 128;
+pub(crate) const DEFAULT_MAX_SCHEMA_DEPTH: usize = 128;
 
 // convert thrift decoded array of `SchemaElement` into this crate's representation of
 // parquet types. this function consumes `elements`.
 pub(crate) fn parquet_schema_from_array(elements: Vec<SchemaElement<'_>>) -> Result<TypePtr> {
+    parquet_schema_from_array_with_max_depth(elements, DEFAULT_MAX_SCHEMA_DEPTH)
+}
+
+/// Like [`parquet_schema_from_array`], with a caller supplied limit on how
+/// deeply the schema may nest
+pub(crate) fn parquet_schema_from_array_with_max_depth(
+    elements: Vec<SchemaElement<'_>>,
+    max_depth: usize,
+) -> Result<TypePtr> {
     let mut index = 0;
     let num_elements = elements.len();
     let mut schema_nodes = Vec::with_capacity(1); // there should only be one element when done
@@ -1423,7 +1432,7 @@ pub(crate) fn parquet_schema_from_array(elements: Vec<SchemaElement<'_>>) -> Res
     let mut elements = elements.into_iter();
 
     while index < num_elements {
-        let t = schema_from_array_helper(&mut elements, num_elements, index, 0)?;
+        let t = schema_from_array_helper(&mut elements, num_elements, index, 0, max_depth)?;
         index = t.0;
         schema_nodes.push(t.1);
     }
@@ -1447,11 +1456,12 @@ fn schema_from_array_helper(
     num_elements: usize,
     index: usize,
     depth: usize,
+    max_depth: usize,
 ) -> Result<(usize, TypePtr)> {
-    if depth > MAX_SCHEMA_DEPTH {
+    if depth > max_depth {
         return Err(general_err!(
             "Schema nesting depth exceeds the maximum of {}",
-            MAX_SCHEMA_DEPTH
+            max_depth
         ));
     }
 
@@ -1542,8 +1552,13 @@ fn schema_from_array_helper(
             let mut fields = Vec::with_capacity(num_children);
             let mut next_index = index + 1;
             for _ in 0..num_children {
-                let child_result =
-                    schema_from_array_helper(elements, num_elements, next_index, depth + 1)?;
+                let child_result = schema_from_array_helper(
+                    elements,
+                    num_elements,
+                    next_index,
+                    depth + 1,
+                    max_depth,
+                )?;
                 next_index = child_result.0;
                 fields.push(child_result.1);
             }
@@ -2910,13 +2925,13 @@ mod tests {
 
     #[test]
     fn test_parquet_schema_from_array_accepts_max_depth() {
-        let elements = nested_schema_elements(MAX_SCHEMA_DEPTH - 1);
+        let elements = nested_schema_elements(DEFAULT_MAX_SCHEMA_DEPTH - 1);
         parquet_schema_from_array(elements).unwrap();
     }
 
     #[test]
     fn test_parquet_schema_from_array_rejects_excessive_depth() {
-        let elements = nested_schema_elements(MAX_SCHEMA_DEPTH);
+        let elements = nested_schema_elements(DEFAULT_MAX_SCHEMA_DEPTH);
         let err = parquet_schema_from_array(elements).unwrap_err().to_string();
         assert!(
             err.contains("Schema nesting depth exceeds the maximum of 128"),

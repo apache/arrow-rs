@@ -1457,3 +1457,21 @@ fn test_read_schema_past_max_depth_on_small_stack() {
         "{err}"
     );
 }
+
+#[test]
+fn test_max_schema_depth_option() {
+    let load = |data: &Bytes, max_depth| {
+        let options = ArrowReaderOptions::new().with_max_schema_depth(max_depth);
+        ArrowReaderMetadata::load(data, options)
+    };
+
+    // 128 structs plus the leaf: one level past the default limit
+    let data = write_nested_structs(128);
+    load(&data, 129).unwrap();
+
+    let err = load(&data, 64).unwrap_err().to_string();
+    assert!(
+        err.contains("Schema nesting depth exceeds the maximum of 64"),
+        "{err}"
+    );
+}
