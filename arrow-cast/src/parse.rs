@@ -157,6 +157,8 @@ impl TimestampParser {
 /// * `1997-01-31 092656`               # close to RCF3339, no fractional seconds
 /// * `1997-01-31 092656+04:00`         # close to RCF3339, no fractional seconds or time separator
 /// * `1997-01-31`                      # close to RCF3339, only date no time
+/// * `+10999-12-31T09:26:56.123Z`      # ISO8601 year with more than four digits, needs a sign
+/// * `-0001-01-31T09:26:56.123Z`       # ISO8601 year before 0000
 ///
 /// [IANA timezones] are only supported if the `arrow-array/chrono-tz` or `arrow-array/jiff` feature is enabled
 ///
@@ -198,8 +200,23 @@ pub fn string_to_datetime<T: TimeZone>(timezone: &T, s: &str) -> Result<DateTime
         return Err(err("timestamp must contain at least 10 characters"));
     }
 
+    // A signed extended year such as "+10999-12-31" makes the date longer; skip the
+    // extra bytes so the time and timezone are found at the usual offsets
+    let (extended_date, skip) = match bytes[0] {
+        b'+' | b'-' => {
+            let (date, len) = parse_extended_date(s).ok_or_else(|| err("error parsing date"))?;
+            // len("YYYY-MM-DD") = 10, so skip bytes beyond this format
+            (Some(date), len - 10)
+        }
+        _ => (None, 0),
+    };
+    let bytes = &bytes[skip..];
+
     let parser = TimestampParser::new(bytes);
-    let date = parser.date().ok_or_else(|| err("error parsing date"))?;
+    let date = match extended_date {
+        Some(date) => date,
+        None => parser.date().ok_or_else(|| err("error parsing date"))?,
+    };
     if bytes.len() == 10 {
         let datetime = date.and_time(NaiveTime::MIN);
         return resolve_local_datetime(timezone, &datetime)
@@ -230,7 +247,7 @@ pub fn string_to_datetime<T: TimeZone>(timezone: &T, s: &str) -> Result<DateTime
     }
 
     // Parse remainder of string as timezone
-    let parsed_tz: Tz = s[tz_offset..].trim_start().parse()?;
+    let parsed_tz: Tz = s[skip + tz_offset..].trim_start().parse()?;
     let parsed = resolve_local_datetime(&parsed_tz, &datetime)
         .ok_or_else(|| err("error computing timezone offset"))?;
 
@@ -695,8 +712,17 @@ const ERR_NANOSECONDS_NOT_SUPPORTED: &str = "The dates that can be represented a
 ///
 /// The caller must have already verified that `string` begins with `+` or `-`;
 /// the year must have at least 4 digits. Returns `None` if the shape is
-/// malformed or any component fails to parse numerically.
+/// malformed or any component is not made of ASCII digits only.
 fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
+    // Month or day: one or two ASCII digits, like the unsigned `parse_date` forms.
+    // `str::parse` alone would accept a leading `+` or any number of digits.
+    fn parse_digits(field: &str) -> Option<u32> {
+        if !(1..=2).contains(&field.len()) || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    }
+
     debug_assert!(string.starts_with('+') || string.starts_with('-'));
     // Skip the sign and look for the hyphen that terminates the year digits.
     // Per ISO 8601 the unsigned year part must be at least 4 digits.
@@ -711,9 +737,23 @@ fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
     // The remainder should begin with a '-' which we strip off, leaving the month-day part.
     let remainder = string[hyphen + 1..].strip_prefix('-')?;
     let mut parts = remainder.splitn(2, '-');
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = parse_digits(parts.next()?)?;
+    let day: u32 = parse_digits(parts.next()?)?;
     Some((year, month, day))
+}
+
+/// Parse the signed extended-year date (`±YYYY[Y...]-MM-DD`) at the start of
+/// `string`, returning the date and its length in bytes
+fn parse_extended_date(string: &str) -> Option<(NaiveDate, usize)> {
+    // The sign, the year digits, then "-MM-DD"
+    let len = string[1..].find('-')? + 7;
+    let date = string.get(..len)?;
+    // The fixed length only holds for exactly two month and two day digits
+    if date.as_bytes()[len - 3] != b'-' {
+        return None;
+    }
+    let (year, month, day) = parse_extended_ymd(date)?;
+    Some((NaiveDate::from_ymd_opt(year, month, day)?, len))
 }
 
 fn parse_date(string: &str) -> Option<NaiveDate> {
@@ -1986,6 +2026,50 @@ mod tests {
     }
 
     #[test]
+    fn string_to_timestamp_extended_year() {
+        let datetime = |y, m, d, h, min, s, milli| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_milli_opt(h, min, s, milli)
+                .unwrap()
+        };
+        let cases = [
+            ("+10999-12-31T00:00:00", datetime(10999, 12, 31, 0, 0, 0, 0)),
+            (
+                "+10999-12-31 23:59:59.123Z",
+                datetime(10999, 12, 31, 23, 59, 59, 123),
+            ),
+            ("-0001-01-01T00:00:00.123", datetime(-1, 1, 1, 0, 0, 0, 123)),
+            ("-0001-01-01T00:00:00-05:00", datetime(-1, 1, 1, 5, 0, 0, 0)),
+            (
+                "+57216-08-06T00:59:13Z",
+                datetime(57216, 8, 6, 0, 59, 13, 0),
+            ),
+            (
+                "+10000-01-01T09:26 +01:00",
+                datetime(10000, 1, 1, 8, 26, 0, 0),
+            ),
+            ("-0001-01-01", datetime(-1, 1, 1, 0, 0, 0, 0)),
+        ];
+        for (case, expected) in cases {
+            let custom = string_to_datetime(&Utc, case).unwrap();
+            assert_eq!(expected, custom.naive_utc(), "{case}");
+        }
+
+        // Date64 strings longer than 10 characters are parsed as timestamps
+        let cases = [
+            ("-0001-01-01", -1),
+            ("+10000-01-01", 10000),
+            ("+10000-01-01T00:00:00", 10000),
+        ];
+        for (case, year) in cases {
+            let date = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+            let expected = date.and_time(NaiveTime::MIN).and_utc().timestamp_millis();
+            assert_eq!(Date64Type::parse(case), Some(expected), "{case}");
+        }
+    }
+
+    #[test]
     fn string_to_timestamp_without_seconds() {
         let cases = [
             ("2025-08-14T00:00Z", (2025, 8, 14, 0, 0)),
@@ -2026,6 +2110,16 @@ mod tests {
             ("1997-01-10T09:26:Z", "error parsing time"),
             ("1997-01-10T09:26.5Z", "error parsing time"),
             ("1997-01-10T09:61Z", "error parsing time"),
+            ("+999-01-01T00:00:00", "error parsing date"),
+            ("-0001-02-30T00:00:00", "error parsing date"),
+            ("+10999-12-31H00:00:00", "invalid timestamp separator"),
+            ("+10999-12-31T25:00:00", "error parsing time"),
+            ("+10999-+1-01T00:00:00", "error parsing date"),
+            ("+10999-01-+1T00:00:00", "error parsing date"),
+            ("++1999-01-01T00:00:00", "error parsing date"),
+            ("+-1999-01-01T00:00:00", "error parsing date"),
+            ("+10999-1-011T00:00:00", "error parsing date"),
+            ("+10999-011-1T00:00:00", "error parsing date"),
         ];
 
         for (s, ctx) in cases {
@@ -2171,6 +2265,19 @@ mod tests {
         assert_eq!(Date32Type::parse("+2739877-02-30"), None);
         assert_eq!(Date32Type::parse("+2739877-13-01"), None);
         assert_eq!(Date32Type::parse("-2739877-02-30"), None);
+        // Month, day and year must be ASCII digits: a sign inside a field is
+        // not the extended-year form.
+        for input in [
+            "+10999-+1-01",
+            "+10999-01-+1",
+            "++1999-01-01",
+            "+-1999-01-01",
+            "+10999-1-011",
+            "+10999-011-1",
+            "+10999-001-01",
+        ] {
+            assert_eq!(Date32Type::parse(input), None, "input: {input}");
+        }
     }
 
     #[test]
