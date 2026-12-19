@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_FULL_SCANS_BEFORE_CACHING"],"fn":["write_offset"],"struct":["ReadOnlyMetadataBuilder","WritableMetadataBuilder"],"trait":["MetadataBuilder"]};

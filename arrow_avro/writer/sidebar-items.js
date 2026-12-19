@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["writer_avro_schema"],"mod":["encoder","format"],"struct":["EncodedRows","Encoder","Writer","WriterBuilder"],"type":["AvroStreamWriter","AvroWriter"]};
