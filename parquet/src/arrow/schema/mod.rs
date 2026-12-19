@@ -296,7 +296,9 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
         parse_key_value_metadata(parquet_file_schema.key_value_metadata).unwrap_or_default();
     let maybe_schema = metadata
         .remove(super::ARROW_SCHEMA_META_KEY)
-        .map(|value| get_arrow_schema_from_metadata(&value, arrow_schema_options.max_arrow_schema_fb_depth))
+        .map(|value| {
+            get_arrow_schema_from_metadata(&value, arrow_schema_options.max_arrow_schema_fb_depth)
+        })
         .transpose()?;
 
     // Add the Arrow metadata to the Parquet metadata skipping keys that collide
