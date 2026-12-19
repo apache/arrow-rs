@@ -241,7 +241,8 @@ impl ParquetMetaData {
     ///    [`Arc`]-wrapped page index provider. Therefore, the same allocation may be counted by
     ///    multiple metadata values or when the provider is also retained in an external cache.
     ///
-    /// 4. Does not include heap memory used by custom [`PageIndexProvider`] implementations.
+    /// 4. Custom [`PageIndexProvider`] implementations should override
+    ///    [`PageIndexProvider::heap_size`] to include their heap allocations in this estimate.
     ///
     /// 5. Does not include any allocator overheads.
     pub fn memory_size(&self) -> usize {

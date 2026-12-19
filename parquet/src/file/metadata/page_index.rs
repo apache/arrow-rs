@@ -234,8 +234,10 @@ pub trait PageIndexProvider: Send + Sync + std::fmt::Debug {
 
     /// Returns the number of bytes allocated on the heap by this provider.
     ///
-    /// The default implementation returns `0`, preserving the memory accounting
-    /// behavior of existing custom providers.
+    /// Exclude the provider itself and the `Arc` wrapper. [`ParquetMetaData::memory_size`]
+    /// already counts both. The default implementation returns `0`.
+    ///
+    /// [`ParquetMetaData::memory_size`]: crate::file::metadata::ParquetMetaData::memory_size
     fn heap_size(&self) -> usize {
         0
     }
