@@ -401,6 +401,10 @@ impl StructArray {
             .fields
             .iter()
             .map(|child| {
+                // NullArray cannot carry a null buffer, so leave it as is
+                if child.data_type() == &DataType::Null {
+                    return Arc::clone(child);
+                }
                 let merged = NullBuffer::union(Some(struct_nulls), child.nulls());
                 // SAFETY: We only make the null buffer more restrictive (adding nulls).
                 // All data buffers and child data remain unchanged.
@@ -1355,5 +1359,22 @@ mod tests {
 
         assert!(fields[0].is_nullable()); // was false, now true
         assert!(fields[1].is_nullable()); // was true, stays true
+    }
+
+    #[test]
+    fn test_flatten_null_child() {
+        let child = Arc::new(NullArray::new(3)) as ArrayRef;
+        let struct_nulls = NullBuffer::new(BooleanBuffer::from(vec![true, false, true]));
+        let sa = StructArray::new(
+            Fields::from(vec![Field::new("a", DataType::Null, true)]),
+            vec![child],
+            Some(struct_nulls),
+        );
+
+        let (fields, columns) = sa.flatten();
+
+        assert_eq!(fields[0].data_type(), &DataType::Null);
+        assert_eq!(columns[0].data_type(), &DataType::Null);
+        assert_eq!(columns[0].len(), 3);
     }
 }
