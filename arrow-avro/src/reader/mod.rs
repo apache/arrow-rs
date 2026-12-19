@@ -1336,6 +1336,7 @@ impl ReaderBuilder {
             block_data: Vec::new(),
             block_count: 0,
             block_cursor: 0,
+            pending_sync_mismatch: false,
             finished: false,
         })
     }
@@ -1377,6 +1378,7 @@ pub struct Reader<R: BufRead> {
     block_data: Vec<u8>,
     block_count: usize,
     block_cursor: usize,
+    pending_sync_mismatch: bool,
     finished: bool,
 }
 
@@ -1392,11 +1394,21 @@ impl<R: BufRead> Reader<R> {
         &self.header
     }
 
+    fn finish_with_sync_error(&mut self) -> AvroError {
+        self.pending_sync_mismatch = false;
+        self.finished = true;
+        AvroError::ParseError("Avro block sync marker does not match file header".to_string())
+    }
+
     /// Reads the next `RecordBatch` from the Avro file, or `Ok(None)` on EOF.
     ///
     /// Batches are bounded by `batch_size`; a single OCF block may yield multiple batches,
     /// and a batch may also span multiple blocks.
     fn read(&mut self) -> Result<Option<RecordBatch>, AvroError> {
+        if self.pending_sync_mismatch {
+            return Err(self.finish_with_sync_error());
+        }
+
         'outer: while !self.finished && !self.decoder.batch_is_full() {
             while self.block_cursor == self.block_data.len() {
                 let buf = self.reader.fill_buf()?;
@@ -1408,11 +1420,13 @@ impl<R: BufRead> Reader<R> {
                 let consumed = self.block_decoder.decode(buf)?;
                 self.reader.consume(consumed);
                 if let Some(block) = self.block_decoder.flush() {
-                    // Successfully decoded a block.
                     if block.sync != self.header.sync() {
-                        return Err(AvroError::ParseError(
-                            "Avro block sync marker does not match file header".to_string(),
-                        ));
+                        // Only rows from earlier blocks have been decoded at this point.
+                        if let Some(batch) = self.decoder.flush_block()? {
+                            self.pending_sync_mismatch = true;
+                            return Ok(Some(batch));
+                        }
+                        return Err(self.finish_with_sync_error());
                     }
                     self.block_data = if let Some(ref codec) = self.header.compression()? {
                         let decompressed: Vec<u8> = codec.decompress(&block.data)?;
@@ -1558,6 +1572,31 @@ mod test {
         let col = batches[0].column(0).as_string_view();
         assert_eq!(col.null_count(), 2);
         assert_eq!(col, &StringViewArray::from(values));
+    }
+
+    #[rstest]
+    #[case(1)]
+    #[case(2)]
+    fn test_rows_before_sync_marker_mismatch(#[case] batch_size: usize) {
+        let rows = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let blocks = [0, 1, 2].map(|i| rows.slice(i, 1));
+        let mut bytes = write_ocf(&rows.schema(), &blocks);
+
+        // Corrupt the second block's marker, leaving a valid block after it.
+        let (prefix, sync) = bytes.split_last_chunk::<16>().unwrap();
+        let pos = prefix.windows(sync.len()).rposition(|w| w == sync).unwrap();
+        bytes[pos] ^= 1;
+
+        let mut reader = ReaderBuilder::new()
+            .with_batch_size(batch_size)
+            .build(bytes.as_slice())
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.column(0).as_primitive::<Int32Type>().values(), &[1]);
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(err.to_string().contains("sync marker"), "{err}");
+        assert!(reader.next().is_none());
+        assert!(reader.next().is_none());
     }
 
     #[test]
