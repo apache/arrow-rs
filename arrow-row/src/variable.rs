@@ -7,7 +7,7 @@ use arrow_array::types::ByteArrayType;
 use arrow_array::*;
 use arrow_buffer::bit_util::ceil;
 use arrow_buffer::{
-    ArrowNativeType, BooleanBuffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer,
+    ArrowNativeType, BooleanBuffer, Buffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer,
 };
 use arrow_data::MAX_INLINE_VIEW_LEN;
 use arrow_schema::{ArrowError, SortOptions};
@@ -301,6 +301,10 @@ pub fn decode_binary<I: OffsetSizeTrait>(
     })
 }
 
+/// The most bytes one data buffer of a view array can hold, since a view
+/// addresses its value with a 32 bit offset into that buffer
+const MAX_VIEW_BUFFER_LEN: usize = i32::MAX as usize;
+
 fn decode_binary_view_inner<const VALIDATE_UTF8: bool>(
     rows: &mut [&[u8]],
     options: SortOptions,
@@ -321,15 +325,21 @@ fn decode_binary_view_inner<const VALIDATE_UTF8: bool>(
             inline_capacity += len;
         }
     }
-    // Every view offset is at most the total length of the non-inlined values,
-    // so checking it once here keeps the offsets below within the `i32` range
-    // the Arrow spec requires
+
+    // One buffer only reaches as far as a 32 bit offset, so values that do not
+    // all fit it are decoded onto as many buffers as they need
     let long_values_len = values_capacity - inline_str_max_len;
-    if long_values_len > i32::MAX as usize {
-        return Err(ArrowError::InvalidArgumentError(format!(
-            "{long_values_len} bytes of non-inlined values too long to decode into a view array with a single data buffer"
-        )));
+    if long_values_len > MAX_VIEW_BUFFER_LEN {
+        return decode_binary_view_rolling::<VALIDATE_UTF8>(
+            rows,
+            options,
+            nulls,
+            long_values_len,
+            inline_capacity,
+            MAX_VIEW_BUFFER_LEN,
+        );
     }
+
     let mut values = MutableBuffer::try_with_capacity(values_capacity)
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     let mut view_utf8_validation_buffer = if VALIDATE_UTF8 {
@@ -380,10 +390,100 @@ fn decode_binary_view_inner<const VALIDATE_UTF8: bool>(
     Ok(unsafe { BinaryViewArray::new_unchecked(views.into(), [values.into()].into(), nulls) })
 }
 
+/// Decodes rows whose values outgrow one data buffer, rolling onto the next one
+/// as the current buffer runs out of offsets to address them with.
+///
+/// `max_buffer_len` is a parameter so tests can force a roll without decoding
+/// two gigabytes.
+fn decode_binary_view_rolling<const VALIDATE_UTF8: bool>(
+    rows: &mut [&[u8]],
+    options: SortOptions,
+    nulls: Option<NullBuffer>,
+    long_values_len: usize,
+    inline_capacity: usize,
+    max_buffer_len: usize,
+) -> Result<BinaryViewArray, ArrowError> {
+    let len = rows.len();
+    let inline_str_max_len = MAX_INLINE_VIEW_LEN as usize;
+
+    // Like the single buffer path, each buffer has room for one short string
+    let new_buffer = |remaining: usize| {
+        MutableBuffer::try_with_capacity(remaining.min(max_buffer_len) + inline_str_max_len)
+            .map_err(|e| ArrowError::MemoryError(e.to_string()))
+    };
+
+    let mut remaining = long_values_len;
+    let mut completed: Vec<Buffer> = Vec::new();
+    let mut values = new_buffer(remaining)?;
+    let mut view_utf8_validation_buffer = if VALIDATE_UTF8 {
+        Vec::with_capacity(inline_capacity)
+    } else {
+        Vec::new()
+    };
+
+    let null_sentinel = null_sentinel(options);
+    let mut views = vec![0_u128; len];
+    for (i, row) in rows.iter_mut().enumerate() {
+        let decoded_len = decoded_len(row, options);
+        if decoded_len > inline_str_max_len {
+            // A view addresses a single buffer, so a value cannot be split
+            if decoded_len > max_buffer_len {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "{decoded_len} byte value too long to decode into a view array, one data buffer addresses at most {max_buffer_len} bytes"
+                )));
+            }
+            if values.len() + decoded_len > max_buffer_len {
+                if VALIDATE_UTF8 {
+                    std::str::from_utf8(&values).unwrap();
+                }
+                let full = std::mem::replace(&mut values, new_buffer(remaining)?);
+                completed.push(full.into());
+            }
+            remaining -= decoded_len;
+        }
+
+        let start_offset = values.len();
+        let offset = decode_blocks(row, options, |b| values.extend_from_slice(b));
+        if row[0] == null_sentinel {
+            debug_assert_eq!(offset, 1);
+            debug_assert_eq!(start_offset, values.len());
+        } else {
+            // Safety: we just appended the data to the end of the buffer
+            let val = unsafe { values.get_unchecked_mut(start_offset..) };
+
+            if options.descending {
+                val.iter_mut().for_each(|o| *o = !*o);
+            }
+
+            views[i] = make_view(val, completed.len() as u32, start_offset as u32);
+
+            if decoded_len <= inline_str_max_len {
+                if VALIDATE_UTF8 {
+                    view_utf8_validation_buffer.extend_from_slice(val);
+                }
+                values.truncate(start_offset);
+            }
+        }
+        *row = &row[offset..];
+    }
+
+    if VALIDATE_UTF8 {
+        std::str::from_utf8(&values).unwrap();
+        std::str::from_utf8(&view_utf8_validation_buffer).unwrap();
+    }
+
+    completed.push(values.into());
+
+    // SAFETY:
+    // Valid by construction above
+    Ok(unsafe { BinaryViewArray::new_unchecked(views.into(), completed.into(), nulls) })
+}
+
 /// Decodes a binary view array from `rows` with the provided `options`
 ///
-/// Returns an error if the non-inlined values are longer than `i32::MAX` bytes,
-/// the most a single data buffer can address
+/// Values are spread over as many data buffers as they need. Returns an error if
+/// a single value is longer than `i32::MAX` bytes, the most one data buffer can
+/// address
 pub fn decode_binary_view(
     rows: &mut [&[u8]],
     options: SortOptions,
@@ -420,8 +520,9 @@ pub unsafe fn decode_string<I: OffsetSizeTrait>(
 ///
 /// The row must contain valid UTF-8 data
 ///
-/// Returns an error if the non-inlined values are longer than `i32::MAX` bytes,
-/// the most a single data buffer can address
+/// Values are spread over as many data buffers as they need. Returns an error if
+/// a single value is longer than `i32::MAX` bytes, the most one data buffer can
+/// address
 pub unsafe fn decode_string_view(
     rows: &mut [&[u8]],
     options: SortOptions,
@@ -444,5 +545,111 @@ pub fn decode_null_value(rows: &mut [&[u8]], options: SortOptions) {
         debug_assert_eq!(row[0], sentinel1, "Expected NULL_VALUE_SENTINEL at byte 0");
         debug_assert_eq!(row[1], sentinel2, "Expected NULL_VALUE_SENTINEL at byte 1");
         *row = &row[2..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RowConverter, SortField};
+    use arrow_array::StringViewArray;
+    use arrow_schema::DataType;
+    use std::sync::Arc;
+
+    fn encode(values: &StringViewArray, options: SortOptions) -> Vec<Vec<u8>> {
+        let field = SortField::new_with_options(DataType::Utf8View, options);
+        let converter = RowConverter::new(vec![field]).unwrap();
+        let rows = converter
+            .convert_columns(&[Arc::new(values.clone()) as _])
+            .unwrap();
+        rows.iter().map(|row| row.as_ref().to_vec()).collect()
+    }
+
+    /// Decodes with the rolling path, with a buffer length a test can reach
+    fn decode_rolling(
+        rows: &mut [&[u8]],
+        options: SortOptions,
+        cap: usize,
+    ) -> Result<BinaryViewArray, ArrowError> {
+        let inline_str_max_len = MAX_INLINE_VIEW_LEN as usize;
+        let nulls = decode_nulls_sentinel(rows, options)?;
+        let mut long_values_len = 0;
+        let mut inline_capacity = 0;
+        for row in rows.iter() {
+            let len = decoded_len(row, options);
+            if len > inline_str_max_len {
+                long_values_len += len;
+            } else {
+                inline_capacity += len;
+            }
+        }
+        decode_binary_view_rolling::<true>(
+            rows,
+            options,
+            nulls,
+            long_values_len,
+            inline_capacity,
+            cap,
+        )
+    }
+
+    fn roundtrip(values: &StringViewArray, options: SortOptions, cap: usize) -> StringViewArray {
+        let encoded = encode(values, options);
+        let mut rows: Vec<&[u8]> = encoded.iter().map(|row| row.as_slice()).collect();
+        let decoded = decode_rolling(&mut rows, options, cap).unwrap();
+        unsafe { decoded.to_string_view_unchecked() }
+    }
+
+    #[test]
+    fn values_past_the_buffer_length_roll_onto_the_next_buffer() {
+        let values = StringViewArray::from(vec![
+            Some("the quick brown fox jumped"),
+            None,
+            Some("inline"),
+            Some("over the lazy dog and kept going"),
+            Some(""),
+            Some("and a third one longer than inline"),
+        ]);
+
+        for descending in [false, true] {
+            for nulls_first in [false, true] {
+                let options = SortOptions {
+                    descending,
+                    nulls_first,
+                };
+                let decoded = roundtrip(&values, options, 40);
+                assert!(
+                    decoded.data_buffers().len() > 1,
+                    "expected a roll, got {} buffer",
+                    decoded.data_buffers().len()
+                );
+                assert_eq!(
+                    decoded.iter().collect::<Vec<_>>(),
+                    values.iter().collect::<Vec<_>>(),
+                    "descending={descending} nulls_first={nulls_first}"
+                );
+
+                let decoded = roundtrip(&values, options, 4096);
+                assert_eq!(decoded.data_buffers().len(), 1);
+                assert_eq!(
+                    decoded.iter().collect::<Vec<_>>(),
+                    values.iter().collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_value_longer_than_a_whole_buffer_is_an_error() {
+        let values = StringViewArray::from(vec![Some("a value longer than the cap below")]);
+        let encoded = encode(&values, SortOptions::default());
+        let mut rows: Vec<&[u8]> = encoded.iter().map(|row| row.as_slice()).collect();
+        let err = decode_rolling(&mut rows, SortOptions::default(), 20)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("too long to decode into a view array"),
+            "{err}"
+        );
     }
 }
