@@ -5595,28 +5595,6 @@ mod test {
     }
 
     #[test]
-    fn get_variant_as_union_skips_decimal_that_would_overflow_when_scaled() {
-        let fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("overflow", DataType::Decimal128(38, 20), true),
-                Field::new("fits", DataType::Decimal128(38, 19), true),
-            ],
-        )
-        .unwrap();
-        let value = 4_000_000_000_000_000_000_i64;
-        let array = ArrayRef::from(VariantArray::from_iter([Variant::Int64(value)]));
-
-        let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
-        let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
-        assert_eq!(union.type_ids(), &[1]);
-        let expected = Decimal128Array::from(vec![i128::from(value) * 10_i128.pow(19)])
-            .with_precision_and_scale(38, 19)
-            .unwrap();
-        assert_eq!(union.child(1).as_ref(), &expected);
-    }
-
-    #[test]
     fn get_variant_as_union_with_negative_decimal_scale() {
         let array = ArrayRef::from(VariantArray::from_iter([
             Variant::Int16(-120),

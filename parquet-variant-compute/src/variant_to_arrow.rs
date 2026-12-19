@@ -778,13 +778,9 @@ impl<'a> UnionVariantToArrowRowBuilder<'a> {
             self.append_null()?;
             return Ok(false);
         }
-        let canonical = match value {
-            // Preserve signed zeros and NaN payloads in the output.
-            Variant::Float(_) | Variant::Double(_) => value.clone(),
-            _ => value.canonical_primitive(),
-        };
-        match self.select_child(&canonical) {
-            Some(index) => self.append_to_child(index, Some(&canonical)),
+        // Rank by canonical value and let the child convert the original value.
+        match self.select_child(&value.canonical_primitive()) {
+            Some(index) => self.append_to_child(index, Some(value)),
             None if self.cast_options.safe => {
                 self.append_null()?;
                 Ok(false)
