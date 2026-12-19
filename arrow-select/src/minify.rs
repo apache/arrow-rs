@@ -759,7 +759,7 @@ struct ViewData {
     merged: Vec<ViewRange>,
     /// The bytes in `merged` per data buffer
     referenced: Vec<usize>,
-    /// `true` if a null row has an out-of-line view
+    /// `true` if a null row has a non-empty view, inline or out of line
     null_views: bool,
 }
 
@@ -772,7 +772,10 @@ fn view_data<T: ByteViewType + ?Sized>(
     nulls: Option<&NullBuffer>,
 ) -> ViewData {
     let mut ranges = vec![];
-    let mut null_views = false;
+    // This pass visits only the null rows. The loop below then reads the null
+    // bit only for an out-of-line view.
+    let mut null_views =
+        nulls.is_some_and(|n| (!n.inner()).set_indices().any(|i| array.views()[i] != 0));
     for (i, v) in array.views().iter().enumerate() {
         let len = *v as u32;
         if len <= MAX_INLINE_VIEW_LEN {
@@ -923,7 +926,7 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
         start = end;
     }
 
-    let views = array
+    let mut views: Vec<u128> = array
         .views()
         .iter()
         .enumerate()
@@ -947,9 +950,15 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
                 .as_u128()
         })
         .collect();
+    // The inline views of null rows
+    if let Some(nulls) = &nulls {
+        for i in (!nulls.inner()).set_indices() {
+            views[i] = 0;
+        }
+    }
     // SAFETY: every view of a valid row points at a copy of its bytes or at
     // its kept buffer, and null rows have an empty view
-    unsafe { GenericByteViewArray::new_unchecked(views, buffers.into(), nulls) }
+    unsafe { GenericByteViewArray::new_unchecked(views.into(), buffers.into(), nulls) }
 }
 
 fn minify_list<O: OffsetSizeTrait>(
@@ -1736,6 +1745,16 @@ mod tests {
         let minified = minify(&array).unwrap();
         assert_eq!(minified.to_data(), array.to_data());
         assert_eq!(minified.as_binary_view().data_buffers()[0].capacity(), 100);
+    }
+
+    #[test]
+    fn test_byte_views_null_rows_drop_inline_views() {
+        let view = BinaryViewArray::from(vec![Some(&b"x"[..])]).views()[0];
+        let nulls = NullBuffer::from(vec![true, false]);
+        let array = BinaryViewArray::new(vec![view, view].into(), vec![], Some(nulls));
+        let minified = minify(&array).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        assert_eq!(minified.as_binary_view().views().as_ref(), &[view, 0]);
     }
 
     #[test]
