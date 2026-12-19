@@ -4043,6 +4043,42 @@ mod test {
     }
 
     #[test]
+    fn get_float16_rounds_once() {
+        use arrow::datatypes::Float16Type;
+
+        let tie = 1.0 + 2_f64.powi(-11);
+        let d4 = VariantDecimal4::try_new(100_048_829, 8).unwrap();
+        let d8 = VariantDecimal8::try_new(-100_048_828_125_000_001, 17).unwrap();
+        let decimal = |n| Variant::Decimal16(VariantDecimal16::try_new(n, 17).unwrap());
+
+        // The last two decimals round to the same f64, but only the last
+        // is exactly halfway and should round to the even upper neighbor.
+        let cases = [
+            (Variant::Double(tie.next_up()), 0x3c01),
+            (Variant::Double(-tie.next_up()), 0xbc01),
+            (Variant::Double(tie), 0x3c00),
+            (Variant::Double(2_f64.powi(-25).next_up()), 0x0001),
+            (Variant::Double(65_520_f64.next_down()), 0x7bff),
+            (d4.into(), 0x3c01),
+            (d8.into(), 0xbc01),
+            (decimal(100_048_828_125_000_001), 0x3c01),
+            (decimal(100_146_484_374_999_999), 0x3c01),
+            (decimal(100_146_484_375_000_000), 0x3c02),
+        ];
+        let array = ArrayRef::from(VariantArray::from_iter(
+            cases.iter().map(|(v, _)| v.clone()),
+        ));
+        let field = Field::new("result", DataType::Float16, true);
+        let options = GetOptions::new().with_as_type(Some(FieldRef::from(field)));
+        let result = variant_get(&array, options).unwrap();
+        let values = result.as_primitive::<Float16Type>();
+        assert_eq!(values.null_count(), 0);
+        for (i, (input, expected)) in cases.iter().enumerate() {
+            assert_eq!(values.value(i).to_bits(), *expected, "{input:?}");
+        }
+    }
+
+    #[test]
     fn get_decimal32_rescaled_to_scale2() {
         // Build unshredded variant values with different scales
         let mut builder = crate::VariantArrayBuilder::new(5);
