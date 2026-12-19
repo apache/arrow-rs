@@ -507,7 +507,8 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
     /// array is significantly smaller than when it is originally created, e.g., after filtering or slicing.
     ///
     /// Note: this function does not attempt to canonicalize / deduplicate values. For this
-    /// feature see  [`GenericByteViewBuilder::with_deduplicate_strings`].
+    /// feature see  [`GenericByteViewBuilder::with_deduplicate_strings`]. It only keeps
+    /// consecutive views that refer to the same slice sharing a single copy.
     pub fn gc(&self) -> Self {
         // A single Arrow data buffer is addressed by a `u32` offset, so no
         // output buffer may exceed `i32::MAX` bytes. Above that the data is
@@ -538,7 +539,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
         }
 
         // 2) Calculate total size of all non-inline data and detect if any exists
-        let total_large = self.total_buffer_bytes_used();
+        let total_large = self.gc_bytes_to_copy();
 
         // 2.5) Fast path: if there is no non-inline data, avoid buffer allocation & processing
         if total_large == 0 {
@@ -558,8 +559,9 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
             let mut data_buf = Vec::with_capacity(total_large);
 
             // 4) Iterate over views and process each inline/non-inline view
+            let mut prev = (0, 0);
             let views_buf: Vec<u128> = (0..len)
-                .map(|i| unsafe { self.copy_view_to_buffer(i, 0, &mut data_buf) })
+                .map(|i| unsafe { self.copy_view_to_buffer(i, 0, &mut data_buf, &mut prev) })
                 .collect();
             let data_block = Buffer::from_vec(data_buf);
             let data_blocks = vec![data_block];
@@ -590,10 +592,14 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
             // buffer-offset space without wrapping.
             let mut current_length: u64 = 0;
             let mut current_elements = 0;
+            let mut prev_view = 0;
 
             for view in self.views() {
                 let view_len = *view as u32;
-                if view_len > MAX_INLINE_VIEW_LEN {
+                // A repeat of the previous non-inline view is not copied again.
+                let is_repeat = *view == prev_view;
+                if view_len > MAX_INLINE_VIEW_LEN && !is_repeat {
+                    prev_view = *view;
                     // Seal the current group before adding this view would push
                     // its buffer past `max_buffer_size`.
                     if current_length + view_len as u64 > max_buffer_size as u64 {
@@ -620,6 +626,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
             let mut views_buf = Vec::with_capacity(len);
             let mut data_blocks = Vec::with_capacity(groups.len());
             let mut current_view_idx = 0;
+            let mut prev = (0, 0);
 
             for (group_idx, group) in groups.iter().enumerate() {
                 let mut data_buf = Vec::with_capacity(group.total_buffer_bytes);
@@ -630,7 +637,12 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
                         // SAFETY: `view_idx` came from iterating a valid range
                         // within `len`, and every view refers to valid data.
                         unsafe {
-                            self.copy_view_to_buffer(view_idx, group_idx as i32, &mut data_buf)
+                            self.copy_view_to_buffer(
+                                view_idx,
+                                group_idx as i32,
+                                &mut data_buf,
+                                &mut prev,
+                            )
                         }
                     });
                 views_buf.extend(new_views);
@@ -656,6 +668,8 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
     /// - Every element in `self.views()` must currently refer to a valid slice
     ///   inside one of `self.buffers`.
     /// - `data_buf` must be ready to have additional bytes appended.
+    /// - `prev` holds the last non-inline `(source view, new view)` pair copied
+    ///   (initially `(0, 0)`); a repeat of that source view reuses the new view.
     /// - After this call, the returned view will have its
     ///   `buffer_index` reset to `buffer_idx` and its `offset` updated so that it points
     ///   into the bytes just appended at the end of `data_buf`.
@@ -665,6 +679,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
         i: usize,
         buffer_idx: i32,
         data_buf: &mut Vec<u8>,
+        prev: &mut (u128, u128),
     ) -> u128 {
         // SAFETY: `i < self.len()` ensures this is in‑bounds.
         let raw_view = unsafe { *self.views().get_unchecked(i) };
@@ -673,6 +688,8 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
         // Inline‑small views stay as‑is.
         if bv.length <= MAX_INLINE_VIEW_LEN {
             raw_view
+        } else if raw_view == prev.0 {
+            prev.1
         } else {
             // SAFETY: `bv.buffer_index` and `bv.offset..bv.offset+bv.length`
             // must both lie within valid ranges for `self.buffers`.
@@ -687,8 +704,24 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
 
             bv.buffer_index = buffer_idx as u32;
             bv.offset = new_offset;
-            bv.into()
+            let new_view = bv.into();
+            *prev = (raw_view, new_view);
+            new_view
         }
+    }
+
+    /// Bytes `gc` will copy: like [`Self::total_buffer_bytes_used`], but a view
+    /// identical to the previous non-inline view is counted once.
+    fn gc_bytes_to_copy(&self) -> usize {
+        let mut prev_view = 0;
+        let mut total = 0;
+        for &view in self.views() {
+            if view as u32 > MAX_INLINE_VIEW_LEN && view != prev_view {
+                total += view as u32 as usize;
+                prev_view = view;
+            }
+        }
+        total
     }
 
     /// Returns the total number of bytes of all non-null values in this array.
@@ -1472,6 +1505,24 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_gc_keeps_repeated_views_shared() {
+        let value = "x".repeat(1024);
+        let mut builder = StringViewBuilder::new().with_deduplicate_strings();
+        for _ in 0..1000 {
+            builder.append_value(&value);
+        }
+        let array = builder.finish();
+        let before: usize = array.data_buffers().iter().map(|b| b.len()).sum();
+
+        for gced in [array.gc(), array.gc_with_max_buffer_size(2048)] {
+            let after: usize = gced.data_buffers().iter().map(|b| b.len()).sum();
+            assert!(after <= before);
+            assert_eq!(gced.len(), 1000);
+            assert!(gced.iter().all(|v| v == Some(value.as_str())));
+        }
+    }
+
     /// 4) All null elements: ensure null bitmap handling path is correct
     #[test]
     fn test_gc_all_nulls() {
@@ -1546,15 +1597,16 @@ mod tests {
         // Append this block and then add many views pointing to it
         let mut builder = BinaryViewBuilder::new();
         let block_id = builder.append_block(buffer);
-        for _ in 0..num_views / 2 {
+        // Vary the length so consecutive views are distinct and each is copied.
+        for i in 0..num_views / 2 {
             builder
-                .try_append_view(block_id, 0, block_len as u32)
+                .try_append_view(block_id, 0, (block_len - i) as u32)
                 .expect("append view into 128MiB block");
         }
         let block_id2 = builder.append_block(buffer2);
-        for _ in 0..num_views / 2 {
+        for i in 0..num_views / 2 {
             builder
-                .try_append_view(block_id2, 0, block_len as u32)
+                .try_append_view(block_id2, 0, (block_len - i) as u32)
                 .expect("append view into 128MiB block");
         }
 
