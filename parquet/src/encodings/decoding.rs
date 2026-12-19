@@ -14,6 +14,8 @@ use crate::basic::*;
 use crate::data_type::private::ParquetValueType;
 use crate::data_type::*;
 pub use crate::encodings::decoding::alp_decoder::AlpDecoder;
+#[cfg(feature = "arrow")]
+pub(crate) use crate::encodings::decoding::byte_stream_split_decoder::join_streams_uninit;
 pub use crate::encodings::decoding::byte_stream_split_decoder::{
     ByteStreamSplitDecoder, VariableWidthByteStreamSplitDecoder,
 };
