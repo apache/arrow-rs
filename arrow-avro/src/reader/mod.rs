@@ -1336,7 +1336,7 @@ impl ReaderBuilder {
             block_data: Vec::new(),
             block_count: 0,
             block_cursor: 0,
-            pending_sync_mismatch: false,
+            sync_mismatch: false,
             finished: false,
         })
     }
@@ -1378,7 +1378,7 @@ pub struct Reader<R: BufRead> {
     block_data: Vec<u8>,
     block_count: usize,
     block_cursor: usize,
-    pending_sync_mismatch: bool,
+    sync_mismatch: bool,
     finished: bool,
 }
 
@@ -1394,10 +1394,20 @@ impl<R: BufRead> Reader<R> {
         &self.header
     }
 
-    fn finish_with_sync_error(&mut self) -> AvroError {
-        self.pending_sync_mismatch = false;
-        self.finished = true;
-        AvroError::ParseError("Avro block sync marker does not match file header".to_string())
+    fn finish_sync_mismatch(&mut self) -> Result<Option<RecordBatch>, AvroError> {
+        if self.finished {
+            return Ok(None);
+        }
+        self.sync_mismatch = true;
+        // Only rows from earlier blocks have been decoded at this point.
+        let result = match self.decoder.flush_block() {
+            Ok(None) => Err(AvroError::ParseError(
+                "Avro block sync marker does not match file header".to_string(),
+            )),
+            other => other,
+        };
+        self.finished = result.is_err();
+        result
     }
 
     /// Reads the next `RecordBatch` from the Avro file, or `Ok(None)` on EOF.
@@ -1405,8 +1415,8 @@ impl<R: BufRead> Reader<R> {
     /// Batches are bounded by `batch_size`; a single OCF block may yield multiple batches,
     /// and a batch may also span multiple blocks.
     fn read(&mut self) -> Result<Option<RecordBatch>, AvroError> {
-        if self.pending_sync_mismatch {
-            return Err(self.finish_with_sync_error());
+        if self.sync_mismatch {
+            return self.finish_sync_mismatch();
         }
 
         'outer: while !self.finished && !self.decoder.batch_is_full() {
@@ -1421,12 +1431,7 @@ impl<R: BufRead> Reader<R> {
                 self.reader.consume(consumed);
                 if let Some(block) = self.block_decoder.flush() {
                     if block.sync != self.header.sync() {
-                        // Only rows from earlier blocks have been decoded at this point.
-                        if let Some(batch) = self.decoder.flush_block()? {
-                            self.pending_sync_mismatch = true;
-                            return Ok(Some(batch));
-                        }
-                        return Err(self.finish_with_sync_error());
+                        return self.finish_sync_mismatch();
                     }
                     self.block_data = if let Some(ref codec) = self.header.compression()? {
                         let decompressed: Vec<u8> = codec.decompress(&block.data)?;
@@ -1595,6 +1600,26 @@ mod test {
         assert_eq!(batch.column(0).as_primitive::<Int32Type>().values(), &[1]);
         let err = reader.next().unwrap().unwrap_err();
         assert!(err.to_string().contains("sync marker"), "{err}");
+        assert!(reader.next().is_none());
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn test_sync_marker_mismatch_when_buffered_batch_fails_to_flush() {
+        let rows = record_batch!(("id", Binary, [b"\xff", b"b"])).unwrap();
+        let mut bytes = write_ocf(&rows.schema(), &[rows.slice(0, 1), rows.slice(1, 1)]);
+        *bytes.last_mut().unwrap() ^= 1;
+
+        // Promoting the first block's bytes to a string fails only at flush time.
+        let schema =
+            r#"{"type":"record","name":"topLevelRecord","fields":[{"name":"id","type":"string"}]}"#;
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(schema.to_string()))
+            .with_batch_size(2)
+            .build(bytes.as_slice())
+            .unwrap();
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
         assert!(reader.next().is_none());
         assert!(reader.next().is_none());
     }
