@@ -56,7 +56,10 @@ pub(crate) fn cast_values_to_list_view<O: OffsetSizeTrait>(
     Ok(Arc::new(list))
 }
 
-/// Cast a size-one fixed-size list to its child type, preserving null rows.
+/// Cast fixed size list array to inner values type, essentially flattening the
+/// lists.
+///
+/// For example: `FixedSizeList<Int32, 2>([[1, 2], [3, 4]]) -> Int32([1, 2, 3, 4])`
 pub(crate) fn cast_single_element_fixed_size_list_to_values(
     array: &dyn Array,
     to: &DataType,
