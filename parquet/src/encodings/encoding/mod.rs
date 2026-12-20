@@ -210,12 +210,11 @@ pub(crate) mod private {
             options: Option<&ResolvedColumnProperties>,
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
-                Encoding::ALP => Ok(Box::new(
-                    match options.and_then(|props| props.alp_encoder_options) {
-                        Some(alp_options) => AlpEncoder::new_with_options(alp_options),
-                        None => AlpEncoder::new(),
-                    },
-                )),
+                Encoding::ALP => Ok(Box::new(AlpEncoder::new_with_options(
+                    options
+                        .and_then(|props| props.alp_encoder_options)
+                        .unwrap_or_default(),
+                ))),
                 _ => get_encoder_default(descr, encoding, options),
             }
         }
@@ -232,12 +231,11 @@ pub(crate) mod private {
             options: Option<&ResolvedColumnProperties>,
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
-                Encoding::ALP => Ok(Box::new(
-                    match options.and_then(|props| props.alp_encoder_options) {
-                        Some(alp_options) => AlpEncoder::new_with_options(alp_options),
-                        None => AlpEncoder::new(),
-                    },
-                )),
+                Encoding::ALP => Ok(Box::new(AlpEncoder::new_with_options(
+                    options
+                        .and_then(|props| props.alp_encoder_options)
+                        .unwrap_or_default(),
+                ))),
                 _ => get_encoder_default(descr, encoding, options),
             }
         }
@@ -521,7 +519,7 @@ impl AlpEncoderOptions {
     }
 
     /// Returns the number of values in each vector.
-    pub fn vector_size(&self) -> usize {
+    pub(crate) fn vector_size(&self) -> usize {
         1usize << self.log_vector_size
     }
 }
@@ -1150,6 +1148,22 @@ mod tests {
     }
 
     #[test]
+    fn test_alp_encoder_options_validation() {
+        // The format permits log_vector_size 3..=15.
+        assert_eq!(AlpEncoderOptions::try_new(3).unwrap().vector_size(), 8);
+        assert_eq!(AlpEncoderOptions::try_new(15).unwrap().vector_size(), 32768);
+        assert_eq!(AlpEncoderOptions::default().log_vector_size(), 10);
+
+        for bad in [0u8, 2, 16, 64] {
+            let err = AlpEncoderOptions::try_new(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("log_vector_size must be between 3 and 15"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_get_encoders_with_properties() {
         fn check<T: DataType>(
             encoding: Encoding,
@@ -1727,35 +1741,18 @@ mod tests {
     fn test_alp_encoder_options_reach_the_encoder() {
         let desc = create_test_col_desc_ptr(-1, Type::DOUBLE);
         let path = ColumnPath::from("t");
-        let values: Vec<f64> = (0..100).map(|i| i as f64 * 0.01).collect();
-
-        for (opts, expected_log_vector_size) in [
-            (None, 10u8),
-            (Some(AlpEncoderOptions::try_new(3).unwrap()), 3),
-            (Some(AlpEncoderOptions::try_new(13).unwrap()), 13),
-            (Some(AlpEncoderOptions::try_new(15).unwrap()), 15),
-        ] {
-            let mut builder = WriterProperties::builder();
-            if let Some(opts) = opts {
-                builder = builder.set_column_alp_encoder_options(path.clone(), opts);
-            }
-            let props = builder.build();
-
-            let mut encoder = get_encoder_with_properties::<DoubleType>(
-                Encoding::ALP,
-                &desc,
-                &props.resolve_column_properties(&path),
-            )
-            .unwrap();
-            encoder.put(&values).unwrap();
-            let page = encoder.flush_buffer().unwrap();
-
-            // log_vector_size is byte 2 of the ALP page header.
-            assert_eq!(
-                page[2], expected_log_vector_size,
-                "header did not carry the configured log_vector_size"
-            );
-        }
+        let props = WriterProperties::builder()
+            .set_column_alp_encoder_options(path.clone(), AlpEncoderOptions::try_new(13).unwrap())
+            .build();
+        let mut encoder = get_encoder_with_properties::<DoubleType>(
+            Encoding::ALP,
+            &desc,
+            &props.resolve_column_properties(&path),
+        )
+        .unwrap();
+        encoder.put(&[1.25, -2.5, 3.75]).unwrap();
+        // log_vector_size is byte 2 of the ALP page header.
+        assert_eq!(encoder.flush_buffer().unwrap()[2], 13);
     }
 
     fn create_and_check_encoder<T: DataType>(

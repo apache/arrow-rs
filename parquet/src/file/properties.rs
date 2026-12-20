@@ -2401,23 +2401,6 @@ mod tests {
     }
 
     #[test]
-    fn test_alp_encoder_options_validation() {
-        // The format permits log_vector_size 3..=15.
-        assert_eq!(AlpEncoderOptions::try_new(3).unwrap().vector_size(), 8);
-        assert_eq!(AlpEncoderOptions::try_new(15).unwrap().vector_size(), 32768);
-        assert_eq!(AlpEncoderOptions::default().log_vector_size(), 10);
-        assert_eq!(AlpEncoderOptions::default().vector_size(), 1024);
-
-        for bad in [0u8, 2, 16, 64] {
-            let err = AlpEncoderOptions::try_new(bad).unwrap_err().to_string();
-            assert!(
-                err.contains("log_vector_size must be between 3 and 15"),
-                "unexpected error for {bad}: {err}"
-            );
-        }
-    }
-
-    #[test]
     fn test_writer_properties_delta_binary_packed_encoder_options() {
         let default = DeltaBinaryPackedEncoderOptions::try_new(256, 4).unwrap();
         let overridden = DeltaBinaryPackedEncoderOptions::try_new(128, 4).unwrap();
