@@ -795,7 +795,9 @@ impl<'a> MutableArrayData<'a> {
                             next_offset += dict_len;
                         }
 
-                        build_extend_dictionary(array, offset, offset + dict_len)
+                        // Shared dictionary values keep their original keys.
+                        let max = if dict_concat { offset + dict_len } else { 0 };
+                        build_extend_dictionary(array, offset, max)
                             .ok_or(ArrowError::DictionaryKeyOverflowError)
                     })
                     .collect();
