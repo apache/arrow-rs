@@ -211,6 +211,9 @@ impl<'a> DataRequestBuilder<'a> {
             page_index,
             row_group_idx,
             metadata: parquet_metadata,
+            // Only used to compute `fetch_ranges()` below; actual page decoding
+            // uses the `InMemoryRowGroup` built in `RowGroupReaderBuilder` with
+            // the configured `require_page_crc`.
             require_page_crc: false,
         };
 

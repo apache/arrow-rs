@@ -293,6 +293,8 @@ impl<T> ArrowReaderBuilder<T> {
     /// Require every decoded page to carry a valid `PageHeader.crc` checksum.
     ///
     /// Overrides any value inherited from [`ArrowReaderOptions::with_require_page_crc`].
+    /// Requires the `crc` Cargo feature to be enabled; see
+    /// [`ArrowReaderOptions::with_require_page_crc`] for details.
     pub fn with_require_page_crc(self, require_page_crc: bool) -> Self {
         Self {
             require_page_crc,
@@ -617,7 +619,15 @@ impl ArrowReaderOptions {
     ///
     /// When enabled, decoding a page whose `PageHeader.crc` is absent returns an error instead
     /// of skipping CRC verification. Pages with a present `PageHeader.crc` are always verified
-    /// when the `crc` feature is enabled.
+    /// when the `crc` Cargo feature is enabled.
+    ///
+    /// Requires the `crc` Cargo feature: without it, setting this option to `true` causes reads
+    /// to fail with a configuration error (and when `false`, present `PageHeader.crc` values are
+    /// not verified).
+    ///
+    /// Note that some older writers emit CRCs only on a subset of page types (for example, older
+    /// `parquet-mr` / `parquet-java` writers that write CRCs on dictionary pages but omit them on
+    /// `DATA_PAGE_V2` pages); such files will fail closed when this option is enabled.
     pub fn with_require_page_crc(self, require_page_crc: bool) -> Self {
         Self {
             require_page_crc,

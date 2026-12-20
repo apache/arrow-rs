@@ -19,9 +19,12 @@ use parquet::arrow::arrow_reader::{
 use parquet::arrow::push_decoder::{ParquetPushDecoder, ParquetPushDecoderBuilder};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
+#[cfg(all(feature = "crc", feature = "zstd"))]
+use parquet::basic::ZstdLevel;
 use parquet::file::properties::{ReaderProperties, WriterProperties, WriterVersion};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::serialized_reader::ReadOptionsBuilder;
+use parquet::schema::types::ColumnPath;
 
 #[cfg(feature = "crc")]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,8 +43,6 @@ use parquet::basic::PageType;
 use parquet::file::metadata::PageIndexPolicy;
 #[cfg(feature = "crc")]
 use parquet::file::reader::{ChunkReader, Length};
-#[cfg(feature = "crc")]
-use parquet::schema::types::ColumnPath;
 
 #[cfg(feature = "async")]
 use futures::TryStreamExt;
@@ -268,6 +269,22 @@ fn supported_test_cases() -> Vec<(WriterVersion, Compression)> {
     {
         cases.push((WriterVersion::PARQUET_1_0, Compression::LZ4_RAW));
         cases.push((WriterVersion::PARQUET_2_0, Compression::LZ4_RAW));
+    }
+    #[cfg(feature = "snap")]
+    {
+        cases.push((WriterVersion::PARQUET_1_0, Compression::SNAPPY));
+        cases.push((WriterVersion::PARQUET_2_0, Compression::SNAPPY));
+    }
+    #[cfg(feature = "zstd")]
+    {
+        cases.push((
+            WriterVersion::PARQUET_1_0,
+            Compression::ZSTD(ZstdLevel::default()),
+        ));
+        cases.push((
+            WriterVersion::PARQUET_2_0,
+            Compression::ZSTD(ZstdLevel::default()),
+        ));
     }
     cases
 }
@@ -994,22 +1011,32 @@ fn page_crc_per_column_override() {
 fn page_crc_without_crc_feature_returns_clear_error() {
     let (_, batch) = build_test_batch(64);
 
-    // Writing with write_page_crc=true without the `crc` feature fails with a configuration error.
+    // Writing with write_page_crc=true without the `crc` feature fails up front on writer creation.
     let props = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_1_0)
         .set_compression(Compression::UNCOMPRESSED)
         .set_write_page_crc(true)
         .build();
     let mut buf = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
-    let write_err = writer
-        .write(&batch)
-        .and_then(|()| writer.close().map(|_| ()))
+    let write_err = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
         .unwrap_err()
         .to_string();
     assert!(
         write_err.contains("Cannot write page CRC: `crc` feature is not enabled"),
         "unexpected write error without `crc` feature: {write_err}"
+    );
+
+    // Per-column write_page_crc=true also fails up front without the `crc` feature.
+    let per_col_props = WriterProperties::builder()
+        .set_column_write_page_crc(ColumnPath::from("id"), true)
+        .build();
+    let mut buf = Vec::new();
+    let per_col_err = ArrowWriter::try_new(&mut buf, batch.schema(), Some(per_col_props))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        per_col_err.contains("Cannot write page CRC: `crc` feature is not enabled"),
+        "unexpected per-column write error without `crc` feature: {per_col_err}"
     );
 
     // Reading with require_page_crc=true without the `crc` feature fails with a configuration error.

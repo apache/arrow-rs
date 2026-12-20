@@ -1272,8 +1272,8 @@ impl WriterPropertiesBuilder {
     /// Sets whether to write a 32-bit IEEE CRC checksum (`PageHeader.crc`) for every page
     /// across all columns (defaults to `false`).
     ///
-    /// Computing page CRCs requires the `crc` Cargo feature to be enabled; otherwise writing a
-    /// page with this option enabled returns a configuration error.
+    /// Computing page CRCs requires the `crc` Cargo feature to be enabled; otherwise constructing
+    /// a writer (or writing a page) with this option enabled returns a configuration error.
     pub fn set_write_page_crc(mut self, value: bool) -> Self {
         self.default_column_properties.set_write_page_crc(value);
         self
@@ -2286,7 +2286,13 @@ impl ReaderPropertiesBuilder {
     /// Require every decoded page to carry a valid `PageHeader.crc` checksum (defaults to `false`).
     ///
     /// When set to `true`, decoding a page whose `PageHeader.crc` is absent returns an error
-    /// instead of skipping CRC verification. Requires the `crc` Cargo feature to be enabled.
+    /// instead of skipping CRC verification. Requires the `crc` Cargo feature to be enabled;
+    /// without `crc`, enabling this option causes reads to fail with a configuration error (and
+    /// when disabled, present `PageHeader.crc` values are not verified).
+    ///
+    /// Note that some older writers emit CRCs only on a subset of page types (for example, older
+    /// `parquet-mr` / `parquet-java` writers that write CRCs on dictionary pages but omit them on
+    /// `DATA_PAGE_V2` pages); such files will fail closed when this option is enabled.
     pub fn set_require_page_crc(mut self, value: bool) -> Self {
         self.require_page_crc = Some(value);
         self

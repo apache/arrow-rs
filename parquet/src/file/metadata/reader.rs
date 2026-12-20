@@ -905,6 +905,10 @@ impl ParquetMetaDataReader {
     /// dictionary-encoded (i.e. that the dictionary contains every value in
     /// the chunk) -- callers that need that guarantee should check
     /// [`crate::file::metadata::ColumnChunkMetaData::page_encoding_stats_mask`].
+    ///
+    /// When the `crc` feature is enabled, a present `PageHeader.crc` on the
+    /// dictionary page is verified; a missing CRC is ignored (this helper does
+    /// not enforce `require_page_crc`).
     #[cfg(feature = "arrow")]
     pub fn read_column_dictionary<R: ChunkReader>(
         reader: &R,

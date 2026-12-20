@@ -49,7 +49,7 @@ The `parquet` crate provides the following features which may be enabled in your
 - `zstd` (default) - support for Parquet using `zstd` compression
 - `snap` (default) - support for Parquet using `snappy` compression
 - `cli` - parquet [CLI tools](https://github.com/apache/arrow-rs/tree/main/parquet/src/bin)
-- `crc` - enables functionality to compute (when configured) and verify 32-bit CRC checksums of each page when encoding/decoding
+- `crc` - enables functionality to compute (when configured) and verify 32-bit CRC checksums of each page when encoding/decoding (when disabled, present page CRCs are not verified, and enabling `write_page_crc` or `require_page_crc` returns a configuration error)
 - `experimental` - Experimental APIs which may change, even between minor releases
 - `simdutf8` (default) - Use the [`simdutf8`] crate for SIMD-accelerated UTF-8 validation
 - `encryption` - support for reading / writing encrypted Parquet files (`AES_GCM_V1` and `AES_GCM_CTR_V1` with 128-, 192-, or 256-bit keys)
