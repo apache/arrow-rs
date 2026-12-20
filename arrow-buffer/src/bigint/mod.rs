@@ -55,7 +55,7 @@ pub struct i256 {
 
 impl std::fmt::Debug for i256 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self}")
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -69,28 +69,38 @@ static TEN_POW_38_DIVISOR: LazyLock<AddIndicatorDivisorI256> = LazyLock::new(|| 
 
 impl std::fmt::Display for i256 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::io::Write as _;
+
         if let Some(v) = Self::to_i128(*self) {
-            return write!(f, "{v}");
+            return std::fmt::Display::fmt(&v, f);
         }
 
         let (q, r) = TEN_POW_38_DIVISOR.wrapping_div_rem(*self);
         // The remainder's magnitude is below 10^38, so it fits an `i128`
         let low = r.as_i128().unsigned_abs();
-        let sign = if self.is_negative() { "-" } else { "" };
-        match q.to_i128() {
-            Some(q) => {
-                // Every value of up to 76 digits, the largest `Decimal256` precision, takes this path
-                let top = q.unsigned_abs();
-                write!(f, "{sign}{top}{low:038}")
+        // |i256::MIN| = 2^255 has 77 decimal digits
+        let mut buf = [0u8; 77];
+        let len = {
+            let mut cursor = &mut buf[..];
+            match q.to_i128() {
+                Some(q) => {
+                    // Every value of up to 76 digits, the largest `Decimal256` precision, takes this path
+                    let top = q.unsigned_abs();
+                    write!(cursor, "{top}{low:038}").unwrap();
+                }
+                None => {
+                    // Only values of 77 digits, which no `Decimal256` precision allows, take this path
+                    let (q2, r2) = TEN_POW_38_DIVISOR.wrapping_div_rem(q);
+                    let top = q2.as_i128().unsigned_abs();
+                    let mid = r2.as_i128().unsigned_abs();
+                    write!(cursor, "{top}{mid:038}{low:038}").unwrap();
+                }
             }
-            None => {
-                // Only values of 77 digits, which no `Decimal256` precision allows, take this path
-                let (q2, r2) = TEN_POW_38_DIVISOR.wrapping_div_rem(q);
-                let top = q2.as_i128().unsigned_abs();
-                let mid = r2.as_i128().unsigned_abs();
-                write!(f, "{sign}{top}{mid:038}{low:038}")
-            }
-        }
+            let remaining = cursor.len();
+            buf.len() - remaining
+        };
+        let digits = std::str::from_utf8(&buf[..len]).unwrap();
+        f.pad_integral(!self.is_negative(), "", digits)
     }
 }
 
@@ -1980,6 +1990,60 @@ mod tests {
             let formatted = case.to_string();
             let back: i256 = formatted.parse().unwrap();
             assert_eq!(case, back);
+        }
+    }
+
+    #[test]
+    fn test_display_and_debug_formatting() {
+        for v in [0_i128, 1, -1, 42, -42, i128::MAX, i128::MIN] {
+            let val = i256::from_i128(v);
+            assert_eq!(format!("{val:10}"), format!("{v:10}"));
+            assert_eq!(format!("{val:10?}"), format!("{v:10?}"));
+            assert_eq!(format!("{val:<10}"), format!("{v:<10}"));
+            assert_eq!(format!("{val:>10}"), format!("{v:>10}"));
+            assert_eq!(format!("{val:^10}"), format!("{v:^10}"));
+            assert_eq!(format!("{val:*<10}"), format!("{v:*<10}"));
+            assert_eq!(format!("{val:*>10}"), format!("{v:*>10}"));
+            assert_eq!(format!("{val:*^10}"), format!("{v:*^10}"));
+            assert_eq!(format!("{val:*^10?}"), format!("{v:*^10?}"));
+            assert_eq!(format!("{val:+}"), format!("{v:+}"));
+            assert_eq!(format!("{val:+?}"), format!("{v:+?}"));
+            assert_eq!(format!("{val:+10}"), format!("{v:+10}"));
+            assert_eq!(format!("{val:+010}"), format!("{v:+010}"));
+            assert_eq!(format!("{val:+010?}"), format!("{v:+010?}"));
+            assert_eq!(format!("{val:010}"), format!("{v:010}"));
+            assert_eq!(format!("{val:010?}"), format!("{v:010?}"));
+            assert_eq!(format!("{val:#}"), format!("{v:#}"));
+            assert_eq!(format!("{val:#?}"), format!("{v:#?}"));
+            assert_eq!(format!("{val:2}"), format!("{v:2}"));
+            assert_eq!(format!("{val:02}"), format!("{v:02}"));
+        }
+
+        let ten_pow_38 = i256::from_i128(10_i128.pow(38));
+        let q_min = ten_pow_38.wrapping_mul(i256::from_i128(i128::MIN));
+        let r_max = ten_pow_38.wrapping_sub(i256::ONE);
+        let large_cases = [
+            i256::from_i128(i128::MAX) + i256::ONE,
+            ten_pow_38.wrapping_mul(i256::from_i128(-1_000_000_000_000)),
+            q_min.wrapping_sub(r_max),
+            i256::MAX,
+            i256::MIN,
+        ];
+
+        for val in large_cases {
+            let expected = BigInt::from_signed_bytes_le(&val.to_le_bytes());
+            assert_eq!(format!("{val:82}"), format!("{expected:82}"));
+            assert_eq!(format!("{val:<82}"), format!("{expected:<82}"));
+            assert_eq!(format!("{val:^82}"), format!("{expected:^82}"));
+            assert_eq!(format!("{val:*>82}"), format!("{expected:*>82}"));
+            assert_eq!(format!("{val:*>82?}"), format!("{expected:*>82}"));
+            assert_eq!(format!("{val:+}"), format!("{expected:+}"));
+            assert_eq!(format!("{val:+082}"), format!("{expected:+082}"));
+            assert_eq!(format!("{val:+082?}"), format!("{expected:+082}"));
+            assert_eq!(format!("{val:082}"), format!("{expected:082}"));
+            assert_eq!(format!("{val:#}"), format!("{expected:#}"));
+            assert_eq!(format!("{val:#?}"), format!("{expected:#}"));
+            assert_eq!(format!("{val:77}"), format!("{expected:77}"));
         }
     }
 
