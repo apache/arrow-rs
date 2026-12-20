@@ -892,6 +892,29 @@ impl Decoder {
         batch
     }
 
+    /// Checks for a missing framed datum at end of input and returns any final zero-byte row.
+    ///
+    /// Handle all unconsumed input and drain [`Self::flush`] before calling this method.
+    /// Partial prefixes and unconsumed body bytes remain the caller's responsibility.
+    /// Use [`Self::flush`] between chunks when more input may arrive.
+    pub fn finish(mut self) -> Result<Option<RecordBatch>, AvroError> {
+        if !self.batch_is_empty() {
+            return Err(AvroError::ParseError(
+                "Flush buffered rows before finishing the decoder".into(),
+            ));
+        }
+        if !self.awaiting_body {
+            return Ok(None);
+        }
+        // A schema can describe a complete record without any body bytes.
+        match self.active_decoder.decode(&[], 1) {
+            Ok(_) => self.active_decoder.flush().map(Some),
+            Err(e) => Err(AvroError::EOF(format!(
+                "Missing Avro datum after frame prefix: {e}"
+            ))),
+        }
+    }
+
     /// Returns the number of rows that can be added to this decoder before it is full.
     pub fn capacity(&self) -> usize {
         self.remaining_capacity
@@ -2819,6 +2842,44 @@ mod test {
         assert_eq!(decoder.decode(&datum).unwrap(), datum.len());
         let batch = decoder.flush().unwrap().expect("batch");
         assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 42);
+    }
+
+    #[test]
+    fn test_finish_framed_input() -> Result<(), AvroError> {
+        let decoder = |ty: &str| {
+            let schema = format!(
+                r#"{{"type":"record","name":"R","fields":[{{"name":"x","type":"{ty}"}}]}}"#
+            );
+            let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id);
+            store
+                .set(Fingerprint::Id(7), AvroSchema::new(schema))
+                .unwrap();
+            ReaderBuilder::new()
+                .with_writer_schema_store(store)
+                .build_decoder()
+                .unwrap()
+        };
+        let input = [0, 0, 0, 0, 7, 2, 0, 0, 0, 0, 7];
+        for complete in [false, true] {
+            let mut dec = decoder("long");
+            assert_eq!(dec.decode(&input)?, input.len());
+            assert_eq!(dec.flush()?.unwrap().num_rows(), 1);
+            assert!(dec.flush()?.is_none());
+            if complete {
+                assert_eq!(dec.decode(&[2])?, 1);
+                assert_eq!(dec.flush()?.unwrap().num_rows(), 1);
+                assert!(dec.finish()?.is_none());
+            } else {
+                let err = dec.finish().unwrap_err();
+                assert!(matches!(err, AvroError::EOF(_)), "{err:?}");
+            }
+        }
+
+        let mut dec = decoder("null");
+        assert_eq!(dec.decode(&input[..5])?, 5);
+        let batch = dec.flush()?.or(dec.finish()?).unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        Ok(())
     }
 
     #[test]
