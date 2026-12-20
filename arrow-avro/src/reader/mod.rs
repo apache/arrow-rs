@@ -1402,6 +1402,11 @@ impl<R: BufRead> Reader<R> {
                 let buf = self.reader.fill_buf()?;
                 if buf.is_empty() {
                     self.finished = true;
+                    if self.block_decoder.awaiting_sync_marker() {
+                        return Err(AvroError::ParseError(
+                            "Truncated Avro block sync marker".to_string(),
+                        ));
+                    }
                     break 'outer;
                 }
                 // Try to decode another block from the buffered reader.
@@ -1558,6 +1563,23 @@ mod test {
         let col = batches[0].column(0).as_string_view();
         assert_eq!(col.null_count(), 2);
         assert_eq!(col, &StringViewArray::from(values));
+    }
+
+    #[test]
+    fn test_truncated_block_sync_marker() {
+        let bytes = std::fs::read(arrow_test_data("avro/alltypes_plain.avro")).unwrap();
+        for missing in 1..=16 {
+            let input = &bytes[..bytes.len() - missing];
+            let mut reader = ReaderBuilder::new()
+                .build(std::io::BufReader::with_capacity(1, input))
+                .unwrap();
+            let err = reader.by_ref().collect::<Result<Vec<_>, _>>().unwrap_err();
+            assert!(err.to_string().contains("sync marker"), "{err}");
+            assert!(reader.next().is_none());
+        }
+        let mut intact = ReaderBuilder::new().build(bytes.as_slice()).unwrap();
+        assert!(intact.next().unwrap().is_ok());
+        assert!(intact.next().is_none());
     }
 
     #[test]
