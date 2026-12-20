@@ -598,7 +598,7 @@ where
             .ok_or_else(|| eof_err!("Not enough data to decode 'min_delta'"))?;
 
         self.min_delta =
-            T::T::from_i64(min_delta).ok_or_else(|| general_err!("'min_delta' too large"))?;
+            T::T::from_i64(min_delta).ok_or(ParquetError::DeltaMinDeltaTooLarge(min_delta))?;
 
         self.mini_block_bit_widths.clear();
         self.bit_reader
@@ -644,12 +644,12 @@ where
     /// Verify the bit width is smaller then the integer type that it is trying to decode.
     #[inline]
     fn check_bit_width(&self, bit_width: usize) -> Result<()> {
-        if bit_width > std::mem::size_of::<T::T>() * 8 {
-            return Err(general_err!(
-                "Invalid delta bit width {} which is larger than expected {} ",
+        let expected = std::mem::size_of::<T::T>() * 8;
+        if bit_width > expected {
+            return Err(ParquetError::InvalidDeltaBitWidth {
                 bit_width,
-                std::mem::size_of::<T::T>() * 8
-            ));
+                expected,
+            });
         }
         Ok(())
     }
@@ -2628,6 +2628,13 @@ mod tests {
         decoder.set_data(corrupted_buffer.clone(), 32).unwrap();
         let mut read_buffer = vec![0; 32];
         let err = decoder.get(&mut read_buffer).unwrap_err();
+        assert!(matches!(
+            err,
+            ParquetError::InvalidDeltaBitWidth {
+                bit_width: 33,
+                expected: 32,
+            }
+        ));
         assert!(
             err.to_string()
                 .contains("Invalid delta bit width 33 which is larger than expected 32"),
@@ -2638,11 +2645,71 @@ mod tests {
         let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
         decoder.set_data(corrupted_buffer, 32).unwrap();
         let err = decoder.skip(32).unwrap_err();
+        assert!(matches!(
+            err,
+            ParquetError::InvalidDeltaBitWidth {
+                bit_width: 33,
+                expected: 32,
+            }
+        ));
         assert!(
             err.to_string()
                 .contains("Invalid delta bit width 33 which is larger than expected 32"),
             "{}",
             err
         );
+    }
+
+    #[test]
+    fn test_delta_min_delta_too_large_error_type() {
+        // DELTA_BINARY_PACKED header: block_size=128, mini_blocks=4, total_values=2, first_value=0
+        // followed by block min_delta = zigzag(i32::MAX as i64 + 1) = (2^31) * 2 = 2^32
+        let mut buffer = vec![0x80, 0x01, 0x04, 0x02, 0x00];
+        let min_delta = i64::from(i32::MAX) + 1;
+        let mut zigzag = ((min_delta << 1) ^ (min_delta >> 63)) as u64;
+        while zigzag >= 0x80 {
+            buffer.push(((zigzag & 0x7F) as u8) | 0x80);
+            zigzag >>= 7;
+        }
+        buffer.push(zigzag as u8);
+
+        let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
+        decoder.set_data(Bytes::from(buffer), 2).unwrap();
+        let mut read_buffer = vec![0; 2];
+        let err = decoder.get(&mut read_buffer).unwrap_err();
+        assert!(matches!(err, ParquetError::DeltaMinDeltaTooLarge(v) if v == min_delta));
+        assert_eq!(err.to_string(), "Parquet error: 'min_delta' too large");
+    }
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn test_delta_errors_preserved_through_arrow_error() {
+        use arrow_schema::ArrowError;
+        use std::error::Error;
+
+        let min_delta_err: ArrowError = ParquetError::DeltaMinDeltaTooLarge(123).into();
+        let source = min_delta_err
+            .source()
+            .and_then(|e| e.downcast_ref::<ParquetError>());
+        assert!(matches!(
+            source,
+            Some(ParquetError::DeltaMinDeltaTooLarge(123))
+        ));
+
+        let bit_width_err: ArrowError = ParquetError::InvalidDeltaBitWidth {
+            bit_width: 33,
+            expected: 32,
+        }
+        .into();
+        let source = bit_width_err
+            .source()
+            .and_then(|e| e.downcast_ref::<ParquetError>());
+        assert!(matches!(
+            source,
+            Some(ParquetError::InvalidDeltaBitWidth {
+                bit_width: 33,
+                expected: 32,
+            })
+        ));
     }
 }

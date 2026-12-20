@@ -43,6 +43,15 @@ pub enum ParquetError {
     /// Returned when a function needs more data to complete properly.
     /// The `Range<u64>` indicates the range of bytes that are needed.
     NeedMoreDataRange(std::ops::Range<u64>),
+    /// Returned when `DELTA_BINARY_PACKED` `min_delta` overflows the target integer type.
+    DeltaMinDeltaTooLarge(i64),
+    /// Returned when a `DELTA_BINARY_PACKED` mini-block bit width exceeds the target integer width.
+    InvalidDeltaBitWidth {
+        /// Bit width read from the delta block header.
+        bit_width: usize,
+        /// Maximum bit width supported by the target integer type.
+        expected: usize,
+    },
 }
 
 impl std::fmt::Display for ParquetError {
@@ -62,6 +71,18 @@ impl std::fmt::Display for ParquetError {
             ParquetError::NeedMoreData(needed) => write!(fmt, "NeedMoreData: {needed}"),
             ParquetError::NeedMoreDataRange(range) => {
                 write!(fmt, "NeedMoreDataRange: {}..{}", range.start, range.end)
+            }
+            ParquetError::DeltaMinDeltaTooLarge(_) => {
+                write!(fmt, "Parquet error: 'min_delta' too large")
+            }
+            ParquetError::InvalidDeltaBitWidth {
+                bit_width,
+                expected,
+            } => {
+                write!(
+                    fmt,
+                    "Parquet error: Invalid delta bit width {bit_width} which is larger than expected {expected} "
+                )
             }
         }
     }
@@ -186,7 +207,12 @@ macro_rules! arrow_err {
 #[cfg(feature = "arrow")]
 impl From<ParquetError> for ArrowError {
     fn from(p: ParquetError) -> Self {
-        Self::ParquetError(format!("{p}"))
+        match p {
+            ParquetError::DeltaMinDeltaTooLarge(_) | ParquetError::InvalidDeltaBitWidth { .. } => {
+                Self::from_external_error(Box::new(p))
+            }
+            _ => Self::ParquetError(format!("{p}")),
+        }
     }
 }
 
