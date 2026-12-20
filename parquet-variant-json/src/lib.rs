@@ -9,7 +9,8 @@
 //! [Apache Parquet]: https://parquet.apache.org/
 //!
 //! * See [`JsonToVariant`] trait for converting a JSON string to a Variant.
-//! * See [`VariantToJson`] trait for converting a Variant to a JSON string.
+//! * See the [`VariantToJson`] trait for converting a Variant to a JSON string.
+//!   Use [`VariantToJsonOptions`] to display timestamp instants in a different timezone.
 //!
 //! ## 🚧 Work In Progress
 //!
@@ -29,4 +30,4 @@ mod from_json;
 mod to_json;
 
 pub use from_json::{JsonToVariant, append_json};
-pub use to_json::VariantToJson;
+pub use to_json::{VariantToJson, VariantToJsonOptions};

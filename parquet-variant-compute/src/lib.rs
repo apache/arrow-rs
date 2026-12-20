@@ -11,6 +11,7 @@
 //! # Compute Kernels
 //! - [`json_to_variant()`]: Function to convert Arrays of JSON strings to a `VariantArray`.
 //! - [`variant_to_json()`]: Function to convert a `VariantArray` to arrays of JSON strings.
+//!   Use [`variant_to_json_with_options()`] to change how timestamp instants are displayed.
 //! - [`cast_to_variant()`]: Cast Arrow arrays to `VariantArray`.
 //! - [`variant_get()`]: Convert `VariantArray` (or an inner path) to a strongly-typed Arrow array.
 //! - [`shred_variant()`]: Shred a `VariantArray` according to the provided shredding schema
@@ -52,6 +53,6 @@ pub use variant_array_builder::{VariantArrayBuilder, VariantValueArrayBuilder};
 pub use cast_to_variant::{cast_to_variant, cast_to_variant_with_options};
 pub use from_json::json_to_variant;
 pub use shred_variant::{IntoShreddingField, ShreddedSchemaBuilder, shred_variant};
-pub use to_json::variant_to_json;
+pub use to_json::{variant_to_json, variant_to_json_with_options};
 pub use unshred_variant::unshred_variant;
 pub use variant_get::{GetOptions, variant_get};
