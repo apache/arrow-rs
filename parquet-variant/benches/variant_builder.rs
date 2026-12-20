@@ -1,27 +1,18 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use criterion::*;
 
-use parquet_variant::{Variant, VariantBuilder};
+use parquet_variant::{
+    MetadataBuilder, ReadOnlyMetadataBuilder, Variant, VariantBuilder, VariantMetadata,
+    WritableMetadataBuilder,
+};
 use rand::{
     RngExt, SeedableRng,
     distr::{Alphanumeric, uniform::SampleUniform},
     rngs::StdRng,
+    seq::SliceRandom,
 };
 use std::{hint, ops::Range};
 
@@ -505,6 +496,34 @@ fn bench_extend_metadata_builder(c: &mut Criterion) {
     });
 }
 
+fn bench_read_only_metadata(c: &mut Criterion) {
+    let mut group = c.benchmark_group("read_only_metadata");
+    for n in [16, 64, 256, 1024] {
+        let mut names: Vec<_> = (0..n).map(|i| format!("field_{i:04}")).collect();
+        let mut dictionary = WritableMetadataBuilder::from_iter(names.iter().rev());
+        dictionary.finish();
+        let bytes = dictionary.into_inner();
+        let metadata = VariantMetadata::try_new(&bytes).unwrap();
+
+        let mut bench = |case: &str, keys: &[String]| {
+            group.bench_function(BenchmarkId::new(case, n), |b| {
+                b.iter(|| {
+                    let mut builder = ReadOnlyMetadataBuilder::new(&metadata);
+                    for name in keys {
+                        hint::black_box(builder.try_upsert_field_name(name).unwrap());
+                    }
+                })
+            });
+        };
+        bench("last", &names[..1]);
+        bench("last_six", &names[..6]);
+        bench("all", &names);
+        names.shuffle(&mut StdRng::seed_from_u64(42));
+        bench("shuffled", &names);
+    }
+    group.finish();
+}
+
 fn bench_object_insert_unique_fields(c: &mut Criterion) {
     let keys: Vec<_> = (0..128).map(|index| format!("field_{index}")).collect();
     let mut group = c.benchmark_group("object_insert_unique_fields");
@@ -544,6 +563,7 @@ criterion_group!(
     bench_validation_validated_vs_unvalidated,
     bench_iteration_performance,
     bench_extend_metadata_builder,
+    bench_read_only_metadata,
     bench_object_insert_unique_fields
 );
 

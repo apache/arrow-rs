@@ -1,28 +1,22 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Arrow IPC File and Stream Readers
 //!
-//! # Notes
+//! # Available Readers
 //!
-//! The [`FileReader`] and [`StreamReader`] have similar interfaces,
-//! however the [`FileReader`] expects a reader that supports [`Seek`]ing
+//! | Reader                 | Format | Input                                   | Copies message bodies? | Use when                                         |
+//! | ---------------------- | ------ | --------------------------------------- | ---------------------- | ------------------------------------------------ |
+//! | [`StreamReader`]       | stream | any [`Read`]                            | Yes                    | Reading from a socket, pipe, or file             |
+//! | [`BufferStreamReader`] | stream | one complete [`Buffer`]                 | No (1)                 | The whole stream is already in memory            |
+//! | [`StreamDecoder`]      | stream | [`Buffer`] chunks, pushed by the caller | No (1) (2)             | Chunked or async sources, such as object storage |
+//! | [`FileReader`]         | file   | [`Read`] + [`Seek`]                     | Yes                    | Random access to a file                          |
+//! | [`FileDecoder`]        | file   | [`Buffer`]s located by the caller       | No (1)                 | Memory-mapped files or custom IO                 |
 //!
-//! [`Seek`]: std::io::Seek
+//! (1) Assuming the data is uncompressed and properly aligned.
+//!
+//! (2) Assuming the message is within one chunk.
 
 mod stream;
 pub use stream::*;
@@ -63,7 +57,9 @@ fn read_buffer(
     decompression_context: &mut DecompressionContext,
 ) -> Result<Buffer, ArrowError> {
     let start_offset = buf.offset() as usize;
-    let buf_data = a_data.slice_with_length(start_offset, buf.length() as usize);
+    let buf_data = a_data
+        .try_slice_with_length(start_offset, buf.length() as usize)
+        .map_err(|e| ArrowError::IpcError(e.to_string()))?;
     // corner case: empty buffer
     match (buf_data.is_empty(), compression_codec) {
         (true, _) | (_, None) => Ok(buf_data),
@@ -72,6 +68,7 @@ fn read_buffer(
         }
     }
 }
+
 impl RecordBatchDecoder<'_> {
     /// Coordinates reading arrays based on data types.
     ///
@@ -201,13 +198,19 @@ impl RecordBatchDecoder<'_> {
                     self.next_buffer()?;
                 }
 
-                let type_ids: ScalarBuffer<i8> =
-                    self.next_buffer()?.slice_with_length(0, len).into();
+                let type_ids: ScalarBuffer<i8> = self
+                    .next_buffer()?
+                    .try_slice_with_length(0, len)
+                    .map_err(|e| ArrowError::IpcError(e.to_string()))?
+                    .into();
 
                 let value_offsets = match mode {
                     UnionMode::Dense => {
-                        let offsets: ScalarBuffer<i32> =
-                            self.next_buffer()?.slice_with_length(0, len * 4).into();
+                        let offsets: ScalarBuffer<i32> = self
+                            .next_buffer()?
+                            .try_slice_with_length(0, len * 4)
+                            .map_err(|e| ArrowError::IpcError(e.to_string()))?
+                            .into();
                         Some(offsets)
                     }
                     UnionMode::Sparse => None,
@@ -369,6 +372,17 @@ impl RecordBatchDecoder<'_> {
         let skip_validation = self.skip_validation.get();
 
         let nulls = if null_count > 0 {
+            if !skip_validation {
+                // Check before constructing the BooleanBuffer, which would otherwise panic.
+                let needed_len = len.div_ceil(8);
+                if null_buffer.len() < needed_len {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "null_bit_buffer size too small. got {} needed {}",
+                        null_buffer.len(),
+                        needed_len
+                    )));
+                }
+            }
             let validity_buffer = BooleanBuffer::new(null_buffer, 0, len);
             let null_buffer = if skip_validation {
                 // safety: flag can only be set via unsafe code
@@ -895,6 +909,41 @@ fn update_dictionaries(
     Ok(())
 }
 
+/// Returns the first field with dictionary `id`, in [`Schema::fields_with_dict_id`] order.
+///
+/// Unlike that method this stops at the first match without collecting every nested field,
+/// which is significant when a stream has many dictionary batches.
+fn first_field_with_dict_id(fields: &Fields, id: i64) -> Option<&Field> {
+    fields
+        .iter()
+        .find_map(|field| field_with_dict_id(field, id))
+}
+
+fn field_with_dict_id(field: &Field, id: i64) -> Option<&Field> {
+    #[expect(deprecated)]
+    let dict_id = field.dict_id();
+    if dict_id == Some(id) {
+        return Some(field);
+    }
+    child_field_with_dict_id(field.data_type(), id)
+}
+
+fn child_field_with_dict_id(data_type: &DataType, id: i64) -> Option<&Field> {
+    match data_type {
+        DataType::Struct(fields) => first_field_with_dict_id(fields, id),
+        DataType::Union(fields, _) => fields.iter().find_map(|(_, f)| field_with_dict_id(f, id)),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => field_with_dict_id(field, id),
+        DataType::Dictionary(_, value_type) => child_field_with_dict_id(value_type, id),
+        _ => None,
+    }
+}
+
 /// Given a dictionary batch IPC message/body along with the full state of a
 /// stream including schema, dictionary cache, metadata, and other flags, this
 /// function will parse the buffer into an array of dictionary values.
@@ -908,9 +957,7 @@ fn get_dictionary_values(
     skip_validation: UnsafeFlag,
 ) -> Result<ArrayRef, ArrowError> {
     let id = batch.id();
-    #[expect(deprecated)]
-    let fields_using_this_dictionary = schema.fields_with_dict_id(id);
-    let first_field = fields_using_this_dictionary.first().ok_or_else(|| {
+    let first_field = first_field_with_dict_id(schema.fields(), id).ok_or_else(|| {
         ArrowError::InvalidArgumentError(format!("dictionary id {id} not found in schema"))
     })?;
 
@@ -1010,7 +1057,7 @@ pub fn read_footer_length(buf: [u8; 10]) -> Result<usize, ArrowError> {
 
 /// A low-level, push-based interface for reading an IPC file
 ///
-/// For a higher-level interface see [`FileReader`]
+/// See the [table](crate::reader#available-readers) for other available readers.
 ///
 /// For an example of using this API with `mmap` see the [`zero_copy_ipc`] example.
 ///
@@ -1364,7 +1411,7 @@ impl FileReaderBuilder {
 /// # See Also
 ///
 /// * [`Self::set_index`] for random access
-/// * [`StreamReader`] for reading streaming data
+/// * The [table](crate::reader#available-readers) for other available readers
 ///
 /// # Example: Reading from a `File`
 /// ```
@@ -1554,7 +1601,7 @@ impl<R: Read + Seek> RecordBatchReader for FileReader<R> {
 ///
 /// # See Also
 ///
-/// * [`FileReader`] for random access.
+/// * The [table](crate::reader#available-readers) for other available readers
 ///
 /// # Example
 /// ```
@@ -1880,7 +1927,7 @@ pub(crate) enum IpcMessage {
 /// start here and the buffer doubles as the data arrives, so a body of `n` bytes costs
 /// `log2(n / MAX_PREALLOC_BYTES)` reallocations and the buffer never runs more than a factor
 /// of two ahead of the bytes actually received.
-const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
 
 /// Reads exactly `len` bytes of message body, without reserving `len` before reading it.
 fn read_body_bounded<R: Read>(reader: &mut R, len: usize) -> Result<MutableBuffer, ArrowError> {
@@ -2024,10 +2071,13 @@ mod tests {
     use super::*;
 
     use crate::{root_as_footer, root_as_message, size_prefixed_root_as_message};
-    use arrow_array::builder::{PrimitiveRunBuilder, UnionBuilder};
+    use arrow_array::builder::{
+        ListBuilder, ListViewBuilder, PrimitiveRunBuilder, StringViewBuilder, UnionBuilder,
+    };
     use arrow_array::types::*;
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_data::ArrayDataBuilder;
+    use rstest::rstest;
 
     fn create_test_projection_schema() -> Schema {
         // define field types
@@ -2301,6 +2351,134 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_read_record_batch_buffer_out_of_bounds() {
+        use crate::r#gen::Message::*;
+        use flatbuffers::FlatBufferBuilder;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Int32, false)]));
+        let body = Buffer::from(vec![0u8; 8]);
+        let mut fbb = FlatBufferBuilder::new();
+        let nodes = fbb.create_vector(&[FieldNode::new(2, 0)]);
+        // Empty validity buffer followed by two Int32 values whose range exceeds the body.
+        let buffers = fbb.create_vector(&[crate::Buffer::new(0, 0), crate::Buffer::new(4, 8)]);
+        let batch = RecordBatch::create(
+            &mut fbb,
+            &RecordBatchArgs {
+                length: 2,
+                nodes: Some(nodes),
+                buffers: Some(buffers),
+                ..Default::default()
+            },
+        );
+        fbb.finish_minimal(batch);
+        let batch = flatbuffers::root::<RecordBatch>(fbb.finished_data()).unwrap();
+
+        read_record_batch(
+            &body,
+            batch,
+            schema,
+            &HashMap::new(),
+            None,
+            &MetadataVersion::V5,
+        )
+        .expect_err("invalid IPC buffer range must return an error");
+    }
+
+    #[test]
+    fn test_union_short_buffers() {
+        use crate::r#gen::Message::*;
+
+        let fields = UnionFields::from_fields([Field::new("child", DataType::Null, true)]);
+        // All buffer ranges fit in the body. Only the union length is inconsistent:
+        // sparse has one type id for two rows, dense has one offset for two rows
+        let cases = [
+            (UnionMode::Sparse, vec![crate::Buffer::new(0, 1)]),
+            (
+                UnionMode::Dense,
+                vec![crate::Buffer::new(0, 2), crate::Buffer::new(8, 4)],
+            ),
+        ];
+        for (mode, buffers) in cases {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "union",
+                DataType::Union(fields.clone(), mode),
+                false,
+            )]));
+
+            let mut fbb = flatbuffers::FlatBufferBuilder::new();
+            let nodes = fbb.create_vector(&[FieldNode::new(2, 0), FieldNode::new(2, 2)]);
+            let buffers = fbb.create_vector(&buffers);
+            let batch = RecordBatch::create(
+                &mut fbb,
+                &RecordBatchArgs {
+                    length: 2,
+                    nodes: Some(nodes),
+                    buffers: Some(buffers),
+                    ..Default::default()
+                },
+            );
+            fbb.finish_minimal(batch);
+            let batch = flatbuffers::root::<RecordBatch>(fbb.finished_data()).unwrap();
+
+            read_record_batch(
+                &Buffer::from(vec![0u8; 16]),
+                batch,
+                schema,
+                &HashMap::new(),
+                None,
+                &MetadataVersion::V5,
+            )
+            .expect_err("a short union buffer should return an error");
+        }
+    }
+
+    #[test]
+    fn test_offsets_buffer_with_trailing_bytes() {
+        use crate::r#gen::Message::*;
+        use flatbuffers::FlatBufferBuilder;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Utf8, false)]));
+
+        // The offsets buffer is 14 bytes: three i32 offsets and two trailing
+        // bytes, which is more than the array needs but not a whole number
+        // of offsets.
+        let mut fbb = FlatBufferBuilder::new();
+        let nodes = fbb.create_vector(&[FieldNode::new(2, 0)]);
+        let buffers = fbb.create_vector(&[
+            crate::Buffer::new(0, 0),
+            crate::Buffer::new(0, 14),
+            crate::Buffer::new(16, 5),
+        ]);
+        let batch_offset = RecordBatch::create(
+            &mut fbb,
+            &RecordBatchArgs {
+                length: 2,
+                nodes: Some(nodes),
+                buffers: Some(buffers),
+                compression: None,
+                variadicBufferCounts: None,
+            },
+        );
+        fbb.finish_minimal(batch_offset);
+        let batch_bytes = fbb.finished_data().to_vec();
+        let batch = flatbuffers::root::<RecordBatch>(&batch_bytes).unwrap();
+
+        let mut body = Buffer::from_slice_ref([0_i32, 2, 5]).as_slice().to_vec();
+        body.extend_from_slice(&[0; 4]);
+        body.extend_from_slice(b"hello\0\0\0");
+        let data_buffer = Buffer::from_slice_ref(&body);
+        let dictionaries: HashMap<i64, ArrayRef> = HashMap::new();
+        let metadata = MetadataVersion::V5;
+
+        let decoder =
+            RecordBatchDecoder::try_new(&data_buffer, batch, schema, &dictionaries, &metadata)
+                .unwrap();
+        let batch = decoder.read_record_batch().unwrap();
+        let col = batch.column(0).as_any().downcast_ref::<StringArray>();
+        assert_eq!(col.unwrap(), &StringArray::from(vec!["he", "llo"]));
     }
 
     /// A `Utf8View` batch whose variadic buffer count is `count`, with two buffers
@@ -2821,6 +2999,16 @@ mod tests {
         reader.next().unwrap()
     }
 
+    /// Return the first record batch read from the IPC Stream buffer
+    /// using the StreamDecoder API
+    fn read_stream_with_decoder(
+        buf: &[u8],
+        skip_validation: bool,
+    ) -> Result<RecordBatch, ArrowError> {
+        let mut decoder = unsafe { StreamDecoder::new().with_skip_validation(skip_validation) };
+        Ok(decoder.decode(&mut Buffer::from(buf))?.unwrap())
+    }
+
     fn roundtrip_ipc_stream(rb: &RecordBatch) -> RecordBatch {
         let buf = write_stream(rb);
         read_stream(&buf).unwrap()
@@ -2986,6 +3174,89 @@ mod tests {
 
         let run_array_1_unsliced = unslice_run_array(run_array_1_sliced.into_data()).unwrap();
         assert_eq!(run_array_1_unsliced, output_batch.column(0).into_data());
+    }
+
+    // Zero-row slice of a RunEndEncoded array whose values hold Utf8View data (see #12249).
+    #[test]
+    fn test_roundtrip_stream_run_array_zero_rows_utf8_view() {
+        let long = "a long string that is not inlined";
+        let mut list_view = ListViewBuilder::new(StringViewBuilder::new());
+        let mut list = ListBuilder::new(StringViewBuilder::new());
+        list_view.values().append_value(long);
+        list_view.append(true);
+        list.values().append_value(long);
+        list.append(true);
+        let values: [ArrayRef; 3] = [
+            Arc::new(StringViewArray::from(vec![long])),
+            Arc::new(list_view.finish()),
+            Arc::new(list.finish()),
+        ];
+
+        for values in values {
+            let ree = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), &values).unwrap();
+            let batch = RecordBatch::try_from_iter([("a", Arc::new(ree) as ArrayRef)])
+                .unwrap()
+                .slice(1, 0);
+
+            let output = roundtrip_ipc_stream(&batch);
+            assert_eq!(output.num_rows(), 0);
+
+            let expected = unslice_run_array(batch.column(0).into_data()).unwrap();
+            assert_eq!(expected, output.column(0).into_data());
+        }
+    }
+
+    // Same, with the RunEndEncoded array nested inside a List.
+    #[test]
+    fn test_roundtrip_stream_zero_rows_list_of_run_array_utf8_view() {
+        let values = StringViewArray::from(vec!["a long string that is not inlined", "b"]);
+        let ree = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2]), &values).unwrap();
+        let field = Arc::new(Field::new_list_field(ree.data_type().clone(), true));
+        let list = ListArray::new(
+            field,
+            OffsetBuffer::new(vec![0_i32, 2].into()),
+            Arc::new(ree),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([("a", Arc::new(list) as ArrayRef)])
+            .unwrap()
+            .slice(0, 0);
+
+        let output = roundtrip_ipc_stream(&batch);
+        assert_eq!(output.num_rows(), 0);
+    }
+
+    // Regression test for https://github.com/apache/arrow-rs/issues/12248:
+    // a RunEndEncoded array written with MetadataVersion::V4 did not read
+    // back, because the writer emitted a validity buffer for it while the
+    // reader never consumes one, shifting every later buffer by one.
+    #[test]
+    fn test_roundtrip_stream_run_array_v4() {
+        use crate::MetadataVersion;
+        use crate::writer::{IpcWriteOptions, StreamWriter};
+
+        let run_ends = Int32Array::from(vec![2, 5]);
+        let values = Int32Array::from(vec![10, 20]);
+        let array = RunArray::<Int32Type>::try_new(&run_ends, &values).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            array.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+
+        let mut buf = Vec::new();
+        {
+            let options = IpcWriteOptions::try_new(8, false, MetadataVersion::V4).unwrap();
+            let mut writer =
+                StreamWriter::try_new_with_options(&mut buf, &schema, options).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut reader = StreamReader::try_new(buf.as_slice(), None).unwrap();
+        let read = reader.next().unwrap().unwrap();
+        assert_eq!(read, batch);
     }
 
     #[test]
@@ -3354,51 +3625,10 @@ mod tests {
         assert_eq!(input_batch, output_batch);
     }
 
-    #[test]
-    fn test_unaligned() {
-        let batch = RecordBatch::try_from_iter(vec![(
-            "i32",
-            Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as _,
-        )])
-        .unwrap();
-
-        let r#gen = IpcDataGenerator {};
-        let mut dict_tracker = DictionaryTracker::new(false);
-        let (_, encoded) = r#gen
-            .encode(
-                &batch,
-                &mut dict_tracker,
-                &Default::default(),
-                &mut Default::default(),
-            )
-            .unwrap();
-
-        let message = root_as_message(&encoded.ipc_message).unwrap();
-
-        // Construct an unaligned buffer
-        let mut buffer = MutableBuffer::with_capacity(encoded.arrow_data.len() + 1);
-        buffer.push(0_u8);
-        buffer.extend_from_slice(&encoded.arrow_data);
-        let b = Buffer::from(buffer).slice(1);
-        assert_ne!(b.as_ptr().align_offset(8), 0);
-
-        let ipc_batch = message.header_as_record_batch().unwrap();
-        let roundtrip = RecordBatchDecoder::try_new(
-            &b,
-            ipc_batch,
-            batch.schema(),
-            &Default::default(),
-            &message.version(),
-        )
-        .unwrap()
-        .with_require_alignment(false)
-        .read_record_batch()
-        .unwrap();
-        assert_eq!(batch, roundtrip);
-    }
-
-    #[test]
-    fn test_unaligned_throws_error_with_require_alignment() {
+    #[rstest]
+    #[case::allow_unaligned(false)]
+    #[case::require_aligned(true)]
+    fn test_unaligned(#[case] require_alignment: bool) {
         let batch = RecordBatch::try_from_iter(vec![(
             "i32",
             Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as _,
@@ -3434,15 +3664,19 @@ mod tests {
             &message.version(),
         )
         .unwrap()
-        .with_require_alignment(true)
+        .with_require_alignment(require_alignment)
         .read_record_batch();
 
-        let error = result.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid argument error: Misaligned buffers[0] in array of type Int32, \
-             offset from expected alignment of 4 by 1"
-        );
+        if require_alignment {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Invalid argument error: Misaligned buffers[0] in array of type Int32, \
+                 offset from expected alignment of 4 by 1"
+            );
+        } else {
+            assert_eq!(batch, result.unwrap());
+        }
     }
 
     /// Verify that misaligned IPC buffers are caught by `require_alignment = true`.
@@ -3453,89 +3687,79 @@ mod tests {
     /// any multiple of 8 or 64 bytes, so multiples of 8 (which include every multiple
     /// of 64) must succeed; everything else must return a "Misaligned buffers" error.
     /// See <https://arrow.apache.org/docs/format/Columnar.html#buffer-alignment-and-padding>.
-    #[test]
-    fn test_misaligned_buffers_error() {
+    #[rstest]
+    // Fixed-width: alignment == element byte width.
+    // Variable-width (e.g. StringArray): the offsets buffer drives alignment (Int32 → 4).
+    #[case::int32(Arc::new(Int32Array::from_iter(0i32..100)), 4)]
+    #[case::int64(Arc::new(Int64Array::from_iter(0i64..100)), 8)]
+    #[case::utf8(
+        Arc::new(StringArray::from_iter_values((0..100).map(|i| i.to_string()))),
+        4
+    )]
+    #[case::large_utf8(
+        Arc::new(LargeStringArray::from_iter_values((0..100).map(|i| i.to_string()))),
+        8
+    )]
+    fn test_misaligned_buffers_error(#[case] array: ArrayRef, #[case] alignment: usize) {
         const OFFSET_RANGE: usize = 128;
 
-        // (array, minimum required alignment in bytes)
-        // Fixed-width: alignment == element byte width.
-        // Variable-width (e.g. StringArray): the offsets buffer drives alignment (Int32 → 4).
-        let cases: Vec<(ArrayRef, usize)> = vec![
-            (Arc::new(Int32Array::from_iter(0i32..100)) as _, 4),
-            (Arc::new(Int64Array::from_iter(0i64..100)) as _, 8),
-            (
-                Arc::new(StringArray::from_iter_values(
-                    (0..100).map(|i| i.to_string()),
-                )) as _,
-                4,
-            ),
-            (
-                Arc::new(LargeStringArray::from_iter_values(
-                    (0..100).map(|i| i.to_string()),
-                )) as _,
-                8,
-            ),
-        ];
+        let batch = RecordBatch::try_from_iter(vec![("col", Arc::clone(&array))]).unwrap();
+        let encoder = IpcDataGenerator {};
+        let mut dict_tracker = DictionaryTracker::new(false);
+        let (_, encoded) = encoder
+            .encode(
+                &batch,
+                &mut dict_tracker,
+                &Default::default(),
+                &mut Default::default(),
+            )
+            .unwrap();
+        let message = root_as_message(&encoded.ipc_message).unwrap();
+        let ipc_batch = message.header_as_record_batch().unwrap();
 
-        for (array, alignment) in cases {
-            let batch = RecordBatch::try_from_iter(vec![("col", Arc::clone(&array))]).unwrap();
-            let encoder = IpcDataGenerator {};
-            let mut dict_tracker = DictionaryTracker::new(false);
-            let (_, encoded) = encoder
-                .encode(
-                    &batch,
-                    &mut dict_tracker,
-                    &Default::default(),
-                    &mut Default::default(),
-                )
-                .unwrap();
-            let message = root_as_message(&encoded.ipc_message).unwrap();
-            let ipc_batch = message.header_as_record_batch().unwrap();
+        for offset in 0..OFFSET_RANGE {
+            // MutableBuffer always allocates at a 64-byte aligned base address.
+            // Slicing by `offset` bytes yields a pointer at `base_ptr + offset`,
+            // whose alignment is gcd(64, offset).  That makes `offset` the sole
+            // determinant of the resulting alignment — without this guarantee the
+            // test would be non-deterministic depending on what the allocator returns.
+            let mut storage = MutableBuffer::with_capacity(encoded.arrow_data.len() + offset);
+            for _ in 0..offset {
+                storage.push(0_u8);
+            }
+            storage.extend_from_slice(&encoded.arrow_data);
+            let buf = Buffer::from(storage).slice(offset);
 
-            for offset in 0..OFFSET_RANGE {
-                // MutableBuffer always allocates at a 64-byte aligned base address.
-                // Slicing by `offset` bytes yields a pointer at `base_ptr + offset`,
-                // whose alignment is gcd(64, offset).  That makes `offset` the sole
-                // determinant of the resulting alignment — without this guarantee the
-                // test would be non-deterministic depending on what the allocator returns.
-                let mut storage = MutableBuffer::with_capacity(encoded.arrow_data.len() + offset);
-                for _ in 0..offset {
-                    storage.push(0_u8);
-                }
-                storage.extend_from_slice(&encoded.arrow_data);
-                let buf = Buffer::from(storage).slice(offset);
+            let result = RecordBatchDecoder::try_new(
+                &buf,
+                ipc_batch,
+                batch.schema(),
+                &Default::default(),
+                &message.version(),
+            )
+            .unwrap()
+            .with_require_alignment(true)
+            .read_record_batch();
 
-                let result = RecordBatchDecoder::try_new(
-                    &buf,
-                    ipc_batch,
-                    batch.schema(),
-                    &Default::default(),
-                    &message.version(),
-                )
-                .unwrap()
-                .with_require_alignment(true)
-                .read_record_batch();
-
-                if offset % alignment == 0 {
-                    assert!(
-                        result.is_ok(),
-                        "type={} offset={offset}: expected Ok but got {:?}",
-                        array.data_type(),
-                        result.unwrap_err(),
-                    );
-                } else {
-                    let err = result
-                        .expect_err(&format!(
-                            "type={} offset={offset}: expected Err for misaligned buffer",
-                            array.data_type()
-                        ))
-                        .to_string();
-                    assert!(
-                        err.contains("Misaligned buffers"),
-                        "type={} offset={offset}: unexpected error: {err}",
-                        array.data_type(),
-                    );
-                }
+            if offset % alignment == 0 {
+                assert!(
+                    result.is_ok(),
+                    "type={} offset={offset}: expected Ok but got {:?}",
+                    array.data_type(),
+                    result.unwrap_err(),
+                );
+            } else {
+                let err = result
+                    .expect_err(&format!(
+                        "type={} offset={offset}: expected Err for misaligned buffer",
+                        array.data_type()
+                    ))
+                    .to_string();
+                assert!(
+                    err.contains("Misaligned buffers"),
+                    "type={} offset={offset}: unexpected error: {err}",
+                    array.data_type(),
+                );
             }
         }
     }
@@ -3602,6 +3826,30 @@ mod tests {
             .add_buffer(ScalarBuffer::<i32>::from_iter(0..8000).into())
             .nulls(Some(NullBuffer::from(&[true, false, true, false])));
         let array: ArrayRef = unsafe { Arc::new(Int32Array::from(data.build_unchecked())) };
+        let batch = RecordBatch::try_from_iter([("a", array)]).unwrap();
+
+        let mut stream = Vec::new();
+        let mut writer =
+            crate::writer::StreamWriter::try_new(&mut stream, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+
+        let mut reader = StreamReader::try_new(Cursor::new(stream), None).unwrap();
+        let err = reader.next().unwrap().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: null_bit_buffer size too small. got 1 needed 1000"
+        );
+    }
+
+    #[test]
+    fn test_stream_reader_rejects_short_struct_validity_buffer() {
+        // Serialize a StructArray with too few validity bits.
+        let fields = Fields::from(vec![Field::new("b", DataType::Int32, false)]);
+        let child: ArrayRef = Arc::new(Int32Array::from_iter_values(0..8000));
+        let nulls = NullBuffer::from(&[true, false, true, false]);
+        let array: ArrayRef =
+            unsafe { Arc::new(StructArray::new_unchecked(fields, vec![child], Some(nulls))) };
         let batch = RecordBatch::try_from_iter([("a", array)]).unwrap();
 
         let mut stream = Vec::new();
@@ -3698,6 +3946,65 @@ mod tests {
             invalid_struct_arr,
             "Invalid argument error: Invalid UTF8 sequence at string index 3 (3..18): invalid utf-8 sequence of 1 bytes from index 11",
         );
+    }
+
+    #[test]
+    #[expect(deprecated)]
+    fn test_first_field_with_dict_id_matches_fields_with_dict_id() {
+        let dict = |name: &str, id: i64| {
+            let data_type =
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+            Arc::new(Field::new_dict(name, data_type, true, id, false))
+        };
+        let dict_of_list_of_dict = |name: &str, outer_id: i64, inner_id: i64| {
+            let inner = DataType::List(dict("inner", inner_id));
+            let data_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(inner));
+            Field::new_dict(name, data_type, true, outer_id, false)
+        };
+        // Duplicate IDs check that the first match in pre-order wins.
+        let schema = Schema::new(vec![
+            // dict_id is ignored on non-dictionary fields.
+            Field::new_dict("not_a_dictionary", DataType::Utf8, true, 3, false),
+            Field::new_struct(
+                "struct",
+                vec![dict("struct.a", 1), dict("struct.b", 2)],
+                true,
+            ),
+            Field::new(
+                "union",
+                DataType::Union(
+                    UnionFields::try_new(vec![0, 1], vec![dict("union.a", 3), dict("union.b", 1)])
+                        .unwrap(),
+                    UnionMode::Dense,
+                ),
+                true,
+            ),
+            Field::new("list", DataType::List(dict("list.item", 4)), true),
+            Field::new_map(
+                "map",
+                "entries",
+                dict("key", 5),
+                dict("value", 2),
+                false,
+                true,
+            ),
+            Field::new(
+                "ree",
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                    dict("ree.values", 6),
+                ),
+                true,
+            ),
+            dict_of_list_of_dict("dict_of_list_of_dict", 7, 8),
+            dict_of_list_of_dict("same_outer_and_inner_id", 9, 9),
+        ]);
+
+        for id in -1..=10 {
+            let expected = schema.fields_with_dict_id(id).first().map(|f| f.name());
+            let actual = first_field_with_dict_id(schema.fields(), id).map(|f| f.name());
+            assert_eq!(actual, expected, "dictionary id {id}");
+        }
     }
 
     #[test]
@@ -3874,6 +4181,11 @@ mod tests {
         let buf = write_stream(&rb); // write is ok
         read_stream_skip_validation(&buf).unwrap();
         let err = read_stream(&buf).unwrap_err();
+        assert_eq!(err.to_string(), expected_err);
+
+        // IPC Stream format with StreamDecoder
+        read_stream_with_decoder(&buf, true).unwrap();
+        let err = read_stream_with_decoder(&buf, false).unwrap_err();
         assert_eq!(err.to_string(), expected_err);
 
         // IPC File format

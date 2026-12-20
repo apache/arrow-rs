@@ -1,25 +1,13 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::basic::Encoding;
 use crate::bloom_filter::Sbbf;
 use crate::column::writer::encoder::{
     ColumnValueEncoder, DataPageValues, DictionaryPage, create_bloom_filter,
 };
+use crate::column::writer::{compare_greater_byte_array_decimals, is_decimal_descr};
 use crate::data_type::{AsBytes, ByteArray, Int32Type};
 use crate::encodings::encoding::{DeltaBitPackEncoder, Encoder};
 use crate::encodings::rle::RleEncoder;
@@ -31,15 +19,17 @@ use crate::geospatial::accumulator::{GeoStatsAccumulator, try_new_geo_stats_accu
 use crate::geospatial::statistics::GeospatialStatistics;
 use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::num_required_bits;
-use crate::util::interner::{Interner, Storage};
 use crate::util::prefix::common_prefix_length;
-use arrow_array::types::ByteArrayType;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{ArrowDictionaryKeyType, ByteArrayType};
 use arrow_array::{
-    Array, ArrayAccessor, BinaryArray, BinaryViewArray, DictionaryArray, FixedSizeBinaryArray,
-    GenericByteArray, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray,
+    Array, ArrayAccessor, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray,
+    FixedSizeBinaryArray, GenericByteArray, LargeBinaryArray, LargeStringArray, StringArray,
+    StringViewArray, TypedDictionaryArray,
 };
-use arrow_buffer::{ArrowNativeType, Buffer};
+use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, Buffer};
 use arrow_schema::DataType;
+use std::sync::{Arc, Weak};
 
 macro_rules! downcast_dict_impl {
     ($array:ident, $key:ident, $val:ident, $op:expr $(, $arg:expr)*) => {{
@@ -68,6 +58,31 @@ macro_rules! downcast_dict_op {
     };
 }
 
+macro_rules! downcast_dict_values_op {
+    ($key_type:expr, $value_type:expr, $array:ident, $op:expr $(, $arg:expr)*) => {
+        match $value_type.as_ref() {
+            DataType::Utf8 => downcast_dict_op!($key_type, StringArray, $array, $op$(, $arg)*),
+            DataType::LargeUtf8 => {
+                downcast_dict_op!($key_type, LargeStringArray, $array, $op$(, $arg)*)
+            }
+            DataType::Utf8View => {
+                downcast_dict_op!($key_type, StringViewArray, $array, $op$(, $arg)*)
+            }
+            DataType::Binary => downcast_dict_op!($key_type, BinaryArray, $array, $op$(, $arg)*),
+            DataType::LargeBinary => {
+                downcast_dict_op!($key_type, LargeBinaryArray, $array, $op$(, $arg)*)
+            }
+            DataType::BinaryView => {
+                downcast_dict_op!($key_type, BinaryViewArray, $array, $op$(, $arg)*)
+            }
+            DataType::FixedSizeBinary(_) => {
+                downcast_dict_op!($key_type, FixedSizeBinaryArray, $array, $op$(, $arg)*)
+            }
+            d => unreachable!("cannot downcast {} dictionary value to byte array", d),
+        }
+    };
+}
+
 macro_rules! downcast_op {
     ($data_type:expr, $array:ident, $op:expr $(, $arg:expr)*) => {
         match $data_type {
@@ -85,26 +100,9 @@ macro_rules! downcast_op {
             DataType::BinaryView => {
                 $op($array.as_any().downcast_ref::<BinaryViewArray>().unwrap()$(, $arg)*)
             }
-            DataType::Dictionary(key, value) => match value.as_ref() {
-                DataType::Utf8 => downcast_dict_op!(key, StringArray, $array, $op$(, $arg)*),
-                DataType::LargeUtf8 => {
-                    downcast_dict_op!(key, LargeStringArray, $array, $op$(, $arg)*)
-                }
-                DataType::Utf8View => {
-                    downcast_dict_op!(key, StringViewArray, $array, $op$(, $arg)*)
-                }
-                DataType::Binary => downcast_dict_op!(key, BinaryArray, $array, $op$(, $arg)*),
-                DataType::LargeBinary => {
-                    downcast_dict_op!(key, LargeBinaryArray, $array, $op$(, $arg)*)
-                }
-                DataType::BinaryView => {
-                    downcast_dict_op!(key, BinaryViewArray, $array, $op$(, $arg)*)
-                }
-                DataType::FixedSizeBinary(_) => {
-                    downcast_dict_op!(key, FixedSizeBinaryArray, $array, $op$(, $arg)*)
-                }
-                d => unreachable!("cannot downcast {} dictionary value to byte array", d),
-            },
+            DataType::Dictionary(key, value) => {
+                downcast_dict_values_op!(key, value, $array, $op$(, $arg)*)
+            }
             d => unreachable!("cannot downcast {} to byte array", d),
         }
     };
@@ -176,7 +174,7 @@ impl FallbackEncoder {
     }
 
     /// Encode `values` to the in-progress page
-    fn encode<T>(&mut self, values: T, indices: impl ExactSizeIterator<Item = usize>)
+    fn encode<T>(&mut self, values: T, indices: &[usize])
     where
         T: ArrayAccessor + Copy,
         T::Item: AsRef<[u8]>,
@@ -184,7 +182,7 @@ impl FallbackEncoder {
         self.num_values += indices.len();
         match &mut self.encoder {
             FallbackEncoderImpl::Plain { buffer } => {
-                for idx in indices {
+                for &idx in indices {
                     let value = values.value(idx);
                     let value = value.as_ref();
                     buffer.extend_from_slice((value.len() as u32).as_bytes());
@@ -193,7 +191,7 @@ impl FallbackEncoder {
                 }
             }
             FallbackEncoderImpl::DeltaLength { buffer, lengths } => {
-                for idx in indices {
+                for &idx in indices {
                     let value = values.value(idx);
                     let value = value.as_ref();
                     lengths.put(&[value.len() as i32]).unwrap();
@@ -207,7 +205,7 @@ impl FallbackEncoder {
                 prefix_lengths,
                 suffix_lengths,
             } => {
-                for idx in indices {
+                for &idx in indices {
                     let value = values.value(idx);
                     let value = value.as_ref();
 
@@ -301,74 +299,427 @@ impl FallbackEncoder {
     }
 }
 
-/// [`Storage`] for the [`Interner`] used by [`DictEncoder`]
-#[derive(Debug, Default)]
-struct ByteArrayStorage {
-    /// Encoded dictionary data
-    page: Vec<u8>,
+/// Maximum size of a value that can be inlined in the hash table
+const SHORT_VALUE_LEN: usize = std::mem::size_of::<u64>() - 1;
 
-    values: Vec<std::ops::Range<usize>>,
+/// Entry in the hash table
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+struct Entry {
+    /// hash of the value (stored to avoid recomputing it in hash table check)
+    hash: u64,
+    /// if len =< [`SHORT_VALUE_LEN`]: the data inlined
+    /// if len > [`SHORT_VALUE_LEN`], the offset of where the data starts
+    offset_or_inline: OffsetOrInlineView,
+    index_in_dict: u64,
 }
 
-impl Storage for ByteArrayStorage {
-    type Key = u64;
-    type Value = [u8];
+/// Either offset to the dictionary page bytes or inline bytes when the bytes are short enough
+/// to avoid doing the indirection
+///
+/// For inlined view:
+///   +------------+---------------+------------------------------+
+///   | 1 bit set  | len {7 bits}  | value {56 bits}              |
+///   +------------+---------------+------------------------------+
+///
+/// For non-inlined view:
+///   +--------------+--------------------------------------------+
+///   | 1 bit unset  | offset in dict {63 bits}                   |
+///   +--------------+--------------------------------------------+
+///
+/// the inline view contain its length to avoid having another field for length in the entry
+/// since if the hashes are the same, most probably the length will be the same, so we can do the indirection check
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct OffsetOrInlineView(u64);
 
-    fn get(&self, idx: Self::Key) -> &Self::Value {
-        &self.page[self.values[idx as usize].clone()]
+impl OffsetOrInlineView {
+    const INLINE_FLAG: u64 = 1 << 63;
+    const LEN_SHIFT: u32 = 56;
+
+    #[inline]
+    fn is_non_inlined(&self) -> bool {
+        (self.0 & Self::INLINE_FLAG) == 0
     }
 
-    fn push(&mut self, value: &Self::Value) -> Self::Key {
-        let key = self.values.len();
+    #[inline]
+    fn is_inlined(&self) -> bool {
+        !self.is_non_inlined()
+    }
+
+    #[inline]
+    fn new_inlined(value: &[u8]) -> Self {
+        debug_assert!(value.len() <= 7);
+
+        // Value bytes occupy the low 56 bits, byte 0 in the least significant position
+        let mut buf = [0u8; 8];
+        buf[..value.len()].copy_from_slice(value);
+        let packed = u64::from_le_bytes(buf);
+
+        Self(Self::INLINE_FLAG | ((value.len() as u64) << Self::LEN_SHIFT) | packed)
+    }
+
+    #[inline]
+    fn new_non_inlined(offset: u64) -> Self {
+        // `offset` is a position in the dictionary page `Vec`, whose length is at
+        // most `isize::MAX`, so it always fits in 63 bits and can't collide with
+        // `INLINE_FLAG`
+        // also, having the inline flag set for non-inlined values would mean the dictionary page is at least 9 exabytes.
+        debug_assert_eq!(
+            offset & Self::INLINE_FLAG,
+            0,
+            "dictionary page offset must fit in 63 bits"
+        );
+        let non_inlined_value = offset;
+        Self(non_inlined_value)
+    }
+
+    fn maybe_non_inlined_value(&self) -> Option<u64> {
+        if self.is_non_inlined() {
+            // Not inlined is when the first bit is unset, so the value
+            Some(self.0)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ByteArrayInterner {
+    state: ahash::RandomState,
+    /// Underlying hash set for each distinct value
+    map: hashbrown::hash_table::HashTable<Entry>,
+    /// Encoded dictionary page: each value prefixed by its length as a `u32`
+    page: Vec<u8>,
+}
+
+impl ByteArrayInterner {
+    fn intern(&mut self, value: &[u8]) -> Result<u64> {
+        let hash = self.state.hash_one(value);
+
+        // value is "small" - can be inlined
+        let (found_entry, inline) = if let Some(inline) = maybe_inline_value(value) {
+            // is value is already present in the set?
+            let entry = self.map.find(hash, |header| {
+                // value is stored inline so no need to consult buffer
+                // (this is the "small string optimization")
+                //
+                // no need to compare the hashes since the hash is a function of the value which is compared here
+                let is_same = inline == header.offset_or_inline;
+
+                if is_same {
+                    debug_assert_eq!(
+                        header.hash, hash,
+                        "hashes must match if the values are the same"
+                    );
+                }
+
+                is_same
+            });
+
+            (entry, Some(inline))
+        } else {
+            // value is not "small"
+            // Check if the value is already present in the set
+            let entry = self.map.find(hash, |header| {
+                // compare hash
+                if header.hash != hash {
+                    return false;
+                }
+
+                // If the value is not inlined compare it
+                let Some(offset) = header.offset_or_inline.maybe_non_inlined_value() else {
+                    // that value is inline, so it must be different
+                    return false;
+                };
+
+                self.is_at(offset, value)
+            });
+
+            (entry, None)
+        };
+
+        if let Some(entry) = found_entry {
+            return Ok(entry.index_in_dict);
+        }
+
+        // if no existing entry, make a new one
+        self.insert(value, hash, inline)
+    }
+
+    /// Returns whether `value` is in the dictionary page at `offset`
+    #[inline(always)]
+    fn is_at(&self, offset: u64, value: &[u8]) -> bool {
+        let offset = offset as usize;
+        // SAFETY: every value in the page is preceded by its length
+        let stored_len = unsafe { self.page.get_unchecked(offset - 4..offset) };
+        // Rarely false, as the hashes matched, so the branch predicts well and
+        // the comparison's reads issue before the length is known
+        if u32::from_le_bytes(stored_len.try_into().unwrap()) as usize != value.len() {
+            return false;
+        }
+        // SAFETY: the value at `offset` has the length just checked
+        let existing = unsafe { self.page.get_unchecked(offset..offset + value.len()) };
+        existing == value
+    }
+
+    fn num_unique_values(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Appends `value` to the dictionary, in the empty slot at `pos`
+    fn insert(
+        &mut self,
+        value: &[u8],
+        hash: u64,
+        inline: Option<OffsetOrInlineView>,
+    ) -> Result<u64> {
+        // If inline provided it should inlined
+        debug_assert!(inline.is_none_or(|i| i.is_inlined()));
+
+        // The dictionary page is PLAIN encoded, where each value is prefixed by
+        // its length as a 4-byte little endian integer so we need to reject that since we use unsafe access later
+        //
+        // From the parquet-format spec:
+        // > Encoding PLAIN:
+        // > [...] For the byte array type, it encodes the length as a 4-byte little
+        // > endian integer, followed by the bytes.
+        // >
+        // > Dictionary Encoding:
+        // > [...] Dictionary page format: the entries in the dictionary using the plain encoding.
+        // >
+        //
+        // Reference:
+        // - Plain encoding: https://github.com/apache/parquet-format/blob/53b8bd8576827080d4382fa457003f45b41cda6e/Encodings.md?plain=1#L72-L73
+        // - Plain dictionary encoding: https://github.com/apache/parquet-format/blob/53b8bd8576827080d4382fa457003f45b41cda6e/Encodings.md?plain=1#L83
+        if value.len() > u32::MAX as usize {
+            return Err(ParquetError::General(format!(
+                "Byte array value is too large to be written in dictionary: {} bytes",
+                value.len()
+            )));
+        }
+
+        let key = self.num_unique_values() as u64;
+        let len = value.len();
 
         self.page.reserve(4 + value.len());
-        self.page.extend_from_slice((value.len() as u32).as_bytes());
-
-        let start = self.page.len();
+        self.page.extend_from_slice(&(len as u32).to_le_bytes());
+        let offset = self.page.len() as u64;
         self.page.extend_from_slice(value);
-        self.values.push(start..self.page.len());
 
-        key as u64
+        // Make the new entry
+        let new_header = Entry {
+            hash,
+            offset_or_inline: inline.unwrap_or_else(|| OffsetOrInlineView::new_non_inlined(offset)),
+            index_in_dict: key,
+        };
+        self.map
+            .insert_unique(hash, new_header, |header| header.hash);
+
+        Ok(key)
     }
 
     fn estimated_memory_size(&self) -> usize {
-        self.page.capacity() * std::mem::size_of::<u8>()
-            + self.values.capacity() * std::mem::size_of::<std::ops::Range<usize>>()
+        self.page.capacity() * std::mem::size_of::<u8>() + self.map.allocation_size()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        ByteArrayInternerIterator {
+            values: &self.page,
+            current_index: 0,
+        }
+    }
+}
+
+/// Iterates the values of a [`ByteArrayInterner`]'s dictionary page
+///
+/// `values` must be a page built by [`ByteArrayInterner::insert`], which is a
+/// sequence of values each preceded by its exact length as a `u32`, and
+/// `current_index` must start at 0, so it is always at the start of a value
+struct ByteArrayInternerIterator<'a> {
+    values: &'a [u8],
+    current_index: usize,
+}
+
+impl<'a> Iterator for ByteArrayInternerIterator<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.current_index >= self.values.len() {
+            return None;
+        }
+
+        // SAFETY: `current_index` is at the start of a value and is not past
+        // the end of the page, so the value's 4-byte length prefix is in bounds
+        let len_bytes = unsafe {
+            self.values
+                .get_unchecked(self.current_index..self.current_index + 4)
+        };
+        let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+
+        let start = self.current_index + 4;
+        let end = start + len;
+
+        // SAFETY: `insert` writes exactly `len` bytes after the prefix, and
+        // rejects values whose length does not fit in a `u32`, so the prefix is
+        // never truncated and `start..end` is within the page
+        let value = unsafe { self.values.get_unchecked(start..end) };
+
+        self.current_index = end;
+
+        Some(value)
     }
 }
 
 /// A dictionary encoder for byte array data
 #[derive(Debug, Default)]
 struct DictEncoder {
-    interner: Interner<ByteArrayStorage>,
+    interner: ByteArrayInterner,
     indices: Vec<u64>,
     variable_length_bytes: i64,
+    /// The interned index of each value of the last arrow dictionary encoded with the cache
+    dictionary_cache: Option<DictionaryCache>,
+    /// The last arrow dictionary encoded without the cache, and how many rows referencing it
+    /// were, so a dictionary shared by many small writes still gets a cache
+    uncached: Option<(Weak<dyn Array>, usize)>,
+}
+
+/// Whether `values` refers to `dictionary`, by allocation.
+fn same_allocation(values: &Weak<dyn Array>, dictionary: &ArrayRef) -> bool {
+    std::ptr::addr_eq(values.as_ptr(), Arc::as_ptr(dictionary))
+}
+
+/// The interned index of each value of an arrow dictionary, so each value is hashed once
+/// rather than once per row that references it
+#[derive(Debug)]
+struct DictionaryCache {
+    /// The dictionary's values, to identify the dictionary in later batches. A weak reference,
+    /// so the values aren't kept alive, while their allocation can't be reused by another
+    /// dictionary
+    values: Weak<dyn Array>,
+    /// The interned index of each value, or [`DictionaryCache::NOT_INTERNED`]
+    interned: Vec<u64>,
+}
+
+impl DictionaryCache {
+    const NOT_INTERNED: u64 = u64::MAX;
+
+    fn is_for(&self, dictionary: &ArrayRef) -> bool {
+        same_allocation(&self.values, dictionary)
+    }
 }
 
 impl DictEncoder {
     /// Encode `values` to the in-progress page
-    fn encode<T>(&mut self, values: T, indices: impl ExactSizeIterator<Item = usize>)
+    fn encode<T>(&mut self, values: T, indices: &[usize]) -> Result<()>
     where
         T: ArrayAccessor + Copy,
         T::Item: AsRef<[u8]>,
     {
         self.indices.reserve(indices.len());
 
-        for idx in indices {
+        for &idx in indices {
             let value = values.value(idx);
-            let interned = self.interner.intern(value.as_ref());
+            let interned = self.interner.intern(value.as_ref())?;
             self.indices.push(interned);
             self.variable_length_bytes += value.as_ref().len() as i64;
         }
+
+        Ok(())
+    }
+
+    /// Whether to encode `rows` rows of an arrow dictionary with `dictionary` as its values
+    /// with [`Self::encode_dictionary`], in a write of `num_rows` rows
+    fn use_dictionary_cache(
+        &mut self,
+        dictionary: &ArrayRef,
+        rows: usize,
+        num_rows: usize,
+    ) -> bool {
+        if self
+            .dictionary_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_for(dictionary))
+        {
+            return true;
+        }
+        // No later write can reference a dictionary that has been dropped
+        self.dictionary_cache
+            .take_if(|cache| cache.values.strong_count() == 0);
+
+        // A new cache has a slot per dictionary value, which only pays off if the values are
+        // referenced by enough rows: in this write, or in this and earlier calls that encoded
+        // the same dictionary without the cache
+        if dictionary.len() <= num_rows {
+            self.uncached = None;
+            return true;
+        }
+        let counted = match &mut self.uncached {
+            Some((values, counted)) if same_allocation(values, dictionary) => counted,
+            uncached => &mut uncached.insert((Arc::downgrade(dictionary), 0)).1,
+        };
+        *counted += rows;
+        if dictionary.len() <= *counted {
+            self.uncached = None;
+            return true;
+        }
+        false
+    }
+
+    /// Encode the rows of an arrow dictionary at `indices` to the in-progress page
+    fn encode_dictionary<'a, K, V>(
+        &mut self,
+        values: TypedDictionaryArray<'a, K, V>,
+        indices: &[usize],
+        dictionary: &ArrayRef,
+    ) -> Result<()>
+    where
+        K: ArrowDictionaryKeyType,
+        &'a V: ArrayAccessor,
+        <&'a V as ArrayAccessor>::Item: AsRef<[u8]>,
+    {
+        let cache = match &mut self.dictionary_cache {
+            Some(cache) if cache.is_for(dictionary) => cache,
+            cache => cache.insert(DictionaryCache {
+                values: Arc::downgrade(dictionary),
+                interned: vec![DictionaryCache::NOT_INTERNED; dictionary.len()],
+            }),
+        };
+
+        let keys = values.keys().values();
+        let dictionary_values = values.values();
+        self.indices.reserve(indices.len());
+        for &idx in indices {
+            let key = keys[idx].as_usize();
+
+            // Shadowed for lifetime reasons
+            let value = dictionary_values.value(key);
+            let value = value.as_ref();
+
+            let mut interned = cache.interned[key];
+            if interned == DictionaryCache::NOT_INTERNED {
+                interned = self.interner.intern(value)?;
+                cache.interned[key] = interned;
+            }
+            self.indices.push(interned);
+            self.variable_length_bytes += value.len() as i64;
+        }
+
+        Ok(())
     }
 
     fn bit_width(&self) -> u8 {
-        let length = self.interner.storage().values.len();
+        let length = self.interner.num_unique_values();
         num_required_bits(length.saturating_sub(1) as u64)
     }
 
     fn estimated_memory_size(&self) -> usize {
-        self.interner.estimated_memory_size() + self.indices.capacity() * std::mem::size_of::<u64>()
+        let dictionary_cache_size = self
+            .dictionary_cache
+            .as_ref()
+            .map(|cache| cache.interned.capacity() * std::mem::size_of::<u64>())
+            .unwrap_or_default();
+        self.interner.estimated_memory_size()
+            + self.indices.capacity() * std::mem::size_of::<u64>()
+            + dictionary_cache_size
     }
 
     fn estimated_data_page_size(&self) -> usize {
@@ -377,15 +728,16 @@ impl DictEncoder {
     }
 
     fn estimated_dict_page_size(&self) -> usize {
-        self.interner.storage().page.len()
+        self.interner.page.len()
     }
 
     fn flush_dict_page(self) -> DictionaryPage {
-        let storage = self.interner.into_inner();
+        let unique_values = self.interner.num_unique_values();
+        let bytes = self.interner.page;
 
         DictionaryPage {
-            buf: storage.page.into(),
-            num_values: storage.values.len(),
+            buf: bytes.into(),
+            num_values: unique_values,
             is_sorted: false,
         }
     }
@@ -421,6 +773,14 @@ impl DictEncoder {
     }
 }
 
+fn maybe_inline_value(value: &[u8]) -> Option<OffsetOrInlineView> {
+    if value.len() <= SHORT_VALUE_LEN {
+        Some(OffsetOrInlineView::new_inlined(value))
+    } else {
+        None
+    }
+}
+
 pub struct ByteArrayEncoder {
     fallback: FallbackEncoder,
     dict_encoder: Option<DictEncoder>,
@@ -430,6 +790,55 @@ pub struct ByteArrayEncoder {
     bloom_filter: Option<Sbbf>,
     bloom_filter_target_fpp: f64,
     geo_stats_accumulator: Option<Box<dyn GeoStatsAccumulator>>,
+    is_decimal: bool,
+    folded_values: Option<FoldedValues>,
+}
+
+/// The values of a dictionary already folded (included) in the page's
+/// statistics.
+///
+/// This structure is an optimization so later batches with the same dictionary
+/// can avoid comparing string values that have already been included in the
+/// statistics.
+#[derive(Debug)]
+struct FoldedValues {
+    /// The dictionary's values, identified as in [`DictionaryCache`]
+    values: Weak<dyn Array>,
+    /// True for values that has folded into the page's statistics,
+    /// false for those that have not
+    folded: BooleanBufferBuilder,
+    /// Number of values in `values` that have not yet been included in the statistics.
+    unfolded: usize,
+    /// The keys the last call to [`Self::fold`] folded, kept to reuse its allocation
+    newly_folded: Vec<usize>,
+}
+
+impl FoldedValues {
+    fn reset(&mut self, dictionary: &ArrayRef) {
+        self.values = Arc::downgrade(dictionary);
+        self.folded.truncate(0);
+        self.folded.append_n(dictionary.len(), false);
+        self.unfolded = dictionary.len();
+    }
+
+    /// Mark `keys` folded (included in the statistics).
+    ///
+    /// Returns all keys that are not already folded, in original order.
+    fn fold(&mut self, keys: impl Iterator<Item = usize>) -> &[usize] {
+        self.newly_folded.clear();
+        for key in keys {
+            if !self.folded.get_bit(key) {
+                self.folded.set_bit(key, true);
+                self.newly_folded.push(key);
+            }
+        }
+        self.unfolded -= self.newly_folded.len();
+        &self.newly_folded
+    }
+
+    fn estimated_memory_size(&self) -> usize {
+        self.folded.capacity() / 8 + self.newly_folded.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 impl ColumnValueEncoder for ByteArrayEncoder {
@@ -459,6 +868,8 @@ impl ColumnValueEncoder for ByteArrayEncoder {
 
         let geo_stats_accumulator = try_new_geo_stats_accumulator(descr);
 
+        let is_decimal = is_decimal_descr(descr.get_basic_info());
+
         Ok(Self {
             fallback,
             statistics_enabled,
@@ -468,6 +879,8 @@ impl ColumnValueEncoder for ByteArrayEncoder {
             min_value: None,
             max_value: None,
             geo_stats_accumulator,
+            is_decimal,
+            folded_values: None,
         })
     }
 
@@ -475,15 +888,48 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         unreachable!("should call write_gather instead")
     }
 
-    fn write_gather(&mut self, values: &Self::Values, indices: &[usize]) -> Result<()> {
-        downcast_op!(
-            values.data_type(),
-            values,
-            encode,
-            indices.iter().copied(),
-            self
-        );
-        Ok(())
+    fn write_gather(
+        &mut self,
+        values: &Self::Values,
+        indices: &[usize],
+        num_values_in_batch: usize,
+    ) -> Result<()> {
+        if let DataType::Dictionary(key, value) = values.data_type() {
+            let dictionary = values.as_any_dictionary().values();
+            if self.dict_encoder.as_mut().is_some_and(|encoder| {
+                encoder.use_dictionary_cache(dictionary, indices.len(), num_values_in_batch)
+            }) {
+                return downcast_dict_values_op!(
+                    key,
+                    value,
+                    values,
+                    encode_with_dictionary_cache,
+                    indices,
+                    dictionary,
+                    self
+                );
+            }
+        }
+
+        downcast_op!(values.data_type(), values, encode, indices, self)
+    }
+
+    fn max_value_bytes(values: &Self::Values) -> Option<usize> {
+        // An offset array has no bound tighter than its whole payload unless
+        // the code reads every offset.
+        let buffers = match values.data_type() {
+            DataType::Utf8View => {
+                let array = values.as_any().downcast_ref::<StringViewArray>().unwrap();
+                array.data_buffers()
+            }
+            DataType::BinaryView => {
+                let array = values.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+                array.data_buffers()
+            }
+            _ => return None,
+        };
+        // Each plain-encoded value carries a 4-byte length prefix.
+        Some(max_view_value_len(buffers) + std::mem::size_of::<u32>())
     }
 
     fn count_values_within_byte_budget_gather(
@@ -495,10 +941,11 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         // is the relevant method.
         //
         // Two-stage walk for the simple offset-buffer byte array types:
-        //   1. If indices are contiguous, compute the total payload in
-        //      O(1) via a single subtraction on the offsets buffer.
-        //      When the total fits the budget — the overwhelmingly
-        //      common "small values" case — return immediately.
+        //   1. If indices are strictly increasing, bound the total
+        //      payload by a single subtraction on the offsets buffer.
+        //      The order check is one sequential pass over `indices`.
+        //      When the bound fits the budget (the common small-value
+        //      case), return immediately.
         //   2. Otherwise, walk per-value byte sizes from the offsets
         //      buffer (still cheap, no slice/UTF-8 construction) and
         //      exit at the first value that pushes the cumulative sum
@@ -600,7 +1047,13 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         let stats_size = self.min_value.as_ref().map(|v| v.len()).unwrap_or_default()
             + self.max_value.as_ref().map(|v| v.len()).unwrap_or_default();
 
-        encoder_size + bloom_filter_size + stats_size
+        let folded_values_size = self
+            .folded_values
+            .as_ref()
+            .map(|folded_values| folded_values.estimated_memory_size())
+            .unwrap_or_default();
+
+        encoder_size + bloom_filter_size + stats_size + folded_values_size
     }
 
     fn estimated_dict_page_size(&self) -> Option<usize> {
@@ -628,9 +1081,8 @@ impl ColumnValueEncoder for ByteArrayEncoder {
                 }
 
                 if let Some(bloom_filter) = &mut self.bloom_filter {
-                    let storage = encoder.interner.storage();
-                    for range in &storage.values {
-                        bloom_filter.insert(&storage.page[range.clone()]);
+                    for value in encoder.interner.iter() {
+                        bloom_filter.insert(value);
                     }
                 }
 
@@ -643,6 +1095,9 @@ impl ColumnValueEncoder for ByteArrayEncoder {
     fn flush_data_page(&mut self) -> Result<DataPageValues<ByteArray>> {
         let min_value = self.min_value.take();
         let max_value = self.max_value.take();
+        if let Some(folded_values) = &mut self.folded_values {
+            folded_values.values = Weak::<StringArray>::new();
+        }
 
         match &mut self.dict_encoder {
             Some(encoder) => Ok(encoder.flush_data_page(min_value, max_value)),
@@ -658,31 +1113,12 @@ impl ColumnValueEncoder for ByteArrayEncoder {
 /// Encodes the provided `values` and `indices` to `encoder`
 ///
 /// This is a free function so it can be used with `downcast_op!`
-fn encode<T, I>(values: T, indices: I, encoder: &mut ByteArrayEncoder)
+fn encode<T>(values: T, indices: &[usize], encoder: &mut ByteArrayEncoder) -> Result<()>
 where
     T: ArrayAccessor + Copy,
     T::Item: Copy + Ord + AsRef<[u8]>,
-    I: ExactSizeIterator<Item = usize> + Clone,
 {
-    if encoder.statistics_enabled != EnabledStatistics::None {
-        if let Some(accumulator) = encoder.geo_stats_accumulator.as_mut() {
-            update_geo_stats_accumulator(accumulator.as_mut(), values, indices.clone());
-        } else if let Some((min, max)) = compute_min_max(values, indices.clone()) {
-            // Compare before copying: `write_gather` runs once per
-            // mini-batch, and a byte-budgeted mini-batch of large values can
-            // hold a single value, so an unconditional copy here would
-            // duplicate every value once for `min` and once for `max`.
-            let min = min.as_ref();
-            if encoder.min_value.as_ref().is_none_or(|m| m.data() > min) {
-                encoder.min_value = Some(min.to_vec().into());
-            }
-
-            let max = max.as_ref();
-            if encoder.max_value.as_ref().is_none_or(|m| m.data() < max) {
-                encoder.max_value = Some(max.to_vec().into());
-            }
-        }
-    }
+    update_statistics(values, indices, encoder);
 
     // While a dictionary is in use the filter is populated from its distinct values in
     // `flush_dict_page`, so each value is hashed once rather than once per row.
@@ -690,12 +1126,121 @@ where
         Some(dict_encoder) => dict_encoder.encode(values, indices),
         None => {
             if let Some(bloom_filter) = &mut encoder.bloom_filter {
-                for idx in indices.clone() {
+                for &idx in indices {
                     bloom_filter.insert(values.value(idx).as_ref());
                 }
             }
-            encoder.fallback.encode(values, indices)
+            encoder.fallback.encode(values, indices);
+
+            Ok(())
         }
+    }
+}
+
+/// Encodes the rows of an arrow dictionary at `indices` to `encoder`, which must have a
+/// dictionary encoder
+///
+/// This is a free function so it can be used with `downcast_dict_values_op!`
+fn encode_with_dictionary_cache<'a, K, V>(
+    values: TypedDictionaryArray<'a, K, V>,
+    indices: &[usize],
+    dictionary: &ArrayRef,
+    encoder: &mut ByteArrayEncoder,
+) -> Result<()>
+where
+    K: ArrowDictionaryKeyType,
+    V: Sync + Send,
+    &'a V: ArrayAccessor,
+    <&'a V as ArrayAccessor>::Item: Copy + Ord + Default + AsRef<[u8]>,
+{
+    update_dictionary_statistics(values, indices, dictionary, encoder);
+    encoder
+        .dict_encoder
+        .as_mut()
+        .expect("dictionary encoder")
+        .encode_dictionary(values, indices, dictionary)
+}
+
+/// Updates the statistics of `encoder` with the values at `indices`
+///
+/// Not inlined: `encode` is its only caller for each arrow array type, and the per-row loop
+/// compiles to fewer instructions in its own function than inlined there.
+#[inline(never)]
+fn update_statistics<T>(values: T, indices: &[usize], encoder: &mut ByteArrayEncoder)
+where
+    T: ArrayAccessor + Copy,
+    T::Item: Copy + Ord + AsRef<[u8]>,
+{
+    if encoder.statistics_enabled != EnabledStatistics::None {
+        if let Some(accumulator) = encoder.geo_stats_accumulator.as_mut() {
+            update_geo_stats_accumulator(accumulator.as_mut(), values, indices);
+        } else if let Some((min, max)) = compute_min_max(values, indices, encoder.is_decimal) {
+            update_min_max(encoder, min.as_ref(), max.as_ref());
+        }
+    }
+}
+
+/// [`update_statistics`] for the rows of an arrow dictionary at `indices`, folding each
+/// dictionary value once per page rather than once per row that references it
+///
+/// Folding only a value's first row in the page gives the same statistics as folding every
+/// row: the comparisons are strict, so a repeat of a value already folded never replaces it.
+fn update_dictionary_statistics<'a, K, V>(
+    values: TypedDictionaryArray<'a, K, V>,
+    indices: &[usize],
+    dictionary: &ArrayRef,
+    encoder: &mut ByteArrayEncoder,
+) where
+    K: ArrowDictionaryKeyType,
+    V: Sync + Send,
+    &'a V: ArrayAccessor,
+    <&'a V as ArrayAccessor>::Item: Copy + Ord + Default + AsRef<[u8]>,
+{
+    if encoder.statistics_enabled == EnabledStatistics::None {
+        return;
+    }
+
+    let mut folded_values = encoder
+        .folded_values
+        .take()
+        .unwrap_or_else(|| FoldedValues {
+            values: Weak::<StringArray>::new(),
+            folded: BooleanBufferBuilder::new(dictionary.len()),
+            unfolded: 0,
+            newly_folded: Vec::new(),
+        });
+    if !std::ptr::addr_eq(folded_values.values.as_ptr(), Arc::as_ptr(dictionary)) {
+        folded_values.reset(dictionary);
+    }
+
+    if folded_values.unfolded > 0 {
+        let keys = values.keys().values();
+        let newly_folded = folded_values.fold(indices.iter().map(|&idx| keys[idx].as_usize()));
+        update_statistics(values.values(), newly_folded, encoder);
+    }
+    encoder.folded_values = Some(folded_values);
+}
+
+/// Folds the `min` and `max` of a batch into the encoder's statistics
+#[inline(always)]
+fn update_min_max(encoder: &mut ByteArrayEncoder, min: &[u8], max: &[u8]) {
+    // Compare before copying: `write_gather` runs once per mini-batch, and a byte-budgeted
+    // mini-batch of large values can hold a single value, so an unconditional copy here
+    // would duplicate every value once for `min` and once for `max`.
+    if encoder
+        .min_value
+        .as_ref()
+        .is_none_or(|m| is_greater(encoder.is_decimal, m.data(), min))
+    {
+        encoder.min_value = Some(min.to_vec().into());
+    }
+
+    if encoder
+        .max_value
+        .as_ref()
+        .is_none_or(|m| is_greater(encoder.is_decimal, max, m.data()))
+    {
+        encoder.max_value = Some(max.to_vec().into());
     }
 }
 
@@ -725,7 +1270,7 @@ fn count_within_budget_views(
     max_value_len: usize,
 ) -> usize {
     // Each plain-encoded BYTE_ARRAY value carries a 4-byte length prefix, so
-    // the budget is compared against `value_len + size_of::<u32>()` — the
+    // the budget is compared against `value_len + std::mem::size_of::<u32>()` — the
     // bytes actually written to the page, not just the payload.
     //
     // Stage 1: O(1) conservative bound. View arrays have no prefix-sum
@@ -755,8 +1300,9 @@ fn count_within_budget_views(
 /// `byte_budget` (boundary value included), for offset-buffer byte arrays
 /// (`Utf8`/`LargeUtf8`/`Binary`/`LargeBinary`).
 ///
-/// `indices` are assumed sorted ascending — they always are here, since
-/// they come from `non_null_indices`, which is built in array order.
+/// `indices` come from `non_null_indices`. They are strictly increasing for
+/// most arrays, but a `ListView` can reference its child values in any
+/// order and more than once.
 fn count_within_budget_offsets<T: ByteArrayType>(
     values: &GenericByteArray<T>,
     indices: &[usize],
@@ -772,14 +1318,16 @@ fn count_within_budget_offsets<T: ByteArrayType>(
     // Each plain-encoded value carries a 4-byte length prefix on the page.
     let prefix_overhead = std::mem::size_of::<u32>();
 
-    // Stage 1: O(1) span upper bound. The span `offsets[last+1] -
-    // offsets[first]` covers every array position in `[first, last]`, a
-    // superset of `indices` — and the skipped positions in a nullable
-    // column are nulls with zero offset delta, so the span still equals the
-    // exact payload. If it fits the budget, every value fits. Covers the
-    // common small-value case for both non-null and (sparse) nullable
-    // columns.
-    if last >= first {
+    // Stage 1: span upper bound. The span `offsets[last+1] - offsets[first]`
+    // covers every array position in `[first, last]`. If it fits the budget,
+    // every value fits. Covers the common small-value case for both non-null
+    // and (sparse) nullable columns.
+    //
+    // The span bounds the payload only when `indices` are strictly
+    // increasing. A `ListView` gather can repeat an index or jump backwards,
+    // so the span can miss values between the jumps. The order check is one
+    // sequential compare per index. Stage 2 reads two offsets per index.
+    if indices.windows(2).all(|w| w[0] < w[1]) {
         let payload = (offsets[last + 1] - offsets[first]).as_usize();
         if payload + n * prefix_overhead <= byte_budget {
             return n;
@@ -798,43 +1346,170 @@ fn count_within_budget_offsets<T: ByteArrayType>(
     n
 }
 
+/// Returns `true` if `a > b`.
+#[inline]
+fn is_greater(is_decimal: bool, a: &[u8], b: &[u8]) -> bool {
+    if is_decimal {
+        compare_greater_byte_array_decimals(a, b)
+    } else {
+        a > b
+    }
+}
+
 /// Computes the min and max for the provided array and indices
 ///
 /// This is a free function so it can be used with `downcast_op!`
-fn compute_min_max<T>(
-    array: T,
-    mut valid: impl Iterator<Item = usize>,
-) -> Option<(T::Item, T::Item)>
+fn compute_min_max<T>(array: T, valid: &[usize], is_decimal: bool) -> Option<(T::Item, T::Item)>
 where
     T: ArrayAccessor,
     T::Item: Copy + Ord + AsRef<[u8]>,
 {
-    let first_idx = valid.next()?;
+    let (&first_idx, valid) = valid.split_first()?;
 
     let first_val = array.value(first_idx);
     let mut min = first_val;
     let mut max = first_val;
-    for idx in valid {
+    for &idx in valid {
         let val = array.value(idx);
-        min = min.min(val);
-        max = max.max(val);
+        if is_greater(is_decimal, min.as_ref(), val.as_ref()) {
+            min = val;
+        }
+        if is_greater(is_decimal, val.as_ref(), max.as_ref()) {
+            max = val;
+        }
     }
     Some((min, max))
 }
 
 /// Updates geospatial statistics for the provided array and indices
-fn update_geo_stats_accumulator<T>(
-    bounder: &mut dyn GeoStatsAccumulator,
-    array: T,
-    valid: impl Iterator<Item = usize>,
-) where
+fn update_geo_stats_accumulator<T>(bounder: &mut dyn GeoStatsAccumulator, array: T, valid: &[usize])
+where
     T: ArrayAccessor,
     T::Item: Copy + Ord + AsRef<[u8]>,
 {
-    if bounder.is_valid() {
-        for idx in valid {
-            let val = array.value(idx);
-            bounder.update_wkb(val.as_ref());
-        }
+    if !bounder.is_valid() {
+        return;
+    }
+
+    for &idx in valid {
+        let val = array.value(idx);
+        bounder.update_wkb(val.as_ref());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{DictionaryArray, Int32Array, StringArray};
+
+    fn string_values(n: usize) -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(
+            (0..n).map(|i| format!("v{i}")),
+        ))
+    }
+
+    #[test]
+    fn use_dictionary_cache_new_dictionary() {
+        let mut encoder = DictEncoder::default();
+        let dictionary = string_values(3);
+
+        // A new cache only pays off with at least one row per dictionary value
+        assert!(encoder.use_dictionary_cache(&dictionary, 4, 4));
+        assert!(encoder.use_dictionary_cache(&dictionary, 3, 3));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 3));
+        assert!(!DictEncoder::default().use_dictionary_cache(&dictionary, 2, 2));
+        assert!(!DictEncoder::default().use_dictionary_cache(&dictionary, 0, 0));
+    }
+
+    #[test]
+    fn use_dictionary_cache_dictionary_shared_by_writes() {
+        let mut encoder = DictEncoder::default();
+        let dictionary = string_values(3);
+
+        // Each write references too few rows, the writes together enough
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+
+        // The calls one write is split into count its rows once
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 2));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 2));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+
+        // Another dictionary in between starts the count again
+        let mut encoder = DictEncoder::default();
+        let other = string_values(3);
+        assert!(!encoder.use_dictionary_cache(&dictionary, 2, 2));
+        assert!(!encoder.use_dictionary_cache(&other, 2, 2));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 2, 2));
+    }
+
+    #[test]
+    fn use_dictionary_cache_cached_dictionary() {
+        let mut encoder = DictEncoder::default();
+        let dictionary = string_values(3);
+        let array = DictionaryArray::new(Int32Array::from(vec![0, 1, 2]), dictionary.clone());
+        encoder
+            .encode_dictionary(
+                array.downcast_dict::<StringArray>().unwrap(),
+                &[0, 1, 2],
+                &dictionary,
+            )
+            .unwrap();
+
+        // An existing cache is reused however few rows reference it
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 0, 0));
+
+        // Equal values in a different allocation do not use the existing cache
+        let other = string_values(3);
+        assert!(!encoder.use_dictionary_cache(&other, 2, 2));
+        assert!(encoder.use_dictionary_cache(&other, 3, 3));
+    }
+
+    #[test]
+    fn use_dictionary_cache_dropped_dictionary() {
+        let mut encoder = DictEncoder::default();
+        let dictionary = string_values(3);
+        let array = DictionaryArray::new(Int32Array::from(vec![0, 1, 2]), dictionary.clone());
+        encoder
+            .encode_dictionary(
+                array.downcast_dict::<StringArray>().unwrap(),
+                &[0, 1, 2],
+                &dictionary,
+            )
+            .unwrap();
+        let other = string_values(3);
+
+        // A write of another dictionary keeps the cache while its dictionary is alive
+        assert!(!encoder.use_dictionary_cache(&other, 1, 1));
+        assert!(encoder.dictionary_cache.is_some());
+
+        // and frees it once the dictionary is dropped
+        drop(array);
+        drop(dictionary);
+        assert!(!encoder.use_dictionary_cache(&other, 1, 1));
+        assert!(encoder.dictionary_cache.is_none());
+    }
+
+    #[test]
+    fn use_dictionary_cache_releases_weak_reference() {
+        let dictionary = string_values(3);
+
+        // Counting rows across writes holds one weak reference to the dictionary, released
+        // once enough rows reference it
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert_eq!(Arc::weak_count(&dictionary), 1);
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert_eq!(Arc::weak_count(&dictionary), 0);
+
+        // or once one write references enough rows
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 3));
+        assert_eq!(Arc::weak_count(&dictionary), 0);
     }
 }

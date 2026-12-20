@@ -1,23 +1,9 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Types for iterating over bitmasks in 64-bit chunks
 
-use crate::util::bit_util::ceil;
 use std::fmt::Debug;
 
 /// Iterates over an arbitrarily aligned byte buffer
@@ -98,7 +84,8 @@ impl<'a> UnalignedBitChunk<'a> {
         let (alignment_padding, prefix) = match (offset_padding, prefix.is_empty()) {
             (0, true) => (0, None),
             (_, true) => {
-                let prefix = chunks[0] & prefix_mask;
+                // The masks assume the first byte is the least significant, as `read_u64` does
+                let prefix = chunks[0].to_le() & prefix_mask;
                 chunks = &chunks[1..];
                 (0, Some(prefix))
             }
@@ -116,7 +103,7 @@ impl<'a> UnalignedBitChunk<'a> {
         let suffix = match (trailing_padding, suffix.is_empty()) {
             (0, _) => None,
             (_, true) => {
-                let suffix = chunks[chunks.len() - 1] & suffix_mask;
+                let suffix = chunks[chunks.len() - 1].to_le() & suffix_mask;
                 chunks = &chunks[..chunks.len() - 1];
                 Some(suffix)
             }
@@ -168,8 +155,46 @@ impl<'a> UnalignedBitChunk<'a> {
 
     /// Counts the number of ones
     pub fn count_ones(&self) -> usize {
-        self.iter().map(|x| x.count_ones() as usize).sum()
+        let edges = self.prefix.into_iter().chain(self.suffix);
+        edges.map(|x| x.count_ones() as usize).sum::<usize>() + count_ones_words(self.chunks)
     }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn count_ones_words(words: &[u64]) -> usize {
+    words.iter().map(|x| x.count_ones() as usize).sum()
+}
+
+/// Summing four byte popcounts in `u8` lanes before widening lets LLVM emit one
+/// widening per 64-byte block. A `u64::count_ones` sum widens every 16 bytes. On x86
+/// the `u64` sum measured faster (#11776), so this is only used on aarch64.
+#[cfg(target_arch = "aarch64")]
+fn count_ones_words(words: &[u64]) -> usize {
+    // A block is 8 words (64 bytes), the unit that is widened once.
+    let (blocks, tail) = words.as_chunks::<8>();
+    let mut total = 0;
+    // `lane_counts` counts in u16 lanes so that one widening per block suffices. Each
+    // lane gains at most 32 (four bytes of eight bits) per block, so flush the lanes
+    // (add them into `total` and reset them) before they can overflow.
+    const BLOCKS_PER_FLUSH: usize = (u16::MAX / 32) as usize;
+    for flush_group in blocks.chunks(BLOCKS_PER_FLUSH) {
+        let mut lane_counts = [0u16; 16];
+        for block in flush_group {
+            let bytes = block.map(u64::to_ne_bytes);
+            let bytes = bytes.as_flattened();
+            // Lane `lane` sums byte `lane` of each of the block's four 16-byte vectors.
+            for lane in 0..16 {
+                let count = bytes[lane].count_ones() as u8
+                    + bytes[16 + lane].count_ones() as u8
+                    + bytes[32 + lane].count_ones() as u8
+                    + bytes[48 + lane].count_ones() as u8;
+                lane_counts[lane] += count as u16;
+            }
+        }
+        total += lane_counts.iter().copied().map(usize::from).sum::<usize>();
+    }
+    // Counting the tail in words avoids widening each byte popcount to u64.
+    total + tail.iter().map(|w| w.count_ones() as usize).sum::<usize>()
 }
 
 impl<'a> IntoIterator for &UnalignedBitChunk<'a> {
@@ -187,6 +212,7 @@ pub type UnalignedBitChunkIterator<'a> = std::iter::Chain<
     std::option::IntoIter<u64>,
 >;
 
+/// Reads up to 8 bytes as a little-endian `u64`, padded with zeros
 #[inline]
 fn read_u64(input: &[u8]) -> u64 {
     let len = input.len().min(8);
@@ -230,9 +256,13 @@ pub struct BitChunks<'a> {
 
 impl<'a> BitChunks<'a> {
     /// Create a new [`BitChunks`] from a byte array, and an offset and length in bits
+    #[inline]
     pub fn new(buffer: &'a [u8], offset: usize, len: usize) -> Self {
         let end = offset.checked_add(len).expect("offset + len out of bounds");
-        assert!(ceil(end, 8) <= buffer.len(), "offset + len out of bounds");
+        assert!(
+            end.div_ceil(8) <= buffer.len(),
+            "offset + len out of bounds"
+        );
 
         let byte_offset = offset / 8;
         let bit_offset = offset % 8;
@@ -283,9 +313,9 @@ impl<'a> BitChunks<'a> {
             let bit_offset = self.bit_offset;
             // number of bytes to read
             // might be one more than sizeof(u64) if the offset is in the middle of a byte
-            let byte_len = ceil(bit_len + bit_offset, 8);
+            let byte_len = (bit_len + bit_offset).div_ceil(8);
             // pointer to remainder bytes after all complete chunks
-            // Safety: the buffer contains `chunk_len * 8 + ceil(remainder_len + bit_offset, 8)`
+            // Safety: the buffer contains `chunk_len * 8 + (remainder_len + bit_offset).div_ceil(8)`
             // bytes, so offsetting by `chunk_len * 8` and reading `byte_len` bytes is in-bounds.
             let base = unsafe {
                 self.buffer
@@ -321,7 +351,7 @@ impl<'a> BitChunks<'a> {
     /// (including remainder).
     #[inline]
     pub fn num_bytes(&self) -> usize {
-        ceil(self.chunk_len * 64 + self.remainder_len, 8)
+        (self.chunk_len * 64 + self.remainder_len).div_ceil(8)
     }
 
     /// Returns the `index`th complete chunk of 64 bits, the value
@@ -334,10 +364,10 @@ impl<'a> BitChunks<'a> {
     /// # Example
     ///
     /// ```
-    /// # use arrow_buffer::Buffer;
-    /// let buffer = Buffer::from((0..17_u8).collect::<Vec<_>>());
+    /// # use arrow_bit_utils::bit_chunk_iterator::BitChunks;
+    /// let buffer: Vec<u8> = (0..17).collect();
     /// // Start at bit 8, so chunk 1 holds bytes 9 through 16
-    /// let chunks = buffer.bit_chunks(8, 128);
+    /// let chunks = BitChunks::new(&buffer, 8, 128);
     /// assert_eq!(chunks.chunk_len(), 2);
     /// assert_eq!(chunks.chunk(1), 0x100f0e0d0c0b0a09);
     /// assert_eq!(chunks.iter().nth(1), Some(chunks.chunk(1)));
@@ -440,6 +470,12 @@ impl Iterator for BitChunkIterator<'_> {
     }
 
     #[inline]
+    fn nth(&mut self, n: usize) -> Option<u64> {
+        self.index = self.index.saturating_add(n).min(self.chunk_len);
+        self.next()
+    }
+
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (
             self.chunk_len - self.index,
@@ -462,15 +498,38 @@ mod tests {
     use rand::prelude::*;
     use rand::rng;
 
-    use crate::buffer::Buffer;
-    use crate::util::bit_chunk_iterator::UnalignedBitChunk;
+    use super::*;
+
+    /// Copies `bytes` to a `u64`-aligned address and returns the storage and the
+    /// index of the copy's first byte. `UnalignedBitChunk::new` splits its input
+    /// at `u64` boundaries, so the address decides its prefix, chunks, and suffix.
+    fn aligned_copy(bytes: &[u8]) -> (Vec<u8>, usize) {
+        const ALIGN: usize = align_of::<u64>();
+        let mut storage: Vec<u8> = Vec::with_capacity(bytes.len() + ALIGN - 1);
+        let start = storage.as_ptr().addr().wrapping_neg() % ALIGN;
+        storage.resize(start, 0);
+        // Within capacity, so the storage is not reallocated away from `start`
+        storage.extend_from_slice(bytes);
+        (storage, start)
+    }
+
+    fn get_bit(bytes: &[u8], i: usize) -> bool {
+        bytes[i / 8] & (1 << (i % 8)) != 0
+    }
+
+    fn pack_bits(bools: &[bool]) -> Vec<u8> {
+        let mut bytes = vec![0; bools.len().div_ceil(8)];
+        for (i, &b) in bools.iter().enumerate() {
+            bytes[i / 8] |= u8::from(b) << (i % 8);
+        }
+        bytes
+    }
 
     #[test]
     fn test_iter_aligned() {
         let input: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
-        let buffer: Buffer = Buffer::from(input);
 
-        let bitchunks = buffer.bit_chunks(0, 64);
+        let bitchunks = BitChunks::new(input, 0, 64);
         let result = bitchunks.into_iter().collect::<Vec<_>>();
 
         assert_eq!(vec![0x0706050403020100], result);
@@ -482,9 +541,8 @@ mod tests {
             0b00000000, 0b00000001, 0b00000010, 0b00000100, 0b00001000, 0b00010000, 0b00100000,
             0b01000000, 0b11111111,
         ];
-        let buffer: Buffer = Buffer::from(input);
 
-        let bitchunks = buffer.bit_chunks(4, 64);
+        let bitchunks = BitChunks::new(input, 4, 64);
 
         assert_eq!(0, bitchunks.remainder_len());
         assert_eq!(0, bitchunks.remainder_bits());
@@ -503,9 +561,8 @@ mod tests {
             0b00000000, 0b00000001, 0b00000010, 0b00000100, 0b00001000, 0b00010000, 0b00100000,
             0b01000000, 0b11111111,
         ];
-        let buffer: Buffer = Buffer::from(input);
 
-        let bitchunks = buffer.bit_chunks(4, 66);
+        let bitchunks = BitChunks::new(input, 4, 66);
 
         assert_eq!(2, bitchunks.remainder_len());
         assert_eq!(0b00000011, bitchunks.remainder_bits());
@@ -521,11 +578,10 @@ mod tests {
     #[test]
     fn test_iter_unaligned_remainder_bits_across_bytes() {
         let input: &[u8] = &[0b00111111, 0b11111100];
-        let buffer: Buffer = Buffer::from(input);
 
         // remainder contains bits from both bytes
         // result should be the highest 2 bits from first byte followed by lowest 5 bits of second bytes
-        let bitchunks = buffer.bit_chunks(6, 7);
+        let bitchunks = BitChunks::new(input, 6, 7);
 
         assert_eq!(7, bitchunks.remainder_len());
         assert_eq!(0b1110000, bitchunks.remainder_bits());
@@ -537,9 +593,8 @@ mod tests {
             0b11111111, 0b00000000, 0b11111111, 0b00000000, 0b11111111, 0b00000000, 0b11111111,
             0b00000000, 0b11111111,
         ];
-        let buffer: Buffer = Buffer::from(input);
 
-        let bitchunks = buffer.bit_chunks(2, 63);
+        let bitchunks = BitChunks::new(input, 2, 63);
 
         assert_eq!(63, bitchunks.remainder_len());
         assert_eq!(
@@ -551,9 +606,8 @@ mod tests {
     #[test]
     fn test_chunk_aligned() {
         let input: Vec<u8> = (0..24).collect();
-        let buffer = Buffer::from(input);
 
-        let bitchunks = buffer.bit_chunks(0, 24 * 8);
+        let bitchunks = BitChunks::new(&input, 0, 24 * 8);
         assert_eq!(3, bitchunks.chunk_len());
         assert_eq!(0x0706050403020100, bitchunks.chunk(0));
         assert_eq!(0x0f0e0d0c0b0a0908, bitchunks.chunk(1));
@@ -566,13 +620,12 @@ mod tests {
         // the last one needing the byte after its eight when the bit offset
         // is not zero
         let input: Vec<u8> = (0..26_u8).map(|i| i.wrapping_mul(13)).collect();
-        let buffer = Buffer::from(input);
 
         // Bit offsets within a byte and across one, lengths ending on and
         // off a word boundary
         for offset in (0..8).chain([8, 13]) {
             for len in [64, 65, 128, 130, 191, 192] {
-                let bitchunks = buffer.bit_chunks(offset, len);
+                let bitchunks = BitChunks::new(&input, offset, len);
                 assert_eq!(len / 64, bitchunks.chunk_len());
                 for index in 0..bitchunks.chunk_len() {
                     assert_eq!(
@@ -586,10 +639,33 @@ mod tests {
     }
 
     #[test]
+    fn test_bit_chunk_iterator_nth() {
+        let input: Vec<u8> = (0..26_u8).map(|i| i.wrapping_mul(13)).collect();
+        for offset in [0, 3] {
+            let chunks = BitChunks::new(&input, offset, 192);
+            let all: Vec<u64> = chunks.iter().collect();
+            // From every position, skip to every chunk and one past the end
+            for start in 0..=all.len() {
+                for n in 0..=all.len() + 1 {
+                    let mut iter = chunks.iter();
+                    iter.by_ref().take(start).for_each(drop);
+                    assert_eq!(iter.nth(n), all.get(start + n).copied());
+                    assert_eq!(iter.len(), all.len().saturating_sub(start + n + 1));
+                    assert_eq!(iter.next(), all.get(start + n + 1).copied());
+                }
+            }
+            let mut iter = chunks.iter();
+            iter.next();
+            assert_eq!(iter.nth(usize::MAX), None);
+            assert_eq!(iter.len(), 0);
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "chunk index out of bounds")]
     fn test_chunk_out_of_bounds() {
-        let buffer = Buffer::from(vec![0xFF_u8; 16]);
-        let bitchunks = buffer.bit_chunks(0, 128);
+        let input = vec![0xFF_u8; 16];
+        let bitchunks = BitChunks::new(&input, 0, 128);
         assert_eq!(2, bitchunks.chunk_len());
         bitchunks.chunk(2);
     }
@@ -597,8 +673,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "chunk index out of bounds")]
     fn test_chunk_out_of_bounds_no_complete_chunk() {
-        let buffer = Buffer::from(vec![0xFF_u8; 8]);
-        let bitchunks = buffer.bit_chunks(1, 63);
+        let input = vec![0xFF_u8; 8];
+        let bitchunks = BitChunks::new(&input, 1, 63);
         assert_eq!(0, bitchunks.chunk_len());
         bitchunks.chunk(0);
     }
@@ -609,9 +685,7 @@ mod tests {
         const ALLOC_SIZE: usize = 4 * 1024;
         let input = vec![0xFF_u8; ALLOC_SIZE];
 
-        let buffer: Buffer = Buffer::from_vec(input);
-
-        let bitchunks = buffer.bit_chunks(57, ALLOC_SIZE * 8 - 57);
+        let bitchunks = BitChunks::new(&input, 57, ALLOC_SIZE * 8 - 57);
 
         assert_eq!(u64::MAX, bitchunks.iter().last().unwrap());
         assert_eq!(0x7F, bitchunks.remainder_bits());
@@ -623,10 +697,8 @@ mod tests {
         const ALLOC_SIZE: usize = 4 * 1024;
         let input = vec![0xFF_u8; ALLOC_SIZE];
 
-        let buffer: Buffer = Buffer::from_vec(input);
-
         // We are reading more than exists in the buffer
-        buffer.bit_chunks(0, (ALLOC_SIZE + 1) * 8);
+        BitChunks::new(&input, 0, (ALLOC_SIZE + 1) * 8);
     }
 
     #[test]
@@ -636,10 +708,8 @@ mod tests {
         const ALLOC_SIZE: usize = 4 * 1024;
         let input = vec![0xFF_u8; ALLOC_SIZE];
 
-        let buffer: Buffer = Buffer::from_vec(input);
-
         // We are reading more than exists in the buffer
-        buffer.bit_chunks(0, (ALLOC_SIZE * 8) + 1);
+        BitChunks::new(&input, 0, (ALLOC_SIZE * 8) + 1);
     }
 
     #[test]
@@ -649,10 +719,8 @@ mod tests {
         const ALLOC_SIZE: usize = 4 * 1024;
         let input = vec![0xFF_u8; ALLOC_SIZE];
 
-        let buffer: Buffer = Buffer::from_vec(input);
-
         // We are reading more than exists in the buffer
-        buffer.bit_chunks(8, ALLOC_SIZE * 8);
+        BitChunks::new(&input, 8, ALLOC_SIZE * 8);
     }
 
     #[test]
@@ -662,23 +730,21 @@ mod tests {
         const ALLOC_SIZE: usize = 4 * 1024;
         let input = vec![0xFF_u8; ALLOC_SIZE];
 
-        let buffer: Buffer = Buffer::from_vec(input);
-
         // We are reading more than exists in the buffer
-        buffer.bit_chunks(1, ALLOC_SIZE * 8);
+        BitChunks::new(&input, 1, ALLOC_SIZE * 8);
     }
 
     #[test]
     #[should_panic(expected = "offset + len out of bounds")]
     fn test_out_of_bound_should_panic_when_offset_and_length_overflow() {
-        let buffer = Buffer::from(vec![0xFF_u8; 8]);
-        buffer.bit_chunks(1, usize::MAX);
+        let input = vec![0xFF_u8; 8];
+        BitChunks::new(&input, 1, usize::MAX);
     }
 
     #[test]
     fn test_unaligned_bit_chunk_iterator() {
-        let buffer = Buffer::from(&[0xFF; 5]);
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 0, 40);
+        let buffer = [0xFF; 5];
+        let unaligned = UnalignedBitChunk::new(&buffer, 0, 40);
 
         assert!(unaligned.chunks().is_empty()); // Less than 128 elements
         assert_eq!(unaligned.lead_padding(), 0);
@@ -690,8 +756,8 @@ mod tests {
         );
         assert_eq!(unaligned.suffix(), None);
 
-        let buffer = buffer.slice(1);
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 0, 32);
+        let buffer = &buffer[1..];
+        let unaligned = UnalignedBitChunk::new(buffer, 0, 32);
 
         assert!(unaligned.chunks().is_empty()); // Less than 128 elements
         assert_eq!(unaligned.lead_padding(), 0);
@@ -703,7 +769,7 @@ mod tests {
         );
         assert_eq!(unaligned.suffix(), None);
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 5, 27);
+        let unaligned = UnalignedBitChunk::new(buffer, 5, 27);
 
         assert!(unaligned.chunks().is_empty()); // Less than 128 elements
         assert_eq!(unaligned.lead_padding(), 5); // 5 % 8 == 5
@@ -715,7 +781,7 @@ mod tests {
         );
         assert_eq!(unaligned.suffix(), None);
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 12, 20);
+        let unaligned = UnalignedBitChunk::new(buffer, 12, 20);
 
         assert!(unaligned.chunks().is_empty()); // Less than 128 elements
         assert_eq!(unaligned.lead_padding(), 4); // 12 % 8 == 4
@@ -727,15 +793,16 @@ mod tests {
         );
         assert_eq!(unaligned.suffix(), None);
 
-        let buffer = Buffer::from(&[0xFF; 14]);
+        let (storage, start) = aligned_copy(&[0xFF; 14]);
+        let buffer = &storage[start..];
 
         // Verify buffer alignment
-        let (prefix, aligned, suffix) = unsafe { buffer.as_slice().align_to::<u64>() };
+        let (prefix, aligned, suffix) = unsafe { buffer.align_to::<u64>() };
         assert_eq!(prefix.len(), 0);
         assert_eq!(aligned.len(), 1);
         assert_eq!(suffix.len(), 6);
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 0, 112);
+        let unaligned = UnalignedBitChunk::new(buffer, 0, 112);
 
         assert!(unaligned.chunks().is_empty()); // Less than 128 elements
         assert_eq!(unaligned.lead_padding(), 0); // No offset and buffer aligned on 64-bit boundary
@@ -743,29 +810,31 @@ mod tests {
         assert_eq!(unaligned.prefix(), Some(u64::MAX));
         assert_eq!(unaligned.suffix(), Some((1 << 48) - 1));
 
-        let buffer = Buffer::from(&[0xFF; 16]);
+        let (storage, start) = aligned_copy(&[0xFF; 16]);
+        let buffer = &storage[start..];
 
         // Verify buffer alignment
-        let (prefix, aligned, suffix) = unsafe { buffer.as_slice().align_to::<u64>() };
+        let (prefix, aligned, suffix) = unsafe { buffer.align_to::<u64>() };
         assert_eq!(prefix.len(), 0);
         assert_eq!(aligned.len(), 2);
         assert_eq!(suffix.len(), 0);
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 0, 128);
+        let unaligned = UnalignedBitChunk::new(buffer, 0, 128);
 
         assert_eq!(unaligned.prefix(), Some(u64::MAX));
         assert_eq!(unaligned.suffix(), Some(u64::MAX));
         assert!(unaligned.chunks().is_empty()); // Exactly 128 elements
 
-        let buffer = Buffer::from(&[0xFF; 64]);
+        let (storage, start) = aligned_copy(&[0xFF; 64]);
+        let buffer = &storage[start..];
 
         // Verify buffer alignment
-        let (prefix, aligned, suffix) = unsafe { buffer.as_slice().align_to::<u64>() };
+        let (prefix, aligned, suffix) = unsafe { buffer.align_to::<u64>() };
         assert_eq!(prefix.len(), 0);
         assert_eq!(aligned.len(), 8);
         assert_eq!(suffix.len(), 0);
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 0, 512);
+        let unaligned = UnalignedBitChunk::new(buffer, 0, 512);
 
         // Buffer is completely aligned and larger than 128 elements -> all in chunks array
         assert_eq!(unaligned.suffix(), None);
@@ -774,15 +843,15 @@ mod tests {
         assert_eq!(unaligned.lead_padding(), 0);
         assert_eq!(unaligned.trailing_padding(), 0);
 
-        let buffer = buffer.slice(1); // Offset buffer 1 byte off 64-bit alignment
+        let buffer = &buffer[1..]; // Offset buffer 1 byte off 64-bit alignment
 
         // Verify buffer alignment
-        let (prefix, aligned, suffix) = unsafe { buffer.as_slice().align_to::<u64>() };
+        let (prefix, aligned, suffix) = unsafe { buffer.align_to::<u64>() };
         assert_eq!(prefix.len(), 7);
         assert_eq!(aligned.len(), 7);
         assert_eq!(suffix.len(), 0);
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 0, 504);
+        let unaligned = UnalignedBitChunk::new(buffer, 0, 504);
 
         // Need a prefix with 1 byte of lead padding to bring the buffer into alignment
         assert_eq!(unaligned.prefix(), Some(u64::MAX - 0xFF));
@@ -791,7 +860,7 @@ mod tests {
         assert_eq!(unaligned.lead_padding(), 8);
         assert_eq!(unaligned.trailing_padding(), 0);
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 17, 300);
+        let unaligned = UnalignedBitChunk::new(buffer, 17, 300);
 
         // Out of 64-bit alignment by 8 bits from buffer, and 17 bits from provided offset
         //   => need 8 + 17 = 25 bits of lead padding + 39 bits in prefix
@@ -805,7 +874,7 @@ mod tests {
         assert_eq!(unaligned.suffix(), Some(0b11111));
         assert_eq!(unaligned.chunks(), [u64::MAX; 4].as_slice());
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 17, 0);
+        let unaligned = UnalignedBitChunk::new(buffer, 17, 0);
 
         assert_eq!(unaligned.prefix(), None);
         assert_eq!(unaligned.suffix(), None);
@@ -813,13 +882,46 @@ mod tests {
         assert_eq!(unaligned.lead_padding(), 0);
         assert_eq!(unaligned.trailing_padding(), 0);
 
-        let unaligned = UnalignedBitChunk::new(buffer.as_slice(), 17, 1);
+        let unaligned = UnalignedBitChunk::new(buffer, 17, 1);
 
         assert_eq!(unaligned.prefix(), Some(2));
         assert_eq!(unaligned.suffix(), None);
         assert!(unaligned.chunks().is_empty());
         assert_eq!(unaligned.lead_padding(), 1);
         assert_eq!(unaligned.trailing_padding(), 62);
+    }
+
+    #[test]
+    fn test_unaligned_bit_chunk_count_ones() {
+        // Sizes in bytes around the 64-byte block and the 2047-block flush in
+        // `count_ones_words`. With all-ones input, this fails if the flush comes too
+        // late and a u16 lane counter overflows. Random input (`None`) fails if a
+        // lane counts the wrong bytes, which uniform input hides.
+        let sizes = [
+            0, 1, 7, 8, 63, 64, 65, 72, 136, 131_008, 131_072, 131_136, 131_207,
+        ];
+        let mut rng = StdRng::seed_from_u64(42);
+        for size in sizes {
+            for byte in [Some(0xFF_u8), Some(0xA5), Some(0x00), None] {
+                let bytes = match byte {
+                    Some(byte) => vec![byte; size],
+                    None => (0..size).map(|_| rng.random()).collect(),
+                };
+                let (storage, start) = aligned_copy(&bytes);
+                let buffer = &storage[start..];
+                let bits = size * 8;
+                for offset in [0, 3.min(bits), 64.min(bits)] {
+                    let len = bits - offset;
+                    let unaligned = UnalignedBitChunk::new(buffer, offset, len);
+                    let expected = (offset..bits).filter(|i| get_bit(buffer, *i)).count();
+                    assert_eq!(
+                        unaligned.count_ones(),
+                        expected,
+                        "{size} {byte:#x?} {offset}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -833,7 +935,8 @@ mod tests {
                 .take(mask_len)
                 .collect();
 
-            let buffer = Buffer::from_iter(bools.iter().copied());
+            let (storage, start) = aligned_copy(&pack_bits(&bools));
+            let buffer = &storage[start..];
 
             let max_offset = 64.min(mask_len);
             let offset = uusize.sample(&mut rng).checked_rem(max_offset).unwrap_or(0);
@@ -844,8 +947,7 @@ mod tests {
                 .checked_rem(max_truncate)
                 .unwrap_or(0);
 
-            let unaligned =
-                UnalignedBitChunk::new(buffer.as_slice(), offset, mask_len - offset - truncate);
+            let unaligned = UnalignedBitChunk::new(buffer, offset, mask_len - offset - truncate);
 
             let bool_slice = &bools[offset..mask_len - truncate];
 

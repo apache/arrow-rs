@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use bytes::Bytes;
 
@@ -86,6 +73,12 @@ pub trait ColumnValueDecoder {
 
     /// Create a new [`ColumnValueDecoder`]
     fn new(col: &ColumnDescPtr) -> Self;
+
+    /// Set whether decoded values are validated as UTF-8.
+    ///
+    /// The Arrow type being built decides this, not the Parquet annotation: a
+    /// supplied schema can read an unannotated `BYTE_ARRAY` column as a string.
+    fn set_validate_utf8(&mut self, _validate_utf8: bool) {}
 
     /// Set the current dictionary page
     fn set_dict(
@@ -368,10 +361,14 @@ impl<T: DataType> ColumnValueDecoder for ColumnValueDecoderImpl<T> {
             encoding = Encoding::RLE_DICTIONARY;
         }
 
+        // Invalidate the previous page before configuring the new one, so a
+        // failed set_data cannot be retried with stale decoder state.
+        self.current_encoding = None;
+
         let decoder = if encoding == Encoding::RLE_DICTIONARY {
             self.decoders[encoding as usize]
                 .as_mut()
-                .expect("Decoder for dict should have been set")
+                .ok_or_else(|| general_err!("missing dictionary page for column"))?
         } else {
             let slot = encoding as usize;
             if self.decoders[slot].is_none() {
@@ -390,9 +387,10 @@ impl<T: DataType> ColumnValueDecoder for ColumnValueDecoderImpl<T> {
     }
 
     fn read(&mut self, out: &mut Self::Buffer, num_values: usize) -> Result<usize> {
+        // Unset by a failed data page; retries must error, not panic.
         let encoding = self
             .current_encoding
-            .expect("current_encoding should be set");
+            .ok_or_else(|| general_err!("the current data page failed to decode"))?;
 
         let current_decoder = self.decoders[encoding as usize]
             .as_mut()
@@ -407,9 +405,10 @@ impl<T: DataType> ColumnValueDecoder for ColumnValueDecoderImpl<T> {
     }
 
     fn skip_values(&mut self, num_values: usize) -> Result<usize> {
+        // Unset by a failed data page; retries must error, not panic.
         let encoding = self
             .current_encoding
-            .expect("current_encoding should be set");
+            .ok_or_else(|| general_err!("the current data page failed to decode"))?;
 
         let current_decoder = self.decoders[encoding as usize]
             .as_mut()
@@ -686,6 +685,7 @@ mod tests {
     use super::*;
     use crate::encodings::rle::RleEncoder;
     use rand::{prelude::*, rng};
+    use rstest::rstest;
 
     #[test]
     fn fixed_len_payload_validation() {
@@ -755,85 +755,83 @@ mod tests {
         }
     }
 
-    #[test]
     #[expect(deprecated, reason = "Cover legacy BIT_PACKED definition levels")]
-    fn test_skip_def_levels() {
+    const LEGACY_BIT_PACKED: Encoding = Encoding::BIT_PACKED;
+
+    #[rstest]
+    #[case::all_zero(|_, _| 0)]
+    #[case::all_max(|_, max_level| max_level)]
+    #[case::cycling(|i, max_level| (i % (max_level as usize + 1)) as i16)]
+    fn test_skip_def_levels(
+        #[case] level_at: fn(usize, i16) -> i16,
+        #[values(1, 2, 3, 7, 255, 32767)] max_level: i16,
+        #[values(Encoding::RLE, LEGACY_BIT_PACKED)] encoding: Encoding,
+    ) {
         use crate::util::bit_util::BitWriter;
 
         // A multiple of eight avoids ambiguous padding in the final packed run.
         let num_levels = 2056;
-        for max_level in [1, 2, 3, 7, 255, 32767] {
-            let bit_width = num_required_bits(max_level as u64);
-            for levels in [
-                vec![0; num_levels],
-                vec![max_level; num_levels],
-                (0..num_levels)
-                    .map(|i| (i % (max_level as usize + 1)) as i16)
-                    .collect(),
-            ] {
-                for encoding in [Encoding::RLE, Encoding::BIT_PACKED] {
-                    let data = match encoding {
-                        Encoding::RLE => {
-                            let mut encoder = RleEncoder::new(bit_width, 1024);
-                            for &level in &levels {
-                                encoder.put(level as u64);
-                            }
-                            Bytes::from(encoder.consume())
-                        }
-                        Encoding::BIT_PACKED => {
-                            let mut encoder = BitWriter::new(num_levels);
-                            for &level in &levels {
-                                encoder.put_value(level as u64, bit_width as usize);
-                            }
-                            Bytes::from(encoder.consume())
-                        }
-                        _ => unreachable!(),
-                    };
-                    for requested in [
-                        0,
-                        1,
-                        63,
-                        64,
-                        65,
-                        1023,
-                        1024,
-                        1025,
-                        num_levels,
-                        num_levels + 17,
-                        usize::MAX,
-                    ] {
-                        let mut decoder = DefinitionLevelDecoderImpl::new(max_level);
-                        decoder.set_data(encoding, data.clone()).unwrap();
-                        let expected_levels = requested.min(num_levels);
-                        let expected_values = levels[..expected_levels]
-                            .iter()
-                            .filter(|&&level| level == max_level)
-                            .count();
-                        assert_eq!(
-                            decoder.skip_def_levels(requested).unwrap(),
-                            (expected_values, expected_levels),
-                            "{encoding}, max_level={max_level}, requested={requested}"
-                        );
-
-                        let mut remaining = vec![];
-                        let expected_remaining = &levels[expected_levels..];
-                        assert_eq!(
-                            decoder
-                                .read_def_levels(&mut remaining, expected_remaining.len())
-                                .unwrap(),
-                            (
-                                expected_remaining
-                                    .iter()
-                                    .filter(|&&level| level == max_level)
-                                    .count(),
-                                expected_remaining.len(),
-                            )
-                        );
-                        assert_eq!(remaining, expected_remaining);
-                        assert_eq!(decoder.skip_def_levels(1).unwrap(), (0, 0));
-                    }
+        let bit_width = num_required_bits(max_level as u64);
+        let levels: Vec<i16> = (0..num_levels).map(|i| level_at(i, max_level)).collect();
+        let data = match encoding {
+            Encoding::RLE => {
+                let mut encoder = RleEncoder::new(bit_width, 1024);
+                for &level in &levels {
+                    encoder.put(level as u64);
                 }
+                Bytes::from(encoder.consume())
             }
+            LEGACY_BIT_PACKED => {
+                let mut encoder = BitWriter::new(num_levels);
+                for &level in &levels {
+                    encoder.put_value(level as u64, bit_width as usize);
+                }
+                Bytes::from(encoder.consume())
+            }
+            _ => unreachable!(),
+        };
+        for requested in [
+            0,
+            1,
+            63,
+            64,
+            65,
+            1023,
+            1024,
+            1025,
+            num_levels,
+            num_levels + 17,
+            usize::MAX,
+        ] {
+            let mut decoder = DefinitionLevelDecoderImpl::new(max_level);
+            decoder.set_data(encoding, data.clone()).unwrap();
+            let expected_levels = requested.min(num_levels);
+            let expected_values = levels[..expected_levels]
+                .iter()
+                .filter(|&&level| level == max_level)
+                .count();
+            assert_eq!(
+                decoder.skip_def_levels(requested).unwrap(),
+                (expected_values, expected_levels),
+                "{encoding}, max_level={max_level}, requested={requested}"
+            );
+
+            let mut remaining = vec![];
+            let expected_remaining = &levels[expected_levels..];
+            assert_eq!(
+                decoder
+                    .read_def_levels(&mut remaining, expected_remaining.len())
+                    .unwrap(),
+                (
+                    expected_remaining
+                        .iter()
+                        .filter(|&&level| level == max_level)
+                        .count(),
+                    expected_remaining.len(),
+                )
+            );
+            assert_eq!(remaining, expected_remaining);
+            assert_eq!(decoder.skip_def_levels(1).unwrap(), (0, 0));
         }
     }
 

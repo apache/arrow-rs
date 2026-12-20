@@ -1,24 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Configuration and utilities for Parquet Modular Encryption
 
 use crate::encryption::ciphers::{
-    BlockEncryptor, NONCE_LEN, RingGcmBlockEncryptor, SIZE_LEN, TAG_LEN,
+    BlockEncryptor, CtrBlockEncryptor, GcmBlockEncryptor, NONCE_LEN, SIZE_LEN, TAG_LEN,
 };
 use crate::errors::{ParquetError, Result};
 use crate::file::column_crypto_metadata::{ColumnCryptoMetaData, EncryptionWithColumnKey};
@@ -60,6 +47,17 @@ impl EncryptionKey {
     }
 }
 
+/// Encryption algorithm used for Parquet modular encryption.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ParquetCipher {
+    /// `AES_GCM_V1`: encrypt both metadata and page data with authenticated AES-GCM.
+    #[default]
+    AesGcmV1,
+    /// `AES_GCM_CTR_V1`: encrypt metadata with authenticated AES-GCM and page data with unauthenticated AES-CTR.
+    AesGcmCtrV1,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 /// Defines how data in a Parquet file should be encrypted
 ///
@@ -97,8 +95,20 @@ impl EncryptionKey {
 ///     .build()?;
 /// # Ok::<(), parquet::errors::ParquetError>(())
 /// ```
+///
+/// Select `AES_GCM_CTR_V1` to encrypt page data with unauthenticated AES-CTR while keeping
+/// metadata authenticated with AES-GCM:
+/// ```
+/// # use parquet::encryption::encrypt::{FileEncryptionProperties, ParquetCipher};
+/// let file_encryption_properties = FileEncryptionProperties::builder(b"0123456789012345".into())
+///     .with_algorithm(ParquetCipher::AesGcmCtrV1)
+///     .build()?;
+/// assert_eq!(file_encryption_properties.algorithm(), ParquetCipher::AesGcmCtrV1);
+/// # Ok::<(), parquet::errors::ParquetError>(())
+/// ```
 pub struct FileEncryptionProperties {
     encrypt_footer: bool,
+    algorithm: ParquetCipher,
     footer_key: EncryptionKey,
     column_keys: HashMap<String, EncryptionKey>,
     aad_prefix: Option<Vec<u8>>,
@@ -109,6 +119,11 @@ impl FileEncryptionProperties {
     /// Create a new builder for encryption properties with the given footer encryption key
     pub fn builder(footer_key: Vec<u8>) -> EncryptionPropertiesBuilder {
         EncryptionPropertiesBuilder::new(footer_key)
+    }
+
+    /// Encryption algorithm used for the file
+    pub fn algorithm(&self) -> ParquetCipher {
+        self.algorithm
     }
 
     /// Should the footer be encrypted
@@ -139,6 +154,15 @@ impl FileEncryptionProperties {
             }
         }
         (column_names, keys, meta)
+    }
+
+    /// Returns the retrieval metadata for the named column's encryption key.
+    ///
+    /// Returns `None` if the column has no explicitly configured encryption key
+    /// or its key has no metadata. Metadata is not inherited from the footer key.
+    /// Explicitly configured empty metadata is returned as `Some(&[])`.
+    pub fn column_key_metadata(&self, column_name: &str) -> Option<&[u8]> {
+        self.column_keys.get(column_name)?.key_metadata.as_deref()
     }
 
     /// AAD prefix string uniquely identifies the file and prevents file swapping
@@ -189,6 +213,7 @@ impl FileEncryptionProperties {
 /// See [`FileEncryptionProperties`] for example usage.
 pub struct EncryptionPropertiesBuilder {
     encrypt_footer: bool,
+    algorithm: ParquetCipher,
     footer_key: EncryptionKey,
     column_keys: HashMap<String, EncryptionKey>,
     aad_prefix: Option<Vec<u8>>,
@@ -203,8 +228,15 @@ impl EncryptionPropertiesBuilder {
             column_keys: HashMap::default(),
             aad_prefix: None,
             encrypt_footer: true,
+            algorithm: ParquetCipher::AesGcmV1,
             store_aad_prefix: false,
         }
+    }
+
+    /// Set the encryption algorithm used for the file. Defaults to [`ParquetCipher::AesGcmV1`].
+    pub fn with_algorithm(mut self, algorithm: ParquetCipher) -> Self {
+        self.algorithm = algorithm;
+        self
     }
 
     /// Set if the footer should be stored in plaintext (not encrypted). Defaults to false.
@@ -285,6 +317,7 @@ impl EncryptionPropertiesBuilder {
     pub fn build(self) -> Result<Arc<FileEncryptionProperties>> {
         Ok(Arc::new(FileEncryptionProperties {
             encrypt_footer: self.encrypt_footer,
+            algorithm: self.algorithm,
             footer_key: self.footer_key,
             column_keys: self.column_keys,
             aad_prefix: self.aad_prefix,
@@ -348,9 +381,32 @@ impl FileEncryptor {
         }
     }
 
+    fn column_key(&self, column_path: &str) -> Result<&[u8]> {
+        if self.properties.column_keys.is_empty() {
+            return Ok(self.properties.footer_key());
+        }
+        self.properties
+            .column_keys
+            .get(column_path)
+            .map(|k| k.key().as_slice())
+            .ok_or_else(|| general_err!("Column '{}' is not encrypted", column_path))
+    }
+
+    pub(crate) fn column_ctr_encryptor(
+        &self,
+        column_path: &str,
+    ) -> Result<Option<Box<CtrBlockEncryptor>>> {
+        match self.properties.algorithm {
+            ParquetCipher::AesGcmV1 => Ok(None),
+            ParquetCipher::AesGcmCtrV1 => Ok(Some(Box::new(CtrBlockEncryptor::new(
+                self.column_key(column_path)?,
+            )?))),
+        }
+    }
+
     /// Get the BlockEncryptor for the footer
     pub(crate) fn get_footer_encryptor(&self) -> Result<Box<dyn BlockEncryptor>> {
-        Ok(Box::new(RingGcmBlockEncryptor::new(
+        Ok(Box::new(GcmBlockEncryptor::new(
             &self.properties.footer_key.key,
         )?))
     }
@@ -361,13 +417,9 @@ impl FileEncryptor {
         &self,
         column_path: &str,
     ) -> Result<Box<dyn BlockEncryptor>> {
-        if self.properties.column_keys.is_empty() {
-            return self.get_footer_encryptor();
-        }
-        match self.properties.column_keys.get(column_path) {
-            None => Err(general_err!("Column '{}' is not encrypted", column_path)),
-            Some(column_key) => Ok(Box::new(RingGcmBlockEncryptor::new(column_key.key())?)),
-        }
+        Ok(Box::new(GcmBlockEncryptor::new(
+            self.column_key(column_path)?,
+        )?))
     }
 }
 
@@ -440,5 +492,64 @@ pub(crate) fn get_column_crypto_metadata(
                     key_metadata: encryption_key.key_metadata.clone(),
                 })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileEncryptionProperties;
+
+    #[test]
+    fn test_column_key_metadata_preserves_associations() {
+        let columns = [
+            ("first", Some(b"first-key-id".as_slice())),
+            ("second", None),
+            ("third", Some(b"third-key-id".as_slice())),
+        ];
+        for indices in [[0, 1, 2], [2, 1, 0]] {
+            let mut builder = FileEncryptionProperties::builder(b"0123456789012345".to_vec());
+            for index in indices {
+                let (name, metadata) = columns[index];
+                let key = vec![index as u8; 16];
+                builder = match metadata {
+                    Some(metadata) => {
+                        builder.with_column_key_and_metadata(name, key, metadata.to_vec())
+                    }
+                    None => builder.with_column_key(name, key),
+                };
+            }
+            let properties = builder.build().unwrap();
+
+            for (name, metadata) in columns {
+                assert_eq!(properties.column_key_metadata(name), metadata);
+            }
+            assert_eq!(properties.column_key_metadata("missing"), None);
+        }
+    }
+
+    #[test]
+    fn test_column_key_metadata_preserves_empty_metadata() {
+        let properties = FileEncryptionProperties::builder(b"0123456789012345".to_vec())
+            .with_footer_key_metadata(b"footer-key-id".to_vec())
+            .with_column_key_and_metadata("empty", b"1234567890123450".to_vec(), Vec::new())
+            .with_column_key("absent", b"1234567890123451".to_vec())
+            .build()
+            .unwrap();
+
+        assert_eq!(properties.column_key_metadata("empty"), Some([].as_slice()));
+        assert_eq!(properties.column_key_metadata("absent"), None);
+        assert_eq!(properties.column_key_metadata("missing"), None);
+        assert_eq!(properties.footer_key_metadata().unwrap(), b"footer-key-id");
+    }
+
+    #[test]
+    fn test_column_key_metadata_does_not_inherit_footer_metadata() {
+        let properties = FileEncryptionProperties::builder(b"0123456789012345".to_vec())
+            .with_footer_key_metadata(b"footer-key-id".to_vec())
+            .build()
+            .unwrap();
+
+        assert_eq!(properties.column_key_metadata("column"), None);
+        assert_eq!(properties.footer_key_metadata().unwrap(), b"footer-key-id");
     }
 }

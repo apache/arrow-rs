@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! `async` API for reading Parquet files as [`RecordBatch`]es
 //!
@@ -40,10 +27,7 @@ use crate::arrow::arrow_reader::{
     ArrowReaderBuilder, ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
 };
 
-use crate::basic::{BloomFilterAlgorithm, BloomFilterCompression, BloomFilterHash};
-use crate::bloom_filter::{
-    SBBF_HEADER_SIZE_ESTIMATE, Sbbf, chunk_read_bloom_filter_header_and_offset,
-};
+use crate::bloom_filter::Sbbf;
 use crate::errors::{ParquetError, Result};
 use crate::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 
@@ -593,63 +577,7 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
         let metadata = self.metadata.row_group(row_group_idx);
         let column_metadata = metadata.column(column_idx);
 
-        let offset: u64 = if let Some(offset) = column_metadata.bloom_filter_offset() {
-            offset
-                .try_into()
-                .map_err(|_| ParquetError::General("Bloom filter offset is invalid".to_string()))?
-        } else {
-            return Ok(None);
-        };
-
-        let buffer = match column_metadata.bloom_filter_length() {
-            Some(length) => self.input.0.get_bytes(offset..offset + length as u64),
-            None => self
-                .input
-                .0
-                .get_bytes(offset..offset + SBBF_HEADER_SIZE_ESTIMATE as u64),
-        }
-        .await?;
-
-        let (header, bitset_offset) =
-            chunk_read_bloom_filter_header_and_offset(offset, buffer.clone())?;
-
-        match header.algorithm {
-            BloomFilterAlgorithm::BLOCK => {
-                // this match exists to future proof the singleton algorithm enum
-            }
-        }
-        match header.compression {
-            BloomFilterCompression::UNCOMPRESSED => {
-                // this match exists to future proof the singleton compression enum
-            }
-        }
-        match header.hash {
-            BloomFilterHash::XXHASH => {
-                // this match exists to future proof the singleton hash enum
-            }
-        }
-
-        let bitset = match column_metadata.bloom_filter_length() {
-            Some(_) => {
-                let bitset_start = bitset_offset
-                    .checked_sub(offset)
-                    .and_then(|start| usize::try_from(start).ok())
-                    .ok_or_else(|| {
-                        ParquetError::General("Bloom filter offset is invalid".to_string())
-                    })?;
-                buffer.slice(bitset_start..)
-            }
-            None => {
-                let bitset_length: u64 = header.num_bytes.try_into().map_err(|_| {
-                    ParquetError::General("Bloom filter length is invalid".to_string())
-                })?;
-                self.input
-                    .0
-                    .get_bytes(bitset_offset..bitset_offset + bitset_length)
-                    .await?
-            }
-        };
-        Ok(Some(Sbbf::new(&bitset)))
+        Sbbf::read_from_column_chunk_async(column_metadata, &mut self.input.0).await
     }
 
     /// Select row groups and rows using row-group-local coordinates.
@@ -879,13 +807,88 @@ where
     ///
     /// ## Notes
     ///
-    /// ParquetRecordBatchStream should be used either as a `Stream` or with `next_row_group`; they should not be used simultaneously.
+    /// After reading batches via [`Stream`], [`Self::next_row_group`] returns a
+    /// reader for the remaining batches in the current row group.
     ///
     /// ## Returns
     ///
     /// - `Ok(None)` if the stream has ended.
     /// - `Err(error)` if the stream has errored. All subsequent calls will return `Ok(None)`.
-    /// - `Ok(Some(reader))` which holds all the data for the row group.
+    /// - `Ok(Some(reader))` holding the remaining batches in the row group.
+    ///
+    /// ## Example
+    ///
+    /// Fetch row groups in one task so that I/O can overlap with decoding
+    /// on a blocking thread.
+    ///
+    /// ```
+    /// # use std::io::Cursor;
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+    /// # use bytes::Bytes;
+    /// # use parquet::arrow::{ArrowWriter, ParquetRecordBatchStreamBuilder};
+    /// # use parquet::errors::ParquetError;
+    /// # use parquet::file::properties::WriterProperties;
+    /// # // write 4 row groups of 100 rows each into memory
+    /// # fn write_data() -> parquet::errors::Result<Bytes> {
+    /// #     let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..400));
+    /// #     let batch = RecordBatch::try_from_iter([("id", ids)])?;
+    /// #     let props = WriterProperties::builder()
+    /// #         .set_max_row_group_row_count(Some(100))
+    /// #         .build();
+    /// #     let mut buffer = vec![];
+    /// #     let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props))?;
+    /// #     writer.write(&batch)?;
+    /// #     writer.close()?;
+    /// #     Ok(buffer.into())
+    /// # }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> parquet::errors::Result<()> {
+    /// # let data = write_data()?;
+    /// // In this example we read from a parquet file in memory, but
+    /// // the same thing works for any `AsyncFileReader` (e.g. for an
+    /// // object store).
+    /// let builder = ParquetRecordBatchStreamBuilder::new(Cursor::new(data)).await?;
+    /// let mut stream = builder.build()?;
+    ///
+    /// // Holds up to 2 fetched row groups that wait to be decoded
+    /// let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    ///
+    /// // fetch row groups from the input stream and send them to rx for decoding.
+    /// let fetch_task = tokio::spawn(async move {
+    ///     while let Some(reader) = stream.next_row_group().await? {
+    ///         // Stop fetching if the decoder has dropped the receiver.
+    ///         if tx.send(reader).await.is_err() {
+    ///             break;
+    ///         }
+    ///     }
+    ///     Ok::<_, ParquetError>(())
+    /// });
+    ///
+    /// // Decode each row group sent from the fetch_task. Since decoding is CPU
+    /// // bound, we must be careful to not block a runtime that is also doing I/O.
+    /// // In this example, we use a blocking task for each row group, while a real
+    /// // application would likely use a thread pool (e.g. rayon or a separate tokio
+    /// // runtime) to decode multiple row groups in parallel.
+    /// let mut batches = vec![];
+    /// while let Some(reader) = rx.recv().await {
+    ///     let decoded = tokio::task::spawn_blocking(move || {
+    ///         reader.collect::<Result<Vec<_>, _>>()
+    ///     })
+    ///     .await
+    ///     .map_err(|e| ParquetError::External(Box::new(e)))??;
+    ///     batches.extend(decoded);
+    /// }
+    /// // drive the fetch_task to completion and check for errors
+    /// fetch_task
+    ///     .await
+    ///     .map_err(|e| ParquetError::External(Box::new(e)))??;
+    ///
+    /// assert_eq!(batches.len(), 4);
+    /// assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 400);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn next_row_group(&mut self) -> Result<Option<ParquetRecordBatchReader>> {
         loop {
             // Take ownership of request state to process, leaving self in a
@@ -1247,7 +1250,7 @@ mod tests {
             .await
             .unwrap();
 
-        let page_index = PageIndex::new(None, Some(vec![]));
+        let page_index = PageIndex::try_new(None, Some(vec![])).unwrap();
         metadata.set_page_index(Some(Arc::new(page_index)));
         let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
         let arrow_reader_metadata = ArrowReaderMetadata::try_new(metadata.into(), options).unwrap();

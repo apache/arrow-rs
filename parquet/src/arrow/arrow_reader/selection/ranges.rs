@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Mapping row selections onto ranges: the byte ranges
 //! of the data pages that must be fetched ([`RowSelection::scan_ranges`]) and
@@ -103,11 +90,6 @@ where
                 current_selector = selectors.next();
             }
         } else {
-            if !(selector.skip || current_page_included) {
-                let start = page.offset as u64;
-                let end = start + page.compressed_page_size as u64;
-                ranges.push(start..end);
-            }
             current_selector = selectors.next()
         }
     }
@@ -115,8 +97,8 @@ where
     ranges
 }
 
-/// Grows each selected run to the batch boundaries containing it, merging the
-/// runs that overlap as a result.
+/// Grows each selected run to the batch boundaries containing it, merging
+/// overlapping or adjacent ranges.
 #[inline]
 pub(super) fn expand_to_batch_boundaries_from_selectors<I>(
     selectors: I,
@@ -126,51 +108,38 @@ pub(super) fn expand_to_batch_boundaries_from_selectors<I>(
 where
     I: IntoIterator<Item = RowSelector>,
 {
-    let mut expanded_ranges = Vec::new();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut row_offset = 0;
 
+    // Selectors advance in row order, so expanded ranges can be merged as we go.
     for selector in selectors {
-        if !selector.skip {
-            let start = row_offset;
-            let end = row_offset + selector.row_count;
-
-            // Expand start to batch boundary
-            let expanded_start = (start / batch_size) * batch_size;
-            // Expand end to batch boundary
-            let expanded_end = end.div_ceil(batch_size) * batch_size;
-            let expanded_end = expanded_end.min(total_rows);
-
-            expanded_ranges.push(expanded_start..expanded_end);
-        }
+        let row_start = row_offset;
         row_offset += selector.row_count;
-    }
+        if selector.skip {
+            continue;
+        }
 
-    // Sort ranges by start position
-    expanded_ranges.sort_by_key(|range| range.start);
+        // Round the start down and the end up to cover complete batches.
+        let batch_start = (row_start / batch_size) * batch_size;
+        let batch_end = row_offset.next_multiple_of(batch_size).min(total_rows);
 
-    // Merge overlapping or consecutive ranges
-    let mut merged_ranges: Vec<Range<usize>> = Vec::new();
-    for range in expanded_ranges {
-        if let Some(last) = merged_ranges.last_mut() {
-            if range.start <= last.end {
-                // Overlapping or consecutive - merge them
-                last.end = last.end.max(range.end);
-            } else {
-                // No overlap - add new range
-                merged_ranges.push(range);
-            }
-        } else {
-            // First range
-            merged_ranges.push(range);
+        // Ends are non-decreasing because selectors advance in row order.
+        match ranges.last_mut() {
+            // The ranges overlap or touch, so extend the last range.
+            Some(last) if batch_start <= last.end => last.end = batch_end,
+            // There is a gap, or this is the first selected range.
+            _ => ranges.push(batch_start..batch_end),
         }
     }
 
-    RowSelection::from_consecutive_ranges(merged_ranges.into_iter(), total_rows)
+    RowSelection::from_consecutive_ranges(ranges.into_iter(), total_rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use rstest::rstest;
 
     fn page_locations(starts: impl IntoIterator<Item = usize>) -> Vec<PageLocation> {
         starts
@@ -216,52 +185,48 @@ mod tests {
         assert!(selection.scan_ranges(&[]).is_empty());
     }
 
-    #[test]
-    fn test_mask_scan_ranges_matches_selectors() {
-        use rand::{RngExt, SeedableRng, rngs::StdRng};
-
-        for len in [0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 511, 2049] {
-            for page_rows in [1, 7, 31, 63, 64, 65, 127, 257] {
-                // Include pages beyond the selection and a final partial page.
-                let total_rows = len + 37;
-                let pages = page_locations((0..total_rows).step_by(page_rows));
-                for pattern in 0..7 {
-                    let mut rng = StdRng::seed_from_u64(42);
-                    let mask = BooleanBuffer::from_iter((0..len).map(|row| match pattern {
-                        0 => false,
-                        1 => true,
-                        2 => row % 2 == 0,
-                        3 => row % page_rows == page_rows - 1,
-                        4 => rng.random_bool(0.01),
-                        5 => rng.random_bool(0.5),
-                        _ => rng.random_bool(0.99),
-                    }));
-                    for offset in [0, 1, 3, 7, 31, 63, 64, 65] {
-                        assert_mask_scan_ranges(&mask, offset, &pages, total_rows);
-                    }
-                }
+    #[rstest]
+    #[case::all_unset(|_, _, _: &mut StdRng| false)]
+    #[case::all_set(|_, _, _: &mut StdRng| true)]
+    #[case::alternating(|row, _, _: &mut StdRng| row % 2 == 0)]
+    #[case::page_ends(|row, page_rows, _: &mut StdRng| row % page_rows == page_rows - 1)]
+    #[case::random_1_percent(|_, _, rng: &mut StdRng| rng.random_bool(0.01))]
+    #[case::random_50_percent(|_, _, rng: &mut StdRng| rng.random_bool(0.5))]
+    #[case::random_99_percent(|_, _, rng: &mut StdRng| rng.random_bool(0.99))]
+    fn test_mask_scan_ranges_matches_selectors(
+        #[case] is_set: fn(usize, usize, &mut StdRng) -> bool,
+        #[values(0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 511, 2049)] len: usize,
+    ) {
+        for page_rows in [1, 7, 31, 63, 64, 65, 127, 257] {
+            // Include pages beyond the selection and a final partial page.
+            let total_rows = len + 37;
+            let pages = page_locations((0..total_rows).step_by(page_rows));
+            let mut rng = StdRng::seed_from_u64(42);
+            let mask =
+                BooleanBuffer::from_iter((0..len).map(|row| is_set(row, page_rows, &mut rng)));
+            for offset in [0, 1, 3, 7, 31, 63, 64, 65] {
+                assert_mask_scan_ranges(&mask, offset, &pages, total_rows);
             }
         }
     }
 
-    #[test]
-    fn test_mask_scan_ranges_single_bits_and_padding() {
+    #[rstest]
+    fn test_mask_scan_ranges_single_bits_and_padding(
+        #[values(130, 257, 511, 512)] len: usize,
+        #[values(0, 1, 7, 8, 31, 63, 64, 65)] offset: usize,
+    ) {
         let pages = page_locations([0, 1, 130, 257, 386, 512, 549]);
-        for len in [130, 257, 511, 512] {
-            let selected_rows = std::iter::once(None).chain(
-                [
-                    0, 1, 7, 8, 55, 56, 63, 64, 65, 127, 128, 129, 130, 255, 256, 257, 510, 511,
-                ]
-                .into_iter()
-                .filter(|&row| row < len)
-                .map(Some),
-            );
-            for selected_row in selected_rows {
-                let mask = BooleanBuffer::from_iter((0..len).map(|row| selected_row == Some(row)));
-                for offset in [0, 1, 7, 8, 31, 63, 64, 65] {
-                    assert_mask_scan_ranges(&mask, offset, &pages, 600);
-                }
-            }
+        let selected_rows = std::iter::once(None).chain(
+            [
+                0, 1, 7, 8, 55, 56, 63, 64, 65, 127, 128, 129, 130, 255, 256, 257, 510, 511,
+            ]
+            .into_iter()
+            .filter(|&row| row < len)
+            .map(Some),
+        );
+        for selected_row in selected_rows {
+            let mask = BooleanBuffer::from_iter((0..len).map(|row| selected_row == Some(row)));
+            assert_mask_scan_ranges(&mask, offset, &pages, 600);
         }
     }
 
