@@ -653,11 +653,13 @@ impl<T: ArrowNativeType> FromIterator<T> for Buffer {
 mod tests {
     use crate::i256;
     #[cfg(feature = "pool")]
-    use crate::pool::{MemoryPool, TrackingMemoryPool};
+    use crate::pool::TrackingMemoryPool;
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::thread;
 
     use super::*;
+    use crate::pool::{MemoryPool, MemoryReservation};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
     fn test_buffer_data_equality() {
@@ -1213,10 +1215,6 @@ mod tests {
     #[test]
     #[cfg(feature = "pool")]
     fn test_shrink_to_fit_panicking_reservation() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
-        use crate::pool::{MemoryPool, MemoryReservation};
-
         #[derive(Debug)]
         struct PanicPool;
 

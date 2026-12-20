@@ -223,6 +223,13 @@ impl GeoStatsAccumulator for ParquetGeoStatsAccumulator {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::{
+        basic::LogicalType,
+        geospatial::bounding_box::BoundingBox,
+        schema::types::{ColumnDescriptor, ColumnPath, Type},
+    };
+    use parquet_geospatial::testing::{wkb_point_xy, wkb_point_xyzm};
+    use std::sync::Arc;
 
     #[test]
     fn test_void_accumulator() {
@@ -235,16 +242,6 @@ mod test {
     #[cfg(feature = "geospatial")]
     #[test]
     fn test_default_accumulator_geospatial_factory() {
-        use std::sync::Arc;
-
-        use parquet_geospatial::testing::wkb_point_xy;
-
-        use crate::{
-            basic::LogicalType,
-            geospatial::bounding_box::BoundingBox,
-            schema::types::{ColumnDescriptor, ColumnPath, Type},
-        };
-
         // Check that we have a working accumulator for Geometry
         let parquet_type = Type::primitive_type_builder("geom", crate::basic::Type::BYTE_ARRAY)
             .with_logical_type(Some(LogicalType::geometry(None)))
@@ -296,10 +293,6 @@ mod test {
     #[cfg(feature = "geospatial")]
     #[test]
     fn test_geometry_accumulator() {
-        use parquet_geospatial::testing::{wkb_point_xy, wkb_point_xyzm};
-
-        use crate::geospatial::bounding_box::BoundingBox;
-
         let mut accumulator = ParquetGeoStatsAccumulator::default();
 
         // A fresh instance should be able to bound input

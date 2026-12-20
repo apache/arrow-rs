@@ -3,18 +3,23 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::io::TestReader;
+use arrow_array::{BooleanArray, RecordBatch};
 use bytes::Bytes;
 use futures::TryStreamExt;
+use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
+use parquet::file::metadata::ParquetMetaDataWriter;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
+use std::fs::File as StdFile;
+use tempfile::TempDir;
+use tokio::fs::File as TokioFile;
 
 #[tokio::test]
 async fn non_empty_offset_index_doesnt_panic_in_read_row_group() {
-    use tokio::fs::File;
     let testdata = arrow::util::test_util::parquet_test_data();
     let path = format!("{testdata}/alltypes_tiny_pages.parquet");
-    let mut file = File::open(&path).await.unwrap();
+    let mut file = TokioFile::open(&path).await.unwrap();
     let file_size = file.metadata().await.unwrap().len();
     let metadata = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Required)
@@ -34,20 +39,15 @@ async fn non_empty_offset_index_doesnt_panic_in_read_row_group() {
 
 #[tokio::test]
 async fn empty_offset_index_doesnt_panic_in_column_chunks() {
-    use tempfile::TempDir;
-    use tokio::fs::File;
     fn write_metadata_to_local_file(metadata: ParquetMetaData, file: impl AsRef<std::path::Path>) {
-        use parquet::file::metadata::ParquetMetaDataWriter;
-        use std::fs::File;
-        let file = File::create(file).unwrap();
+        let file = StdFile::create(file).unwrap();
         ParquetMetaDataWriter::new(file, &metadata)
             .finish()
             .unwrap()
     }
 
     fn read_metadata_from_local_file(file: impl AsRef<std::path::Path>) -> ParquetMetaData {
-        use std::fs::File;
-        let file = File::open(file).unwrap();
+        let file = StdFile::open(file).unwrap();
         ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Required)
             .parse_and_finish(&file)
@@ -56,7 +56,7 @@ async fn empty_offset_index_doesnt_panic_in_column_chunks() {
 
     let testdata = arrow::util::test_util::parquet_test_data();
     let path = format!("{testdata}/alltypes_plain.parquet");
-    let mut file = File::open(&path).await.unwrap();
+    let mut file = TokioFile::open(&path).await.unwrap();
     let file_size = file.metadata().await.unwrap().len();
     let metadata = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Required)
@@ -82,11 +82,6 @@ async fn empty_offset_index_doesnt_panic_in_column_chunks() {
 
 #[tokio::test]
 async fn test_cached_array_reader_sparse_offset_error() {
-    use futures::TryStreamExt;
-
-    use arrow_array::{BooleanArray, RecordBatch};
-    use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
-
     let testdata = arrow::util::test_util::parquet_test_data();
     let path = format!("{testdata}/alltypes_tiny_pages_plain.parquet");
     let data = Bytes::from(std::fs::read(path).unwrap());

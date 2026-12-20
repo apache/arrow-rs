@@ -16,9 +16,11 @@ use arrow_array::{
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
+use futures::TryStreamExt;
 use parquet::arrow::arrow_reader::{
     ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::column::reader::ColumnReader;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use rstest::rstest;
@@ -218,9 +220,6 @@ async fn read_legacy_fixed_len_byte_array_async(
     #[values(1, 3, 1024)] batch_size: usize,
     #[values(false, true)] skip: bool,
 ) {
-    use futures::TryStreamExt;
-    use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
-
     let data = fixture();
     for groups in row_group_selections() {
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(skip_metadata);

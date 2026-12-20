@@ -32,6 +32,7 @@ pub use spawn::SpawnedReader;
 mod store;
 
 use crate::errors::AvroError;
+
 #[expect(deprecated)]
 #[cfg(feature = "object_store")]
 pub use store::AvroObjectReader;
@@ -543,9 +544,11 @@ mod tests {
     use crate::schema::{
         AVRO_NAME_METADATA_KEY, AVRO_NAMESPACE_METADATA_KEY, AvroSchema, SCHEMA_METADATA_KEY,
     };
+    use crate::writer::AvroWriter;
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int32Type, Int64Type};
     use arrow_array::*;
+    use arrow_array::{Float64Array, StringArray};
     use arrow_schema::{DataType, Field, Metadata, Schema, SchemaRef, TimeUnit};
     use futures::{StreamExt, TryStreamExt};
     use object_store::local::LocalFileSystem;
@@ -553,7 +556,10 @@ mod tests {
     use object_store::{ObjectStore, ObjectStoreExt};
     use rstest::rstest;
     use std::collections::HashMap;
+    use std::fs::File;
+    use std::io::BufWriter;
     use std::sync::Arc;
+    use tempfile::tempdir;
 
     /// An [`AsyncFileReader`] reading via an [`ObjectStore`], mirroring the
     /// example on the [`AsyncFileReader`] trait documentation
@@ -1118,7 +1124,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_block_sync_marker_mismatch_errors() {
-        use tempfile::tempdir;
         let file = arrow_test_data("avro/alltypes_plain.avro");
         let mut bytes = std::fs::read(&file).unwrap();
         // The file ends with the final block's 16-byte sync marker.
@@ -1381,12 +1386,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_roundtrip_write_then_async_read() {
-        use crate::writer::AvroWriter;
-        use arrow_array::{Float64Array, StringArray};
-        use std::fs::File;
-        use std::io::BufWriter;
-        use tempfile::tempdir;
-
         // Schema with nullable and non-nullable fields of various types
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),

@@ -25,6 +25,7 @@ use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, i256};
 use arrow_cast::pretty::pretty_format_columns;
 use arrow_cast::{can_cast_types, cast};
 use arrow_data::ArrayData;
+use arrow_schema::DataType::*;
 use arrow_schema::{
     ArrowError, DataType, Field, Fields, IntervalUnit, TimeUnit, UnionFields, UnionMode,
 };
@@ -485,7 +486,6 @@ fn create_decimal256_array(
 
 // Get a selection of datatypes to try and cast to
 fn get_all_types() -> Vec<DataType> {
-    use DataType::*;
     let tz_name: Arc<str> = Arc::from("+08:00");
 
     let mut types = vec![

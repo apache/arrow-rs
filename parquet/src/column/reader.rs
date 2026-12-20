@@ -747,12 +747,14 @@ mod tests {
     use std::{collections::VecDeque, sync::Arc};
 
     use crate::basic::Type as PhysicalType;
+    use crate::encodings::levels::LevelEncoder;
+    use crate::encodings::rle::RleEncoder;
     use crate::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
+    use crate::util::bit_util::BitWriter;
     use crate::util::test_common::page_util::InMemoryPageReader;
     use crate::util::test_common::rand_gen::make_pages;
 
     pub(super) fn nullable_fixed_page(def: &[i16], encoding: Encoding, payload: &[u8]) -> Page {
-        use crate::encodings::levels::LevelEncoder;
         let mut levels = LevelEncoder::v1_streaming(1);
         levels.put_with_observer(def, |_, _| {});
         let mut buf = levels.consume();
@@ -936,10 +938,6 @@ mod tests {
         payloads: impl Fn(&[u8]) -> Vec<(Encoding, Vec<u8>)>,
         malformed_plain: impl Fn(&[u8]) -> Vec<Vec<u8>>,
     ) {
-        use crate::encodings::levels::LevelEncoder;
-        use crate::encodings::rle::RleEncoder;
-        use crate::util::bit_util::BitWriter;
-
         fn levels(data: &[i16], max: i16, v2: bool, encoding: Encoding) -> Vec<u8> {
             if max == 0 {
                 return vec![];
@@ -1983,8 +1981,6 @@ mod tests {
     ///    produce a "phantom" record with 0 values.
     #[test]
     fn test_skip_records_v2_page_skip_accounts_for_partial() {
-        use crate::encodings::levels::LevelEncoder;
-
         let max_rep_level: i16 = 1;
         let max_def_level: i16 = 1;
 

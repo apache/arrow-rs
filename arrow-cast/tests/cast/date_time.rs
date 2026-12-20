@@ -15,6 +15,8 @@ use arrow_schema::DataType::*;
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{FixedOffset, NaiveDate, NaiveTime};
 use half::f16;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 /// Number of `unit`s per second; mirrors the private `time_unit_multiple` in `arrow_cast`.
 const fn time_unit_multiple(unit: &TimeUnit) -> i64 {
@@ -583,7 +585,6 @@ fn test_cast_date64_to_string() {
 
 #[test]
 fn test_cast_utf8_to_date32() {
-    use chrono::NaiveDate;
     let from_ymd = chrono::NaiveDate::from_ymd_opt;
     let since = chrono::NaiveDate::signed_duration_since;
 
@@ -1234,9 +1235,6 @@ fn test_cast_large_string_and_view_to_duration() {
 /// Compares arithmetic casts with Chrono for representable dates, including
 /// negative and fractional boundaries, nulls, and nonzero-offset slices.
 fn check_timestamp_casts<T: ArrowTimestampType>() {
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
-
     let units = time_unit_multiple(&T::UNIT);
     let around = |x: i64| [x - 1, x, x + 1, -x - 1, -x, -x + 1];
     let mut values = vec![i64::MIN, i64::MAX];

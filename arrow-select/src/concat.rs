@@ -714,13 +714,11 @@ mod tests {
         GenericListBuilder, Int32Builder as Int32ArrayBuilder, Int64Builder, ListViewBuilder,
         MapBuilder, StringBuilder, StringDictionaryBuilder,
     };
-    use arrow_schema::{Field, Schema, UnionFields};
+    use arrow_schema::{DataType, Field, Schema, UnionFields};
     use std::fmt::Debug;
 
     #[test]
     fn test_dict_overflow_9366() {
-        use arrow_schema::DataType;
-
         let schema = Arc::new(Schema::new(vec![Field::new(
             "a",
             DataType::Dictionary(
@@ -744,8 +742,6 @@ mod tests {
 
     #[test]
     fn test_dict_overflow_i8_9366() {
-        use arrow_schema::DataType;
-
         // Same boundary for a signed key type: i8 holds 128 keys (0..=127).
         let schema = Arc::new(Schema::new(vec![Field::new(
             "a",

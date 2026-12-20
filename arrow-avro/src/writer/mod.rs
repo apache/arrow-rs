@@ -784,6 +784,7 @@ mod tests {
     use crate::schema::AVRO_NAME_METADATA_KEY;
     use crate::schema::{AvroSchema, SchemaStore};
     use crate::test_util::arrow_test_data;
+    use crate::writer::format::AvroBinaryFormat;
     use arrow::datatypes::TimeUnit;
     use arrow::util::pretty::pretty_format_batches;
     #[cfg(not(feature = "avro_custom_types"))]
@@ -799,19 +800,20 @@ mod tests {
         TimestampMillisecondType, TimestampNanosecondType,
     };
     use arrow_array::{
-        Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Float16Array,
-        Int8Array, Int16Array, Int32Array, Int64Array, IntervalDayTimeArray,
-        IntervalMonthDayNanoArray, IntervalYearMonthArray, PrimitiveArray, RecordBatch,
-        StringArray, StructArray, Time32MillisecondArray, Time32SecondArray,
-        Time64MicrosecondArray, Time64NanosecondArray, TimestampMillisecondArray,
-        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
+        Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
+        Decimal128Array, Float16Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, PrimitiveArray,
+        RecordBatch, StringArray, StructArray, Time32MillisecondArray, Time32SecondArray,
+        Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+        UInt64Array, UnionArray,
     };
-    use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
+    use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer};
     #[cfg(not(feature = "avro_custom_types"))]
     use arrow_schema::{DataType, Field, Schema};
     #[cfg(feature = "avro_custom_types")]
     use arrow_schema::{DataType, Field, Schema};
-    use arrow_schema::{IntervalUnit, UnionMode};
+    use arrow_schema::{Fields, IntervalUnit, UnionFields, UnionMode};
     use bytes::BytesMut;
     use half::f16;
     use rstest::rstest;
@@ -889,10 +891,6 @@ mod tests {
 
     #[test]
     fn test_nullable_struct_with_nonnullable_field_sliced_encoding() {
-        use arrow_array::{ArrayRef, Int32Array, StringArray, StructArray};
-        use arrow_buffer::NullBuffer;
-        use arrow_schema::{DataType, Field, Fields, Schema};
-        use std::sync::Arc;
         let inner_fields = Fields::from(vec![
             Field::new("id", DataType::Int32, false), // non-nullable
             Field::new("name", DataType::Utf8, true), // nullable
@@ -956,13 +954,6 @@ mod tests {
 
     #[test]
     fn test_nullable_struct_with_decimal_and_timestamp_sliced() {
-        use arrow_array::{
-            ArrayRef, Decimal128Array, Int32Array, StringArray, StructArray,
-            TimestampMicrosecondArray,
-        };
-        use arrow_buffer::NullBuffer;
-        use arrow_schema::{DataType, Field, Fields, Schema};
-        use std::sync::Arc;
         let row_fields = Fields::from(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("name", DataType::Utf8, true),
@@ -1033,11 +1024,6 @@ mod tests {
 
     #[test]
     fn non_nullable_child_in_nullable_struct_should_encode_per_row() {
-        use arrow_array::{
-            ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
-        };
-        use arrow_schema::{DataType, Field, Fields, Schema};
-        use std::sync::Arc;
         let row_fields = Fields::from(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("name", DataType::Utf8, true),
@@ -1075,9 +1061,6 @@ mod tests {
 
     #[test]
     fn test_union_nonzero_type_ids() -> Result<(), AvroError> {
-        use arrow_array::UnionArray;
-        use arrow_buffer::Buffer;
-        use arrow_schema::UnionFields;
         let union_fields = UnionFields::try_new(
             vec![2, 5],
             vec![
@@ -1373,7 +1356,6 @@ mod tests {
     #[test]
     #[cfg(feature = "canonical_extension_types")]
     fn test_round_trip_duration_and_uuid_ocf() -> Result<(), AvroError> {
-        use arrow_schema::{DataType, IntervalUnit};
         let in_file =
             File::open("test/data/duration_uuid.avro").expect("open test/data/duration_uuid.avro");
         let reader = ReaderBuilder::new()
@@ -1421,9 +1403,6 @@ mod tests {
     #[test]
     #[cfg(not(feature = "canonical_extension_types"))]
     fn test_duration_and_uuid_ocf_without_extensions_round_trips_values() -> Result<(), AvroError> {
-        use arrow::datatypes::{DataType, IntervalUnit};
-        use std::io::BufReader;
-
         // Read input Avro (duration + uuid)
         let in_file =
             File::open("test/data/duration_uuid.avro").expect("open test/data/duration_uuid.avro");
@@ -1988,8 +1967,6 @@ mod tests {
 
     #[test]
     fn test_stream_writer_stores_capacity_direct_writes() -> Result<(), AvroError> {
-        use arrow_array::{ArrayRef, Int32Array};
-        use arrow_schema::{DataType, Field, Schema};
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let batch = RecordBatch::try_new(
             Arc::new(schema.clone()),
@@ -2301,7 +2278,6 @@ mod tests {
     #[cfg(not(feature = "avro_custom_types"))]
     #[test]
     fn test_run_end_encoded_roundtrip_writer_feature_off() -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Schema};
         let run_ends = arrow_array::Int32Array::from(vec![3, 5, 7, 8]);
         let run_values = arrow_array::Int32Array::from(vec![Some(1), Some(2), None, Some(3)]);
         let ree = arrow_array::RunArray::<arrow_array::types::Int32Type>::try_new(
@@ -2342,7 +2318,6 @@ mod tests {
     #[test]
     fn test_run_end_encoded_string_values_int16_run_ends_roundtrip_writer_feature_off()
     -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Schema};
         let run_ends = arrow_array::Int16Array::from(vec![2, 5, 7]);
         let run_values = arrow_array::StringArray::from(vec![Some("a"), None, Some("c")]);
         let ree = arrow_array::RunArray::<arrow_array::types::Int16Type>::try_new(
@@ -2386,7 +2361,6 @@ mod tests {
     #[test]
     fn test_run_end_encoded_int64_run_ends_numeric_values_roundtrip_writer_feature_off()
     -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Schema};
         let run_ends = arrow_array::Int64Array::from(vec![4_i64, 8_i64]);
         let run_values = Int32Array::from(vec![Some(999), Some(-5)]);
         let ree = arrow_array::RunArray::<arrow_array::types::Int64Type>::try_new(
@@ -2426,7 +2400,6 @@ mod tests {
     #[cfg(not(feature = "avro_custom_types"))]
     #[test]
     fn test_run_end_encoded_sliced_roundtrip_writer_feature_off() -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Schema};
         let run_ends = Int32Array::from(vec![2, 4, 6]);
         let run_values = Int32Array::from(vec![Some(1), Some(2), None]);
         let ree = arrow_array::RunArray::<arrow_array::types::Int32Type>::try_new(
@@ -2976,10 +2949,6 @@ mod tests {
     #[test]
     fn test_encoder_encode_batches_flush_and_encoded_rows_methods_with_avro_binary_format()
     -> Result<(), AvroError> {
-        use crate::writer::format::AvroBinaryFormat;
-        use arrow_array::{ArrayRef, Int32Array, RecordBatch};
-        use arrow_schema::{DataType, Field, Schema};
-        use std::sync::Arc;
         let schema = Schema::new(vec![
             Field::new("a", DataType::Int32, false),
             Field::new("b", DataType::Int32, false),
@@ -3057,8 +3026,6 @@ mod tests {
 
     #[test]
     fn test_writer_builder_build_rejects_avro_binary_format() {
-        use crate::writer::format::AvroBinaryFormat;
-        use arrow_schema::{DataType, Field, Schema};
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let err = WriterBuilder::new(schema)
             .build::<_, AvroBinaryFormat>(Vec::<u8>::new())
@@ -3074,7 +3041,6 @@ mod tests {
     #[test]
     fn test_row_encoder_avro_binary_format_roundtrip_decoder_with_soe_framing()
     -> Result<(), AvroError> {
-        use crate::writer::format::AvroBinaryFormat;
         let (schema, batch, avro_schema) = make_real_avro_schema_and_batch()?;
         let batches: Vec<RecordBatch> = vec![batch.clone(), batch.slice(1, 2)];
         let expected = arrow::compute::concat_batches(&batch.schema(), &batches)?;
@@ -3144,7 +3110,6 @@ mod tests {
     #[test]
     fn test_row_encoder_avro_binary_format_roundtrip_decoder_streaming_chunks()
     -> Result<(), AvroError> {
-        use crate::writer::format::AvroBinaryFormat;
         let (schema, batch, avro_schema) = make_real_avro_schema_and_batch()?;
         let mut encoder = WriterBuilder::new(schema).build_encoder::<AvroBinaryFormat>()?;
         encoder.encode(&batch)?;
@@ -3482,7 +3447,6 @@ mod tests {
     #[cfg(not(feature = "avro_custom_types"))]
     #[test]
     fn test_roundtrip_uint64_overflow_errors_without_custom() {
-        use arrow_array::UInt64Array;
         let schema = Schema::new(vec![Field::new("val", DataType::UInt64, false)]);
         let values: Vec<u64> = vec![u64::MAX];
         let array = UInt64Array::from(values);
@@ -4491,8 +4455,6 @@ mod tests {
     #[test]
     fn test_ocf_writer_preserves_verbatim_avro_schema_attributes_and_key_order()
     -> Result<(), AvroError> {
-        use arrow_schema::Fields;
-
         let avro_json = r#"{"fields":[{"field-id":100,"type":["long","null"],"name":"record_count","doc":"Row count"},{"field-id":101,"name":"meta","type":{"fields":[{"field-id":102,"type":["string","null"],"name":"tag"}],"name":"MetaRecord","namespace":"org.apache.iceberg","type":"record"}}],"namespace":"org.apache.iceberg","name":"DataFile","type":"record"}"#;
 
         let meta_fields = Fields::from(vec![Field::new("tag", DataType::Utf8, true)]);
@@ -4542,9 +4504,6 @@ mod tests {
     #[test]
     fn test_ocf_writer_without_avro_schema_metadata_matches_encoder_and_strips_extras()
     -> Result<(), AvroError> {
-        use crate::writer::format::AvroBinaryFormat;
-        use arrow_array::BinaryViewArray;
-
         let item_field = Arc::new(Field::new(
             Field::LIST_FIELD_DEFAULT_NAME,
             DataType::Int32,

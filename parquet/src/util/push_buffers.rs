@@ -609,6 +609,8 @@ impl MaxLen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use std::io::Read;
 
     /// Release one range.
     #[cfg(feature = "arrow")]
@@ -854,9 +856,6 @@ mod tests {
     #[test]
     #[cfg(feature = "arrow")]
     fn fuzz_matches_a_linear_scan() {
-        use rand::rngs::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         fn random_range(rng: &mut StdRng) -> Range<u64> {
             let start = rng.random_range(0..500);
             let len = [0, 1, 5, 20, 100, 300][rng.random_range(0..6)];
@@ -962,7 +961,6 @@ mod tests {
     #[test]
     #[expect(clippy::reversed_empty_ranges)]
     fn empty_ranges() {
-        use std::io::Read;
         // An empty range is available without any buffers.
         let mut buffers = PushBuffers::new(100);
         assert!(buffers.has_range(&(50..50)));
@@ -1020,7 +1018,6 @@ mod tests {
     #[test]
     #[cfg(feature = "arrow")]
     fn fuzz_release_ranges_matches_rebuild() {
-        use rand::{RngExt, SeedableRng, rngs::StdRng};
         let data: Vec<u8> = (0..=255).collect();
         let mut rng = StdRng::seed_from_u64(42);
         for _ in 0..2000 {

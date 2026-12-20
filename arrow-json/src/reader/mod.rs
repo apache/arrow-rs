@@ -1227,6 +1227,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use arrow_array::builder;
 
     fn do_read(
         buf: &str,
@@ -3544,8 +3545,6 @@ mod tests {
 
     #[test]
     fn test_struct_decoding() {
-        use arrow_array::builder;
-
         let nested_object_json = r#"{"a": {"b": [1, 2], "c": {"d": 3}}}"#;
         let nested_list_json = r#"[[[1, 2], {"d": 3}]]"#;
         let nested_mixed_json = r#"{"a": [[1, 2], {"d": 3}]}"#;

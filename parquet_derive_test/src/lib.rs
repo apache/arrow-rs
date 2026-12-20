@@ -118,11 +118,38 @@ mod tests {
     use chrono::SubsecRound;
     use std::{env, fs, io::Write, sync::Arc};
 
+    use aliased_result::ARecord;
+    use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
     use parquet::{
         file::writer::SerializedFileWriter,
         record::{RecordReader, RecordWriter},
         schema::parser::parse_message_type,
     };
+    use parquet_derive::{ParquetRecordReader, ParquetRecordWriter};
+
+    mod aliased_result {
+        use super::{ParquetRecordReader, ParquetRecordWriter};
+
+        // This is the normal pattern that raised this issue
+        // pub type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+        // not an actual result type
+        // Used here only to make the harder.
+        pub type Result = ();
+
+        #[derive(ParquetRecordReader, ParquetRecordWriter, Debug)]
+        pub struct ARecord {
+            pub bool: bool,
+            pub string: String,
+        }
+
+        impl ARecord {
+            pub fn do_nothing(&self) -> Result {}
+            pub fn validate(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+                Ok(())
+            }
+        }
+    }
 
     #[test]
     fn test_parquet_derive_hello() {
@@ -240,8 +267,6 @@ mod tests {
 
         let mut out: Vec<APartiallyCompleteRecord> = Vec::new();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
-
         let generated_schema = drs.as_slice().schema().unwrap();
 
         let props = Default::default();
@@ -298,7 +323,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<APartiallyCompleteRecord> = Vec::new();
 
@@ -339,7 +363,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<APrunedRecord> = Vec::new();
 
@@ -388,7 +411,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<ARecordWithRawIdentifiers> = Vec::new();
 
@@ -417,7 +439,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out = vec![ARecord { id: 7 }];
         out.read_from_row_group(&mut *reader.get_row_group(0).unwrap(), 1)
@@ -431,31 +452,6 @@ mod tests {
         // Issue 7547, Where aliasing the `Result` led to
         // a collision with the macro internals of derive ParquetRecordReader
 
-        mod aliased_result {
-            use parquet_derive::{ParquetRecordReader, ParquetRecordWriter};
-
-            // This is the normal pattern that raised this issue
-            // pub type Result = std::result::Result<(), Box<dyn std::error::Error>>;
-
-            // not an actual result type
-            // Used here only to make the harder.
-            pub type Result = ();
-
-            #[derive(ParquetRecordReader, ParquetRecordWriter, Debug)]
-            pub struct ARecord {
-                pub bool: bool,
-                pub string: String,
-            }
-
-            impl ARecord {
-                pub fn do_nothing(&self) -> Result {}
-                pub fn validate(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
-                    Ok(())
-                }
-            }
-        }
-
-        use aliased_result::ARecord;
         let foo = ARecord {
             bool: true,
             string: "test".to_string(),

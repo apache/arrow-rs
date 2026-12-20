@@ -377,6 +377,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Ordering::*;
     use arrow_array::types::*;
 
     /// Checks the fast-path classification against `num_cast` for every pair of
@@ -451,7 +452,6 @@ mod tests {
 
     #[test]
     fn test_cmp_decimal_to_f16_midpoint() {
-        use Ordering::*;
         let check = |digits: &str, scale: i8, midpoint: f64, expected| {
             let actual = cmp_decimal_to_f16_midpoint(digits, scale, midpoint);
             assert_eq!(actual, expected, "{digits} {scale} {midpoint}");

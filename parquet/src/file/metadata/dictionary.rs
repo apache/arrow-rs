@@ -179,6 +179,9 @@ mod tests {
     use super::*;
     use crate::arrow::ArrowWriter;
     use crate::basic::Encoding;
+    use crate::encryption::decrypt::FileDecryptionProperties;
+    use crate::encryption::encrypt::FileEncryptionProperties;
+    use crate::file::metadata::ParquetMetaDataBuilder;
     use crate::file::metadata::ParquetMetaDataReader;
     use crate::file::properties::WriterProperties;
     use crate::file::reader::{ChunkReader, FileReader, SerializedFileReader};
@@ -355,8 +358,6 @@ mod tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn read_column_dictionary_round_trips_with_encryption() {
-        use crate::encryption::decrypt::FileDecryptionProperties;
-        use crate::encryption::encrypt::FileEncryptionProperties;
         const FOOTER_KEY: &[u8] = b"0123456789012345";
 
         let distinct_values = ["alpha", "beta", "gamma"];
@@ -400,10 +401,6 @@ mod tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn read_column_dictionary_uses_file_ordinal_after_filtering() {
-        use crate::encryption::decrypt::FileDecryptionProperties;
-        use crate::encryption::encrypt::FileEncryptionProperties;
-        use crate::file::metadata::ParquetMetaDataBuilder;
-
         const FOOTER_KEY: &[u8] = b"0123456789012345";
         let schema = Arc::new(Schema::new(vec![Field::new("s", ArrowType::Utf8, false)]));
         let props = WriterProperties::builder()
@@ -464,8 +461,6 @@ mod tests {
 
     #[test]
     fn read_column_dictionary_returns_none_without_dictionary_page() {
-        use crate::file::metadata::ParquetMetaDataReader;
-
         let schema = Arc::new(Schema::new(vec![Field::new("s", ArrowType::Utf8, false)]));
         let array = Arc::new(StringArray::from_iter_values(["a", "b", "c"]));
         let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();

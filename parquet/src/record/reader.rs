@@ -832,12 +832,19 @@ impl Iterator for ReaderIter {
 mod tests {
     use super::*;
 
+    use crate::arrow::ArrowWriter;
     use crate::data_type::Int64Type;
     use crate::file::reader::SerializedFileReader;
     use crate::file::writer::SerializedFileWriter;
     use crate::record::api::RowAccessor;
     use crate::schema::parser::parse_message_type;
     use crate::util::test_common::file_util::{get_test_file, get_test_path};
+    use arrow_array::builder::{Int32Builder, ListBuilder};
+    use arrow_array::{
+        Array, ArrayRef, Int32Array, MapArray, RecordBatch, StringArray, StructArray,
+    };
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::{DataType, Field as ArrowField, Fields};
     use bytes::Bytes;
 
     // Convenient macros to assemble row, list, map, and group.
@@ -1876,14 +1883,6 @@ mod tests {
     #[test]
     #[cfg(feature = "arrow")]
     fn test_compound_map_key() {
-        use crate::arrow::ArrowWriter;
-        use arrow_array::builder::{Int32Builder, ListBuilder};
-        use arrow_array::{
-            Array, ArrayRef, Int32Array, MapArray, RecordBatch, StringArray, StructArray,
-        };
-        use arrow_buffer::OffsetBuffer;
-        use arrow_schema::{DataType, Field as ArrowField, Fields};
-
         let map_array = |keys: ArrayRef, offsets: Vec<i32>, values: Vec<i32>| {
             let entries = StructArray::from(vec![
                 (
