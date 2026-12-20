@@ -1139,48 +1139,37 @@ mod tests {
         ALP_HEADER_SIZE + num_vectors * std::mem::size_of::<u32>() + body
     }
 
-    /// What the sampling heuristic actually produces for the same input.
-    fn heuristic_size<F: AlpFloat>(values: &[F]) -> usize {
-        let mut scratch = Scratch::<F>::new();
-        let preset = build_preset(values);
-        encode_page(values, &preset, &mut scratch).unwrap().len()
+    /// What the encoder actually produces when `pages` are written in order as the
+    /// data pages of one column chunk: the preset is built from the first page and
+    /// reused for the rest, as in a real write.
+    fn heuristic_size<T: DataType>(pages: &[&[T::T]]) -> usize
+    where
+        T::T: AlpFloat,
+    {
+        let mut encoder = AlpEncoder::<T>::new();
+        pages
+            .iter()
+            .map(|page| {
+                encoder.put(page).unwrap();
+                encoder.flush_buffer().unwrap().len()
+            })
+            .sum()
+    }
+
+    /// [`per_vector_exhaustive_size`] summed over the same pages.
+    fn exhaustive_size<F: AlpFloat>(pages: &[&[F]]) -> usize {
+        pages
+            .iter()
+            .map(|page| per_vector_exhaustive_size(page))
+            .sum()
     }
 
     /// Vector count that makes `build_preset` skip vectors: above `SAMPLE_VECTORS`
     /// the stride exceeds one, so only every n-th vector reaches the candidate search.
-    /// A page of exactly `SAMPLE_VECTORS` vectors has stride 1 and samples all of them,
-    /// which is not representative - the default 1 MiB page holds 128 vectors and
-    /// samples 8 of them.
+    /// A page of exactly `SAMPLE_VECTORS` vectors has stride 1 and samples all of them.
+    /// With default `WriterProperties` an ALP page holds 20,480 values (20 vectors,
+    /// stride 3), so 7 of its 20 vectors are sampled.
     const SKIPPING_VECTORS: usize = 16;
-
-    /// Vectors that `build_preset` never looks at, for the given page length.
-    fn unsampled_vector_indices(num_vectors: usize) -> Vec<usize> {
-        let stride = num_vectors.div_ceil(SAMPLE_VECTORS).max(1);
-        (0..num_vectors)
-            .filter(|i| !i.is_multiple_of(stride))
-            .collect()
-    }
-
-    /// The premise the gap tests below rest on: past `SAMPLE_VECTORS`, most of the page
-    /// is never sampled.
-    #[test]
-    fn test_build_preset_skips_vectors_past_the_sample_budget() {
-        assert!(
-            unsampled_vector_indices(SAMPLE_VECTORS).is_empty(),
-            "at exactly SAMPLE_VECTORS the stride is 1 and nothing is skipped"
-        );
-        assert_eq!(
-            unsampled_vector_indices(SKIPPING_VECTORS),
-            (0..SKIPPING_VECTORS)
-                .filter(|i| !i.is_multiple_of(2))
-                .collect::<Vec<_>>(),
-            "at twice the sample budget every odd vector is skipped"
-        );
-        // The default 1 MiB page: 128 vectors, 8 sampled.
-        let default_page_vectors = (1024 * 1024 / std::mem::size_of::<f64>()) / VECTOR_SIZE;
-        assert_eq!(default_page_vectors, 128);
-        assert_eq!(unsampled_vector_indices(default_page_vectors).len(), 120);
-    }
 
     /// On homogeneous data the heuristic matches exhaustive search closely even when
     /// most vectors go unsampled, because the sampled ones are representative.
@@ -1208,8 +1197,8 @@ mod tests {
         ];
 
         for (name, values) in &cases {
-            let heuristic = heuristic_size(values);
-            let optimal = per_vector_exhaustive_size(values);
+            let heuristic = heuristic_size::<DoubleType>(&[values]);
+            let optimal = exhaustive_size(&[values.as_slice()]);
             let ratio = heuristic as f64 / optimal as f64;
             assert!(
                 ratio <= 1.01,
@@ -1225,8 +1214,8 @@ mod tests {
     fn test_sampling_close_to_exhaustive_f32() {
         let n = SKIPPING_VECTORS * VECTOR_SIZE;
         let values: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
-        let heuristic = heuristic_size(&values);
-        let optimal = per_vector_exhaustive_size(&values);
+        let heuristic = heuristic_size::<FloatType>(&[&values]);
+        let optimal = exhaustive_size(&[values.as_slice()]);
         let ratio = heuristic as f64 / optimal as f64;
         assert!(
             ratio <= 1.01,
@@ -1242,7 +1231,7 @@ mod tests {
     /// large: a page whose scale alternates per vector is over four times the exhaustive
     /// size at stride 2, because every odd vector is unsampled.
     ///
-    /// These bounds are ratios, so they still pass if the heuristic is improved.
+    /// Only upper bounds are pinned, so these still pass if the heuristic is improved.
     #[test]
     fn test_sampling_gap_when_vectors_are_skipped() {
         let n = SKIPPING_VECTORS * VECTOR_SIZE;
@@ -1256,11 +1245,11 @@ mod tests {
                 }
             })
             .collect();
-        let ratio =
-            heuristic_size(&alternating) as f64 / per_vector_exhaustive_size(&alternating) as f64;
+        let ratio = heuristic_size::<DoubleType>(&[&alternating]) as f64
+            / exhaustive_size(&[alternating.as_slice()]) as f64;
         assert!(
-            (4.0..=4.6).contains(&ratio),
-            "scale alternating per vector: expected the known ~4.45x gap, got {ratio:.3}x"
+            ratio <= 4.6,
+            "scale alternating per vector: the known ~4.45x gap widened to {ratio:.3}x"
         );
 
         // One anomalous vector at an unsampled index is enough.
@@ -1273,18 +1262,43 @@ mod tests {
                 }
             })
             .collect();
-        let ratio =
-            heuristic_size(&single_odd) as f64 / per_vector_exhaustive_size(&single_odd) as f64;
+        let ratio = heuristic_size::<DoubleType>(&[&single_odd]) as f64
+            / exhaustive_size(&[single_odd.as_slice()]) as f64;
         assert!(
-            (1.3..=1.5).contains(&ratio),
-            "single unsampled odd vector: expected the known ~1.43x gap, got {ratio:.3}x"
+            ratio <= 1.5,
+            "single unsampled odd vector: the known ~1.43x gap widened to {ratio:.3}x"
         );
     }
 
-    /// Separate from the skipping gap: here the sampled estimate itself mis-ranks
-    /// parameters. `build_preset` returns the single pair `(16, 0)` while every vector's
-    /// true optimum is `(0, 0)`, and because the preset holds one candidate
-    /// `select_params` returns it without evaluating anything.
+    /// The preset is sampled from the first page only and reused for the rest of the
+    /// column chunk, so a later page that needs a different scale is encoded with
+    /// parameters chosen for other data, even though that page alone would sample well.
+    #[test]
+    fn test_sampling_gap_when_a_later_page_changes_scale() {
+        let page_len = 20 * VECTOR_SIZE;
+        let first: Vec<f64> = (0..page_len).map(|i| i as f64 * 0.01).collect();
+        let later: Vec<f64> = (0..page_len).map(|i| i as f64 * 0.0000001).collect();
+        let mut pages = vec![first.as_slice()];
+        pages.extend(std::iter::repeat_n(later.as_slice(), 9));
+
+        let heuristic = heuristic_size::<DoubleType>(&pages);
+        let optimal = exhaustive_size(&pages);
+        let ratio = heuristic as f64 / optimal as f64;
+        assert!(
+            ratio <= 7.3,
+            "scale change after the first page: the known ~7.2x gap widened to {ratio:.3}x \
+             ({heuristic} bytes vs {optimal})"
+        );
+    }
+
+    /// Not a sampling gap: `build_preset` returns the single pair `(16, 0)` even with
+    /// the whole vector as its sample. Almost every value here is an exception under
+    /// any pair, and `estimate_size_bits(.., true)` returns `None` for `(0, 0)` because
+    /// fewer than two values round-trip, so the result comes from the
+    /// `penalize_exceptions` rule rather than from sampling (see #11985). Exhaustive
+    /// search picks a mix of pairs, among them `(0, 0)`, `(13, 0)`, `(12, 0)` and
+    /// `(18, 5)`, all within a few bytes of each other. Because the preset holds one
+    /// candidate, `select_params` returns it without evaluating anything.
     #[test]
     fn test_sampling_regression_high_entropy() {
         let n = SKIPPING_VECTORS * VECTOR_SIZE;
@@ -1295,8 +1309,8 @@ mod tests {
             })
             .collect();
 
-        let heuristic = heuristic_size(&values);
-        let optimal = per_vector_exhaustive_size(&values);
+        let heuristic = heuristic_size::<DoubleType>(&[&values]);
+        let optimal = exhaustive_size(&[values.as_slice()]);
         let ratio = heuristic as f64 / optimal as f64;
         assert!(
             ratio <= 1.15,
