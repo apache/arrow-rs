@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
@@ -624,12 +611,8 @@ where
         request: CancelFlightInfoRequest,
     ) -> Result<CancelFlightInfoResult> {
         let action = Action::new("CancelFlightInfo", request.encode_to_vec());
-        let response = self.do_action(action).await?.try_next().await?;
-        let response = response.ok_or_else(|| {
-            FlightError::protocol("Received no response for cancel_flight_info call")
-        })?;
-        CancelFlightInfoResult::decode(response)
-            .map_err(|e| FlightError::DecodeError(e.to_string()))
+        self.decode_action_result(action, "cancel_flight_info")
+            .await
     }
 
     /// Make a `RenewFlightEndpoint` call to the server and return
@@ -663,11 +646,24 @@ where
         request: RenewFlightEndpointRequest,
     ) -> Result<FlightEndpoint> {
         let action = Action::new("RenewFlightEndpoint", request.encode_to_vec());
-        let response = self.do_action(action).await?.try_next().await?;
-        let response = response.ok_or_else(|| {
-            FlightError::protocol("Received no response for renew_flight_endpoint call")
+        self.decode_action_result(action, "renew_flight_endpoint")
+            .await
+    }
+
+    async fn decode_action_result<R: Message + Default>(
+        &mut self,
+        action: Action,
+        name: &str,
+    ) -> Result<R> {
+        let request = self.make_request(action);
+        let mut stream = self.inner.do_action(request).await?.into_inner();
+        let result = stream.message().await?.ok_or_else(|| {
+            FlightError::protocol(format!("Received no response for {name} call"))
         })?;
-        FlightEndpoint::decode(response).map_err(|e| FlightError::DecodeError(e.to_string()))
+        let result = R::decode(result.body)?;
+        // The server can still report an error in the final gRPC status.
+        stream.trailers().await?;
+        Ok(result)
     }
 
     /// return a Request, adding any configured metadata

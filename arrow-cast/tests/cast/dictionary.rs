@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
@@ -25,8 +12,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Int8Type, Int32Type, Int64Type, UInt16Type, UInt32Type};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, Date32Array, DictionaryArray,
-    FixedSizeBinaryArray, Int32Array, LargeStringArray, StringArray, StringViewArray, StructArray,
-    TimestampSecondArray,
+    FixedSizeBinaryArray, Int8Array, Int32Array, LargeStringArray, StringArray, StringViewArray,
+    StructArray, TimestampSecondArray,
 };
 use arrow_buffer::NullBuffer;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -671,6 +658,24 @@ fn test_cast_dict_to_dict_bad_index_value_utf8() {
         actual_error.contains(expected_error),
         "did not find expected error '{actual_error}' in actual error '{expected_error}'"
     );
+}
+
+#[test]
+fn test_cast_dict_to_dict_key_width_only_reuses_values() {
+    let values = Arc::new(StringArray::from(vec!["foo", "bar"])) as ArrayRef;
+    let dict = DictionaryArray::<Int8Type>::new(
+        Int8Array::from(vec![Some(0), None, Some(1), Some(0)]),
+        values.clone(),
+    );
+
+    let result = cast(&dict, &Dictionary(Box::new(Int32), Box::new(Utf8))).unwrap();
+    let result = result.as_dictionary::<Int32Type>();
+
+    assert_eq!(
+        result.keys(),
+        &Int32Array::from(vec![Some(0), None, Some(1), Some(0)])
+    );
+    assert!(Arc::ptr_eq(&values, result.values()));
 }
 
 #[test]

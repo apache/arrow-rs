@@ -1,22 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::cast::*;
-use arrow_buffer::ScalarBuffer;
+use arrow_buffer::{NullBuffer, ScalarBuffer};
+use arrow_select::filter::filter;
 
 /// Converts a non-list array to a list array where every element is a single element
 /// list. `NULL`s in the original array become `[NULL]` (i.e. output list array
@@ -77,8 +65,63 @@ pub(crate) fn cast_single_element_fixed_size_list_to_values(
     to: &DataType,
     cast_options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError> {
-    let values = array.as_fixed_size_list().values();
-    cast_with_options(values, to, cast_options)
+    let array = array.as_fixed_size_list();
+    let values = array.values();
+    let Some(nulls) = array.nulls().filter(|nulls| nulls.null_count() != 0) else {
+        return cast_with_options(values, to, cast_options);
+    };
+
+    if !cast_options.safe && values.data_type() != to {
+        return cast_valid_values_and_take(values.as_ref(), nulls, to, cast_options);
+    }
+
+    match cast_with_options(values, to, cast_options) {
+        Ok(values) => apply_null_mask(values, nulls),
+        Err(_) if values.data_type() != to => {
+            // Even in safe mode, casting a masked child row can fail (e.g. a non-nullable
+            // field inside a masked Struct). Fall back to filtering out null list rows first.
+            cast_valid_values_and_take(values.as_ref(), nulls, to, cast_options)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn cast_valid_values_and_take(
+    values: &dyn Array,
+    nulls: &NullBuffer,
+    to: &DataType,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef, ArrowError> {
+    // Skip masked child values so a cast cannot fail on a null list row.
+    let valid = BooleanArray::new(nulls.inner().clone(), None);
+    let values = filter(values, &valid)?;
+    let values = cast_with_options(values.as_ref(), to, cast_options)?;
+    let mut valid_indices = 0_u64..;
+    let indices: UInt64Array = nulls
+        .iter()
+        .map(|valid| if valid { valid_indices.next() } else { None })
+        .collect();
+    take(values.as_ref(), &indices, None)
+}
+
+fn apply_null_mask(values: ArrayRef, nulls: &NullBuffer) -> Result<ArrayRef, ArrowError> {
+    match values.data_type() {
+        DataType::Null => Ok(values),
+        DataType::RunEndEncoded(_, _) | DataType::Union(_, _) => {
+            let indices: UInt64Array = nulls
+                .iter()
+                .enumerate()
+                .map(|(index, valid)| valid.then_some(index as u64))
+                .collect();
+            take(values.as_ref(), &indices, None)
+        }
+        _ => {
+            let merged = NullBuffer::union(Some(nulls), values.nulls());
+            let data = values.to_data().into_builder().nulls(merged);
+            // SAFETY: Only adding nulls to a data type whose layout supports a null buffer.
+            Ok(make_array(unsafe { data.build_unchecked() }))
+        }
+    }
 }
 
 fn cast_fixed_size_list_to_list_inner<OffsetSize: OffsetSizeTrait, const IS_LIST_VIEW: bool>(
@@ -142,7 +185,15 @@ where
 {
     let array = array.as_list::<OffsetSize>();
 
-    let cap = array.len() * size as usize;
+    let size_usize = usize::try_from(size).map_err(|_| {
+        ArrowError::CastError(format!(
+            "Cannot cast to FixedSizeList({size}): size must be non-negative"
+        ))
+    })?;
+    let cap = array
+        .len()
+        .checked_mul(size_usize)
+        .ok_or_else(|| ArrowError::MemoryError("fixed-size list capacity overflow".into()))?;
 
     let mut null_builder = NullBufferBuilder::new(array.len());
     if let Some(nulls) = array.nulls().filter(|b| b.null_count() > 0) {
@@ -155,7 +206,7 @@ where
     let nullable = cast_options.safe || array.null_count() != 0;
     // Nulls in FixedSizeListArray take up space and so we must pad the values
     let values = array.values().to_data();
-    let mut mutable = MutableArrayData::new(vec![&values], nullable, cap);
+    let mut mutable = MutableArrayData::try_new(vec![&values], nullable, cap)?;
     let first_pos = array.offsets()[0].as_usize();
     // The end position in values of the last incorrectly-sized list slice,
     // or None if no padding has been needed (including for empty slices).
@@ -166,7 +217,7 @@ where
         let end_pos = w[1].as_usize();
         let len = end_pos - start_pos;
 
-        if len != size as usize {
+        if len != size_usize {
             if cast_options.safe || array.is_null(idx) {
                 let copy_start = last_pos.unwrap_or(first_pos);
                 if copy_start != start_pos {
@@ -177,7 +228,7 @@ where
                 }
                 // Pad this slice with nulls
                 mutable
-                    .try_extend_nulls(size as _)
+                    .try_extend_nulls(size_usize)
                     .map_err(|e| ArrowError::CastError(e.to_string()))?;
                 null_builder.set_bit(idx, false);
                 // Set last_pos to the end of this slice's values
@@ -236,18 +287,26 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
 
     let nullable = cast_options.safe || array.null_count() != 0;
     let values = array.values().to_data();
-    let cap = array.len() * size as usize;
-    let mut mutable = MutableArrayData::new(vec![&values], nullable, cap);
+    let size_usize = usize::try_from(size).map_err(|_| {
+        ArrowError::CastError(format!(
+            "Cannot cast to FixedSizeList({size}): size must be non-negative"
+        ))
+    })?;
+    let cap = array
+        .len()
+        .checked_mul(size_usize)
+        .ok_or_else(|| ArrowError::MemoryError("fixed-size list capacity overflow".into()))?;
+    let mut mutable = MutableArrayData::try_new(vec![&values], nullable, cap)?;
 
     for idx in 0..array.len() {
         let offset = array.value_offset(idx).as_usize();
         let len = array.value_size(idx).as_usize();
 
-        if len != size as usize {
+        if len != size_usize {
             // Nulls in FixedSizeListArray take up space and so we must pad the values
             if cast_options.safe || array.is_null(idx) {
                 mutable
-                    .try_extend_nulls(size as _)
+                    .try_extend_nulls(size_usize)
                     .map_err(|e| ArrowError::CastError(e.to_string()))?;
                 null_builder.set_bit(idx, false);
             } else {

@@ -1,19 +1,7 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
 use crate::builder::list::ListBuilder;
 use crate::builder::metadata::MetadataBuilder;
 use crate::decoder::VariantBasicType;
@@ -22,7 +10,7 @@ use crate::{
     int_size,
 };
 use arrow_schema::ArrowError;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::Entry};
 
 fn object_header<const LARGE_BIT: u8, const ID_SIZE: u8, const OFFSET_SIZE: u8>() -> u8 {
     (LARGE_BIT << (BASIC_TYPE_BITS + 4))
@@ -163,6 +151,32 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
         Ok(())
     }
 
+    /// Adds the field named by entry `field_id` of the metadata dictionary, copying the encoded
+    /// `value` as is.
+    ///
+    /// The caller must ensure that `field_id`, and every field id inside `value`, belong to the
+    /// builder's metadata dictionary. For example, during shredding, when copying fields to the
+    /// output (residual) variant that are not shredded.
+    pub fn insert_encoded(&mut self, field_id: u32, value: &[u8]) -> Result<(), ArrowError> {
+        let state = &mut self.parent_state;
+        let field_start = state.value_builder.offset() - state.saved_value_builder_offset;
+        // Check before writing, so that a rejected duplicate leaves the object unchanged
+        match self.fields.entry(field_id) {
+            Entry::Occupied(_) if self.validate_unique_fields => {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Duplicate field name: {}",
+                    state.metadata_builder.field_name(field_id as _)
+                )));
+            }
+            Entry::Occupied(mut entry) => *entry.get_mut() = field_start,
+            Entry::Vacant(entry) => {
+                entry.insert(field_start);
+            }
+        }
+        state.value_builder.append_slice(value);
+        Ok(())
+    }
+
     /// Builder style API for adding a field with key and value to the object
     ///
     /// Same as [`ObjectBuilder::insert`], but returns `self` for chaining.
@@ -263,9 +277,7 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
         let metadata_builder = self.parent_state.metadata_builder();
 
         self.fields.sort_by(|&field_a_id, _, &field_b_id, _| {
-            let field_a_name = metadata_builder.field_name(field_a_id as usize);
-            let field_b_name = metadata_builder.field_name(field_b_id as usize);
-            field_a_name.cmp(field_b_name)
+            metadata_builder.cmp_field_names(field_a_id, field_b_id)
         });
 
         let max_id = self.fields.iter().map(|(i, _)| *i).max().unwrap_or(0);
@@ -347,12 +359,16 @@ where
 pub struct ObjectState<'a> {
     fields: &'a mut IndexMap<u32, usize>,
     saved_fields_size: usize,
+    replaced_field: Option<(u32, usize)>,
 }
 
 // `ObjectBuilder::finish()` eagerly updates the field offsets, which we should rollback on failure.
 impl BuilderSpecificState for ObjectState<'_> {
     fn rollback(&mut self) {
         self.fields.truncate(self.saved_fields_size);
+        if let Some((field_id, offset)) = self.replaced_field {
+            self.fields.insert(field_id, offset);
+        }
     }
 }
 
@@ -378,15 +394,28 @@ impl<'a> ParentState<'a, ObjectState<'a>> {
         let saved_metadata_builder_dict_size = metadata_builder.num_field_names();
         let field_id = metadata_builder.try_upsert_field_name(field_name)?;
         let field_start = saved_value_builder_offset - saved_parent_value_builder_offset;
-        if fields.insert(field_id, field_start).is_some() && validate_unique_fields {
-            return Err(ArrowError::InvalidArgumentError(format!(
-                "Duplicate field name: {field_name}"
-            )));
-        }
+        let replaced_field = if validate_unique_fields {
+            match fields.entry(field_id) {
+                Entry::Occupied(_) => {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Duplicate field name: {field_name}"
+                    )));
+                }
+                Entry::Vacant(field) => {
+                    field.insert(field_start);
+                    None
+                }
+            }
+        } else {
+            fields
+                .insert(field_id, field_start)
+                .map(|offset| (field_id, offset))
+        };
 
         let builder_state = ObjectState {
             fields,
             saved_fields_size,
+            replaced_field,
         };
         Ok(Self {
             saved_metadata_builder_dict_size,
@@ -421,6 +450,13 @@ impl<S: BuilderSpecificState> VariantBuilderExt for ObjectFieldBuilder<'_, '_, '
     fn append_null(&mut self) {}
     fn append_value<'m, 'v>(&mut self, value: impl Into<Variant<'m, 'v>>) {
         self.builder.insert(self.key, value);
+    }
+
+    fn try_append_value<'m, 'v>(
+        &mut self,
+        value: impl Into<Variant<'m, 'v>>,
+    ) -> Result<(), ArrowError> {
+        self.builder.try_insert(self.key, value)
     }
 
     fn try_new_list(&mut self) -> Result<ListBuilder<'_, Self::State<'_>>, ArrowError> {
@@ -502,6 +538,41 @@ mod tests {
             vec![("name", Variant::from("Metta World Peace"))],
             obj.iter().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_insert_encoded_duplicate() {
+        // Int8 values 7 and 8, encoded
+        let (seven, eight) = ([3 << 2, 7], [3 << 2, 8]);
+        for validate_unique_fields in [true, false] {
+            let mut builder = VariantBuilder::new().with_field_names(["a"]);
+            let mut object = builder
+                .new_object()
+                .with_validate_unique_fields(validate_unique_fields);
+            object.insert_encoded(0, &seven).unwrap();
+            // A rejected duplicate leaves the first value, and an accepted one replaces it
+            let expected = match object.insert_encoded(0, &eight) {
+                Err(err) => {
+                    assert!(validate_unique_fields);
+                    assert_eq!(
+                        err.to_string(),
+                        "Invalid argument error: Duplicate field name: a"
+                    );
+                    7i8
+                }
+                Ok(()) => {
+                    assert!(!validate_unique_fields);
+                    8i8
+                }
+            };
+            object.finish();
+
+            let (metadata, value) = builder.finish();
+            let variant = Variant::try_new(&metadata, &value).unwrap();
+            let object = variant.as_object().unwrap();
+            assert_eq!(object.len(), 1);
+            assert_eq!(object.get("a"), Some(Variant::from(expected)));
+        }
     }
 
     #[test]
@@ -977,5 +1048,47 @@ mod tests {
 
         valid_obj.finish();
         list.finish();
+    }
+
+    #[test]
+    fn test_object_can_continue_after_duplicate_field_error() {
+        let mut builder = VariantBuilder::new().with_validate_unique_fields(true);
+        let mut object = builder.new_object();
+        object.try_insert("a", 1).unwrap();
+
+        let error = object.try_insert("a", 2).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid argument error: Duplicate field name: a"
+        );
+
+        object.try_insert("b", 3).unwrap();
+        object.finish();
+        let (metadata, value) = builder.finish();
+        let variant = Variant::try_new(&metadata, &value).unwrap();
+        assert_eq!(variant.get_object_field("a"), Some(Variant::Int32(1)));
+        assert_eq!(variant.get_object_field("b"), Some(Variant::Int32(3)));
+    }
+
+    #[test]
+    fn test_failed_overwrite_preserves_previous_field() {
+        let mut source = VariantBuilder::new();
+        source.new_list().with_value(1i8).finish();
+        let (metadata, mut value) = source.finish();
+        let child_header = value.len() - 2;
+        value[child_header] = 0xff;
+        let invalid = Variant::new(&metadata, &value);
+
+        let mut builder = VariantBuilder::new();
+        let mut object = builder.new_object();
+        object.try_insert("a", 1i32).unwrap();
+        assert!(object.try_insert("a", invalid).is_err());
+        object.try_insert("b", 2i32).unwrap();
+        object.finish();
+
+        let (metadata, value) = builder.finish();
+        let variant = Variant::try_new(&metadata, &value).unwrap();
+        assert_eq!(variant.get_object_field("a"), Some(Variant::Int32(1)));
+        assert_eq!(variant.get_object_field("b"), Some(Variant::Int32(2)));
     }
 }

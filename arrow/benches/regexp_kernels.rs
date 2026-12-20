@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #[macro_use]
 extern crate criterion;
@@ -65,6 +52,28 @@ fn bench_scalar_captures(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_repeated_is_match(c: &mut Criterion) {
+    let size = 65536;
+    let pattern = StringArray::from(vec!["a"; size]);
+    let flags = StringArray::from(vec!["i"; size]);
+    let mut group = c.benchmark_group("regexp_is_match/repeated_pattern");
+    group.throughput(Throughput::Elements(size as u64));
+    for (name, values) in [
+        ("constant", StringArray::from(vec!["a"; size])),
+        (
+            "random_nullable",
+            create_string_array_with_len::<i32>(size, 0.25, 1),
+        ),
+    ] {
+        for (mode, flags) in [("no_flags", None), ("flags", Some(&flags))] {
+            group.bench_function(BenchmarkId::new(name, mode), |b| {
+                b.iter(|| regexp_is_match(&values, &pattern, flags).unwrap())
+            });
+        }
+    }
+    group.finish();
+}
+
 fn add_benchmark(c: &mut Criterion) {
     let size = 65536;
     let val_len = 1000;
@@ -83,5 +92,10 @@ fn add_benchmark(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, add_benchmark, bench_scalar_captures);
+criterion_group!(
+    benches,
+    add_benchmark,
+    bench_scalar_captures,
+    bench_repeated_is_match
+);
 criterion_main!(benches);

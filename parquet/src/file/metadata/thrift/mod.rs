@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! This module is the bridge between a Parquet file's thrift encoded metadata
 //! and this crate's [Parquet metadata API]. It contains objects and functions used
@@ -42,9 +29,9 @@ use crate::{
     errors::{ParquetError, Result},
     file::{
         metadata::{
-            ColumnChunkMetaData, ColumnChunkMetaDataBuilder, KeyValue, LevelHistogram,
-            PageEncodingStats, ParquetMetaData, ParquetMetaDataOptions, ParquetPageEncodingStats,
-            RowGroupMetaData, RowGroupMetaDataBuilder, SortingColumn,
+            ColumnChunkMetaData, ColumnChunkMetaDataBuilder, FileMetaData, KeyValue,
+            LevelHistogram, PageEncodingStats, ParquetMetaData, ParquetMetaDataOptions,
+            ParquetPageEncodingStats, RowGroupMetaData, RowGroupMetaDataBuilder, SortingColumn,
         },
         statistics::ValueStatistics,
     },
@@ -397,6 +384,27 @@ fn validate_column_metadata(mask: u16) -> Result<()> {
     Ok(())
 }
 
+fn validate_column_byte_range(column: &ColumnChunkMetaData) -> Result<()> {
+    if column.data_page_offset < 0 {
+        return Err(general_err!("Column data_page_offset must not be negative"));
+    }
+    if column
+        .dictionary_page_offset
+        .is_some_and(|offset| offset < 0)
+    {
+        return Err(general_err!(
+            "Column dictionary_page_offset must not be negative"
+        ));
+    }
+    if column.total_compressed_size < 0 {
+        return Err(general_err!(
+            "Column total_compressed_size must not be negative"
+        ));
+    }
+
+    Ok(())
+}
+
 fn read_encoding_stats_as_mask(prot: &mut ThriftSliceInputProtocol<'_>) -> Result<EncodingMask> {
     // read the vector of stats, setting mask bits for data pages
     let mut mask = 0i32;
@@ -624,6 +632,9 @@ fn read_column_chunk(
         return Err(general_err!("Required field file_offset is missing"));
     }
 
+    // Plaintext range fields can remain in use when the column key is unavailable.
+    validate_column_byte_range(&col)?;
+
     // if encrypted just return. we'll decrypt after finishing the footer and populate the rest.
     #[cfg(feature = "encryption")]
     if col.encrypted_column_metadata.is_some() {
@@ -757,6 +768,14 @@ pub(crate) fn parquet_metadata_from_bytes(
     buf: &[u8],
     options: Option<&ParquetMetaDataOptions>,
 ) -> Result<ParquetMetaData> {
+    let (file_metadata, row_groups) = file_metadata_and_row_groups_from_bytes(buf, options)?;
+    Ok(ParquetMetaData::new(file_metadata, row_groups))
+}
+
+pub(crate) fn file_metadata_and_row_groups_from_bytes(
+    buf: &[u8],
+    options: Option<&ParquetMetaDataOptions>,
+) -> Result<(FileMetaData, Vec<RowGroupMetaData>)> {
     let mut prot = ThriftSliceInputProtocol::new(buf);
 
     // begin reading the file metadata
@@ -899,7 +918,7 @@ pub(crate) fn parquet_metadata_from_bytes(
     });
 
     #[cfg(not(feature = "encryption"))]
-    let fmd = crate::file::metadata::FileMetaData::new(
+    let fmd = FileMetaData::new(
         version,
         num_rows,
         created_by,
@@ -908,7 +927,7 @@ pub(crate) fn parquet_metadata_from_bytes(
         column_orders,
     );
     #[cfg(feature = "encryption")]
-    let fmd = crate::file::metadata::FileMetaData::new(
+    let fmd = FileMetaData::new(
         version,
         num_rows,
         created_by,
@@ -919,7 +938,7 @@ pub(crate) fn parquet_metadata_from_bytes(
     .with_encryption_algorithm(encryption_algorithm)
     .with_footer_signing_key_metadata(footer_signing_key_metadata.map(|v| v.to_vec()));
 
-    Ok(ParquetMetaData::new(fmd, row_groups))
+    Ok((fmd, row_groups))
 }
 
 /// Ensure [`RowGroupMetaData::ordinal`] is usable after decode without
@@ -1402,7 +1421,7 @@ pub(super) fn serialize_column_meta_data<W: Write>(
 
 // temp struct used for writing
 pub(super) struct FileMeta<'a> {
-    pub(super) file_metadata: &'a crate::file::metadata::FileMetaData,
+    pub(super) file_metadata: &'a FileMetaData,
     pub(super) row_groups: &'a Vec<RowGroupMetaData>,
     // If true, then write the `path_in_schema` field in the ColumnMetaData struct.
     pub(super) write_path_in_schema: bool,
@@ -1585,9 +1604,9 @@ impl WriteThrift for RowGroupMetaData {
             last_field_id = file_offset.write_thrift_field(writer, 5, last_field_id)?;
         }
         // this is optional, but we'll always write it
-        last_field_id = self
-            .compressed_size()
-            .write_thrift_field(writer, 6, last_field_id)?;
+        last_field_id =
+            self.checked_compressed_size()?
+                .write_thrift_field(writer, 6, last_field_id)?;
 
         // write ordinal if it will fit in an i16
         if writer.write_row_group_ordinal()
@@ -2096,6 +2115,21 @@ pub(crate) mod tests {
         assert_eq!(
             roundtrip_rg_ordinals(&[None, Some(1), Some(2)]),
             vec![None, Some(1), Some(2)],
+        );
+    }
+
+    #[test]
+    fn metadata_schema_huge_child_count_is_rejected() {
+        // File version 1, one schema element named "r" with i32::MAX children.
+        let data = [
+            0x15, 0x02, 0x19, 0x1c, 0x48, 0x01, 0x72, 0x15, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0x00,
+        ];
+        let err = super::parquet_metadata_from_bytes(&data, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Schema children count 2147483647 exceeds remaining schema elements 0"),
+            "{err}"
         );
     }
 

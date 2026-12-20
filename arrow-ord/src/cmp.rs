@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Comparison kernels for `Array`s.
 //!
@@ -270,6 +257,11 @@ fn compare_op(op: Op, lhs: &dyn Datum, rhs: &dyn Datum) -> Result<BooleanArray, 
         return Err(ArrowError::InvalidArgumentError(format!(
             "Invalid comparison operation: {l_t} {op} {r_t}"
         )));
+    }
+
+    // An empty run-end encoded slice reports start run 0 whatever its offset
+    if len == 0 {
+        return Ok(BooleanArray::new(BooleanBuffer::new_unset(0), None));
     }
 
     let l_side = SideInfo {
@@ -1602,6 +1594,13 @@ mod tests {
         // Empty REE
         let empty_a = ree_str(&[(Some("a"), 1)]).slice(0, 0);
         let empty_b = ree_str(&[(Some("b"), 1)]).slice(0, 0);
+        assert_eq!(eq(&empty_a, &empty_b).unwrap().len(), 0);
+
+        // Empty REE sliced past the first run
+        let empty_a = ree_str(&[(Some("a"), 1), (Some("b"), 1)]).slice(2, 0);
+        let empty_b = ree_str(&[(Some("a"), 2)]).slice(2, 0);
+        let s = Scalar::new(StringArray::from(vec!["a"]));
+        assert_eq!(eq(&empty_a, &s).unwrap().len(), 0);
         assert_eq!(eq(&empty_a, &empty_b).unwrap().len(), 0);
     }
 
