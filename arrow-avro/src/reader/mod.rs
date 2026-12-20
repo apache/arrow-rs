@@ -1566,8 +1566,12 @@ mod test {
     }
 
     #[test]
-    fn test_truncated_block_sync_marker() {
-        let bytes = std::fs::read(arrow_test_data("avro/alltypes_plain.avro")).unwrap();
+    fn test_truncated_block_sync_marker() -> Result<(), Box<dyn std::error::Error>> {
+        let batch = arrow_array::record_batch!(("id", Int32, [1]))?;
+        let mut writer = AvroWriter::new(Vec::new(), batch.schema().as_ref().clone())?;
+        writer.write(&batch)?;
+        writer.finish()?;
+        let bytes = writer.into_inner();
         for missing in 1..=16 {
             let input = &bytes[..bytes.len() - missing];
             let mut reader = ReaderBuilder::new()
@@ -1578,8 +1582,9 @@ mod test {
             assert!(reader.next().is_none());
         }
         let mut intact = ReaderBuilder::new().build(bytes.as_slice()).unwrap();
-        assert!(intact.next().unwrap().is_ok());
+        assert_eq!(intact.next().unwrap()?, batch);
         assert!(intact.next().is_none());
+        Ok(())
     }
 
     #[test]
