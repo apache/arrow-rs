@@ -1583,35 +1583,84 @@ mod test {
         assert!(err.to_string().contains("sync marker"), "{err}");
     }
 
-    /// An OCF for `schema` with one block holding `count` records encoded in `payload`.
-    fn ocf_with_block(schema: &Schema, count: u8, payload: &[u8]) -> Vec<u8> {
+    /// An OCF for `schema` with one block per `(count, payload)`: `count` records encoded in
+    /// `payload`.
+    fn ocf_with_blocks(schema: &Schema, blocks: &[(u8, &[u8])]) -> Vec<u8> {
         let mut bytes = write_ocf(schema, &[]);
         let sync = bytes[bytes.len() - 16..].to_vec();
-        // Zig-zag encoding of the small block count and size longs.
-        bytes.push(count * 2);
-        bytes.push(payload.len() as u8 * 2);
-        bytes.extend_from_slice(payload);
-        bytes.extend_from_slice(&sync);
+        for (count, payload) in blocks {
+            // Zig-zag encoding of the small block count and size longs.
+            bytes.push(count * 2);
+            bytes.push(payload.len() as u8 * 2);
+            bytes.extend_from_slice(payload);
+            bytes.extend_from_slice(&sync);
+        }
         bytes
     }
 
     #[test]
     fn test_block_trailing_bytes_are_ignored() {
-        // One record (the int 1) followed by an extra byte.
+        // A block declaring one record but holding two (the ints 1 and 2), then a valid block.
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
-        let bytes = ocf_with_block(&schema, 1, &[0x02, 0x00]);
-        let reader = ReaderBuilder::new().build(Cursor::new(bytes)).unwrap();
+        let bytes = ocf_with_blocks(&schema, &[(1, &[0x02, 0x04]), (2, &[0x06, 0x08])]);
+        let reader = ReaderBuilder::new()
+            .with_batch_size(2)
+            .build(Cursor::new(bytes))
+            .unwrap();
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(batches.len(), 2);
+        let first = batches[0].column(0).as_primitive::<Int32Type>();
+        assert_eq!(first, &Int32Array::from(vec![1, 3]));
+        let second = batches[1].column(0).as_primitive::<Int32Type>();
+        assert_eq!(second, &Int32Array::from(vec![4]));
+    }
+
+    /// Reads `inner`, failing once with `ErrorKind::Interrupted` when it reaches `interrupt_at`.
+    struct InterruptOnce {
+        inner: Cursor<Vec<u8>>,
+        interrupt_at: u64,
+        interrupted: bool,
+    }
+
+    impl std::io::Read for InterruptOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let position = self.inner.position();
+            if self.interrupted {
+                return self.inner.read(buf);
+            }
+            if position == self.interrupt_at {
+                self.interrupted = true;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let until_interrupt = (self.interrupt_at - position) as usize;
+            let limit = buf.len().min(until_interrupt);
+            self.inner.read(&mut buf[..limit])
+        }
+    }
+
+    #[test]
+    fn test_interrupted_read_is_retried() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let first_block: (u8, &[u8]) = (2, &[0x02, 0x04]);
+        let interrupt_at = ocf_with_blocks(&schema, &[first_block]).len() as u64;
+        let bytes = ocf_with_blocks(&schema, &[first_block, (3, &[0x06, 0x08, 0x0A])]);
+        let source = InterruptOnce {
+            inner: Cursor::new(bytes),
+            interrupt_at,
+            interrupted: false,
+        };
+        let reader = ReaderBuilder::new().build(BufReader::new(source)).unwrap();
         let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(batches.len(), 1);
         let col = batches[0].column(0).as_primitive::<Int32Type>();
-        assert_eq!(col, &Int32Array::from(vec![1]));
+        assert_eq!(col, &Int32Array::from(vec![1, 2, 3, 4, 5]));
     }
 
     #[test]
     fn test_block_decode_error_ends_reader() {
         // Two records declared, only one present.
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
-        let bytes = ocf_with_block(&schema, 2, &[0x02]);
+        let bytes = ocf_with_blocks(&schema, &[(2, &[0x02])]);
         let mut reader = ReaderBuilder::new().build(Cursor::new(bytes)).unwrap();
         let err = reader.next().unwrap().unwrap_err();
         assert!(matches!(err, ArrowError::AvroError(_)), "{err}");
@@ -1621,7 +1670,7 @@ mod test {
     #[test]
     fn test_block_of_zero_byte_records() {
         let schema = Schema::new(vec![Field::new("n", DataType::Null, false)]);
-        let bytes = ocf_with_block(&schema, 2, &[]);
+        let bytes = ocf_with_blocks(&schema, &[(2, &[])]);
         let reader = ReaderBuilder::new().build(Cursor::new(bytes)).unwrap();
         let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(batches.len(), 1);
