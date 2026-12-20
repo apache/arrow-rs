@@ -1,28 +1,17 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #[cfg(feature = "arrow")]
 use crate::arrow::ProjectionMask;
+use crate::bloom_filter::Sbbf;
 #[cfg(feature = "encryption")]
 use crate::encryption::decrypt::FileDecryptionProperties;
 use crate::errors::{ParquetError, Result};
 use crate::file::FOOTER_SIZE;
 #[cfg(feature = "arrow")]
 use crate::file::metadata::dictionary::decode_dictionary_page;
+use crate::file::metadata::page_index::{PageIndex, PageIndexProvider};
 use crate::file::metadata::parser::decode_metadata;
 use crate::file::metadata::thrift::parquet_schema_from_bytes;
 use crate::file::metadata::{
@@ -61,7 +50,9 @@ use crate::arrow::async_reader::{MetadataFetch, MetadataSuffixFetch};
 /// Parquet metadata.
 ///
 /// This reader handles reading the footer as well as the non contiguous parts
-/// of the metadata (`PageIndex` and `ColumnIndex`). It does not handle reading Bloom Filters.
+/// of the metadata (`PageIndex` and `ColumnIndex`). Bloom filters are read separately
+/// using [`Self::read_column_bloom_filter`]; footer and page index reads do not load them.
+/// For caller-managed I/O and prefetched bytes, use [`crate::bloom_filter::SbbfPushDecoder`].
 ///
 /// # Example
 /// ```no_run
@@ -265,6 +256,23 @@ impl ColumnChunkMask {
         Self::axis_indices(self.columns.as_deref(), num_columns)
     }
 
+    /// Returns an iterator over the `(row_group_index, column_index)` coordinates selected by
+    /// this mask.
+    ///
+    /// Coordinates are returned in row-major order and are bounded by `num_row_groups` and
+    /// `num_columns`.
+    pub fn column_chunk_indices(
+        &self,
+        num_row_groups: usize,
+        num_columns: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.row_group_indices(num_row_groups)
+            .flat_map(move |row_group_idx| {
+                self.column_indices(num_columns)
+                    .map(move |column_idx| (row_group_idx, column_idx))
+            })
+    }
+
     fn axis_indices(axis: Option<&[u32]>, len: usize) -> AxisIndices<'_> {
         match axis {
             None => AxisIndices::All(0..len),
@@ -367,6 +375,8 @@ impl ParquetMetaDataReader {
     ///
     /// The mask applies only when the column index policy is not [`PageIndexPolicy::Skip`].
     /// [`PageIndexPolicy::Required`] validates only selected column chunks.
+    ///
+    /// See [`PageIndexProvider`] for more details on customizing page index loading.
     pub fn with_column_index_mask(mut self, mask: ColumnChunkMask) -> Self {
         self.column_index_mask = mask;
         self
@@ -376,6 +386,8 @@ impl ParquetMetaDataReader {
     ///
     /// The mask applies only when the offset index policy is not [`PageIndexPolicy::Skip`].
     /// [`PageIndexPolicy::Required`] validates only selected column chunks.
+    ///
+    /// See [`PageIndexProvider`] for more details on customizing page index loading.
     pub fn with_offset_index_mask(mut self, mask: ColumnChunkMask) -> Self {
         self.offset_index_mask = mask;
         self
@@ -573,19 +585,80 @@ impl ParquetMetaDataReader {
         self.read_page_indexes_sized(reader, reader.len())
     }
 
-    /// Read the page index structures when a [`ParquetMetaData`] has already been obtained.
-    /// This variant is used when `reader` cannot access the entire Parquet file (e.g. it is
-    /// a [`Bytes`] struct containing the tail of the file).
-    /// See [`Self::new_with_metadata()`] and [`Self::has_metadata()`]. Like
-    /// [`Self::try_parse_sized()`] this function may return [`ParquetError::NeedMoreData`].
+    /// Reads the page index structures described by the stored [`ParquetMetaData`], returning the
+    /// metadata together with the decoded page index.
     ///
-    /// See [`Self::read_page_indexes()`] for a description of the replacement behavior on
-    /// multiple calls.
-    pub fn read_page_indexes_sized<R: ChunkReader>(
+    /// Unlike [`Self::read_page_indexes`], this returns the newly decoded [`PageIndex`] separately;
+    /// any page index already attached to the returned metadata is unchanged. This is useful for
+    /// populating an external page index cache. The configured page index policies and masks
+    /// determine which indexes are returned. The page index is `None` when no indexes were
+    /// requested or found.
+    ///
+    /// This operation consumes `self`, but returns the stored [`ParquetMetaData`] as the first
+    /// tuple element. Use [`Self::new_with_metadata`] to construct the reader.
+    ///
+    /// # Example
+    ///
+    /// Read the footer metadata first, then load selected page indexes separately when they are
+    /// needed:
+    ///
+    /// ```no_run
+    /// # use parquet::errors::Result;
+    /// use parquet::file::metadata::page_index::PageIndexProvider;
+    /// use parquet::file::metadata::{
+    ///     ColumnChunkMask, PageIndexPolicy, ParquetMetaDataReader,
+    /// };
+    /// # fn open_parquet_file() -> std::fs::File { unimplemented!() }
+    /// # fn example() -> Result<()> {
+    /// let file = open_parquet_file();
+    /// let metadata = ParquetMetaDataReader::new()
+    ///     .with_page_index_policy(PageIndexPolicy::Skip)
+    ///     .parse_and_finish(&file)?;
+    /// assert!(metadata.page_index().is_none());
+    ///
+    /// let mask = ColumnChunkMask::columns([0]);
+    /// let (metadata, page_index) = ParquetMetaDataReader::new_with_metadata(metadata)
+    ///     .with_column_index_policy(PageIndexPolicy::Required)
+    ///     .with_offset_index_policy(PageIndexPolicy::Required)
+    ///     .with_column_index_mask(mask.clone())
+    ///     .with_offset_index_mask(mask)
+    ///     .read_page_index_and_finish(&file)?;
+    ///
+    /// // The metadata is returned unchanged and the selected indexes can be cached separately.
+    /// assert!(metadata.page_index().is_none());
+    /// let page_index = page_index.expect("page indexes are required");
+    /// assert!(page_index.column_index(0, 0).is_some());
+    /// assert!(page_index.offset_index(0, 0).is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn read_page_index_and_finish<R: ChunkReader>(
+        self,
+        reader: &R,
+    ) -> Result<(ParquetMetaData, Option<PageIndex>)> {
+        self.read_page_index_sized_and_finish(reader, reader.len())
+    }
+
+    /// Reads the page index structures described by the stored [`ParquetMetaData`], returning the
+    /// metadata and decoded page index, and using `file_size` as the size of the original Parquet
+    /// file.
+    ///
+    /// This variant supports a [`Bytes`] reader containing only a suffix of the file. It returns
+    /// [`ParquetError::NeedMoreData`] if that suffix does not contain the requested page indexes.
+    /// See [`Self::read_page_index_and_finish`] for ownership and configuration details.
+    pub fn read_page_index_sized_and_finish<R: ChunkReader>(
+        mut self,
+        reader: &R,
+        file_size: u64,
+    ) -> Result<(ParquetMetaData, Option<PageIndex>)> {
+        self.read_page_index_sized_impl(reader, file_size)
+    }
+
+    fn read_page_index_sized_impl<R: ChunkReader>(
         &mut self,
         reader: &R,
         file_size: u64,
-    ) -> Result<()> {
+    ) -> Result<(ParquetMetaData, Option<PageIndex>)> {
         let Some(metadata) = self.metadata.take() else {
             return Err(general_err!(
                 "Tried to read page indexes without ParquetMetaData metadata"
@@ -600,34 +673,24 @@ impl ParquetMetaDataReader {
             .with_metadata_options(self.metadata_options.clone());
         let mut push_decoder = self.prepare_push_decoder(push_decoder);
 
-        // Get bounds needed for page indexes (if any are present in the file).
-        let range = match needs_index_data(&mut push_decoder)? {
-            NeedsIndexData::No(metadata) => {
-                self.metadata = Some(metadata);
-                return Ok(());
-            }
+        let range = match needs_page_index_data(&mut push_decoder)? {
+            NeedsIndexData::No(page_index) => return Ok(page_index),
             NeedsIndexData::Yes(range) => range,
         };
 
-        // Check to see if needed range is within `file_range`. Checking `range.end` seems
-        // redundant, but it guards against `range_for_page_index()` returning garbage.
         let file_range = file_size.saturating_sub(reader.len())..file_size;
         if !(file_range.contains(&range.start) && file_range.contains(&range.end)) {
-            // Requested range starts beyond EOF
             return if range.end > file_size {
                 Err(eof_err!(
                     "Parquet file too small. Range {range:?} is beyond file bounds {file_size}",
                 ))
             } else {
-                // Ask for a larger buffer
                 Err(ParquetError::NeedMoreData(
                     (file_size - range.start).try_into()?,
                 ))
             };
         }
 
-        // Perform extra sanity check to make sure `range` and the footer metadata don't
-        // overlap.
         if let Some(metadata_size) = self.metadata_size {
             let metadata_range = file_size.saturating_sub(metadata_size as u64)..file_size;
             if range.end > metadata_range.start {
@@ -637,14 +700,29 @@ impl ParquetMetaDataReader {
             }
         }
 
-        // add the needed ranges to the decoder
         let bytes_needed = usize::try_from(range.end - range.start)?;
         let bytes = reader.get_bytes(range.start - file_range.start, bytes_needed)?;
-
         push_decoder.push_range(range, bytes)?;
-        let metadata = parse_index_data(&mut push_decoder)?;
-        self.metadata = Some(metadata);
+        parse_page_index_data(&mut push_decoder)
+    }
 
+    /// Read the page index structures when a [`ParquetMetaData`] has already been obtained.
+    /// This variant is used when `reader` cannot access the entire Parquet file (e.g. it is
+    /// a [`Bytes`] struct containing the tail of the file).
+    /// See [`Self::new_with_metadata()`] and [`Self::has_metadata()`]. Like
+    /// [`Self::try_parse_sized()`] this function may return [`ParquetError::NeedMoreData`].
+    ///
+    /// See [`Self::read_page_indexes()`] for a description of the replacement behavior on
+    /// multiple calls.
+    pub fn read_page_indexes_sized<R: ChunkReader>(
+        &mut self,
+        reader: &R,
+        file_size: u64,
+    ) -> Result<()> {
+        let (mut metadata, page_index) = self.read_page_index_sized_impl(reader, file_size)?;
+        metadata
+            .set_page_index(page_index.map(|index| Arc::new(index) as Arc<dyn PageIndexProvider>));
+        self.metadata = Some(metadata);
         Ok(())
     }
 
@@ -731,6 +809,85 @@ impl ParquetMetaDataReader {
         self.load_page_index_with_remainder(fetch, None).await
     }
 
+    /// Asynchronously loads the page index structures described by the stored [`ParquetMetaData`],
+    /// returning the metadata together with the decoded page index.
+    ///
+    /// Unlike [`Self::load_page_index`], this returns the newly decoded [`PageIndex`] separately;
+    /// any page index already attached to the returned metadata is unchanged. This is useful for
+    /// populating an external page index cache. The page index is `None` when no indexes were
+    /// requested or found. This operation consumes `self`, but returns the stored metadata as the
+    /// first tuple element.
+    #[cfg(all(feature = "async", feature = "arrow"))]
+    pub async fn load_page_index_and_finish<F: MetadataFetch>(
+        mut self,
+        fetch: F,
+    ) -> Result<(ParquetMetaData, Option<PageIndex>)> {
+        self.load_page_index_with_remainder_impl(fetch, None).await
+    }
+
+    /// Reads the Bloom filter for one physical leaf column in a row group.
+    ///
+    /// The metadata and reader must refer to the same file. `column_idx` is a
+    /// physical Parquet leaf index, not a top-level Arrow field index.
+    ///
+    /// Returns `Ok(None)` without I/O if the column chunk has no Bloom filter.
+    /// The filter is returned separately without modifying or reloading metadata.
+    ///
+    /// Bloom filters are stored outside the footer and require additional I/O when
+    /// present. Prefer reading them after other pruning has narrowed the row groups
+    /// and columns of interest. Footer and page-index reads do not load them.
+    ///
+    /// # Example
+    ///
+    /// Read footer metadata first, then request a filter only when needed:
+    ///
+    /// ```rust
+    /// use bytes::Bytes;
+    /// use parquet::errors::Result;
+    /// use parquet::file::metadata::ParquetMetaDataReader;
+    /// # use std::sync::Arc;
+    /// # use parquet::data_type::Int32Type;
+    /// # use parquet::file::properties::WriterProperties;
+    /// # use parquet::file::writer::SerializedFileWriter;
+    /// # use parquet::schema::parser::parse_message_type;
+    /// # fn main() -> Result<()> {
+    /// # let schema = Arc::new(parse_message_type("message schema { REQUIRED INT32 value; }")?);
+    /// # let properties = Arc::new(WriterProperties::builder().set_bloom_filter_enabled(true).build());
+    /// # let mut writer = SerializedFileWriter::new(Vec::new(), schema, properties)?;
+    /// # let mut row_group = writer.next_row_group()?;
+    /// # let mut column = row_group.next_column()?.unwrap();
+    /// # column.typed::<Int32Type>().write_batch(&[42], None, None)?;
+    /// # column.close()?;
+    /// # row_group.close()?;
+    /// # let data = Bytes::from(writer.into_inner()?);
+    /// let metadata = ParquetMetaDataReader::new().parse_and_finish(&data)?;
+    /// let filter = ParquetMetaDataReader::read_column_bloom_filter(&data, &metadata, 0, 0)?;
+    /// assert!(filter.unwrap().check(&42_i32));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn read_column_bloom_filter<R: ChunkReader>(
+        reader: &R,
+        metadata: &ParquetMetaData,
+        row_group_idx: usize,
+        column_idx: usize,
+    ) -> Result<Option<Sbbf>> {
+        let column = metadata.column_chunk(row_group_idx, column_idx)?;
+        Sbbf::read_from_column_chunk(column, reader)
+    }
+
+    /// Asynchronous version of [`Self::read_column_bloom_filter`].
+    #[cfg(all(feature = "async", feature = "arrow"))]
+    pub async fn read_column_bloom_filter_async<F: MetadataFetch>(
+        fetch: F,
+        metadata: &ParquetMetaData,
+        row_group_idx: usize,
+        column_idx: usize,
+    ) -> Result<Option<Sbbf>> {
+        let column = metadata.column_chunk(row_group_idx, column_idx)?;
+        Sbbf::read_from_column_chunk_with_fetch(column, fetch).await
+    }
+
     /// Reads and decodes the dictionary page of a column chunk into an Arrow array.
     ///
     /// Returns `Ok(None)` if the column chunk has no dictionary page, or if
@@ -781,9 +938,24 @@ impl ParquetMetaDataReader {
     #[cfg(all(feature = "async", feature = "arrow"))]
     async fn load_page_index_with_remainder<F: MetadataFetch>(
         &mut self,
-        mut fetch: F,
+        fetch: F,
         remainder: Option<(usize, Bytes)>,
     ) -> Result<()> {
+        let (mut metadata, page_index) = self
+            .load_page_index_with_remainder_impl(fetch, remainder)
+            .await?;
+        metadata
+            .set_page_index(page_index.map(|index| Arc::new(index) as Arc<dyn PageIndexProvider>));
+        self.metadata = Some(metadata);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "async", feature = "arrow"))]
+    async fn load_page_index_with_remainder_impl<F: MetadataFetch>(
+        &mut self,
+        mut fetch: F,
+        remainder: Option<(usize, Bytes)>,
+    ) -> Result<(ParquetMetaData, Option<PageIndex>)> {
         let Some(metadata) = self.metadata.take() else {
             return Err(general_err!("Footer metadata is not present"));
         };
@@ -800,11 +972,8 @@ impl ParquetMetaDataReader {
         let mut push_decoder = self.prepare_push_decoder(push_decoder);
 
         // Get bounds needed for page indexes (if any are present in the file).
-        let range = match needs_index_data(&mut push_decoder)? {
-            NeedsIndexData::No(metadata) => {
-                self.metadata = Some(metadata);
-                return Ok(());
-            }
+        let range = match needs_page_index_data(&mut push_decoder)? {
+            NeedsIndexData::No(page_index) => return Ok(page_index),
             NeedsIndexData::Yes(range) => range,
         };
 
@@ -835,9 +1004,7 @@ impl ParquetMetaDataReader {
             ));
         }
         push_decoder.push_range(range.clone(), bytes)?;
-        let metadata = parse_index_data(&mut push_decoder)?;
-        self.metadata = Some(metadata);
-        Ok(())
+        parse_page_index_data(&mut push_decoder)
     }
 
     // One-shot parse of footer.
@@ -856,7 +1023,9 @@ impl ParquetMetaDataReader {
 
         let footer = FooterTail::try_new(&footer)?;
         let metadata_len = footer.metadata_length();
-        let footer_metadata_len = FOOTER_SIZE + metadata_len;
+        let footer_metadata_len = metadata_len
+            .checked_add(FOOTER_SIZE)
+            .ok_or_else(|| general_err!("Footer metadata length exceeds usize::MAX"))?;
         self.metadata_size = Some(footer_metadata_len);
 
         if footer_metadata_len as u64 > file_size {
@@ -922,24 +1091,27 @@ impl ParquetMetaDataReader {
 
         let footer = FooterTail::try_new(&footer)?;
         let length = footer.metadata_length();
+        let footer_metadata_len = length
+            .checked_add(FOOTER_SIZE)
+            .ok_or_else(|| general_err!("Footer metadata length exceeds usize::MAX"))?;
 
-        if file_size < (length + FOOTER_SIZE) as u64 {
+        if file_size < footer_metadata_len as u64 {
             return Err(eof_err!(
                 "file size of {} is less than footer + metadata {}",
                 file_size,
-                length + FOOTER_SIZE
+                footer_metadata_len
             ));
         }
 
         // Did not fetch the entire file metadata in the initial read, need to make a second request
         if length > suffix_len - FOOTER_SIZE {
-            let metadata_start = file_size - (length + FOOTER_SIZE) as u64;
+            let metadata_start = file_size - footer_metadata_len as u64;
             let meta = fetch
                 .fetch(metadata_start..(file_size - FOOTER_SIZE as u64))
                 .await?;
             Ok((self.decode_footer_metadata(meta, file_size, footer)?, None))
         } else {
-            let metadata_start = (file_size - (length + FOOTER_SIZE) as u64 - footer_start)
+            let metadata_start = (file_size - footer_metadata_len as u64 - footer_start)
                 .try_into()
                 .expect("metadata length should never be larger than u32");
             let slice = suffix.slice(metadata_start..suffix_len - FOOTER_SIZE);
@@ -976,12 +1148,14 @@ impl ParquetMetaDataReader {
 
         let footer = FooterTail::try_new(&footer)?;
         let length = footer.metadata_length();
+        let metadata_offset = length
+            .checked_add(FOOTER_SIZE)
+            .ok_or_else(|| general_err!("Footer metadata length exceeds usize::MAX"))?;
         // fake file size as we are only parsing the footer metadata here
         // (cant be parsing page indexes without the full file size)
-        let file_size = (length + FOOTER_SIZE) as u64;
+        let file_size = metadata_offset as u64;
 
         // Did not fetch the entire file metadata in the initial read, need to make a second request
-        let metadata_offset = length + FOOTER_SIZE;
         if length > suffix_len - FOOTER_SIZE {
             let meta = fetch.fetch_suffix(metadata_offset).await?;
 
@@ -1114,17 +1288,19 @@ impl ParquetMetaDataReader {
 
 /// The bounds needed to read page indexes
 // this is an internal enum, so it is ok to allow differences in enum size
-enum NeedsIndexData {
+enum NeedsIndexData<T> {
     /// no additional data is needed (e.g. the indexes weren't requested)
-    No(ParquetMetaData),
+    No(T),
     /// Additional data is needed, with the range that are required
     Yes(Range<u64>),
 }
 
-/// Determines a single combined range of bytes needed to read the page indexes,
-/// or returns the metadata if no additional data is needed (e.g. if no page indexes are requested)
-fn needs_index_data(push_decoder: &mut ParquetMetaDataPushDecoder) -> Result<NeedsIndexData> {
-    match push_decoder.try_decode()? {
+/// Determines a single combined range of bytes needed to read the page indexes, or returns the
+/// metadata and decoded page index if no additional data is needed.
+fn needs_page_index_data(
+    push_decoder: &mut ParquetMetaDataPushDecoder,
+) -> Result<NeedsIndexData<(ParquetMetaData, Option<PageIndex>)>> {
+    match push_decoder.try_decode_page_index()? {
         DecodeResult::NeedsData(ranges) => {
             let range = ranges
                 .into_iter()
@@ -1132,19 +1308,21 @@ fn needs_index_data(push_decoder: &mut ParquetMetaDataPushDecoder) -> Result<Nee
                 .ok_or_else(|| general_err!("Internal error: no ranges provided"))?;
             Ok(NeedsIndexData::Yes(range))
         }
-        DecodeResult::Data(metadata) => Ok(NeedsIndexData::No(metadata)),
+        DecodeResult::Data(page_index) => Ok(NeedsIndexData::No(page_index)),
         DecodeResult::Finished => Err(general_err!("Internal error: decoder was finished")),
     }
 }
 
-/// Given a push decoder that has had the needed ranges pushed to it,
-/// attempt to decode indexes and return the updated metadata.
-fn parse_index_data(push_decoder: &mut ParquetMetaDataPushDecoder) -> Result<ParquetMetaData> {
-    match push_decoder.try_decode()? {
+/// Given a push decoder that has had the needed ranges pushed to it, decode and return the metadata
+/// and page indexes.
+fn parse_page_index_data(
+    push_decoder: &mut ParquetMetaDataPushDecoder,
+) -> Result<(ParquetMetaData, Option<PageIndex>)> {
+    match push_decoder.try_decode_page_index()? {
         DecodeResult::NeedsData(_) => Err(general_err!(
             "Internal error: decoder still needs data after reading required range"
         )),
-        DecodeResult::Data(metadata) => Ok(metadata),
+        DecodeResult::Data(page_index) => Ok(page_index),
         DecodeResult::Finished => Err(general_err!("Internal error: decoder was finished")),
     }
 }
@@ -1332,6 +1510,43 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
+    fn test_read_page_index_and_finish() {
+        use crate::file::metadata::page_index::PageIndexProvider;
+
+        let file = get_test_file("alltypes_tiny_pages.parquet");
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&file)
+            .unwrap();
+        let original_page_index = Arc::clone(metadata.page_index().unwrap());
+
+        let reader = ParquetMetaDataReader::new_with_metadata(metadata);
+        let (metadata, page_index) = reader.read_page_index_and_finish(&file).unwrap();
+        assert!(page_index.is_none());
+        assert!(Arc::ptr_eq(
+            metadata.page_index().unwrap(),
+            &original_page_index
+        ));
+
+        let reader = ParquetMetaDataReader::new_with_metadata(metadata)
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .with_column_index_mask(ColumnChunkMask::columns([0]))
+            .with_offset_index_mask(ColumnChunkMask::columns([0]));
+        let (metadata, page_index) = reader.read_page_index_and_finish(&file).unwrap();
+        let page_index = page_index.unwrap();
+        assert!(Arc::ptr_eq(
+            metadata.page_index().unwrap(),
+            &original_page_index
+        ));
+
+        assert!(page_index.column_index(0, 0).is_some());
+        assert!(page_index.offset_index(0, 0).is_some());
+        assert!(page_index.column_index(0, 1).is_none());
+        assert!(page_index.offset_index(0, 1).is_none());
+    }
+
+    #[test]
     fn test_chunk_mask() {
         let mask = ColumnChunkMask::row_groups_and_columns([0], [1]);
         assert!(mask.includes_row_group(0, 1));
@@ -1358,6 +1573,17 @@ mod tests {
         let sparse = ColumnChunkMask::row_groups_and_columns([0, 2, 4], [1, 3, 5]);
         assert_eq!(sparse.row_group_indices(3).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(sparse.column_indices(4).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(
+            sparse.column_chunk_indices(3, 4).collect::<Vec<_>>(),
+            [(0, 1), (0, 3), (2, 1), (2, 3)]
+        );
+        assert_eq!(
+            all.column_chunk_indices(2, 3).collect::<Vec<_>>(),
+            [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+        );
+        assert_eq!(none.column_chunk_indices(3, 3).count(), 0);
+        assert_eq!(sparse.column_chunk_indices(0, 4).count(), 0);
+        assert_eq!(sparse.column_chunk_indices(3, 0).count(), 0);
     }
 }
 
@@ -1435,6 +1661,33 @@ mod async_tests {
         let mut buf = Vec::with_capacity(suffix);
         file.take(suffix as _).read_to_end(&mut buf)?;
         Ok(buf.into())
+    }
+
+    #[tokio::test]
+    async fn test_load_page_index_and_finish() {
+        use crate::file::metadata::page_index::PageIndexProvider;
+
+        let mut file = get_test_file("alltypes_tiny_pages.parquet");
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&file)
+            .unwrap();
+        let reader = ParquetMetaDataReader::new_with_metadata(metadata)
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .with_column_index_mask(ColumnChunkMask::columns([0]))
+            .with_offset_index_mask(ColumnChunkMask::columns([0]));
+        let fetch = MetadataFetchFn(|range| futures::future::ready(read_range(&mut file, range)));
+
+        let page_index = reader
+            .load_page_index_and_finish(fetch)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+
+        assert!(page_index.column_index(0, 0).is_some());
+        assert!(page_index.offset_index(0, 0).is_some());
+        assert!(page_index.column_index(0, 1).is_none());
+        assert!(page_index.offset_index(0, 1).is_none());
     }
 
     #[tokio::test]

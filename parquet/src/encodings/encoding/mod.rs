@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Contains all supported encoders for Parquet.
 
@@ -29,8 +16,8 @@ use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::{BitWriter, num_required_bits};
 use crate::util::prefix::common_prefix_length;
 
-use alp_encoder::AlpEncoder;
-use byte_stream_split_encoder::{ByteStreamSplitEncoder, VariableWidthByteStreamSplitEncoder};
+pub use alp_encoder::AlpEncoder;
+pub use byte_stream_split_encoder::{ByteStreamSplitEncoder, VariableWidthByteStreamSplitEncoder};
 use bytes::Bytes;
 pub use dict_encoder::DictEncoder;
 
@@ -590,8 +577,9 @@ impl<T: DataType> DeltaBitPackEncoder<T> {
         }
 
         let mut min_delta = i64::MAX;
-        for i in 0..self.values_in_block {
-            min_delta = cmp::min(min_delta, self.deltas[i]);
+        assert!(self.values_in_block <= self.deltas.len());
+        for &delta in self.deltas.iter().take(self.values_in_block) {
+            min_delta = cmp::min(min_delta, delta);
         }
 
         // Write min delta
@@ -1033,8 +1021,8 @@ mod tests {
         encoder.put(&input).unwrap();
         let encoded = encoder.flush_buffer().unwrap();
         let mut header = bit_util::BitReader::new(encoded.clone());
-        assert_eq!(header.get_vlq_int(), Some(256));
-        assert_eq!(header.get_vlq_int(), Some(4));
+        assert_eq!(header.get_vlq_int().unwrap(), Some(256));
+        assert_eq!(header.get_vlq_int().unwrap(), Some(4));
 
         let mut decoder = create_test_decoder::<Int32Type>(-1, Encoding::DELTA_BINARY_PACKED);
         decoder.set_data(encoded, input.len()).unwrap();
@@ -1062,8 +1050,8 @@ mod tests {
             encoder.put(&input).unwrap();
             let encoded = encoder.flush_buffer().unwrap();
             let mut header = bit_util::BitReader::new(encoded.clone());
-            assert_eq!(header.get_vlq_int(), Some(256));
-            assert_eq!(header.get_vlq_int(), Some(4));
+            assert_eq!(header.get_vlq_int().unwrap(), Some(256));
+            assert_eq!(header.get_vlq_int().unwrap(), Some(4));
 
             let mut decoder = create_test_decoder::<ByteArrayType>(-1, encoding);
             decoder.set_data(encoded, input.len()).unwrap();

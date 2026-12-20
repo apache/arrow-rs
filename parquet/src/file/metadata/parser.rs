@@ -1,31 +1,19 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Internal metadata parsing routines
 //!
 //! These functions parse thrift-encoded metadata from a byte slice
 //! into the corresponding Rust structures
 
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 use bytes::Bytes;
 
 use crate::errors::{ParquetError, Result};
-use crate::file::metadata::page_index::{PageIndexBuilder, PageIndexProvider};
+use crate::file::metadata::column_chunk::{ColumnChunkEntries, ColumnChunkKey};
+use crate::file::metadata::page_index::{PageIndex, PageIndexProvider};
 use crate::file::metadata::thrift::parquet_metadata_from_bytes;
 use crate::file::metadata::{
     ColumnChunkMask, ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
@@ -235,10 +223,10 @@ pub(crate) fn decode_metadata(
     parquet_metadata_from_bytes(buf, options)
 }
 
-/// Parses page indexes from the provided bytes and replaces those in the metadata.
+/// Parses page indexes from the provided bytes.
 ///
 /// Arguments
-/// * `metadata` - The ParquetMetaData whose page index will be replaced.
+/// * `metadata` - The footer metadata describing the page index locations.
 /// * `column_index_policy` - The policy for handling column index parsing (e.g.,
 ///   Required, Optional, Skip).
 /// * `offset_index_policy` - The policy for handling offset index parsing (e.g.,
@@ -250,65 +238,83 @@ pub(crate) fn decode_metadata(
 /// * `bytes` - The byte slice containing the page index data.
 /// * `start_offset` - The offset where `bytes` begin in the file.
 pub(crate) fn parse_page_index(
-    metadata: &mut ParquetMetaData,
+    metadata: &ParquetMetaData,
     column_index_policy: PageIndexPolicy,
     offset_index_policy: PageIndexPolicy,
     column_index_mask: &ColumnChunkMask,
     offset_index_mask: &ColumnChunkMask,
     bytes: &Bytes,
     start_offset: u64,
-) -> Result<()> {
-    let num_row_groups = metadata.num_row_groups();
-    let num_columns = metadata.file_metadata().schema_descr().num_columns();
-    let mut builder = PageIndexBuilder::default();
-
-    if column_index_policy != PageIndexPolicy::Skip {
-        builder.allocate_column_indexes(num_row_groups, num_columns);
-        parse_column_index(
+) -> Result<Option<PageIndex>> {
+    let column_indexes = if column_index_policy == PageIndexPolicy::Skip {
+        None
+    } else {
+        Some(parse_column_index(
             metadata,
-            column_index_policy,
             column_index_mask,
-            &mut builder,
             bytes,
             start_offset,
-        )?;
-    }
-    if offset_index_policy != PageIndexPolicy::Skip {
-        builder.allocate_offset_indexes(num_row_groups, num_columns);
-        parse_offset_index(
+        )?)
+    };
+    let offset_indexes = if offset_index_policy == PageIndexPolicy::Skip {
+        None
+    } else {
+        Some(parse_offset_index(
             metadata,
             offset_index_policy,
             offset_index_mask,
-            &mut builder,
             bytes,
             start_offset,
-        )?;
-    }
+        )?)
+    };
 
-    // Always replace the page index, even if both policies are Skip.
-    // This ensures that repeated calls to read_page_indexes replace the existing index
-    // rather than preserving it.
-    let page_index = builder.build();
+    let page_index = PageIndex::from_entries(column_indexes, offset_indexes);
     if page_index.has_column_indexes() || page_index.has_offset_indexes() {
-        metadata.set_page_index(Some(Arc::new(page_index)));
+        Ok(Some(page_index))
     } else {
-        // If no indexes were read, clear the page index
-        metadata.set_page_index(None);
+        Ok(None)
     }
-    Ok(())
+}
+
+/// Reserve only for selected chunks that actually have an index range. An extra
+/// metadata-only pass avoids both vector growth for dense reads and reserving a
+/// full rectangular grid for sparse reads or files with missing indexes.
+fn reserve_index_entries<T>(
+    metadata: &ParquetMetaData,
+    mask: &ColumnChunkMask,
+    index_range: impl Fn(&ColumnChunkMetaData) -> Option<Range<u64>>,
+) -> Result<Vec<(ColumnChunkKey, T)>> {
+    let num_entries =
+        mask.row_group_indices(metadata.num_row_groups())
+            .try_fold(0_usize, |count, rg_idx| {
+                let rg = metadata.row_group(rg_idx);
+                let present = mask
+                    .column_indices(rg.num_columns())
+                    .filter(|&col_idx| index_range(rg.column(col_idx)).is_some())
+                    .count();
+                count.checked_add(present).ok_or_else(|| {
+                    ParquetError::General("column chunk entry count exceeds usize::MAX".to_string())
+                })
+            })?;
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(num_entries).map_err(|err| {
+        ParquetError::General(format!(
+            "failed to allocate storage for {num_entries} column chunk entries: {err}"
+        ))
+    })?;
+    Ok(entries)
 }
 
 fn parse_column_index(
     metadata: &ParquetMetaData,
-    column_index_policy: PageIndexPolicy,
     mask: &ColumnChunkMask,
-    page_index_builder: &mut PageIndexBuilder,
     bytes: &Bytes,
     start_offset: u64,
-) -> Result<()> {
-    if column_index_policy == PageIndexPolicy::Skip {
-        return Ok(());
-    }
+) -> Result<ColumnChunkEntries<ColumnIndexMetaData>> {
+    let mut entries =
+        reserve_index_entries(metadata, mask, ColumnChunkMetaData::column_index_range)?;
+    // Mask axes are sorted and unique, so present entries remain in row-major
+    // order even when selected chunks have no index.
     for rg_idx in mask.row_group_indices(metadata.num_row_groups()) {
         let rg = metadata.row_group(rg_idx);
         for col_idx in mask.column_indices(rg.num_columns()) {
@@ -317,25 +323,27 @@ fn parse_column_index(
                 let idx_bytes = get_index_bytes(bytes, start_offset, r)?;
                 let idx =
                     inner::parse_single_column_index(idx_bytes, metadata, col, rg_idx, col_idx)?;
-                page_index_builder.put_column_index(idx, rg_idx, col_idx);
+                entries.push((ColumnChunkKey::try_new(rg_idx, col_idx)?, idx));
             }
         }
     }
 
-    Ok(())
+    ColumnChunkEntries::try_from_sorted_entries(
+        metadata.num_row_groups(),
+        metadata.file_metadata().schema_descr().num_columns(),
+        entries,
+    )
 }
 
 fn parse_offset_index(
     metadata: &ParquetMetaData,
     offset_index_policy: PageIndexPolicy,
     mask: &ColumnChunkMask,
-    page_index_builder: &mut PageIndexBuilder,
     bytes: &Bytes,
     start_offset: u64,
-) -> Result<()> {
-    if offset_index_policy == PageIndexPolicy::Skip {
-        return Ok(());
-    }
+) -> Result<ColumnChunkEntries<OffsetIndexMetaData>> {
+    let mut entries =
+        reserve_index_entries(metadata, mask, ColumnChunkMetaData::offset_index_range)?;
     for rg_idx in mask.row_group_indices(metadata.num_row_groups()) {
         let rg = metadata.row_group(rg_idx);
         for col_idx in mask.column_indices(rg.num_columns()) {
@@ -344,14 +352,18 @@ fn parse_offset_index(
                 let idx_bytes = get_index_bytes(bytes, start_offset, r)?;
                 let idx =
                     inner::parse_single_offset_index(idx_bytes, metadata, col, rg_idx, col_idx)?;
-                page_index_builder.put_offset_index(idx, rg_idx, col_idx);
+                entries.push((ColumnChunkKey::try_new(rg_idx, col_idx)?, idx));
             } else if offset_index_policy == PageIndexPolicy::Required {
                 return Err(general_err!("missing offset index"));
             }
         }
     }
 
-    Ok(())
+    ColumnChunkEntries::try_from_sorted_entries(
+        metadata.num_row_groups(),
+        metadata.file_metadata().schema_descr().num_columns(),
+        entries,
+    )
 }
 
 fn get_index_bytes(bytes: &[u8], start_offset: u64, range: Range<u64>) -> Result<&[u8]> {

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{Array, StringArray};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
@@ -113,6 +100,11 @@ fn build_test_schema() -> SchemaDescPtr {
             }
             REQUIRED BOOLEAN mandatory_bool_leaf;
             OPTIONAL BOOLEAN optional_bool_leaf;
+            REQUIRED FIXED_LEN_BYTE_ARRAY (7) mandatory_decimal5_leaf (DECIMAL(15,2));
+            OPTIONAL FIXED_LEN_BYTE_ARRAY (7) optional_decimal5_leaf (DECIMAL(15,2));
+            OPTIONAL GROUP optional_struct_mandatory_int32_leaf {
+                REQUIRED INT32 element;
+            }
         }
         ";
     parse_message_type(message_type)
@@ -242,10 +234,9 @@ where
                             big_int.to_signed_bytes_be()
                         }
                         Type::FIXED_LEN_BYTE_ARRAY => {
-                            assert_eq!(column_desc.type_length(), 16);
-                            // fixed length byte array use the fixed size
-                            // the size is 16
-                            value.to_be_bytes().to_vec()
+                            // the low `type_length` bytes of the big-endian value
+                            let width = column_desc.type_length() as usize;
+                            value.to_be_bytes()[16 - width..].to_vec()
                         }
                         _ => unimplemented!(),
                     };
@@ -854,6 +845,44 @@ fn build_int32_list_page_iterator(
     InMemoryPageIterator::new(pages)
 }
 
+/// Builds pages of a nullable list of nullable INT32 where every list has
+/// `list_len` non-null items, the case where branches on the levels predict well.
+fn build_int32_fixed_list_page_iterator(
+    column_desc: ColumnDescPtr,
+    list_len: usize,
+    rows_per_page: usize,
+) -> impl PageIterator + Clone {
+    let max_def_level = column_desc.max_def_level();
+    let max_rep_level = column_desc.max_rep_level();
+    let mut rng = seedable_rng();
+    let mut pages: Vec<Vec<parquet::column::page::Page>> = Vec::new();
+    for _i in 0..NUM_ROW_GROUPS {
+        let mut column_chunk_pages = Vec::new();
+        for _j in 0..PAGES_PER_GROUP {
+            let mut values: Vec<i32> = Vec::with_capacity(rows_per_page * list_len);
+            let mut def_levels = Vec::with_capacity(rows_per_page * list_len);
+            let mut rep_levels = Vec::with_capacity(rows_per_page * list_len);
+            for _k in 0..rows_per_page {
+                rep_levels.push(0);
+                (1..list_len).for_each(|_| rep_levels.push(1));
+                for _l in 0..list_len {
+                    def_levels.push(3);
+                    values.push(rng.random());
+                }
+            }
+            let mut page_builder =
+                DataPageBuilderImpl::new(column_desc.clone(), values.len() as u32, true);
+            page_builder.add_rep_levels(max_rep_level, &rep_levels);
+            page_builder.add_def_levels(max_def_level, &def_levels);
+            page_builder.add_values::<Int32Type>(Encoding::PLAIN, &values);
+            column_chunk_pages.push(page_builder.consume());
+        }
+        pages.push(column_chunk_pages);
+    }
+
+    InMemoryPageIterator::new(pages)
+}
+
 fn create_int32_list_reader(
     page_iterator: impl PageIterator + 'static,
     column_desc: ColumnDescPtr,
@@ -873,6 +902,132 @@ fn create_int32_list_reader(
     let data_type = DataType::List(Arc::new(field));
     Box::new(ListArrayReader::<i32>::new(
         items, data_type, 2, 1, true, None,
+    ))
+}
+
+/// Exclusive upper bound on the length of each list in the nested list benchmark
+const MAX_NESTED_LIST_LEN: usize = 5;
+
+fn build_int32_list_list_desc() -> ColumnDescPtr {
+    use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+    let message_type = "
+        message test_schema {
+            OPTIONAL GROUP int32_list_list (LIST) {
+                repeated group list {
+                    optional group element (LIST) {
+                        repeated group list {
+                            optional INT32 element;
+                        }
+                    }
+                }
+            }
+        }
+        ";
+    let schema = parse_message_type(message_type)
+        .map(|t| SchemaDescriptor::new(Arc::new(t)))
+        .unwrap();
+    schema.column(0)
+}
+
+/// Builds pages of a nullable list of nullable lists of nullable INT32, where
+/// `null_density` is the chance of a null at each of the three levels.
+fn build_int32_list_list_page_iterator(
+    column_desc: ColumnDescPtr,
+    null_density: f32,
+) -> impl PageIterator + Clone {
+    let max_def_level = column_desc.max_def_level();
+    let max_rep_level = column_desc.max_rep_level();
+    assert_eq!(max_def_level, 5);
+    assert_eq!(max_rep_level, 2);
+
+    let mut rng = seedable_rng();
+    let mut pages: Vec<Vec<parquet::column::page::Page>> = Vec::new();
+    for _i in 0..NUM_ROW_GROUPS {
+        let mut column_chunk_pages = Vec::new();
+        for _j in 0..PAGES_PER_GROUP {
+            let mut values: Vec<i32> = Vec::new();
+            let mut def_levels = Vec::new();
+            let mut rep_levels = Vec::new();
+            for _k in 0..VALUES_PER_PAGE {
+                if rng.random::<f32>() < null_density {
+                    rep_levels.push(0);
+                    def_levels.push(0);
+                    continue;
+                }
+                let outer_len = rng.random_range(0..MAX_NESTED_LIST_LEN);
+                if outer_len == 0 {
+                    rep_levels.push(0);
+                    def_levels.push(1);
+                    continue;
+                }
+                for o in 0..outer_len {
+                    // The first entry of a list carries the enclosing list's rep level
+                    let outer_rep = i16::from(o != 0);
+                    if rng.random::<f32>() < null_density {
+                        rep_levels.push(outer_rep);
+                        def_levels.push(2);
+                        continue;
+                    }
+                    let inner_len = rng.random_range(0..MAX_NESTED_LIST_LEN);
+                    if inner_len == 0 {
+                        rep_levels.push(outer_rep);
+                        def_levels.push(3);
+                        continue;
+                    }
+                    for l in 0..inner_len {
+                        rep_levels.push(if l == 0 { outer_rep } else { 2 });
+                        if rng.random::<f32>() < null_density {
+                            def_levels.push(4);
+                        } else {
+                            def_levels.push(5);
+                            values.push(rng.random());
+                        }
+                    }
+                }
+            }
+            let mut page_builder =
+                DataPageBuilderImpl::new(column_desc.clone(), values.len() as u32, true);
+            page_builder.add_rep_levels(max_rep_level, &rep_levels);
+            page_builder.add_def_levels(max_def_level, &def_levels);
+            page_builder.add_values::<Int32Type>(Encoding::PLAIN, &values);
+            column_chunk_pages.push(page_builder.consume());
+        }
+        pages.push(column_chunk_pages);
+    }
+
+    InMemoryPageIterator::new(pages)
+}
+
+/// Builds the readers with the levels `ArrayReaderBuilder` assigns: each child
+/// pads to its parent list's def level, which the inner list also uses as its
+/// parent threshold.
+fn create_int32_list_list_reader(
+    page_iterator: impl PageIterator + 'static,
+    column_desc: ColumnDescPtr,
+) -> Box<dyn ArrayReader> {
+    use parquet::arrow::array_reader::PrimitiveArrayReader;
+    let items = Box::new(
+        PrimitiveArrayReader::<Int32Type>::new(
+            Box::new(page_iterator),
+            column_desc,
+            None,
+            DEFAULT_BATCH_SIZE,
+            Some(4),
+        )
+        .unwrap(),
+    ) as Box<dyn ArrayReader>;
+    let inner_type = DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
+    let inner = Box::new(ListArrayReader::<i32>::new(
+        items,
+        inner_type.clone(),
+        4,
+        2,
+        true,
+        Some(2),
+    ));
+    let outer_type = DataType::List(Arc::new(Field::new_list_field(inner_type, true)));
+    Box::new(ListArrayReader::<i32>::new(
+        inner, outer_type, 2, 1, true, None,
     ))
 }
 
@@ -1072,13 +1227,14 @@ fn create_f16_by_bytes_reader(
 fn create_decimal_by_bytes_reader(
     page_iterator: impl PageIterator + 'static,
     column_desc: ColumnDescPtr,
+    arrow_type: Option<DataType>,
 ) -> Box<dyn ArrayReader> {
     let physical_type = column_desc.physical_type();
     match physical_type {
         Type::BYTE_ARRAY => make_byte_array_reader(
             Box::new(page_iterator),
             column_desc,
-            None,
+            arrow_type,
             DEFAULT_BATCH_SIZE,
             None,
         )
@@ -1086,7 +1242,7 @@ fn create_decimal_by_bytes_reader(
         Type::FIXED_LEN_BYTE_ARRAY => make_fixed_len_byte_array_reader(
             Box::new(page_iterator),
             column_desc,
-            None,
+            arrow_type,
             DEFAULT_BATCH_SIZE,
             None,
         )
@@ -1194,6 +1350,7 @@ fn bench_byte_decimal<T>(
     encoding: Encoding,
     min: i128,
     max: i128,
+    arrow_type: Option<DataType>,
 ) where
     T: parquet::data_type::DataType,
     T::T: From<Vec<u8>>,
@@ -1213,8 +1370,11 @@ fn bench_byte_decimal<T>(
         encoding.to_string().to_lowercase() + " encoded, mandatory, no NULLs",
         |b| {
             b.iter(|| {
-                let array_reader =
-                    create_decimal_by_bytes_reader(data.clone(), mandatory_column_desc.clone());
+                let array_reader = create_decimal_by_bytes_reader(
+                    data.clone(),
+                    mandatory_column_desc.clone(),
+                    arrow_type.clone(),
+                );
                 count = bench_array_reader(array_reader);
             });
             assert_eq!(count, EXPECTED_VALUE_COUNT);
@@ -1232,8 +1392,11 @@ fn bench_byte_decimal<T>(
         encoding.to_string().to_lowercase() + " encoded, optional, no NULLs",
         |b| {
             b.iter(|| {
-                let array_reader =
-                    create_decimal_by_bytes_reader(data.clone(), optional_column_desc.clone());
+                let array_reader = create_decimal_by_bytes_reader(
+                    data.clone(),
+                    optional_column_desc.clone(),
+                    arrow_type.clone(),
+                );
                 count = bench_array_reader(array_reader);
             });
             assert_eq!(count, EXPECTED_VALUE_COUNT);
@@ -1252,8 +1415,11 @@ fn bench_byte_decimal<T>(
         encoding.to_string().to_lowercase() + " encoded, optional, half NULLs",
         |b| {
             b.iter(|| {
-                let array_reader =
-                    create_decimal_by_bytes_reader(data.clone(), optional_column_desc.clone());
+                let array_reader = create_decimal_by_bytes_reader(
+                    data.clone(),
+                    optional_column_desc.clone(),
+                    arrow_type.clone(),
+                );
                 count = bench_array_reader(array_reader);
             });
             assert_eq!(count, EXPECTED_VALUE_COUNT);
@@ -1795,6 +1961,38 @@ fn bench_boolean(
         });
         assert_eq!(count, EXPECTED_VALUE_COUNT);
     });
+
+    // rle encoded, no NULLs
+    let data = build_encoded_bool_page_iterator(mandatory_column_desc.clone(), 0.0, Encoding::RLE);
+    group.bench_function("rle encoded, mandatory, no NULLs", |b| {
+        b.iter(|| {
+            let array_reader =
+                create_primitive_array_reader(data.clone(), mandatory_column_desc.clone());
+            count = bench_array_reader(array_reader);
+        });
+        assert_eq!(count, EXPECTED_VALUE_COUNT);
+    });
+
+    let data = build_encoded_bool_page_iterator(optional_column_desc.clone(), 0.0, Encoding::RLE);
+    group.bench_function("rle encoded, optional, no NULLs", |b| {
+        b.iter(|| {
+            let array_reader =
+                create_primitive_array_reader(data.clone(), optional_column_desc.clone());
+            count = bench_array_reader(array_reader);
+        });
+        assert_eq!(count, EXPECTED_VALUE_COUNT);
+    });
+
+    // rle encoded, half NULLs
+    let data = build_encoded_bool_page_iterator(optional_column_desc.clone(), 0.5, Encoding::RLE);
+    group.bench_function("rle encoded, optional, half NULLs", |b| {
+        b.iter(|| {
+            let array_reader =
+                create_primitive_array_reader(data.clone(), optional_column_desc.clone());
+            count = bench_array_reader(array_reader);
+        });
+        assert_eq!(count, EXPECTED_VALUE_COUNT);
+    });
 }
 
 // Benchmark reading a struct with a single primitive field.
@@ -1889,6 +2087,43 @@ fn bench_struct_primitive<T>(
     );
 }
 
+/// Skips records of a column whose only definition level is its struct's. Such a
+/// column can't use the packed null mask, so with NULLs, skipping counts the set
+/// bits of each bit-packed definition level run with `BitReader::skip_and_count_ones`.
+fn bench_struct_mandatory_data_skip(
+    group: &mut BenchmarkGroup<WallTime>,
+    column_desc: &ColumnDescPtr,
+) {
+    let mut count: usize = 0;
+    let data = build_encoded_primitive_page_iterator::<Int32Type>(
+        column_desc.clone(),
+        0.5,
+        Encoding::PLAIN,
+        0,
+        1000,
+    );
+    group.bench_function("optional struct, mandatory data, half NULLs, skip", |b| {
+        b.iter(|| {
+            let array_reader = create_primitive_array_reader(data.clone(), column_desc.clone());
+            count = bench_array_reader_skip(array_reader);
+        });
+        assert_eq!(count, EXPECTED_VALUE_COUNT);
+    });
+    for run_len in [1, 7, 64] {
+        group.bench_function(
+            format!("optional struct, mandatory data, half NULLs, runs of {run_len}"),
+            |b| {
+                b.iter(|| {
+                    let array_reader =
+                        create_primitive_array_reader(data.clone(), column_desc.clone());
+                    count = bench_array_reader_runs(array_reader, run_len);
+                });
+                assert_eq!(count, EXPECTED_VALUE_COUNT);
+            },
+        );
+    }
+}
+
 fn float16_benches(c: &mut Criterion) {
     let schema = build_test_schema();
 
@@ -1961,6 +2196,7 @@ fn decimal_benches(c: &mut Criterion) {
         // precision is 16: the max is 9999999999999999
         9999999999999000,
         9999999999999999,
+        None,
     );
     group.finish();
 
@@ -1976,6 +2212,7 @@ fn decimal_benches(c: &mut Criterion) {
         // precision is 16: the max is 9999999999999999
         9999999999999000,
         9999999999999999,
+        None,
     );
     group.finish();
 
@@ -1990,6 +2227,36 @@ fn decimal_benches(c: &mut Criterion) {
         // precision is 16: the max is 9999999999999999
         9999999999999000,
         9999999999999999,
+        None,
+    );
+    group.finish();
+
+    // parquet FIXED_LEN_BYTE_ARRAY(7), logical type decimal(15,2): the minimal
+    // width, as Spark's legacy format writes it
+    let mut group = c.benchmark_group("arrow_array_reader/FIXED_LEN_BYTE_ARRAY(7)/Decimal128Array");
+    let mandatory_decimal5_leaf_desc = schema.column(45);
+    let optional_decimal5_leaf_desc = schema.column(46);
+    bench_byte_decimal::<FixedLenByteArrayType>(
+        &mut group,
+        &mandatory_decimal5_leaf_desc,
+        &optional_decimal5_leaf_desc,
+        Encoding::PLAIN,
+        // precision is 15, with negative values to exercise sign extension
+        -999999999999999,
+        999999999999999,
+        None,
+    );
+    group.finish();
+
+    let mut group = c.benchmark_group("arrow_array_reader/FIXED_LEN_BYTE_ARRAY(7)/Decimal64Array");
+    bench_byte_decimal::<FixedLenByteArrayType>(
+        &mut group,
+        &mandatory_decimal5_leaf_desc,
+        &optional_decimal5_leaf_desc,
+        Encoding::PLAIN,
+        -999999999999999,
+        999999999999999,
+        Some(DataType::Decimal64(15, 2)),
     );
     group.finish();
 }
@@ -2025,6 +2292,7 @@ fn add_benches(c: &mut Criterion) {
     let fixed32_list_desc = schema.column(42);
     let mandatory_bool_column_desc = schema.column(43);
     let optional_bool_column_desc = schema.column(44);
+    let optional_struct_mandatory_int32_column_desc = schema.column(47);
 
     // primitive / int32 benchmarks
     // =============================
@@ -2135,6 +2403,7 @@ fn add_benches(c: &mut Criterion) {
         0,
         1000,
     );
+    bench_struct_mandatory_data_skip(&mut group, &optional_struct_mandatory_int32_column_desc);
     group.finish();
 
     // string benchmarks
@@ -2656,7 +2925,11 @@ fn add_benches(c: &mut Criterion) {
     for (label, null_density) in [
         ("no NULLs", 0.0),
         ("half NULLs", 0.5),
+        ("63pct NULLs", 0.63),
+        ("83pct NULLs", 0.83),
         ("90pct NULLs", 0.9),
+        ("91pct NULLs", 0.91),
+        ("95pct NULLs", 0.95),
         ("99pct NULLs", 0.99),
     ] {
         let list_data = build_int32_list_page_iterator(int32_list_desc.clone(), null_density, 0);
@@ -2685,6 +2958,37 @@ fn add_benches(c: &mut Criterion) {
                 count = bench_array_reader_runs(reader, run_len);
             });
             assert_eq!(count, EXPECTED_VALUE_COUNT);
+        });
+    }
+    group.finish();
+
+    let int32_list_list_desc = build_int32_list_list_desc();
+    let mut group = c.benchmark_group("arrow_array_reader/ListArray/Int32ListList");
+    for (label, null_density) in [("no NULLs", 0.0), ("half NULLs", 0.5)] {
+        let list_data =
+            build_int32_list_list_page_iterator(int32_list_list_desc.clone(), null_density);
+        group.bench_function(label, |b| {
+            b.iter(|| {
+                let reader =
+                    create_int32_list_list_reader(list_data.clone(), int32_list_list_desc.clone());
+                count = bench_array_reader(reader);
+            });
+            assert_eq!(count, EXPECTED_VALUE_COUNT);
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("arrow_array_reader/ListArray/Int32LongList");
+    for (list_len, rows_per_page) in [(128, 10_000), (1024, 1_250)] {
+        let list_data =
+            build_int32_fixed_list_page_iterator(int32_list_desc.clone(), list_len, rows_per_page);
+        let rows = NUM_ROW_GROUPS * PAGES_PER_GROUP * rows_per_page;
+        group.bench_function(format!("{list_len} items, no NULLs"), |b| {
+            b.iter(|| {
+                let reader = create_int32_list_reader(list_data.clone(), int32_list_desc.clone());
+                count = bench_array_reader(reader);
+            });
+            assert_eq!(count, rows);
         });
     }
     group.finish();

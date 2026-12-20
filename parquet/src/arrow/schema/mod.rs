@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Converting Parquet schema <--> Arrow schema: [`ArrowSchemaConverter`] and [parquet_to_arrow_schema]
 
@@ -46,6 +33,216 @@ use crate::arrow::schema::extension::{
 };
 pub(crate) use complex::{ParquetField, ParquetFieldType, VirtualColumnType};
 
+/// Represents possible Arrow string type variants.
+///
+/// See [`crate::arrow::arrow_reader::ArrowReaderOptions::with_arrow_string_type`] for usage details.
+///
+/// # Example:
+///
+/// ```
+/// use parquet::arrow::ArrowStringType;
+///
+/// let arrow_type = ArrowStringType::LargeUtf8;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArrowStringType {
+    /// Use [`DataType::Utf8`]
+    Utf8,
+    /// Use [`DataType::LargeUtf8`]
+    LargeUtf8,
+    /// Use [`DataType::Utf8View`]
+    Utf8View,
+}
+
+/// Represents possible Arrow binary type variants.
+///
+/// See [`crate::arrow::arrow_reader::ArrowReaderOptions::with_arrow_binary_type`] for usage details.
+///
+/// # Example:
+///
+/// ```
+/// use parquet::arrow::ArrowBinaryType;
+///
+/// let arrow_type = ArrowBinaryType::BinaryView;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArrowBinaryType {
+    /// Use [`DataType::Binary`]
+    Binary,
+    /// Use [`DataType::LargeBinary`]
+    LargeBinary,
+    /// Use [`DataType::BinaryView`]
+    BinaryView,
+}
+
+/// Represents possible Arrow list type variants.
+///
+/// See [`crate::arrow::arrow_reader::ArrowReaderOptions::with_arrow_list_type`] for usage details.
+///
+/// # Example:
+///
+/// ```
+/// use parquet::arrow::ArrowListType;
+///
+/// let arrow_type = ArrowListType::List;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArrowListType {
+    /// Use [`DataType::List`]
+    List,
+    /// Use [`DataType::LargeList`]
+    LargeList,
+    /// Use [`DataType::ListView`]
+    ListView,
+    /// Use [`DataType::LargeListView`]
+    LargeListView,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ArrowSchemaOptions {
+    pub(crate) string_override: Option<ArrowStringType>,
+    pub(crate) binary_override: Option<ArrowBinaryType>,
+    pub(crate) list_override: Option<ArrowListType>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ParquetToArrowSchemaOptions<'a> {
+    pub fields_hint: Option<&'a Fields>,
+    pub arrow_schema_options: ArrowSchemaOptions,
+}
+
+impl ArrowStringType {
+    pub(crate) fn apply_override(&self) -> arrow_schema::DataType {
+        match &self {
+            ArrowStringType::Utf8 => arrow_schema::DataType::Utf8,
+            ArrowStringType::LargeUtf8 => arrow_schema::DataType::LargeUtf8,
+            ArrowStringType::Utf8View => arrow_schema::DataType::Utf8View,
+        }
+    }
+}
+
+impl ArrowBinaryType {
+    pub(crate) fn apply_override(&self) -> arrow_schema::DataType {
+        match &self {
+            ArrowBinaryType::Binary => arrow_schema::DataType::Binary,
+            ArrowBinaryType::LargeBinary => arrow_schema::DataType::LargeBinary,
+            ArrowBinaryType::BinaryView => arrow_schema::DataType::BinaryView,
+        }
+    }
+}
+
+impl ArrowListType {
+    pub(crate) fn apply_override(&self, item_field: FieldRef) -> arrow_schema::DataType {
+        match &self {
+            ArrowListType::List => arrow_schema::DataType::List(item_field),
+            ArrowListType::LargeList => arrow_schema::DataType::LargeList(item_field),
+            ArrowListType::ListView => arrow_schema::DataType::ListView(item_field),
+            ArrowListType::LargeListView => arrow_schema::DataType::LargeListView(item_field),
+        }
+    }
+}
+
+fn extract_list_item_field(list_type: DataType) -> FieldRef {
+    match list_type {
+        DataType::List(item_field)
+        | DataType::LargeList(item_field)
+        | DataType::ListView(item_field)
+        | DataType::LargeListView(item_field)
+        | DataType::FixedSizeList(item_field, ..) => item_field,
+        _ => unreachable!("Expected a list-like arrow type"),
+    }
+}
+
+impl ArrowSchemaOptions {
+    pub(crate) fn with_string_override(mut self, type_override: Option<ArrowStringType>) -> Self {
+        self.string_override = type_override;
+        self
+    }
+
+    pub(crate) fn with_binary_override(mut self, type_override: Option<ArrowBinaryType>) -> Self {
+        self.binary_override = type_override;
+        self
+    }
+
+    pub(crate) fn with_list_override(mut self, type_override: Option<ArrowListType>) -> Self {
+        self.list_override = type_override;
+        self
+    }
+
+    pub(crate) fn apply_string_override(&self, orig: DataType) -> DataType {
+        self.string_override
+            .as_ref()
+            .map_or(orig, ArrowStringType::apply_override)
+    }
+
+    pub(crate) fn apply_binary_override(&self, orig: DataType) -> DataType {
+        self.binary_override
+            .as_ref()
+            .map_or(orig, ArrowBinaryType::apply_override)
+    }
+
+    pub(crate) fn apply_list_override(&self, orig: DataType) -> DataType {
+        if let Some(list_type_override) = &self.list_override {
+            list_type_override.apply_override(extract_list_item_field(orig))
+        } else {
+            orig
+        }
+    }
+}
+
+impl<'a> ParquetToArrowSchemaOptions<'a> {
+    pub(crate) fn with_fields_hint(mut self, hint: Option<&'a Fields>) -> Self {
+        self.fields_hint = hint;
+        self
+    }
+
+    pub(crate) fn with_arrow_schema_options(mut self, hint: ArrowSchemaOptions) -> Self {
+        self.arrow_schema_options = hint;
+        self
+    }
+}
+
+pub(crate) struct ParquetFileSchema<'a> {
+    schema: &'a SchemaDescriptor,
+    key_value_metadata: Option<&'a Vec<KeyValue>>,
+}
+
+pub(crate) struct ReadProjection<'a> {
+    mask: ProjectionMask,
+    virtual_columns: &'a [FieldRef],
+}
+
+impl<'a> ParquetFileSchema<'a> {
+    pub(crate) fn new_with_metadata(
+        schema: &'a SchemaDescriptor,
+        key_value_metadata: Option<&'a Vec<KeyValue>>,
+    ) -> Self {
+        ParquetFileSchema {
+            schema,
+            key_value_metadata,
+        }
+    }
+}
+
+impl<'a> ReadProjection<'a> {
+    pub(crate) fn new(mask: ProjectionMask) -> Self {
+        ReadProjection {
+            mask,
+            virtual_columns: &[],
+        }
+    }
+
+    pub(crate) fn new_with_virtual_columns(
+        mask: ProjectionMask,
+        virtual_columns: &'a [FieldRef],
+    ) -> Self {
+        ReadProjection {
+            mask,
+            virtual_columns,
+        }
+    }
+}
+
 /// Convert Parquet schema to Arrow schema including optional metadata
 ///
 /// Attempts to decode any existing Arrow schema metadata, falling back
@@ -64,7 +261,16 @@ pub fn parquet_to_arrow_schema_by_columns(
     mask: ProjectionMask,
     key_value_metadata: Option<&Vec<KeyValue>>,
 ) -> Result<Schema> {
-    Ok(parquet_to_arrow_schema_and_fields(parquet_schema, mask, key_value_metadata, &[])?.0)
+    let parquet_file_schema =
+        ParquetFileSchema::new_with_metadata(parquet_schema, key_value_metadata);
+    let read_projection = ReadProjection::new(mask);
+
+    Ok(parquet_to_arrow_schema_and_fields(
+        &parquet_file_schema,
+        read_projection,
+        &ArrowSchemaOptions::default(),
+    )?
+    .0)
 }
 
 /// Determines the Arrow Schema from a Parquet schema
@@ -73,12 +279,12 @@ pub fn parquet_to_arrow_schema_by_columns(
 /// [`parquet_to_arrow_field_levels`]), and uses it if present to ensure
 /// lossless round trips.
 pub(crate) fn parquet_to_arrow_schema_and_fields(
-    parquet_schema: &SchemaDescriptor,
-    mask: ProjectionMask,
-    key_value_metadata: Option<&Vec<KeyValue>>,
-    virtual_columns: &[FieldRef],
+    parquet_file_schema: &ParquetFileSchema,
+    read_projection: ReadProjection,
+    arrow_schema_options: &ArrowSchemaOptions,
 ) -> Result<(Schema, Option<ParquetField>)> {
-    let mut metadata = parse_key_value_metadata(key_value_metadata).unwrap_or_default();
+    let mut metadata =
+        parse_key_value_metadata(parquet_file_schema.key_value_metadata).unwrap_or_default();
     let maybe_schema = metadata
         .remove(super::ARROW_SCHEMA_META_KEY)
         .map(|value| get_arrow_schema_from_metadata(&value))
@@ -92,8 +298,17 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
     }
 
     let hint = maybe_schema.as_ref().map(|s| s.fields());
-    let field_levels =
-        parquet_to_arrow_field_levels_with_virtual(parquet_schema, mask, hint, virtual_columns)?;
+
+    let options = ParquetToArrowSchemaOptions::default()
+        .with_fields_hint(hint)
+        .with_arrow_schema_options(arrow_schema_options.clone());
+
+    let field_levels = parquet_to_arrow_field_levels_with_virtual_with_options(
+        parquet_file_schema.schema,
+        read_projection.mask,
+        read_projection.virtual_columns,
+        &options,
+    )?;
     let schema = Schema::new_with_metadata(field_levels.fields, metadata);
     Ok((schema, field_levels.levels))
 }
@@ -174,6 +389,16 @@ pub fn parquet_to_arrow_field_levels_with_virtual(
     hint: Option<&Fields>,
     virtual_columns: &[FieldRef],
 ) -> Result<FieldLevels> {
+    let options = ParquetToArrowSchemaOptions::default().with_fields_hint(hint);
+    parquet_to_arrow_field_levels_with_virtual_with_options(schema, mask, virtual_columns, &options)
+}
+
+pub(crate) fn parquet_to_arrow_field_levels_with_virtual_with_options(
+    schema: &SchemaDescriptor,
+    mask: ProjectionMask,
+    virtual_columns: &[FieldRef],
+    options: &ParquetToArrowSchemaOptions,
+) -> Result<FieldLevels> {
     // Validate that all fields are virtual columns
     for field in virtual_columns {
         if !virtual_type::is_virtual_column(field) {
@@ -185,7 +410,7 @@ pub fn parquet_to_arrow_field_levels_with_virtual(
     }
 
     // Convert the regular schema first
-    let mut parquet_field = match complex::convert_schema(schema, mask, hint)? {
+    let mut parquet_field = match complex::convert_schema(schema, mask, options)? {
         Some(field) => field,
         None if virtual_columns.is_empty() => {
             return Ok(FieldLevels {
@@ -313,12 +538,132 @@ pub fn encode_arrow_schema(schema: &Schema) -> String {
     BASE64_STANDARD.encode(&len_prefix_schema)
 }
 
-fn flatten_ree_field(field: &Field) -> Field {
+/// Reject map keys that are nullable after resolving their encoded layout.
+/// This validates the writer's logical contract, not a batch's physical layout.
+pub(crate) fn validate_map_key_type(data_type: &DataType) -> Result<()> {
+    match data_type {
+        DataType::Map(entries, _) => {
+            let DataType::Struct(fields) = entries.data_type() else {
+                return Err(arrow_err!(
+                    "DataType::Map should contain a struct field child"
+                ));
+            };
+            if fields.len() != 2 {
+                return Err(arrow_err!("DataType::Map entries must contain two fields"));
+            }
+            let key = &fields[0];
+            let mut key_type = key.data_type();
+            let mut nullable = key.is_nullable();
+            loop {
+                match key_type {
+                    DataType::Dictionary(_, value) => key_type = value,
+                    DataType::RunEndEncoded(_, value) => {
+                        nullable |= value.is_nullable();
+                        key_type = value.data_type();
+                    }
+                    _ => break,
+                }
+            }
+            if nullable {
+                return Err(arrow_err!(
+                    "Map key field '{}' must be non-nullable, including its encoded values",
+                    key.name()
+                ));
+            }
+            validate_map_key_type(entries.data_type())?;
+        }
+        DataType::Struct(fields) => {
+            for field in fields {
+                validate_map_key_type(field.data_type())?;
+            }
+        }
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::RunEndEncoded(_, field) => validate_map_key_type(field.data_type())?,
+        DataType::Dictionary(_, value) => validate_map_key_type(value)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Normalize `field` for Arrow schema metadata.
+///
+/// This removes wrappers the Parquet reader does not reconstruct: REE at any
+/// nesting depth and dictionaries around nested values. Scalar dictionaries,
+/// including `Utf8View` and `BinaryView`, are retained in the metadata.
+fn normalize_metadata_field(field: &Field) -> Field {
     match field.data_type() {
-        DataType::RunEndEncoded(_, value_field) => field
+        DataType::RunEndEncoded(_, value_field) => {
+            let value = normalize_metadata_field(value_field);
+            field
+                .clone()
+                .with_data_type(value.data_type().clone())
+                .with_nullable(field.is_nullable() || value.is_nullable())
+        }
+        DataType::Dictionary(key, value_type) => {
+            // Dictionary values have no Field, so use a synthetic one to retain
+            // the nullability of any REE value while normalizing recursively.
+            let value_field = Field::new("", value_type.as_ref().clone(), false);
+            let value = normalize_metadata_field(&value_field);
+            let value_type = value.data_type();
+            // Parquet expands nested dictionary values into leaf columns.
+            // Scalar view dictionaries are supported by the reader and must remain.
+            let data_type = if value_type.is_nested() {
+                value_type.clone()
+            } else {
+                DataType::Dictionary(key.clone(), Box::new(value_type.clone()))
+            };
+            field
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(field.is_nullable() || value.is_nullable())
+        }
+        _ => field
             .clone()
-            .with_data_type(value_field.data_type().clone()),
-        _ => field.clone(),
+            .with_data_type(normalize_metadata_children(field.data_type())),
+    }
+}
+
+fn normalize_metadata_children(dt: &DataType) -> DataType {
+    match dt {
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(normalize_metadata_field(f)))
+                .collect(),
+        ),
+        DataType::List(f) => DataType::List(Arc::new(normalize_metadata_field(f))),
+        DataType::LargeList(f) => DataType::LargeList(Arc::new(normalize_metadata_field(f))),
+        DataType::FixedSizeList(f, n) => {
+            DataType::FixedSizeList(Arc::new(normalize_metadata_field(f)), *n)
+        }
+        DataType::ListView(f) => DataType::ListView(Arc::new(normalize_metadata_field(f))),
+        DataType::LargeListView(f) => {
+            DataType::LargeListView(Arc::new(normalize_metadata_field(f)))
+        }
+        DataType::Map(f, sorted) => DataType::Map(Arc::new(normalize_metadata_field(f)), *sorted),
+        _ => dt.clone(),
+    }
+}
+
+/// Whether `dt` needs normalization before being written as Arrow schema metadata.
+fn needs_metadata_normalization(dt: &DataType) -> bool {
+    match dt {
+        DataType::RunEndEncoded(_, _) => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| needs_metadata_normalization(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => needs_metadata_normalization(f.data_type()),
+        DataType::Dictionary(_, value) => value.is_nested() || needs_metadata_normalization(value),
+        _ => false,
     }
 }
 
@@ -329,19 +674,19 @@ fn flatten_ree_field(field: &Field) -> Field {
 ///
 /// [`ARROW_SCHEMA_META_KEY`]: crate::arrow::ARROW_SCHEMA_META_KEY
 pub fn add_encoded_arrow_schema_to_metadata(schema: &Schema, props: &mut WriterProperties) {
-    let has_ree = schema
+    let needs_normalization = schema
         .fields()
         .iter()
-        .any(|f| matches!(f.data_type(), DataType::RunEndEncoded(_, _)));
-    let flat_schema;
-    let schema = if has_ree {
-        let flat_fields: Vec<Field> = schema
+        .any(|f| needs_metadata_normalization(f.data_type()));
+    let metadata_schema;
+    let schema = if needs_normalization {
+        let fields: Vec<Field> = schema
             .fields()
             .iter()
-            .map(|f| flatten_ree_field(f))
+            .map(|f| normalize_metadata_field(f))
             .collect();
-        flat_schema = Schema::new_with_metadata(flat_fields, schema.metadata().clone());
-        &flat_schema
+        metadata_schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+        &metadata_schema
     } else {
         schema
     };
@@ -486,6 +831,9 @@ impl<'a> ArrowSchemaConverter<'a> {
     ///
     /// See example in [`ArrowSchemaConverter`]
     pub fn convert(&self, schema: &Schema) -> Result<SchemaDescriptor> {
+        for field in schema.fields() {
+            validate_map_key_type(field.data_type())?;
+        }
         let fields = schema
             .fields()
             .iter()
@@ -558,7 +906,7 @@ pub fn decimal_length_from_precision(precision: u8) -> usize {
 }
 
 /// Convert an arrow field to a parquet `Type`
-fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result<Type> {
+pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result<Type> {
     const PARQUET_LIST_ELEMENT_NAME: &str = "element";
     const PARQUET_MAP_STRUCT_NAME: &str = "key_value";
     const PARQUET_KEY_FIELD_NAME: &str = "key";
@@ -688,7 +1036,7 @@ fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result<Type> {
                 field.metadata().contains_key("adjusted_to_utc"),
                 match unit {
                     TimeUnit::Millisecond => ParquetTimeUnit::MILLIS,
-                    u => unreachable!("Invalid unit for Time32: {:?}", u),
+                    u => return Err(arrow_err!("Invalid unit for Time32: {u:?}")),
                 },
             )))
             .with_repetition(repetition)
@@ -700,7 +1048,7 @@ fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result<Type> {
                 match unit {
                     TimeUnit::Microsecond => ParquetTimeUnit::MICROS,
                     TimeUnit::Nanosecond => ParquetTimeUnit::NANOS,
-                    u => unreachable!("Invalid unit for Time64: {:?}", u),
+                    u => return Err(arrow_err!("Invalid unit for Time64: {u:?}")),
                 },
             )))
             .with_repetition(repetition)
@@ -744,7 +1092,7 @@ fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result<Type> {
         | DataType::Decimal256(precision, scale) => {
             // Decimal precision determines the Parquet physical type to use.
             // Following the: https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#decimal
-            let (physical_type, length) = if *precision > 1 && *precision <= 9 {
+            let (physical_type, length) = if *precision >= 1 && *precision <= 9 {
                 (PhysicalType::INT32, -1)
             } else if *precision <= 18 {
                 (PhysicalType::INT64, -1)
@@ -854,17 +1202,26 @@ fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result<Type> {
                 ))
             }
         }
-        DataType::Union(_, _) => unimplemented!("See ARROW-8817."),
+        // Writing unions is not supported yet: https://github.com/apache/arrow-rs/issues/73
+        DataType::Union(_, _) => Err(nyi_err!(
+            "Datatype {} is not yet supported",
+            field.data_type()
+        )),
         DataType::Dictionary(_, value) => {
             // Dictionary encoding not handled at the schema level
             let dict_field = field.clone().with_data_type(value.as_ref().clone());
             arrow_to_parquet_type(&dict_field, coerce_types)
         }
-        DataType::RunEndEncoded(_, value_field) => {
-            let ree_value_field = field
+        DataType::RunEndEncoded(_, value) => {
+            // Run-end encoding is a physical layout. The Parquet column uses the
+            // run value type and is optional when either the run array or its
+            // values are nullable, so schema conversion recurses into the value
+            // field here.
+            let value_field = field
                 .clone()
-                .with_data_type(value_field.data_type().clone());
-            arrow_to_parquet_type(&ree_value_field, coerce_types)
+                .with_data_type(value.data_type().clone())
+                .with_nullable(field.is_nullable() || value.is_nullable());
+            arrow_to_parquet_type(&value_field, coerce_types)
         }
     }
 }
@@ -887,7 +1244,7 @@ mod tests {
         arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
         schema::{parser::parse_message_type, types::SchemaDescriptor},
     };
-    use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
+    use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, UnionFields, UnionMode};
 
     #[test]
     fn test_flat_primitives() {
@@ -975,6 +1332,41 @@ mod tests {
             Field::new("decimal7", DataType::Decimal256(39, 2), false),
         ]);
         assert_eq!(&arrow_fields, converted_arrow_schema.fields());
+    }
+
+    #[test]
+    fn test_decimal_precision_physical_types() {
+        let cases = [
+            (1, PhysicalType::INT32, None),
+            (9, PhysicalType::INT32, None),
+            (10, PhysicalType::INT64, None),
+            (18, PhysicalType::INT64, None),
+            (19, PhysicalType::FIXED_LEN_BYTE_ARRAY, Some(9)),
+            (38, PhysicalType::FIXED_LEN_BYTE_ARRAY, Some(16)),
+        ];
+
+        for (precision, expected_type, expected_length) in cases {
+            let arrow_schema = Schema::new(vec![Field::new(
+                "decimal",
+                DataType::Decimal128(precision, 0),
+                false,
+            )]);
+            let parquet_schema = ArrowSchemaConverter::new().convert(&arrow_schema).unwrap();
+            let column = parquet_schema.column(0);
+
+            assert_eq!(
+                column.physical_type(),
+                expected_type,
+                "precision {precision}"
+            );
+            if let Some(expected_length) = expected_length {
+                assert_eq!(
+                    column.type_length(),
+                    expected_length,
+                    "precision {precision}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1991,6 +2383,315 @@ mod tests {
     }
 
     #[test]
+    fn test_union_field_returns_error() {
+        let fields = UnionFields::try_new(vec![0], vec![Field::new("a", DataType::Int32, true)]);
+        let union = DataType::Union(fields.unwrap(), UnionMode::Sparse);
+        for data_type in [
+            union.clone(),
+            DataType::Struct(vec![Field::new("nested", union.clone(), true)].into()),
+            DataType::List(Arc::new(Field::new("item", union.clone(), true))),
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(union)),
+        ] {
+            let schema = Arc::new(Schema::new(vec![Field::new("c", data_type, true)]));
+            let err = ArrowSchemaConverter::new().convert(&schema).unwrap_err();
+            assert!(matches!(err, ParquetError::NYI(_)), "{err}");
+            let err = ArrowWriter::try_new(Vec::new(), schema, None)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(matches!(err, ParquetError::NYI(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_invalid_time_unit_returns_error() {
+        for data_type in [
+            DataType::Time32(TimeUnit::Microsecond),
+            DataType::Time32(TimeUnit::Nanosecond),
+            DataType::Time64(TimeUnit::Second),
+            DataType::Time64(TimeUnit::Millisecond),
+        ] {
+            let schema = Schema::new(vec![Field::new("t", data_type.clone(), true)]);
+            let err = ArrowSchemaConverter::new().convert(&schema).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid unit"),
+                "{data_type}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_run_end_schema_conversion_recurses_into_value_type() {
+        fn run_end_type(value_type: DataType, nullable_values: bool) -> DataType {
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", value_type, nullable_values)),
+            )
+        }
+
+        // A leaf REE contributes the value's physical type and combined
+        // nullability to the Parquet schema.
+        let leaf_schema = Schema::new(vec![Field::new(
+            "ree",
+            run_end_type(DataType::Int32, true),
+            false,
+        )]);
+        let converted = ArrowSchemaConverter::new().convert(&leaf_schema).unwrap();
+        assert_eq!(converted.columns().len(), 1);
+        assert_eq!(converted.column(0).name(), "ree");
+        assert_eq!(converted.column(0).physical_type(), PhysicalType::INT32);
+        assert_eq!(converted.column(0).max_def_level(), 1);
+
+        // Non-leaf value types recurse into the value type rather than
+        // exposing Arrow's physical run-end wrapper in the Parquet schema.
+        let list_schema = Schema::new(vec![Field::new(
+            "ree_list",
+            run_end_type(
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, true))),
+                true,
+            ),
+            true,
+        )]);
+        let converted = ArrowSchemaConverter::new().convert(&list_schema).unwrap();
+        assert_eq!(converted.columns().len(), 1);
+        assert_eq!(converted.column(0).physical_type(), PhysicalType::INT32);
+        assert!(
+            converted.column(0).max_rep_level() >= 1,
+            "list element should be repeated"
+        );
+
+        let dictionary_schema = Schema::new(vec![Field::new(
+            "ree_dictionary",
+            run_end_type(
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                true,
+            ),
+            true,
+        )]);
+        let converted = ArrowSchemaConverter::new()
+            .convert(&dictionary_schema)
+            .unwrap();
+        assert_eq!(converted.columns().len(), 1);
+        assert_eq!(
+            converted.column(0).physical_type(),
+            PhysicalType::BYTE_ARRAY
+        );
+    }
+
+    fn map_type_with_key(key: Field) -> DataType {
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(vec![key, Field::new("value", DataType::Int32, true)].into()),
+                false,
+            )),
+            false,
+        )
+    }
+
+    #[test]
+    fn test_map_key_schema_rejects_logically_nullable_keys() {
+        let ree = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Int32, true)),
+        );
+        let dictionary_ree = DataType::Dictionary(Box::new(DataType::Int8), Box::new(ree.clone()));
+        let nested_ree = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", dictionary_ree.clone(), false)),
+        );
+        for key in [
+            Field::new("key", DataType::Int32, true),
+            Field::new("key", ree, false),
+            Field::new("key", dictionary_ree, false),
+            Field::new("key", nested_ree, false),
+        ] {
+            let map = map_type_with_key(key);
+            for data_type in [
+                map.clone(),
+                DataType::Struct(vec![Field::new("nested", map.clone(), true)].into()),
+                DataType::List(Arc::new(Field::new("item", map.clone(), true))),
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(map.clone())),
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                    Arc::new(Field::new("values", map, true)),
+                ),
+            ] {
+                let schema = Schema::new(vec![Field::new("map", data_type, true)]);
+                for coerce_types in [false, true] {
+                    let err = ArrowSchemaConverter::new()
+                        .with_coerce_types(coerce_types)
+                        .convert(&schema)
+                        .unwrap_err();
+                    assert!(
+                        err.to_string()
+                            .contains("Map key field 'key' must be non-nullable"),
+                        "{err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_map_key_schema_preserves_required_keys_and_nullable_members() {
+        for key_type in [
+            DataType::Int32,
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32)),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", DataType::Int32, false)),
+            ),
+            DataType::Struct(vec![Field::new("member", DataType::Int32, true)].into()),
+        ] {
+            let schema = Schema::new(vec![Field::new(
+                "map",
+                map_type_with_key(Field::new("key", key_type, false)),
+                true,
+            )]);
+            let parquet = ArrowSchemaConverter::new().convert(&schema).unwrap();
+            let key = &parquet.root_schema().get_fields()[0].get_fields()[0].get_fields()[0];
+            assert_eq!(key.get_basic_info().repetition(), Repetition::REQUIRED);
+
+            let mut props = WriterProperties::builder().build();
+            add_encoded_arrow_schema_to_metadata(&schema, &mut props);
+            let encoded = props
+                .key_value_metadata()
+                .unwrap()
+                .iter()
+                .find(|kv| kv.key == crate::arrow::ARROW_SCHEMA_META_KEY)
+                .unwrap()
+                .value
+                .as_deref()
+                .unwrap();
+            let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+            let DataType::Map(entries, _) = decoded.field(0).data_type() else {
+                unreachable!()
+            };
+            let DataType::Struct(fields) = entries.data_type() else {
+                unreachable!()
+            };
+            assert!(!fields[0].is_nullable());
+            assert!(fields[1].is_nullable());
+            if let DataType::Struct(members) = fields[0].data_type() {
+                assert!(members[0].is_nullable());
+            }
+        }
+    }
+
+    #[test]
+    fn test_arrow_metadata_normalization_merges_ree_value_nullability() {
+        let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+        let inner = Arc::new(Field::new("inner", DataType::Int32, true));
+        let nested = Arc::new(Field::new(
+            "nested",
+            DataType::RunEndEncoded(Arc::clone(&run_ends), inner),
+            false,
+        ));
+        let field = Field::new("outer", DataType::RunEndEncoded(run_ends, nested), false);
+
+        let normalized = normalize_metadata_field(&field);
+        assert_eq!(normalized.data_type(), &DataType::Int32);
+        assert!(normalized.is_nullable());
+    }
+
+    #[test]
+    fn test_arrow_metadata_normalization_descends_dictionary_values() {
+        let ree = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Int64, true)),
+        );
+        let field = Field::new(
+            "dictionary_ree",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(ree)),
+            false,
+        );
+
+        assert!(needs_metadata_normalization(field.data_type()));
+        let normalized = normalize_metadata_field(&field);
+        assert_eq!(
+            normalized.data_type(),
+            &DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64))
+        );
+        assert!(normalized.is_nullable());
+        assert!(!needs_metadata_normalization(normalized.data_type()));
+
+        let mut props = WriterProperties::builder().build();
+        add_encoded_arrow_schema_to_metadata(&Schema::new(vec![field]), &mut props);
+        let encoded = props
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .find(|kv| kv.key == crate::arrow::ARROW_SCHEMA_META_KEY)
+            .unwrap()
+            .value
+            .as_deref()
+            .unwrap();
+        let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+        assert_eq!(decoded.field(0), &normalized);
+    }
+
+    #[test]
+    fn test_arrow_metadata_normalization_preserves_view_dictionary_siblings() {
+        let dictionary = |dt| DataType::Dictionary(Box::new(DataType::Int8), Box::new(dt));
+        let ree = DataType::RunEndEncoded(
+            Arc::new(Field::new(
+                Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
+                DataType::Int32,
+                false,
+            )),
+            Arc::new(Field::new(
+                Field::REE_VALUES_FIELD_DEFAULT_NAME,
+                DataType::Int32,
+                true,
+            )),
+        );
+        let fields = vec![
+            // This field forces normalization of the schema's metadata.
+            Field::new(
+                "nested",
+                dictionary(DataType::Struct(
+                    vec![Field::new("child", ree, false)].into(),
+                )),
+                false,
+            ),
+            // Scalar view dictionaries are reader-supported, just like Utf8
+            // dictionaries. Normalizing their sibling must preserve these hints.
+            Field::new("view", dictionary(DataType::Utf8View), true),
+            Field::new("ordinary", dictionary(DataType::Utf8), true),
+            Field::new("binary_view", dictionary(DataType::BinaryView), true),
+        ];
+        let schema = Schema::new(fields);
+        assert!(needs_metadata_normalization(schema.field(0).data_type()));
+        let mut props = WriterProperties::builder().build();
+        add_encoded_arrow_schema_to_metadata(&schema, &mut props);
+        let encoded = props
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .find(|kv| kv.key == crate::arrow::ARROW_SCHEMA_META_KEY)
+            .unwrap()
+            .value
+            .as_deref()
+            .unwrap();
+        let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+        let DataType::Struct(children) = decoded.field(0).data_type() else {
+            panic!("nested dictionary not erased")
+        };
+        assert_eq!(children[0].name(), "child");
+        assert_eq!(children[0].data_type(), &DataType::Int32);
+        assert!(children[0].is_nullable());
+        assert!(!decoded.field(0).is_nullable());
+        assert_eq!(decoded.field(1), schema.field(1));
+        assert_eq!(decoded.field(2), schema.field(2));
+        assert_eq!(decoded.field(3), schema.field(3));
+        assert!(!needs_metadata_normalization(schema.field(1).data_type()));
+        assert!(!needs_metadata_normalization(schema.field(3).data_type()));
+        let parquet = ArrowSchemaConverter::new().convert(&schema).unwrap();
+        assert_eq!(parquet.column(0).path().parts(), &["nested", "child"]);
+        assert_eq!(parquet.column(0).max_def_level(), 1);
+    }
+
+    #[test]
     fn test_metadata() {
         let message_type = "
         message test_schema {
@@ -2369,6 +3070,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "variant_experimental")]
+    fn arrow_variant_to_parquet_variant() -> Result<()> {
+        use parquet_variant_compute::VariantType;
+        let variant_fields = Fields::from(vec![
+            Field::new("metadata", DataType::BinaryView, false),
+            Field::new("value", DataType::BinaryView, true),
+        ]);
+        let arrow_schema = Schema::new(vec![
+            Field::new("v", DataType::Struct(variant_fields), true)
+                .with_extension_type(VariantType),
+        ]);
+
+        let parquet_schema = ArrowSchemaConverter::new().convert(&arrow_schema)?;
+
+        // The Parquet spec requires the VARIANT annotation to carry the
+        // specification version (`VARIANT(1)`); Spark rejects files without it
+        let root = parquet_schema.root_schema();
+        assert_eq!(
+            root.get_fields()[0].get_basic_info().logical_type_ref(),
+            Some(&LogicalType::variant(Some(1)))
+        );
+
+        let arrow_schema = parquet_to_arrow_schema(&parquet_schema, None)?;
+        assert!(
+            arrow_schema
+                .field(0)
+                .has_valid_extension_type::<VariantType>()
+        );
+
+        Ok(())
+    }
+
+    #[test]
     fn test_parquet_to_arrow_field_levels_with_virtual_rejects_non_virtual() {
         let message_type = "
         message test_schema {
@@ -2393,6 +3127,101 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("is not a virtual column")
+        );
+    }
+
+    #[test]
+    fn test_arrow_binary_type_apply_override() {
+        assert_eq!(ArrowBinaryType::Binary.apply_override(), DataType::Binary);
+        assert_eq!(
+            ArrowBinaryType::LargeBinary.apply_override(),
+            DataType::LargeBinary
+        );
+        assert_eq!(
+            ArrowBinaryType::BinaryView.apply_override(),
+            DataType::BinaryView
+        );
+    }
+
+    #[test]
+    fn test_arrow_string_type_apply_override() {
+        assert_eq!(ArrowStringType::Utf8.apply_override(), DataType::Utf8);
+        assert_eq!(
+            ArrowStringType::LargeUtf8.apply_override(),
+            DataType::LargeUtf8
+        );
+        assert_eq!(
+            ArrowStringType::Utf8View.apply_override(),
+            DataType::Utf8View
+        );
+    }
+
+    #[test]
+    fn test_arrow_list_type_apply_override() {
+        let item_field = Arc::new(Field::new("item", DataType::UInt16, true));
+        assert_eq!(
+            ArrowListType::List.apply_override(item_field.clone()),
+            DataType::List(item_field.clone())
+        );
+        assert_eq!(
+            ArrowListType::LargeList.apply_override(item_field.clone()),
+            DataType::LargeList(item_field.clone())
+        );
+        assert_eq!(
+            ArrowListType::ListView.apply_override(item_field.clone()),
+            DataType::ListView(item_field.clone())
+        );
+        assert_eq!(
+            ArrowListType::LargeListView.apply_override(item_field.clone()),
+            DataType::LargeListView(item_field.clone())
+        );
+    }
+
+    #[test]
+    fn test_arrow_schema_options_apply_overrides() {
+        let options = ArrowSchemaOptions::default();
+        assert!(options.binary_override.is_none());
+        assert!(options.string_override.is_none());
+        assert!(options.list_override.is_none());
+
+        let item_field = Arc::new(Field::new("f", DataType::Int8, false));
+
+        // Returns the input DataType value if a type override is not provided.
+        assert_eq!(
+            options.apply_binary_override(DataType::BinaryView),
+            DataType::BinaryView
+        );
+        assert_eq!(
+            options.apply_string_override(DataType::LargeUtf8),
+            DataType::LargeUtf8
+        );
+        assert_eq!(
+            options.apply_list_override(DataType::List(item_field.clone())),
+            DataType::List(item_field.clone())
+        );
+
+        // Specify a type override for Arrow binary types.
+        let options =
+            ArrowSchemaOptions::default().with_binary_override(Some(ArrowBinaryType::LargeBinary));
+        assert_eq!(
+            options.apply_binary_override(DataType::BinaryView),
+            DataType::LargeBinary
+        );
+
+        // Specify a type override for Arrow string types.
+        let options =
+            ArrowSchemaOptions::default().with_string_override(Some(ArrowStringType::Utf8View));
+        assert_eq!(
+            options.apply_string_override(DataType::LargeUtf8),
+            DataType::Utf8View
+        );
+
+        // Specify a type override for Arrow list types.
+        let options =
+            ArrowSchemaOptions::default().with_list_override(Some(ArrowListType::LargeList));
+        assert_eq!(
+            options.apply_list_override(DataType::List(item_field.clone())),
+            DataType::LargeList(item_field.clone())
         );
     }
 }

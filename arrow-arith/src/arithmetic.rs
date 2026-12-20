@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Defines basic arithmetic kernels for `PrimitiveArrays`.
 //!
@@ -25,7 +12,6 @@
 use crate::arity::*;
 use arrow_array::types::*;
 use arrow_array::*;
-use arrow_buffer::ArrowNativeType;
 use arrow_buffer::i256;
 use arrow_schema::*;
 use std::cmp::min;
@@ -33,21 +19,27 @@ use std::sync::Arc;
 
 /// Returns the precision and scale of the result of a multiplication of two decimal types,
 /// and the divisor for fixed point multiplication.
+///
+/// The divisor is `None` when it does not fit in an `i256`. A product of two `i128` values is
+/// below `10^77 / 2`, so every product then rounds to zero.
 fn get_fixed_point_info(
     left: (u8, i8),
     right: (u8, i8),
     required_scale: i8,
-) -> Result<(u8, i8, i256), ArrowError> {
-    let product_scale = left.1 + right.1;
+) -> Result<(u8, i16, Option<i256>), ArrowError> {
+    // Two i8 scales can add up to a value outside i8, such as -80 + -80
+    let product_scale = i16::from(left.1) + i16::from(right.1);
     let precision = min(left.0 + right.0 + 1, DECIMAL128_MAX_PRECISION);
 
-    if required_scale > product_scale {
+    if i16::from(required_scale) > product_scale {
         return Err(ArrowError::ComputeError(format!(
             "Required scale {required_scale} is greater than product scale {product_scale}",
         )));
     }
 
-    let divisor = i256::from_i128(10).pow_wrapping((product_scale - required_scale) as u32);
+    // Not negative because of the check above
+    let exponent = (product_scale - i16::from(required_scale)).unsigned_abs();
+    let divisor = i256::from_i128(10).checked_pow(u32::from(exponent));
 
     Ok((precision, product_scale, divisor))
 }
@@ -60,6 +52,7 @@ fn get_fixed_point_info(
 /// will be rounded to the required scale.
 ///
 /// If the required scale is greater than the product scale, an error is returned.
+/// If it is more than 76 below the product scale, every product rounds to zero.
 ///
 /// This doesn't detect overflow. Once overflowing, the result will wrap around.
 ///
@@ -94,6 +87,7 @@ pub fn multiply_fixed_point_dyn(
 /// will be rounded to the required scale.
 ///
 /// If the required scale is greater than the product scale, an error is returned.
+/// If it is more than 76 below the product scale, every product rounds to zero.
 ///
 /// It is implemented for compatibility with precision loss `multiply` function provided by
 /// other data processing engines. For multiplication with precision loss detection, use
@@ -109,17 +103,23 @@ pub fn multiply_fixed_point_checked(
         required_scale,
     )?;
 
-    if required_scale == product_scale {
+    if i16::from(required_scale) == product_scale {
         return try_binary::<_, _, _, Decimal128Type>(left, right, |a, b| a.mul_checked(b))?
             .with_precision_and_scale(precision, required_scale);
     }
 
+    let Some(divisor) = divisor else {
+        return try_binary::<_, _, _, Decimal128Type>(left, right, |_, _| Ok(0))?
+            .with_precision_and_scale(precision, required_scale);
+    };
+
+    let round = divide_and_round(divisor);
     let product = try_binary::<_, _, _, Decimal128Type>(left, right, |a, b| {
         let a = i256::from_i128(a);
         let b = i256::from_i128(b);
 
         let mut mul = a.wrapping_mul(b);
-        mul = divide_and_round::<Decimal256Type>(mul, divisor);
+        mul = round(mul);
         mul.to_i128().ok_or_else(|| {
             ArrowError::ArithmeticOverflow(format!("Overflow happened on: {a:?} * {b:?}"))
         })
@@ -135,6 +135,7 @@ pub fn multiply_fixed_point_checked(
 /// will be rounded to the required scale.
 ///
 /// If the required scale is greater than the product scale, an error is returned.
+/// If it is more than 76 below the product scale, every product rounds to zero.
 ///
 /// This doesn't detect overflow. Once overflowing, the result will wrap around.
 /// For an overflow-checking variant, use `multiply_fixed_point_checked` instead.
@@ -153,35 +154,41 @@ pub fn multiply_fixed_point(
         required_scale,
     )?;
 
-    if required_scale == product_scale {
+    if i16::from(required_scale) == product_scale {
         return binary(left, right, |a, b| a.mul_wrapping(b))?
             .with_precision_and_scale(precision, required_scale);
     }
 
+    let Some(divisor) = divisor else {
+        return binary(left, right, |_, _| 0)?.with_precision_and_scale(precision, required_scale);
+    };
+
+    let round = divide_and_round(divisor);
     let product = binary::<_, _, _, Decimal128Type>(left, right, |a, b| {
         let a = i256::from_i128(a);
         let b = i256::from_i128(b);
 
         let mut mul = a.wrapping_mul(b);
-        mul = divide_and_round::<Decimal256Type>(mul, divisor);
+        mul = round(mul);
         mul.as_i128()
     })?;
     product.with_precision_and_scale(precision, required_scale)
 }
 
-/// Divide a decimal native value by given divisor and round the result.
-fn divide_and_round<I: DecimalType>(input: I::Native, div: I::Native) -> I::Native {
-    let d = input.div_wrapping(div);
-    let r = input.mod_wrapping(div);
-
-    let half = div.div_wrapping(I::Native::from_usize(2).unwrap());
+/// Returns a function that divides a value by `div` and rounds the result half away from zero
+fn divide_and_round(div: i256) -> impl Fn(i256) -> i256 {
+    let half = div.div_wrapping(i256::from_i128(2));
     let half_neg = half.neg_wrapping();
 
-    // Round result
-    match input >= I::Native::ZERO {
-        true if r >= half => d.add_wrapping(I::Native::ONE),
-        false if r <= half_neg => d.sub_wrapping(I::Native::ONE),
-        _ => d,
+    move |input| {
+        let (d, r) = input.wrapping_div_rem(div);
+
+        // Round result
+        match input >= i256::ZERO {
+            true if r >= half => d.add_wrapping(i256::ONE),
+            false if r <= half_neg => d.sub_wrapping(i256::ONE),
+            _ => d,
+        }
     }
 }
 
@@ -339,5 +346,129 @@ mod tests {
             result.value_as_string(0),
             "1234567890.0000000000000000000000000000"
         );
+    }
+
+    #[test]
+    fn test_decimal_multiply_fixed_point_rounding() {
+        // Products below, at and above half for each sign, rounded from scale 1 to scale 0
+        let a = Decimal128Array::from(vec![
+            Some(14),
+            Some(15),
+            Some(16),
+            Some(-14),
+            Some(-15),
+            Some(-16),
+            Some(25),
+            Some(-25),
+            None,
+        ])
+        .with_precision_and_scale(38, 1)
+        .unwrap();
+        let b = Decimal128Array::from(vec![1, 1, 1, 1, 1, 1, -1, -1, 1])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        let expected = Decimal128Array::from(vec![
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(-1),
+            Some(-2),
+            Some(-2),
+            Some(-3),
+            Some(3),
+            None,
+        ])
+        .with_precision_and_scale(38, 0)
+        .unwrap();
+
+        // The slice without the null covers the paths without nulls
+        for (a, b, expected) in [
+            (a.clone(), b.clone(), expected.clone()),
+            (a.slice(0, 8), b.slice(0, 8), expected.slice(0, 8)),
+        ] {
+            assert_eq!(multiply_fixed_point(&a, &b, 0).unwrap(), expected);
+            assert_eq!(multiply_fixed_point_checked(&a, &b, 0).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn test_decimal_multiply_fixed_point_required_scale_far_below_product_scale() {
+        let a = Decimal128Array::from(vec![Some(0), Some(5), Some(5), Some(i128::MAX), None])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        let b = Decimal128Array::from(vec![Some(0), Some(5), Some(-5), Some(i128::MAX), Some(1)])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+
+        // 10^76 is the largest power of ten that fits in an i256. Beyond it every product is zero.
+        let at_limit = Decimal128Array::from(vec![Some(0), Some(0), Some(0), Some(3), None])
+            .with_precision_and_scale(38, -76)
+            .unwrap();
+        assert_eq!(multiply_fixed_point(&a, &b, -76).unwrap(), at_limit);
+        assert_eq!(multiply_fixed_point_checked(&a, &b, -76).unwrap(), at_limit);
+
+        for required_scale in [-77, -100, -128] {
+            let expected = Decimal128Array::from(vec![Some(0), Some(0), Some(0), Some(0), None])
+                .with_precision_and_scale(38, required_scale)
+                .unwrap();
+            assert_eq!(
+                multiply_fixed_point(&a, &b, required_scale).unwrap(),
+                expected
+            );
+            assert_eq!(
+                multiply_fixed_point_checked(&a, &b, required_scale).unwrap(),
+                expected
+            );
+        }
+
+        // The zero branches still check lengths through binary and try_binary
+        let empty = Decimal128Array::from(Vec::<i128>::new())
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        let expected = Decimal128Array::from(Vec::<i128>::new())
+            .with_precision_and_scale(38, -77)
+            .unwrap();
+        assert_eq!(multiply_fixed_point(&empty, &empty, -77).unwrap(), expected);
+        assert_eq!(
+            multiply_fixed_point_checked(&empty, &empty, -77).unwrap(),
+            expected
+        );
+        for result in [
+            multiply_fixed_point(&a, &b.slice(0, 4), -77),
+            multiply_fixed_point_checked(&a, &b.slice(0, 4), -77),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("arrays of different length")
+            );
+        }
+
+        // The exponent 76 - -90 does not fit in an i8
+        let c = Decimal128Array::from(vec![Some(i128::MIN), None])
+            .with_precision_and_scale(38, 38)
+            .unwrap();
+        let expected = Decimal128Array::from(vec![Some(0), None])
+            .with_precision_and_scale(38, -90)
+            .unwrap();
+        assert_eq!(multiply_fixed_point(&c, &c, -90).unwrap(), expected);
+        assert_eq!(multiply_fixed_point_checked(&c, &c, -90).unwrap(), expected);
+
+        // The product scale -80 + -80 does not fit in an i8, and every required scale is above it
+        let d = Decimal128Array::from(vec![1_i128])
+            .with_precision_and_scale(1, -80)
+            .unwrap();
+        for result in [
+            multiply_fixed_point(&d, &d, -100),
+            multiply_fixed_point_checked(&d, &d, -100),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Required scale -100 is greater than product scale -160")
+            );
+        }
     }
 }

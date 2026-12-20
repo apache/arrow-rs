@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Module for shredding VariantArray with a given schema.
 
@@ -29,7 +16,6 @@ use arrow::buffer::NullBuffer;
 use arrow::compute::CastOptions;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use arrow::error::{ArrowError, Result};
-use indexmap::IndexMap;
 use parquet_variant::{Variant, VariantBuilderExt, VariantPath, VariantPathElement};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -352,9 +338,19 @@ impl<'a> VariantToShreddedArrayVariantRowBuilder<'a> {
     }
 }
 
+fn duplicate_field_name(field_name: &[u8]) -> ArrowError {
+    ArrowError::InvalidArgumentError(format!(
+        "Duplicate field name: {}",
+        String::from_utf8_lossy(field_name)
+    ))
+}
+
 pub(crate) struct VariantToShreddedObjectVariantRowBuilder<'a> {
     value_builder: VariantValueArrayBuilder,
-    typed_value_builders: IndexMap<&'a str, VariantToShreddedVariantRowBuilder<'a>>,
+    /// One builder per shredded field, in the order of the output fields.
+    typed_value_builders: Vec<(&'a str, VariantToShreddedVariantRowBuilder<'a>)>,
+    /// The names of `typed_value_builders` as bytes, sorted, each with its builder's index.
+    sorted_field_names: Vec<(&'a [u8], usize)>,
     typed_value_nulls: NullBufferBuilder,
     nulls: NullBufferBuilder,
     null_value: NullValue,
@@ -381,9 +377,22 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
             )?;
             Ok((field.name().as_str(), builder))
         });
-        let typed_value_builders: IndexMap<_, _> = typed_value_builders.collect::<Result<_>>()?;
+        let typed_value_builders: Vec<_> = typed_value_builders.collect::<Result<_>>()?;
+        let mut sorted_field_names: Vec<_> = typed_value_builders
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _))| (name.as_bytes(), index))
+            .collect();
+        sorted_field_names.sort_unstable();
+        if let Some(pair) = sorted_field_names
+            .windows(2)
+            .find(|pair| pair[0].0 == pair[1].0)
+        {
+            return Err(duplicate_field_name(pair[0].0));
+        }
         Ok(Self {
             value_builder: VariantValueArrayBuilder::new(capacity),
+            sorted_field_names,
             seen: vec![false; typed_value_builders.len()],
             typed_value_builders,
             typed_value_nulls: NullBufferBuilder::new(capacity),
@@ -403,7 +412,7 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
     }
 
     fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
-        let Variant::Object(ref obj) = value else {
+        let Variant::Object(ref object) = value else {
             // Not an object => fall back
             self.nulls.append_non_null();
             self.value_builder.append_value(value);
@@ -414,25 +423,46 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
             return Ok(false);
         };
 
-        // Route the object's fields by name as either shredded or unshredded
+        // Route the object's fields by name as either shredded or unshredded. An unshredded field
+        // keeps its field id and its encoded bytes, because the leftover `value` column uses the
+        // same metadata dictionary.
         let Self {
             value_builder,
             typed_value_builders,
+            sorted_field_names,
             seen,
             ..
         } = self;
         seen.fill(false);
+        let object = object.view();
         let mut builder = value_builder.builder_ext(value.metadata());
-        let mut object_builder = builder.try_new_object()?;
+        // Error on a repeated unshredded field instead of overwriting it
+        let mut object_builder = builder.try_new_object()?.with_validate_unique_fields(true);
         let mut partially_shredded = false;
-        for (field_name, value) in obj.iter() {
-            match typed_value_builders.get_full_mut(field_name) {
-                Some((index, _, typed_value_builder)) => {
-                    typed_value_builder.append_value(value)?;
+        // The object builder only catches a repeated field id. A sorted dictionary holds each name
+        // once, so that suffices; an unsorted one may repeat a name under distinct ids. The spec
+        // lists an object's fields in name order, so such a repeat follows its first occurrence.
+        let check_adjacent_names = !value.metadata().is_sorted();
+        for i in 0..object.len() {
+            let field_name = object.field_name(i)?;
+            let field = object.field(i)?;
+            match sorted_field_names.binary_search_by(|(name, _)| name.cmp(&field_name)) {
+                Ok(position) => {
+                    let index = sorted_field_names[position].1;
+                    // A repeated field would append a second row to this builder
+                    if seen[index] {
+                        return Err(duplicate_field_name(field_name));
+                    }
+                    typed_value_builders[index]
+                        .1
+                        .append_value(field.try_to_variant()?)?;
                     seen[index] = true;
                 }
-                None => {
-                    object_builder.insert_bytes(field_name, value);
+                Err(_) => {
+                    if check_adjacent_names && i > 0 && object.field_name(i - 1)? == field_name {
+                        return Err(duplicate_field_name(field_name));
+                    }
+                    object_builder.insert_encoded(object.field_id(i)?, field.bytes()?)?;
                     partially_shredded = true;
                 }
             }
@@ -2349,6 +2379,54 @@ mod tests {
         let value_field3 = result3.value_column();
         assert!(value_field3.is_null(0)); // fully shredded, no remaining fields
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_shredding_schema_with_duplicate_field_names_errors() {
+        let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"a": 1}"#]));
+        let input = crate::json_to_variant(&json).unwrap();
+        let as_type = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("a", DataType::Int64, true),
+        ]));
+        let err = shred_variant(&input, &as_type).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument error: Duplicate field name: a"
+        );
+    }
+
+    #[test]
+    fn test_object_with_duplicate_field_names_errors() -> Result<()> {
+        // Unsorted dictionaries ["a"] and ["a", "a"]; only an unsorted dictionary may repeat a name
+        let metadata_a: &[u8] = &[0x01, 1, 0, 1, b'a'];
+        let metadata_aa: &[u8] = &[0x01, 2, 0, 1, 2, b'a', b'a'];
+        // {"a": 0i8, "a": 1i8}, via field ids [0, 0] and [0, 1]
+        let same_ids: &[u8] = &[0x02, 2, 0, 0, 0, 2, 4, 0x0C, 0, 0x0C, 1];
+        let distinct_ids: &[u8] = &[0x02, 2, 0, 1, 0, 2, 4, 0x0C, 0, 0x0C, 1];
+
+        for (metadata, value) in [(metadata_a, same_ids), (metadata_aa, distinct_ids)] {
+            // Full validation rejects the duplicate, but shredding only validates shallowly
+            assert!(Variant::try_new(metadata, value).is_err());
+            let input = VariantArray::from_parts(
+                Arc::new(BinaryViewArray::from_iter_values([metadata])),
+                Arc::new(BinaryViewArray::from_iter_values([value])),
+                None,
+                None,
+            );
+            // The duplicate is either shredded ("a") or left unshredded ("b")
+            for path in ["a", "b"] {
+                let as_type = ShreddedSchemaBuilder::default()
+                    .with_path(path, &DataType::Int8)?
+                    .build();
+                let err = shred_variant(&input, &as_type).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "Invalid argument error: Duplicate field name: a"
+                );
+            }
+        }
         Ok(())
     }
 

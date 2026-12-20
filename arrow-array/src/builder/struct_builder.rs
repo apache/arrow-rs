@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::StructArray;
 use crate::builder::*;
@@ -618,6 +605,14 @@ mod tests {
                 DataType::Timestamp(TimeUnit::Millisecond, Some("+00:00".into())),
                 false,
             ),
+            Field::new_map(
+                "f3",
+                "entries",
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::Int32, true),
+                true,
+                false,
+            ),
         ]);
         let mut builder = StructBuilder::from_fields(fields.clone(), 1);
         builder
@@ -628,12 +623,18 @@ mod tests {
             .field_builder::<TimestampMillisecondBuilder>(1)
             .unwrap()
             .append_value(1);
+        builder
+            .field_builder::<MapBuilder<Box<dyn ArrayBuilder>, Box<dyn ArrayBuilder>>>(2)
+            .unwrap()
+            .append(true)
+            .unwrap();
         builder.append(true);
         let array = builder.finish();
 
         assert_eq!(array.data_type(), &DataType::Struct(fields.clone()));
         assert_eq!(array.column(0).data_type(), fields[0].data_type());
         assert_eq!(array.column(1).data_type(), fields[1].data_type());
+        assert_eq!(array.column(2).data_type(), fields[2].data_type());
     }
 
     #[test]
