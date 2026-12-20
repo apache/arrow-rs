@@ -538,8 +538,9 @@ impl VariantArray {
     /// for composite values and is unchanged for values that can be borrowed
     /// directly. It can be reused after the returned value is dropped.
     ///
-    /// For reading many rows, [`crate::unshred_variant()`] avoids repeatedly
-    /// initializing the recursive row builders.
+    /// Use this accessor for a single row. For reading many rows, call
+    /// [`crate::unshred_variant()`] once and read the resulting array to avoid
+    /// repeatedly initializing the recursive row builders.
     ///
     /// # Example
     /// ```
@@ -560,8 +561,10 @@ impl VariantArray {
     /// ```
     ///
     /// # Errors
-    /// Returns an error for an out-of-bounds index, an array-level null row,
-    /// invalid shredded data, or a conversion error from [`Self::try_value`].
+    /// Returns an error for an out-of-bounds index, invalid shredded data, or
+    /// a conversion error from [`Self::try_value`]. In contrast to
+    /// [`Self::try_value`], this method checks for array-level nulls and
+    /// returns an error for a null row.
     ///
     /// # Panics
     /// Has the same validation requirements as [`Self::try_value`] and
@@ -599,6 +602,8 @@ impl VariantArray {
         }
 
         let row = crate::unshred_variant(&self.slice(index, 1))?;
+        // Unshredding preserves the metadata dictionary and encodes field IDs
+        // against it; borrow those bytes from self, not the temporary row.
         let metadata = binary_array_value(self.metadata.as_ref(), index).ok_or_else(|| {
             ArrowError::InvalidArgumentError("metadata field must be a binary-like array".into())
         })?;
