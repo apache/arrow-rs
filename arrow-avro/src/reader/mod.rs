@@ -1368,6 +1368,10 @@ impl ReaderBuilder {
 /// * [`Iterator<Item = Result<RecordBatch, ArrowError>>`], and
 /// * `RecordBatchReader`, guaranteeing a consistent schema across all produced batches.
 ///
+/// Once the iterator returns an error it is finished, and later calls to `next` return `None`.
+/// While iterating, an [`std::io::ErrorKind::Interrupted`] error from the source is retried;
+/// any other I/O error, including [`std::io::ErrorKind::WouldBlock`], ends the reader.
+///
 #[derive(Debug)]
 pub struct Reader<R: BufRead> {
     reader: R,
@@ -1400,7 +1404,12 @@ impl<R: BufRead> Reader<R> {
         'outer: while !self.finished && !self.decoder.batch_is_full() {
             // Bytes left in a block after its last record are not decoded.
             while self.block_count == 0 {
-                let buf = self.reader.fill_buf()?;
+                let buf = match self.reader.fill_buf() {
+                    Ok(buf) => buf,
+                    // `Interrupted` is not fatal for `std::io::Read`, so read again.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 if buf.is_empty() {
                     self.finished = true;
                     break 'outer;
