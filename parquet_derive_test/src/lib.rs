@@ -118,7 +118,6 @@ mod tests {
     use chrono::SubsecRound;
     use std::{env, fs, io::Write, sync::Arc};
 
-    use aliased_result::ARecord;
     use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
     use parquet::{
         file::writer::SerializedFileWriter,
@@ -126,30 +125,6 @@ mod tests {
         schema::parser::parse_message_type,
     };
     use parquet_derive::{ParquetRecordReader, ParquetRecordWriter};
-
-    mod aliased_result {
-        use super::{ParquetRecordReader, ParquetRecordWriter};
-
-        // This is the normal pattern that raised this issue
-        // pub type Result = std::result::Result<(), Box<dyn std::error::Error>>;
-
-        // not an actual result type
-        // Used here only to make the harder.
-        pub type Result = ();
-
-        #[derive(ParquetRecordReader, ParquetRecordWriter, Debug)]
-        pub struct ARecord {
-            pub bool: bool,
-            pub string: String,
-        }
-
-        impl ARecord {
-            pub fn do_nothing(&self) -> Result {}
-            pub fn validate(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
-                Ok(())
-            }
-        }
-    }
 
     #[test]
     fn test_parquet_derive_hello() {
@@ -452,7 +427,31 @@ mod tests {
         // Issue 7547, Where aliasing the `Result` led to
         // a collision with the macro internals of derive ParquetRecordReader
 
-        let foo = ARecord {
+        mod aliased_result {
+            // This is the normal pattern that raised this issue
+            // pub type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+            // not an actual result type
+            // Used here only to make the harder.
+            pub type Result = ();
+
+            #[derive(
+                parquet_derive::ParquetRecordReader, parquet_derive::ParquetRecordWriter, Debug,
+            )]
+            pub struct ARecord {
+                pub bool: bool,
+                pub string: String,
+            }
+
+            impl ARecord {
+                pub fn do_nothing(&self) -> Result {}
+                pub fn validate(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+                    Ok(())
+                }
+            }
+        }
+
+        let foo = aliased_result::ARecord {
             bool: true,
             string: "test".to_string(),
         };

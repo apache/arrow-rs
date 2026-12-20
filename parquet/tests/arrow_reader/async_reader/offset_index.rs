@@ -13,13 +13,13 @@ use parquet::file::metadata::ParquetMetaDataWriter;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use std::fs::File as StdFile;
 use tempfile::TempDir;
-use tokio::fs::File as TokioFile;
+use tokio::fs::File;
 
 #[tokio::test]
 async fn non_empty_offset_index_doesnt_panic_in_read_row_group() {
     let testdata = arrow::util::test_util::parquet_test_data();
     let path = format!("{testdata}/alltypes_tiny_pages.parquet");
-    let mut file = TokioFile::open(&path).await.unwrap();
+    let mut file = File::open(&path).await.unwrap();
     let file_size = file.metadata().await.unwrap().len();
     let metadata = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Required)
@@ -56,7 +56,7 @@ async fn empty_offset_index_doesnt_panic_in_column_chunks() {
 
     let testdata = arrow::util::test_util::parquet_test_data();
     let path = format!("{testdata}/alltypes_plain.parquet");
-    let mut file = TokioFile::open(&path).await.unwrap();
+    let mut file = File::open(&path).await.unwrap();
     let file_size = file.metadata().await.unwrap().len();
     let metadata = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Required)
