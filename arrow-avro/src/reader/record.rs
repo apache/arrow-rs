@@ -81,7 +81,27 @@ pub(crate) struct RecordDecoder {
     schema: SchemaRef,
     fields: Vec<Decoder>,
     projector: Option<Projector>,
+    is_zero_width: bool,
     row_count: usize,
+}
+
+fn writer_is_zero_width(data_type: &AvroDataType) -> bool {
+    match &data_type.resolution {
+        Some(ResolutionInfo::Union(info)) if info.writer_is_union => false,
+        // The reader may add nullability or default fields without changing the wire format.
+        Some(ResolutionInfo::Record(record)) => record.writer_fields.iter().all(|field| {
+            let (ResolvedField::ToReader(_, ty) | ResolvedField::Skip(ty)) = field;
+            writer_is_zero_width(ty)
+        }),
+        _ if data_type.nullability().is_some() => false,
+        _ => match data_type.codec() {
+            Codec::Null => true,
+            Codec::Struct(fields) => fields
+                .iter()
+                .all(|field| writer_is_zero_width(field.data_type())),
+            _ => false,
+        },
+    }
 }
 
 impl RecordDecoder {
@@ -124,6 +144,7 @@ impl RecordDecoder {
                     schema: Arc::new(ArrowSchema::new(arrow_fields)),
                     fields: encodings,
                     projector,
+                    is_zero_width: writer_is_zero_width(data_type),
                     row_count: 0,
                 })
             }
@@ -136,6 +157,11 @@ impl RecordDecoder {
     /// Returns the decoder's `SchemaRef`
     pub(crate) fn schema(&self) -> &SchemaRef {
         &self.schema
+    }
+
+    /// Whether the writer's records can be decoded without any body bytes.
+    pub(crate) fn is_zero_width(&self) -> bool {
+        self.is_zero_width
     }
 
     /// Decode `count` records from `buf`
