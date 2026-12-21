@@ -993,6 +993,7 @@ mod tests {
     use arrow_buffer::{Buffer, ScalarBuffer};
 
     use super::*;
+    use arrow_schema::{DataType::*, Field};
 
     #[test]
     fn test_null_dict() {
@@ -1118,8 +1119,6 @@ mod tests {
 
     #[test]
     fn test_supports_distinct() {
-        use arrow_schema::{DataType::*, Field};
-
         assert!(supports_distinct(&Int32));
         assert!(supports_distinct(&Float64));
         assert!(supports_distinct(&Utf8));

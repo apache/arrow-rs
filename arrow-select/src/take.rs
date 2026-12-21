@@ -3385,6 +3385,28 @@ mod tests {
     }
 
     #[test]
+    fn test_take_list_dictionary_with_more_values_than_keys_can_index() {
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..129));
+        let list = |keys: Vec<i8>| {
+            let dictionary = DictionaryArray::new(Int8Array::from(keys), Arc::clone(&values));
+            let field = Arc::new(Field::new_list_field(dictionary.data_type().clone(), true));
+            ListArray::new(
+                field,
+                OffsetBuffer::from_lengths([2, 2]),
+                Arc::new(dictionary),
+                None,
+            )
+        };
+        let taken = take(
+            &list(vec![0, 1, 2, 127]),
+            &UInt32Array::from(vec![1, 0]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(taken.as_ref(), &list(vec![2, 127, 0, 1]) as &dyn Array);
+    }
+
+    #[test]
     fn test_take_large_list() {
         test_take_list!(i64, LargeList, LargeListArray);
     }

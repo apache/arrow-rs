@@ -795,7 +795,9 @@ impl<'a> MutableArrayData<'a> {
                             next_offset += dict_len;
                         }
 
-                        build_extend_dictionary(array, offset, offset + dict_len)
+                        // Shared dictionary values keep their original keys.
+                        let max = if dict_concat { offset + dict_len } else { 0 };
+                        build_extend_dictionary(array, offset, max)
                             .ok_or(ArrowError::DictionaryKeyOverflowError)
                     })
                     .collect();
@@ -1080,7 +1082,7 @@ impl<'a> MutableArrayData<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use arrow_schema::Field;
+    use arrow_schema::{Field, UnionFields, UnionMode};
     use std::sync::Arc;
 
     fn int64_array_data(values: Vec<i64>) -> ArrayData {
@@ -1291,8 +1293,6 @@ mod test {
 
     #[test]
     fn test_try_extend_nulls_empty_union() {
-        use arrow_schema::{UnionFields, UnionMode};
-
         for mode in [UnionMode::Sparse, UnionMode::Dense] {
             let mut builder = ArrayData::builder(DataType::Union(UnionFields::empty(), mode))
                 .len(0)
@@ -1319,8 +1319,6 @@ mod test {
 
     #[test]
     fn test_try_extend_nulls_union_uses_nullable_field() {
-        use arrow_schema::{Field, UnionFields};
-
         let fields = UnionFields::try_new(
             vec![0, 1],
             vec![
@@ -1365,8 +1363,6 @@ mod test {
 
     #[test]
     fn test_try_extend_nulls_union_without_nullable_fields() {
-        use arrow_schema::{Field, UnionFields};
-
         let fields = UnionFields::try_new(
             vec![0],
             vec![Field::new("non_nullable", DataType::Int32, false)],

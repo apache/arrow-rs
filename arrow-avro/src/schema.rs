@@ -493,10 +493,9 @@ impl AvroSchema {
 
     /// Build Avro JSON from an Arrow [`ArrowSchema`], applying the given null‑union order and optionally stripping internal Arrow metadata.
     ///
-    /// If the input Arrow schema already contains Avro JSON in
-    /// [`SCHEMA_METADATA_KEY`], that JSON is returned verbatim to preserve
-    /// the exact header encoding alignment; otherwise, a new JSON is generated
-    /// honoring `null_union_order` at **all nullable sites**.
+    /// If `strip_metadata` is false and the input Arrow schema contains Avro JSON
+    /// in [`SCHEMA_METADATA_KEY`], that JSON is returned verbatim. Otherwise, a new
+    /// JSON is generated honoring `null_order` at **all nullable sites**.
     pub(crate) fn from_arrow_with_options(
         schema: &ArrowSchema,
         options: Option<AvroSchemaOptions>,

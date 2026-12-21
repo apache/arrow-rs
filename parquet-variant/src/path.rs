@@ -210,6 +210,7 @@ impl From<usize> for VariantPathElement<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use VariantPathElement::Field;
 
     #[test]
     fn test_variant_path_empty() {
@@ -339,8 +340,6 @@ mod tests {
 
     #[test]
     fn test_variant_path_bracket_field_ownership() {
-        use VariantPathElement::Field;
-
         let path = VariantPath::try_from(r#"[""]["plain"]["escaped\]field"]['a]b']"#).unwrap();
 
         assert!(matches!(

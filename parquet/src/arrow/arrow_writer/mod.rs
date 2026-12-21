@@ -44,7 +44,7 @@ use crate::file::properties::{WriterProperties, WriterPropertiesPtr};
 use crate::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use crate::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
 use crate::schema::types::{ColumnDescPtr, SchemaDescriptor};
-use levels::{ArrayLevels, calculate_array_levels};
+pub(crate) use levels::{ArrayLevels, calculate_array_levels};
 
 mod byte_array;
 mod levels;
@@ -1116,12 +1116,7 @@ impl ArrowColumnWriter {
     ) -> Result<()> {
         let levels = &col.0;
         levels.validate()?;
-        let chunks = chunker.get_arrow_chunks(
-            levels.def_level_data().as_ref(),
-            levels.rep_level_data().as_ref(),
-            levels.array(),
-            levels.non_null_indices(),
-        )?;
+        let chunks = chunker.get_arrow_chunks(levels)?;
 
         let num_chunks = chunks.len();
         for (i, chunk) in chunks.iter().enumerate() {
@@ -2358,17 +2353,25 @@ mod tests {
     use arrow_schema::Fields;
     use arrow_select::concat::concat;
 
+    use crate::arrow::ArrowSchemaConverter;
+    use crate::basic::PageType;
     use crate::basic::{Encoding, EncodingMask};
+    use crate::basic::{LogicalType, Repetition, Type as PhysicalType};
     use crate::data_type::AsBytes;
+    use crate::data_type::{ByteArray, ByteArrayType};
+    use crate::file::metadata::ParquetMetaDataOptions;
     use crate::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
     use crate::file::properties::{
         BloomFilterPosition, EnabledStatistics, ReaderProperties, WriterVersion,
     };
     use crate::file::serialized_reader::ReadOptionsBuilder;
+    use crate::file::writer::SerializedFileWriter;
     use crate::file::{
         reader::{FileReader, SerializedFileReader},
         statistics::Statistics,
     };
+    use crate::schema::types::Type as SchemaType;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     /// A [`PageStore`] that allocates *sparse, non-contiguous* handles and keeps
     /// blobs in a `HashMap` — nothing like the default `Vec<Bytes>`. Used to
@@ -2588,9 +2591,6 @@ mod tests {
     /// produced by the column-at-a-time `SerializedFileWriter`.
     #[test]
     fn dictionary_page_encoding_stats_lists_dictionary_first() {
-        use crate::basic::PageType;
-        use crate::file::metadata::ParquetMetaDataOptions;
-
         // A low-cardinality column so it stays dictionary-encoded, with enough
         // rows to emit at least one data page in addition to the dictionary page.
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
@@ -5053,8 +5053,6 @@ mod tests {
 
     #[test]
     fn test_dictionary_array_writes_same_file_as_its_values() {
-        use rand::{RngExt, SeedableRng, rngs::StdRng};
-
         let mut rng = StdRng::seed_from_u64(42);
         let write = |arrays: &[ArrayRef]| {
             let schema = Arc::new(Schema::new(vec![Field::new(
@@ -6308,9 +6306,6 @@ mod tests {
 
     #[test]
     fn arrow_column_chunk_close_mut_drops_column_index() {
-        use crate::arrow::ArrowSchemaConverter;
-        use crate::file::writer::SerializedFileWriter;
-
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
         let props = Arc::new(
             WriterProperties::builder()
@@ -6619,10 +6614,6 @@ mod tests {
     /// and `FixedSizeBinaryArray` (which already worked correctly).
     #[test]
     fn test_decimal_byte_array_statistics_signed_comparison() {
-        use crate::basic::{LogicalType, Repetition, Type as PhysicalType};
-        use crate::data_type::{ByteArray, ByteArrayType};
-        use crate::schema::types::Type as SchemaType;
-
         // 1-byte two's-complement decimal values: -1, 0, 1
         const VALUES: [&[u8]; 3] = [&[0xffu8], &[0x00], &[0x01]];
 

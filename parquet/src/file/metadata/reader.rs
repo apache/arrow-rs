@@ -1365,6 +1365,7 @@ fn dictionary_page_byte_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::metadata::page_index::PageIndexProvider;
     use crate::file::reader::Length;
     use crate::util::test_common::file_util::get_test_file;
     use std::ops::Range;
@@ -1512,8 +1513,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // Takes too long
     fn test_read_page_index_and_finish() {
-        use crate::file::metadata::page_index::PageIndexProvider;
-
         let file = get_test_file("alltypes_tiny_pages.parquet");
         let metadata = ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Required)
@@ -1606,6 +1605,7 @@ mod async_tests {
     use tempfile::NamedTempFile;
 
     use crate::arrow::ArrowWriter;
+    use crate::file::metadata::page_index::PageIndexProvider;
     use crate::file::properties::WriterProperties;
     use crate::file::reader::Length;
     use crate::util::test_common::file_util::get_test_file;
@@ -1665,8 +1665,6 @@ mod async_tests {
 
     #[tokio::test]
     async fn test_load_page_index_and_finish() {
-        use crate::file::metadata::page_index::PageIndexProvider;
-
         let mut file = get_test_file("alltypes_tiny_pages.parquet");
         let metadata = ParquetMetaDataReader::new()
             .parse_and_finish(&file)

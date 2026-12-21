@@ -501,6 +501,10 @@ mod test {
     use std::sync::Arc;
 
     use super::ProjectionMask;
+    use crate::file::metadata::page_index::PageIndexProvider;
+    use crate::file::page_index::{
+        column_index::ColumnIndexMetaData, offset_index::OffsetIndexMetaData,
+    };
 
     #[test]
     // Reproducer for https://github.com/apache/arrow-rs/issues/6464
@@ -648,11 +652,6 @@ mod test {
 
     #[test]
     fn test_metadata_read_write_roundtrip_custom_page_index() {
-        use crate::file::metadata::page_index::PageIndexProvider;
-        use crate::file::page_index::{
-            column_index::ColumnIndexMetaData, offset_index::OffsetIndexMetaData,
-        };
-
         /// A custom provider that forwards to another provider
         #[derive(Debug)]
         struct Forward(Arc<dyn PageIndexProvider>);
