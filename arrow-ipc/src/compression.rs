@@ -143,11 +143,32 @@ pub type CompressionContext = IpcWriteContext;
 pub struct DecompressionContext {
     #[cfg(feature = "zstd")]
     decompressor: Option<zstd::bulk::Decompressor<'static>>,
+    /// Decompressed bytes still allowed, `None` for no limit
+    remaining: Option<usize>,
 }
 
 impl DecompressionContext {
     pub(crate) fn new() -> Self {
         Default::default()
+    }
+
+    /// Limit the total decompressed size of the buffers decompressed through this context
+    pub(crate) fn set_max_decompressed_bytes(&mut self, max: Option<usize>) {
+        self.remaining = max;
+    }
+
+    /// Counts `len` decompressed bytes against the limit, or errors if they would pass it
+    fn reserve(&mut self, len: usize) -> Result<(), ArrowError> {
+        let Some(remaining) = &mut self.remaining else {
+            return Ok(());
+        };
+        *remaining = remaining.checked_sub(len).ok_or_else(|| {
+            ArrowError::IpcError(format!(
+                "Decompressed buffer of {len} bytes exceeds the {remaining} bytes left of the \
+                 maximum decompressed size"
+            ))
+        })?;
+        Ok(())
     }
 
     #[cfg(feature = "zstd")]
@@ -164,6 +185,7 @@ impl Default for DecompressionContext {
         DecompressionContext {
             #[cfg(feature = "zstd")]
             decompressor: None,
+            remaining: None,
         }
     }
 }
@@ -290,6 +312,7 @@ impl CompressionCodec {
         } else if let Ok(decompressed_length) = usize::try_from(decompressed_length) {
             // decompress data using the codec
             let input_data = &input[(LENGTH_OF_PREFIX_DATA as usize)..];
+            context.reserve(decompressed_length)?;
             let v = self.decompress(input_data, decompressed_length, context)?;
             Buffer::from_vec(v)
         } else {

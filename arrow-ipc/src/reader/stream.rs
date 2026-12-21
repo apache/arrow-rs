@@ -12,7 +12,9 @@ use arrow_data::UnsafeFlag;
 use arrow_schema::{ArrowError, SchemaRef};
 
 use crate::convert::MessageBuffer;
-use crate::reader::{MAX_PREALLOC_BYTES, RecordBatchDecoder, read_dictionary_impl};
+use crate::reader::{
+    DecodeOptions, MAX_PREALLOC_BYTES, RecordBatchDecoder, read_dictionary_with_options,
+};
 use crate::{CONTINUATION_MARKER, MessageHeader};
 
 /// A low-level interface for reading [`RecordBatch`] data from a stream of bytes
@@ -35,6 +37,9 @@ pub struct StreamDecoder {
     /// See [`StreamDecoder::with_skip_validation`] for details.
     ///
     skip_validation: UnsafeFlag,
+    /// Limit on the decompressed size of each message, see
+    /// [`StreamDecoder::with_max_decompressed_bytes`]
+    max_decompressed_bytes: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -111,6 +116,15 @@ impl StreamDecoder {
     /// For example, DataFusion uses this when reading spill files it wrote itself.
     pub unsafe fn with_skip_validation(mut self, skip_validation: bool) -> Self {
         unsafe { self.skip_validation.set(skip_validation) };
+        self
+    }
+
+    /// Limit the total decompressed size, in bytes, of the compressed buffers of each message
+    /// read (default: `None`, no limit)
+    ///
+    /// See [`RecordBatchDecoder::with_max_decompressed_bytes`] for details.
+    pub fn with_max_decompressed_bytes(mut self, max_decompressed_bytes: Option<usize>) -> Self {
+        self.max_decompressed_bytes = max_decompressed_bytes;
         self
     }
 
@@ -250,6 +264,7 @@ impl StreamDecoder {
                             )?
                             .with_require_alignment(self.require_alignment)
                             .with_skip_validation(self.skip_validation.clone())
+                            .with_max_decompressed_bytes(self.max_decompressed_bytes)
                             .read_record_batch()?;
                             self.state = DecoderState::default();
                             return Ok(Some(batch));
@@ -259,14 +274,18 @@ impl StreamDecoder {
                             let schema = self.schema.as_deref().ok_or_else(|| {
                                 ArrowError::IpcError("Missing schema".to_string())
                             })?;
-                            read_dictionary_impl(
+                            let options = DecodeOptions {
+                                require_alignment: self.require_alignment,
+                                skip_validation: self.skip_validation.clone(),
+                                max_decompressed_bytes: self.max_decompressed_bytes,
+                            };
+                            read_dictionary_with_options(
                                 &body,
                                 dictionary,
                                 schema,
                                 &mut self.dictionaries,
                                 &version,
-                                self.require_alignment,
-                                self.skip_validation.clone(),
+                                &options,
                             )?;
                             self.state = DecoderState::default();
                         }
@@ -404,8 +423,9 @@ impl BufferStreamReader {
 
     /// Create a reader using the provided [`StreamDecoder`].
     ///
-    /// This allows configuring [`StreamDecoder::with_require_alignment`] and
-    /// [`StreamDecoder::with_skip_validation`] before decoding, including the
+    /// This allows configuring [`StreamDecoder::with_require_alignment`],
+    /// [`StreamDecoder::with_skip_validation`] and
+    /// [`StreamDecoder::with_max_decompressed_bytes`] before decoding, including the
     /// dictionaries and first record batch that may be decoded during construction.
     ///
     /// ```
