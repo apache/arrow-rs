@@ -422,12 +422,28 @@ fn compress_lz4(
 #[cfg(feature = "lz4")]
 fn decompress_lz4(input: &[u8], decompressed_size: usize) -> Result<Vec<u8>, ArrowError> {
     match decompress_lz4_blocks(input, decompressed_size) {
-        Some(result) => result,
-        // A frame this does not take apart itself: linked blocks, a block or content checksum,
-        // or a dictionary. Independent blocks with no checksums are what every Arrow writer
-        // produces, so the rest take the streaming decoder rather than more parsing here.
-        None => decompress_lz4_streaming(input, decompressed_size),
+        FastDecode::Decoded(output) => Ok(output),
+        FastDecode::Malformed(e) => Err(e),
+        // A frame the direct decode does not take apart itself: linked blocks, a block or
+        // content checksum, or a dictionary. Independent blocks with no checksums are what every
+        // Arrow writer produces, so the rest take the streaming decoder rather than more parsing
+        // here.
+        FastDecode::Unsupported => decompress_lz4_streaming(input, decompressed_size),
     }
+}
+
+/// What [`decompress_lz4_blocks`] made of a frame.
+///
+/// A frame it declines is not thereby malformed, so the two outcomes it does not decode are kept
+/// apart: one sends the frame to the streaming decoder, the other is an error for the caller.
+#[cfg(feature = "lz4")]
+enum FastDecode {
+    /// A frame of the shape the direct block decode handles, decoded.
+    Decoded(Vec<u8>),
+    /// A frame of that shape, but malformed.
+    Malformed(ArrowError),
+    /// A frame outside that shape; the streaming decoder takes it.
+    Unsupported,
 }
 
 /// Decodes a frame of independent blocks straight into its output buffer.
@@ -440,17 +456,15 @@ fn decompress_lz4(input: &[u8], decompressed_size: usize) -> Result<Vec<u8>, Arr
 /// with a decoder of its own.
 ///
 /// None of that is needed here: the blocks decompress one after another straight into the output,
-/// with no scratch buffer and nothing zeroed beyond the output itself. Returns `None` for a frame
-/// outside the shape it handles, which the caller sends to the streaming decoder.
+/// with no scratch buffer and nothing zeroed beyond the output itself. Returns
+/// [`FastDecode::Unsupported`] for a frame outside the shape it handles, which the caller sends
+/// to the streaming decoder.
 ///
 /// Like the streaming path, this never sizes the output from `decompressed_size` alone: that
 /// length comes from the IPC prefix, which is untrusted, so the output starts at no more than
 /// `MAX_PREALLOC_BYTES` and grows only as the blocks fill it.
 #[cfg(feature = "lz4")]
-fn decompress_lz4_blocks(
-    input: &[u8],
-    decompressed_size: usize,
-) -> Option<Result<Vec<u8>, ArrowError>> {
+fn decompress_lz4_blocks(input: &[u8], decompressed_size: usize) -> FastDecode {
     const MAGIC: u32 = 0x184D2204;
     const VERSION: u8 = 0b01;
     const INDEPENDENT_BLOCKS: u8 = 0b0010_0000;
@@ -459,22 +473,25 @@ fn decompress_lz4_blocks(
     const CONTENT_CHECKSUM: u8 = 0b0000_0100;
     const DICTIONARY_ID: u8 = 0b0000_0001;
 
-    if input.len() < 7 || u32::from_le_bytes(input[0..4].try_into().ok()?) != MAGIC {
-        return None;
+    let Some(magic) = input.first_chunk::<4>() else {
+        return FastDecode::Unsupported;
+    };
+    if input.len() < 7 || u32::from_le_bytes(*magic) != MAGIC {
+        return FastDecode::Unsupported;
     }
     let flg = input[4];
     if flg >> 6 != VERSION
         || flg & INDEPENDENT_BLOCKS == 0
         || flg & (BLOCK_CHECKSUM | CONTENT_CHECKSUM | DICTIONARY_ID) != 0
     {
-        return None;
+        return FastDecode::Unsupported;
     }
     // Magic, FLG, BD, the content size when the frame carries one, then the header checksum. The
     // checksum is left to the blocks and to the caller's length check: a header corrupt enough to
     // matter cannot also describe blocks that decode to exactly the expected size.
     let at = 6 + if flg & CONTENT_SIZE != 0 { 8 } else { 0 } + 1;
     if input.len() < at {
-        return None;
+        return FastDecode::Unsupported;
     }
     // The maximum size a single block of this frame may decompress to. A block size the format
     // does not define goes to the streaming decoder along with the other shapes declined above.
@@ -483,15 +500,13 @@ fn decompress_lz4_blocks(
         5 => 256 * 1024,
         6 => 1024 * 1024,
         7 => 4 * 1024 * 1024,
-        _ => return None,
+        _ => return FastDecode::Unsupported,
     };
 
-    Some(decode_independent_blocks(
-        input,
-        at,
-        decompressed_size,
-        block_max,
-    ))
+    match decode_independent_blocks(input, at, decompressed_size, block_max) {
+        Ok(output) => FastDecode::Decoded(output),
+        Err(e) => FastDecode::Malformed(e),
+    }
 }
 
 #[cfg(feature = "lz4")]
