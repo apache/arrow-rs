@@ -535,6 +535,15 @@ fn decode_independent_blocks(
             break;
         }
         let len = (word & !LZ4_UNCOMPRESSED_BLOCK) as usize;
+        // The format caps a block's encoded length at the frame's declared maximum, compressed
+        // or stored alike, so past it the blocks are not the ones the header describes. Checked
+        // here rather than left to the decode: a compressed block over the maximum can still
+        // decompress into the room the maximum allows.
+        if len > block_max {
+            return Err(corrupt(
+                "a block's encoded length exceeds the declared block maximum",
+            ));
+        }
         let block = input
             .get(at..at + len)
             .ok_or_else(|| corrupt("a block runs past its end"))?;
@@ -552,13 +561,9 @@ fn decode_independent_blocks(
         let dst = &mut output[written..written + room];
 
         if word & LZ4_UNCOMPRESSED_BLOCK != 0 {
-            let dst = match dst.get_mut(..len) {
-                Some(dst) => dst,
-                // The block does not fit. Which promise it breaks depends on which limit `room`
-                // was capped by: the advertised size, or the frame's own declared block maximum.
-                None if len > remaining => return Err(exceeds()),
-                None => return Err(corrupt("a block exceeds the declared block maximum")),
-            };
+            // `len` is within the block maximum, so `room` can only be short of it where the
+            // advertised size capped it: the frame holds more than the IPC prefix said.
+            let dst = dst.get_mut(..len).ok_or_else(exceeds)?;
             dst.copy_from_slice(block);
             written += len;
         } else {
@@ -767,6 +772,40 @@ mod tests {
             .decompress(compressed.as_slice(), input.len(), &mut context)
             .unwrap();
         assert_eq!(input.as_slice(), result.as_slice());
+    }
+
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_lz4_decompression_rejects_a_block_over_the_declared_maximum() {
+        use lz4_flex::frame::{BlockMode, BlockSize, FrameEncoder, FrameInfo};
+
+        let mut info = FrameInfo::new();
+        info.block_size = BlockSize::Max64KB;
+        info.block_mode = BlockMode::Independent;
+        // An empty frame, for the header it declares; its end mark gives way to the block below.
+        let empty = FrameEncoder::with_frame_info(info, Vec::new())
+            .finish()
+            .unwrap();
+        let header = &empty[..empty.len() - 4];
+
+        // A block of nothing but literals: 65_793 bytes encoded for 65_535 decoded. One byte over
+        // the 64 KiB maximum the header declares, yet small enough decoded to fit the output, so
+        // nothing downstream of the block length catches it.
+        const LITERALS: usize = 65_535;
+        let mut block = vec![0xF0];
+        block.resize(block.len() + 256, 0xFF);
+        block.push((LITERALS - 15 - 255 * 256) as u8);
+        block.resize(block.len() + LITERALS, b'x');
+        assert_eq!(block.len(), 65_793);
+
+        let mut frame = header.to_vec();
+        frame.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&block);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+
+        super::CompressionCodec::Lz4Frame
+            .decompress(&frame, LITERALS, &mut Default::default())
+            .expect_err("a block over the declared maximum must be rejected");
     }
 
     #[test]
