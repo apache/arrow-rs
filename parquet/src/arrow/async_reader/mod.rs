@@ -1016,6 +1016,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
     use std::sync::{Arc, Mutex};
+    use tokio::fs::File;
 
     #[derive(Clone)]
     struct TestReader {
@@ -1239,7 +1240,6 @@ mod tests {
 
     #[tokio::test]
     async fn empty_offset_index_doesnt_panic_in_read_row_group() {
-        use tokio::fs::File;
         let testdata = arrow::util::test_util::parquet_test_data();
         let path = format!("{testdata}/alltypes_plain.parquet");
         let mut file = File::open(&path).await.unwrap();

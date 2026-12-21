@@ -1860,6 +1860,9 @@ mod tests {
     use super::*;
     use arrow_array::temporal_conversions::date32_to_datetime;
     use arrow_buffer::i256;
+    use num_bigint::BigInt;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
 
     /// Parses `s` without a precision check, for probing the native range
     fn parse_native<T: DecimalType>(s: &str, scale: i8) -> Result<T::Native, DecimalParseError> {
@@ -3678,10 +3681,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // Takes too long under Miri (adds ~1 hour to CI)
     fn test_parse_decimal_matches_bigint_reference() {
-        use num_bigint::BigInt;
-        use rand::rngs::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         /// Generates random decimal strings with a known exact value and checks
         /// that `parse_decimal` rounds them correctly or reports overflow
         fn check<T: DecimalType>(rng: &mut StdRng, iterations: usize)

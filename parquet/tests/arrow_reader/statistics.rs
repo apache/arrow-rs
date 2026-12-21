@@ -35,10 +35,15 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderBuilder, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
 use parquet::basic::ColumnOrder;
+use parquet::basic::SortOrder;
+use parquet::data_type::{Int32Type, Int96Type};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::statistics::{Statistics, ValueStatistics};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::Type as ParquetType;
 use parquet::schema::types::{SchemaDescPtr, SchemaDescriptor};
 
 #[derive(Debug, Default, Clone)]
@@ -374,10 +379,6 @@ fn int96_from_nanos(nanos: i128) -> parquet::data_type::Int96 {
 
 #[test]
 fn test_int96_timestamp_statistics() {
-    use parquet::data_type::Int96Type;
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::parser::parse_message_type;
-
     let min = i128::from(i64::MIN);
     let max = i128::from(i64::MAX);
     let nanos_per_day = 86_400_000_000_000;
@@ -564,11 +565,6 @@ fn test_int96_timestamp_statistics() {
 
 #[test]
 fn test_int96_statistics_column_orders() {
-    use parquet::basic::SortOrder;
-    use parquet::data_type::{Int32Type, Int96Type};
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::parser::parse_message_type;
-
     let file = tempfile::NamedTempFile::new().unwrap();
     let schema = Arc::new(
         parse_message_type(
@@ -734,8 +730,6 @@ fn test_int96_statistics_column_orders() {
 
 #[test]
 fn test_int96_unusable_statistics() {
-    use parquet::schema::parser::parse_message_type;
-
     let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(
         parse_message_type("message test { OPTIONAL INT96 ts; }").unwrap(),
     )));
@@ -798,8 +792,6 @@ fn test_int96_unusable_statistics() {
 
 #[test]
 fn test_int64_timestamp_one_sided_statistics() {
-    use parquet::schema::parser::parse_message_type;
-
     let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(
         parse_message_type("message test { OPTIONAL INT64 ts; }").unwrap(),
     )));
@@ -3050,7 +3042,6 @@ fn missing_null_counts_as_zero() {
 /// a schema with a single boolean column "b"
 fn bool_arrow_and_parquet_schema() -> (SchemaRef, SchemaDescPtr) {
     let arrow_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)]));
-    use parquet::schema::types::Type as ParquetType;
     let parquet_schema = ParquetType::group_type_builder("schema")
         .with_fields(vec![Arc::new(
             ParquetType::primitive_type_builder("a", parquet::basic::Type::INT32)

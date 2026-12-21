@@ -904,6 +904,8 @@ pub const DECIMAL_DEFAULT_SCALE: i8 = 10;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "serde")]
+    use std::collections::HashMap;
 
     #[test]
     fn test_union_contains_subset() {
@@ -969,8 +971,6 @@ mod tests {
     #[test]
     #[cfg(feature = "serde")]
     fn serde_struct_type() {
-        use std::collections::HashMap;
-
         let kv_array = [("k".to_string(), "v".to_string())];
         let field_metadata: HashMap<String, String> = kv_array.iter().cloned().collect();
 

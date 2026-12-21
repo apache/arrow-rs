@@ -600,6 +600,7 @@ mod test {
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow::compute::{CastOptions, cast};
     use arrow::datatypes::DataType::{Int16, Int32, Int64};
+    use arrow::datatypes::Int64Type;
     use arrow::datatypes::i256;
     use arrow::util::display::FormatOptions;
     use arrow_schema::ArrowError;
@@ -608,6 +609,7 @@ mod test {
         DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit, UnionFields, UnionMode,
     };
     use chrono::DateTime;
+    use chrono::NaiveDate;
     use parquet_variant::{
         EMPTY_VARIANT_METADATA_BYTES, Variant, VariantDecimal4, VariantDecimal8, VariantDecimal16,
         VariantDecimalType, VariantPath,
@@ -894,7 +896,6 @@ mod test {
         assert_eq!(result.len(), 4);
 
         // Expect the values are the same as the original values
-        use chrono::NaiveDate;
         let date1 = NaiveDate::from_ymd_opt(2025, 9, 17).unwrap();
         let date2 = NaiveDate::from_ymd_opt(2025, 9, 9).unwrap();
         assert_eq!(result.value(0), Variant::from(date1));
@@ -3136,11 +3137,6 @@ mod test {
 
     #[test]
     fn test_strict_cast_options_index_on_non_list_returns_null() {
-        use arrow::compute::CastOptions;
-        use arrow::datatypes::{DataType, Field};
-        use parquet_variant::VariantPath;
-        use std::sync::Arc;
-
         // Use existing test data that has Int32 typed_value at the top level.
         let variant_array = perfectly_shredded_int32_variant_array();
         let options = GetOptions {
@@ -5068,8 +5064,6 @@ mod test {
 
     #[test]
     fn test_variant_get_nested_list() {
-        use arrow::datatypes::Int64Type;
-
         let string_array: ArrayRef = Arc::new(StringArray::from(vec![
             "[[1, 2], [3]]",
             r#"[[4], "not a list", [5, 6]]"#,
