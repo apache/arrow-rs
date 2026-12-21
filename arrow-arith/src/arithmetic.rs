@@ -65,64 +65,44 @@ fn products_fit_i128(left: &[i128], right: &[i128]) -> bool {
 /// divisor once, and when the divisor and every product of `$left` and `$right` fit in `i128`,
 /// it multiplies and divides in `i128`. It matches on the divisor's variant before the loop, so
 /// the loop doesn't branch on it. A power of ten above 1 is never a power of two, so only
-/// `AddIndicator` gets its own arm
+/// `AddIndicator` gets its own arms
 macro_rules! with_fixed_point_round {
     ($left:expr, $right:expr, $divisor:expr, |$round:ident| $kernel:expr) => {{
         let divisor: i256 = $divisor;
+        let neg_abs_divisor = neg_abs(divisor);
+        let product = |a: i128, b: i128| i256::from_i128(a).wrapping_mul(i256::from_i128(b));
         let narrow = divisor
             .to_i128()
-            .filter(|_| products_fit_i128($left.values(), $right.values()));
-        if let Some(d) = narrow {
+            .filter(|_| products_fit_i128($left.values(), $right.values()))
+            .and_then(|d| Some((d, DivisorI128::new(d)?)));
+        if let Some((d, DivisorI128::AddIndicator(div))) = narrow {
             let neg_abs_d = neg_abs(d);
-            match DivisorI128::new(d) {
-                Some(DivisorI128::AddIndicator(div)) => {
-                    let $round = move |a: i128, b: i128| {
-                        let (q, r) = div.wrapping_div_rem(a.wrapping_mul(b));
-                        i256::from_i128(round_half_away(q, r, d, neg_abs_d))
-                    };
-                    $kernel
+            let $round = move |a: i128, b: i128| {
+                let (q, r) = div.wrapping_div_rem(a.wrapping_mul(b));
+                i256::from_i128(round_half_away(q, r, d, neg_abs_d))
+            };
+            $kernel
+        } else if let Some(DivisorI256::AddIndicator(div)) = DivisorI256::new(divisor) {
+            // Without the attribute, LLVM keeps this out of line in the checked kernel's loop,
+            // which costs a call for each value. Stable Rust accepts it on a block's tail
+            // expression but not on a closure bound with `let`
+            let $round = {
+                #[inline(always)]
+                move |a: i128, b: i128| {
+                    let (q, r) = div.wrapping_div_rem(product(a, b));
+                    round_half_away(q, r, divisor, neg_abs_divisor)
                 }
-                div => {
-                    let $round = move |a: i128, b: i128| {
-                        let p = a.wrapping_mul(b);
-                        let (q, r) = match div {
-                            Some(div) => div.wrapping_div_rem(p),
-                            None => (p.wrapping_div(d), p.wrapping_rem(d)),
-                        };
-                        i256::from_i128(round_half_away(q, r, d, neg_abs_d))
-                    };
-                    $kernel
-                }
-            }
+            };
+            $kernel
         } else {
-            let neg_abs_d = neg_abs(divisor);
-            let product = |a: i128, b: i128| i256::from_i128(a).wrapping_mul(i256::from_i128(b));
-            match DivisorI256::new(divisor) {
-                Some(DivisorI256::AddIndicator(div)) => {
-                    // Without the attribute, LLVM keeps this out of line in the checked kernel's
-                    // loop, which costs a call for each value. Stable Rust accepts it on a
-                    // block's tail expression but not on a closure bound with `let`
-                    let $round = {
-                        #[inline(always)]
-                        move |a: i128, b: i128| {
-                            let (q, r) = div.wrapping_div_rem(product(a, b));
-                            round_half_away(q, r, divisor, neg_abs_d)
-                        }
-                    };
-                    $kernel
-                }
-                div => {
-                    let $round = move |a: i128, b: i128| {
-                        let p = product(a, b);
-                        let (q, r) = match div {
-                            Some(div) => div.wrapping_div_rem(p),
-                            None => p.wrapping_div_rem(divisor),
-                        };
-                        round_half_away(q, r, divisor, neg_abs_d)
-                    };
-                    $kernel
-                }
-            }
+            // `multiply_fixed_point` and `multiply_fixed_point_checked` never get here. This arm
+            // keeps the result correct for other divisors, and for a variant that arrow-buffer
+            // may add later
+            let $round = move |a: i128, b: i128| {
+                let (q, r) = product(a, b).wrapping_div_rem(divisor);
+                round_half_away(q, r, divisor, neg_abs_divisor)
+            };
+            $kernel
         }
     }};
 }
