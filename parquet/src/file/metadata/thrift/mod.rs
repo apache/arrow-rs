@@ -529,7 +529,10 @@ fn read_column_metadata(
             14 => {
                 column.bloom_filter_offset = Some(i64::read_thrift(&mut *prot)?);
             }
-            15 => {
+            // Older writers (a Dremio parquet-mr 1.12.0 fork) used field 15 for a
+            // list<struct>. Today's IDL maps 15 to optional i32 bloom_filter_length.
+            // Skip a mismatched wire type so the rest of the footer stays in step.
+            15 if field_ident.field_type == FieldType::I32 => {
                 column.bloom_filter_length = Some(i32::read_thrift(&mut *prot)?);
             }
             16 if !skip_size_stats => {

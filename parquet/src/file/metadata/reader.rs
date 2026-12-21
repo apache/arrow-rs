@@ -1343,7 +1343,7 @@ fn dictionary_page_byte_range(
     if column_descriptor.physical_type() != crate::basic::Type::BYTE_ARRAY {
         return Ok(None);
     }
-    let Some(start) = column_metadata.dictionary_page_offset() else {
+    let Some(start) = column_metadata.usable_dictionary_page_offset() else {
         return Ok(None);
     };
     let start: u64 = start
@@ -1353,11 +1353,6 @@ fn dictionary_page_byte_range(
         .data_page_offset()
         .try_into()
         .map_err(|_| ParquetError::General("Data page offset is invalid".to_string()))?;
-    if end < start {
-        return Err(ParquetError::General(
-            "Data page offset precedes dictionary page offset".to_string(),
-        ));
-    }
 
     Ok(Some(start..end))
 }

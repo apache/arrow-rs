@@ -1148,16 +1148,32 @@ impl ColumnChunkMetaData {
         self.dictionary_page_offset
     }
 
+    /// Dictionary page offset if it is `> 0` and strictly before [`Self::data_page_offset`].
+    ///
+    /// Offset 0 is the Parquet magic (`PAR1`), not a page. Some writers recorded
+    /// `dictionary_page_offset = 0` even when the dictionary followed the magic
+    /// (ARROW-5322). An offset at or after the first data page is also ignored,
+    /// matching Arrow C++ `ComputeColumnChunkRange`.
+    pub(crate) fn usable_dictionary_page_offset(&self) -> Option<i64> {
+        let data_page_offset = self.data_page_offset();
+        match self.dictionary_page_offset() {
+            Some(offset) if offset > 0 && offset < data_page_offset => Some(offset),
+            _ => None,
+        }
+    }
+
     /// Returns the offset and length in bytes of the column chunk within the file
+    ///
+    /// Starts at the dictionary page when `dictionary_page_offset` is greater than 0
+    /// and less than `data_page_offset`; otherwise at `data_page_offset`.
     ///
     /// # Panics
     ///
     /// Panics if the column start offset or the compressed size is negative
     pub fn byte_range(&self) -> (u64, u64) {
-        let col_start = match self.dictionary_page_offset() {
-            Some(dictionary_page_offset) => dictionary_page_offset,
-            None => self.data_page_offset(),
-        };
+        let col_start = self
+            .usable_dictionary_page_offset()
+            .unwrap_or_else(|| self.data_page_offset());
         let col_len = self.compressed_size();
         assert!(
             col_start >= 0 && col_len >= 0,
@@ -2169,6 +2185,30 @@ mod tests {
         let col_chunk_res = read_column_chunk(&buf, column_descr).unwrap();
 
         assert_eq!(col_chunk_res, col_metadata);
+    }
+
+    #[test]
+    fn test_column_chunk_byte_range_dictionary_offset() {
+        let schema = get_test_schema_descr();
+        let column = |data_page_offset, dictionary_page_offset, compressed_size| {
+            ColumnChunkMetaData::builder(schema.column(0))
+                .set_data_page_offset(data_page_offset)
+                .set_dictionary_page_offset(dictionary_page_offset)
+                .set_total_compressed_size(compressed_size)
+                .build()
+                .unwrap()
+        };
+
+        // Dictionary before the first data page is the chunk start.
+        assert_eq!(column(40, Some(4), 100).byte_range(), (4, 100));
+        // No dictionary: start at the first data page.
+        assert_eq!(column(4, None, 40).byte_range(), (4, 40));
+        // Offset 0 is the Parquet magic, not a page (ARROW-5322).
+        assert_eq!(column(4, Some(0), 40).byte_range(), (4, 40));
+        // Equal to data_page_offset is not before it.
+        assert_eq!(column(4, Some(4), 40).byte_range(), (4, 40));
+        // After data_page_offset is ignored, matching Arrow C++.
+        assert_eq!(column(4, Some(50), 40).byte_range(), (4, 40));
     }
 
     #[test]

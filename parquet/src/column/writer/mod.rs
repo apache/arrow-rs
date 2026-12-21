@@ -2160,6 +2160,30 @@ mod tests {
 
     use super::*;
 
+    /// Column chunks in these tests start at offset 0. [`ColumnChunkMetaData::byte_range`]
+    /// ignores a dictionary offset of 0 (the Parquet magic), so rewrite the data
+    /// offset to include a relative dictionary.
+    fn serialized_page_reader<R: crate::file::reader::ChunkReader + 'static>(
+        reader: Arc<R>,
+        metadata: &ColumnChunkMetaData,
+        total_rows: usize,
+        props: crate::file::properties::ReaderPropertiesPtr,
+    ) -> SerializedPageReader<R> {
+        let metadata =
+            if metadata.dictionary_page_offset() == Some(0) && metadata.data_page_offset() > 0 {
+                metadata
+                    .clone()
+                    .into_builder()
+                    .set_data_page_offset(0)
+                    .build()
+                    .unwrap()
+            } else {
+                metadata.clone()
+            };
+        SerializedPageReader::new_with_properties(reader, &metadata, total_rows, None, props)
+            .unwrap()
+    }
+
     #[test]
     fn test_column_writer_inconsistent_def_rep_length() {
         let page_writer = get_test_page_writer();
@@ -2977,14 +3001,12 @@ mod tests {
             .set_backward_compatible_lz4(false)
             .set_read_page_statistics(true)
             .build();
-        let reader = SerializedPageReader::new_with_properties(
+        let reader = serialized_page_reader(
             Arc::new(Bytes::from(buf)),
             &r.metadata,
             r.rows_written as usize,
-            None,
             Arc::new(props),
-        )
-        .unwrap();
+        );
 
         let pages = reader.collect::<Result<Vec<_>>>().unwrap();
         assert_eq!(pages.len(), 3);
@@ -3025,14 +3047,12 @@ mod tests {
         let props = ReaderProperties::builder()
             .set_backward_compatible_lz4(false)
             .build();
-        let reader = SerializedPageReader::new_with_properties(
+        let reader = serialized_page_reader(
             Arc::new(Bytes::from(buf)),
             &r.metadata,
             r.rows_written as usize,
-            None,
             Arc::new(props),
-        )
-        .unwrap();
+        );
 
         let pages = reader.collect::<Result<Vec<_>>>().unwrap();
         assert_eq!(pages.len(), 2);
@@ -3160,14 +3180,12 @@ mod tests {
             let reader_props = ReaderProperties::builder()
                 .set_backward_compatible_lz4(false)
                 .build();
-            let reader = SerializedPageReader::new_with_properties(
+            let reader = serialized_page_reader(
                 Arc::new(Bytes::from(buf)),
                 &r.metadata,
                 r.rows_written as usize,
-                None,
                 Arc::new(reader_props),
-            )
-            .unwrap();
+            );
             let pages = reader.collect::<Result<Vec<_>>>().unwrap();
             let data_page = pages
                 .iter()
@@ -3209,16 +3227,12 @@ mod tests {
         let props = ReaderProperties::builder()
             .set_backward_compatible_lz4(false)
             .build();
-        let mut page_reader = Box::new(
-            SerializedPageReader::new_with_properties(
-                Arc::new(file),
-                &r.metadata,
-                r.rows_written as usize,
-                None,
-                Arc::new(props),
-            )
-            .unwrap(),
-        );
+        let mut page_reader = Box::new(serialized_page_reader(
+            Arc::new(file),
+            &r.metadata,
+            r.rows_written as usize,
+            Arc::new(props),
+        ));
         let mut res = Vec::new();
         while let Some(page) = page_reader.get_next_page().unwrap() {
             res.push((page.page_type(), page.num_values(), page.buffer().len()));
@@ -5664,16 +5678,12 @@ mod tests {
         let props = ReaderProperties::builder()
             .set_backward_compatible_lz4(false)
             .build();
-        let page_reader = Box::new(
-            SerializedPageReader::new_with_properties(
-                Arc::new(file),
-                &result.metadata,
-                result.rows_written as usize,
-                None,
-                Arc::new(props),
-            )
-            .unwrap(),
-        );
+        let page_reader = Box::new(serialized_page_reader(
+            Arc::new(file),
+            &result.metadata,
+            result.rows_written as usize,
+            Arc::new(props),
+        ));
         let mut reader = get_test_column_reader::<T>(page_reader, max_def_level, max_rep_level);
 
         let mut actual_values = Vec::with_capacity(max_batch_size);
@@ -5834,16 +5844,12 @@ mod tests {
         let read_props = ReaderProperties::builder()
             .set_backward_compatible_lz4(false)
             .build();
-        let mut page_reader = Box::new(
-            SerializedPageReader::new_with_properties(
-                Arc::new(file),
-                &r.metadata,
-                r.rows_written as usize,
-                None,
-                Arc::new(read_props),
-            )
-            .unwrap(),
-        );
+        let mut page_reader = Box::new(serialized_page_reader(
+            Arc::new(file),
+            &r.metadata,
+            r.rows_written as usize,
+            Arc::new(read_props),
+        ));
 
         let mut collected = CollectedPages {
             data_pages: Vec::new(),
@@ -5924,16 +5930,12 @@ mod tests {
         let props = ReaderProperties::builder()
             .set_backward_compatible_lz4(false)
             .build();
-        let mut page_reader = Box::new(
-            SerializedPageReader::new_with_properties(
-                Arc::new(file),
-                &r.metadata,
-                r.rows_written as usize,
-                None,
-                Arc::new(props),
-            )
-            .unwrap(),
-        );
+        let mut page_reader = Box::new(serialized_page_reader(
+            Arc::new(file),
+            &r.metadata,
+            r.rows_written as usize,
+            Arc::new(props),
+        ));
 
         let mut values_per_page = Vec::new();
         while let Some(page) = page_reader.get_next_page().unwrap() {
@@ -6234,16 +6236,12 @@ mod tests {
             let props = ReaderProperties::builder()
                 .set_backward_compatible_lz4(false)
                 .build();
-            let page_reader = Box::new(
-                SerializedPageReader::new_with_properties(
-                    Arc::new(file),
-                    &result.metadata,
-                    result.rows_written as usize,
-                    None,
-                    Arc::new(props),
-                )
-                .unwrap(),
-            );
+            let page_reader = Box::new(serialized_page_reader(
+                Arc::new(file),
+                &result.metadata,
+                result.rows_written as usize,
+                Arc::new(props),
+            ));
             let mut reader =
                 get_test_column_reader::<T>(page_reader, self.max_def_level, self.max_rep_level);
 

@@ -276,12 +276,9 @@ impl<R: 'static + ChunkReader> SerializedFileReader<R> {
 /// Get midpoint offset for a row group
 fn get_midpoint_offset(meta: &RowGroupMetaData) -> i64 {
     let col = meta.column(0);
-    let mut offset = col.data_page_offset();
-    if let Some(dic_offset) = col.dictionary_page_offset()
-        && offset > dic_offset
-    {
-        offset = dic_offset
-    }
+    let offset = col
+        .usable_dictionary_page_offset()
+        .unwrap_or_else(|| col.data_page_offset());
     offset + meta.compressed_size() / 2
 }
 
@@ -3056,6 +3053,31 @@ mod tests {
             &expected.file_metadata().schema_descr_ptr(),
             &file_reader.metadata.file_metadata().schema_descr_ptr()
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "snap")]
+    #[cfg_attr(miri, ignore)] // Snappy is not supported by Miri
+    fn test_read_dict_page_offset_zero() {
+        let file = get_test_file("dict-page-offset-zero.parquet");
+        let reader = SerializedFileReader::new(file).expect("Error opening file");
+        let metadata = reader.metadata();
+        assert_eq!(metadata.file_metadata().num_rows(), 39);
+
+        let column = metadata.row_group(0).column(0);
+        assert_eq!(column.column_descr().name(), "l_partkey");
+        assert_eq!(column.dictionary_page_offset(), Some(0));
+        assert_eq!(column.data_page_offset(), 4);
+        assert_eq!(column.compressed_size(), 40);
+        assert_eq!(column.bloom_filter_length(), None);
+        assert_eq!(column.byte_range(), (4, 40));
+
+        let values: Vec<i32> = reader
+            .get_row_iter(None)
+            .expect("Failed to create row iterator")
+            .map(|row| row.unwrap().get_int(0).unwrap())
+            .collect();
+        assert_eq!(values, vec![1552; 39]);
     }
 
     #[test]

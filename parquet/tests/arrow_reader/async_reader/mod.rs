@@ -33,6 +33,29 @@ use tempfile::tempfile;
 mod offset_index;
 
 #[tokio::test]
+#[cfg(feature = "snap")]
+async fn test_async_read_dict_page_offset_zero() {
+    let testdata = arrow::util::test_util::parquet_test_data();
+    let path = format!("{testdata}/dict-page-offset-zero.parquet");
+    let data = Bytes::from(std::fs::read(path).unwrap());
+
+    let builder = ParquetRecordBatchStreamBuilder::new(TestReader::new(data))
+        .await
+        .unwrap();
+    let batches: Vec<_> = builder.build().unwrap().try_collect().await.unwrap();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 39);
+    assert_eq!(batch.schema().field(0).name(), "l_partkey");
+    let col = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(col.values(), &[1552; 39]);
+}
+
+#[tokio::test]
 async fn test_async_reader() {
     let testdata = arrow::util::test_util::parquet_test_data();
     let path = format!("{testdata}/alltypes_plain.parquet");

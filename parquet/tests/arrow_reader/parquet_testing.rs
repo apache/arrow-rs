@@ -32,6 +32,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
 };
 use parquet::basic::{LogicalType, Type as PhysicalType};
+use parquet::file::metadata::ParquetMetaDataReader;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -721,4 +722,52 @@ fn test_read_old_nested_list() {
     let r0 = c0arr.value(0);
     let r0arr = r0.as_any().downcast_ref::<ListArray>().unwrap();
     assert_eq!(r0arr, &a);
+}
+
+/// `dict-page-offset-zero.parquet` was written by a Dremio parquet-mr fork that
+/// reused `ColumnMetaData` field 15 for a list and recorded
+/// `dictionary_page_offset = 0` (ARROW-5322 / #12827).
+#[test]
+fn test_dict_page_offset_zero_footer() {
+    let testdata = parquet_test_data();
+    let path = format!("{testdata}/dict-page-offset-zero.parquet");
+    let file = File::open(path).unwrap();
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .unwrap();
+
+    assert_eq!(metadata.file_metadata().num_rows(), 39);
+    assert_eq!(metadata.num_row_groups(), 1);
+    let column = metadata.row_group(0).column(0);
+    assert_eq!(column.column_descr().name(), "l_partkey");
+    assert_eq!(column.dictionary_page_offset(), Some(0));
+    assert_eq!(column.data_page_offset(), 4);
+    assert_eq!(column.compressed_size(), 40);
+    assert_eq!(column.bloom_filter_length(), None);
+    assert_eq!(column.byte_range(), (4, 40));
+}
+
+#[test]
+#[cfg(feature = "snap")]
+#[cfg_attr(miri, ignore)] // Snappy is not supported by Miri
+fn test_read_dict_page_offset_zero() {
+    let testdata = parquet_test_data();
+    let path = format!("{testdata}/dict-page-offset-zero.parquet");
+    let file = File::open(path).unwrap();
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let batch = reader.next().unwrap().unwrap();
+    assert!(reader.next().is_none());
+    assert_eq!(batch.num_rows(), 39);
+    assert_eq!(batch.num_columns(), 1);
+    assert_eq!(batch.schema().field(0).name(), "l_partkey");
+    let col = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(col.values(), &[1552; 39]);
 }
