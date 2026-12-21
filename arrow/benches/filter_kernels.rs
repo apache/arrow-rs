@@ -28,6 +28,38 @@ fn bench_built_filter(array: &dyn Array, filter: &FilterPredicate) {
     hint::black_box(filter.filter(array).unwrap());
 }
 
+fn bench_partial_filters(c: &mut Criterion) {
+    let mut group = c.benchmark_group("filter partial masks");
+    for size in [64, 8192] {
+        let values = Arc::new(create_primitive_array::<Int64Type>(size, 0.0));
+        let batch = RecordBatch::try_from_iter([
+            ("ints", Arc::clone(&values) as ArrayRef),
+            (
+                "strings",
+                Arc::new(create_string_array_with_max_len::<i32>(size, 0.0, 16)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        let run: BooleanArray = (0..size)
+            .map(|i| (size / 4..3 * size / 4).contains(&i))
+            .collect();
+        let two_runs: BooleanArray = (0..size)
+            .map(|i| i < size / 2 - 1 || i == size - 1)
+            .collect();
+        let random = create_boolean_array(size, 0.0, 0.5);
+        for (name, mask) in [("run", run), ("two runs", two_runs), ("random", random)] {
+            group.bench_function(format!("array/{name}/{size}"), |b| {
+                b.iter(|| bench_filter(values.as_ref(), &mask))
+            });
+            group.bench_function(format!("batch/{name}/{size}"), |b| {
+                b.iter(|| hint::black_box(filter_record_batch(&batch, &mask).unwrap()))
+            });
+        }
+    }
+    group.finish();
+}
+
 /// Creates a `Struct<x: Int64, y: Utf8>` array of `len` rows
 fn create_xy_struct_array(len: usize) -> StructArray {
     let fields = Fields::from(vec![
@@ -422,5 +454,5 @@ fn add_benchmark(c: &mut Criterion) {
     add_benchmark_for_array("map<utf8, i64> w NULLs", &data_array);
 }
 
-criterion_group!(benches, add_benchmark);
+criterion_group!(benches, add_benchmark, bench_partial_filters);
 criterion_main!(benches);
