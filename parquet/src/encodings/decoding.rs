@@ -649,7 +649,7 @@ where
         if bit_width > std::mem::size_of::<T::T>() * 8 {
             return Err(ParquetError::InvalidDeltaBitWidth {
                 actual: bit_width,
-                maximum: std::mem::size_of::<T::T>(),
+                maximum: std::mem::size_of::<T::T>() * 8,
             });
         }
         Ok(())
@@ -2635,6 +2635,16 @@ mod tests {
             "{}",
             err
         );
+        assert!(
+            matches!(
+                err,
+                ParquetError::InvalidDeltaBitWidth {
+                    actual: 33,
+                    maximum: 32
+                }
+            ),
+            "{err:?}"
+        );
 
         let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
         decoder.set_data(corrupted_buffer, 32).unwrap();
@@ -2644,6 +2654,46 @@ mod tests {
                 .contains("Invalid delta bit width 33 which is larger than expected 32"),
             "{}",
             err
+        );
+        assert!(
+            matches!(
+                err,
+                ParquetError::InvalidDeltaBitWidth {
+                    actual: 33,
+                    maximum: 32
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_delta_bit_packed_invalid_min_delta() {
+        // One more than an INT32 can hold
+        const MIN_DELTA: i64 = i32::MAX as i64 + 1;
+
+        let buffer = vec![
+            128, 1, // block_size = 128
+            4, // mini_blocks_per_block = 4
+            2, // num_values = 2
+            0, // first_value = 0
+            0x80, 0x80, 0x80, 0x80, 0x10, // min_delta = MIN_DELTA, zigzag VLQ encoded
+            0, 0, 0, 0, // bit_widths, one for each of the 4 mini blocks
+        ];
+
+        let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
+        decoder.set_data(Bytes::from(buffer), 2).unwrap();
+        let err = decoder.get(&mut [0; 2]).unwrap_err();
+        assert_eq!(err.to_string(), "Parquet error: 'min_delta' too large");
+        assert!(
+            matches!(
+                err,
+                ParquetError::InvalidDeltaMinDelta {
+                    actual: MIN_DELTA,
+                    bit_width: 32
+                }
+            ),
+            "{err:?}"
         );
     }
 }

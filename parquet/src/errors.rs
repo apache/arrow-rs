@@ -235,4 +235,48 @@ mod tests {
         );
         assert_eq!(eof_err!("eof at {actual}").to_string(), "EOF: eof at 2");
     }
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn delta_errors_keep_their_type_through_arrow() {
+        fn source(err: &ArrowError) -> Option<&ParquetError> {
+            match err {
+                ArrowError::ExternalError(source) => source.downcast_ref(),
+                _ => None,
+            }
+        }
+
+        let bit_width = ArrowError::from(ParquetError::InvalidDeltaBitWidth {
+            actual: 33,
+            maximum: 32,
+        });
+        assert!(
+            matches!(
+                source(&bit_width),
+                Some(ParquetError::InvalidDeltaBitWidth {
+                    actual: 33,
+                    maximum: 32
+                })
+            ),
+            "{bit_width:?}"
+        );
+
+        let min_delta = ArrowError::from(ParquetError::InvalidDeltaMinDelta {
+            actual: i64::MAX,
+            bit_width: 32,
+        });
+        assert!(
+            matches!(
+                source(&min_delta),
+                Some(ParquetError::InvalidDeltaMinDelta {
+                    actual: i64::MAX,
+                    bit_width: 32
+                })
+            ),
+            "{min_delta:?}"
+        );
+
+        let other = ArrowError::from(general_err!("something else"));
+        assert!(matches!(other, ArrowError::ParquetError(_)), "{other:?}");
+    }
 }
