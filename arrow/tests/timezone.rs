@@ -58,12 +58,10 @@ fn test_parse_timezone() {
 
 #[test]
 fn test_parse_timezone_invalid() {
-    let cases = [
-        (
-            "2015-01-20T17:35:20-24:00",
-            "Parser error: Invalid timezone \"-24:00\": failed to parse timezone",
-        ),
-    ];
+    let cases = [(
+        "2015-01-20T17:35:20-24:00",
+        "Parser error: Invalid timezone \"-24:00\": failed to parse timezone",
+    )];
 
     for (s, expected) in cases {
         let actual = string_to_datetime(&Utc, s).unwrap_err().to_string();
