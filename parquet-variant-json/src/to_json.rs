@@ -162,8 +162,18 @@ impl VariantToJson for Variant<'_, '_> {
             Variant::Int16(i) => write!(buffer, "{i}")?,
             Variant::Int32(i) => write!(buffer, "{i}")?,
             Variant::Int64(i) => write!(buffer, "{i}")?,
-            Variant::Float(f) => write!(buffer, "{}", ryu::Buffer::new().format(*f))?,
-            Variant::Double(f) => write!(buffer, "{}", ryu::Buffer::new().format(*f))?,
+            Variant::Float(f) => {
+                if !f.is_finite() {
+                    return Err(invalid_float_error("Invalid float value"));
+                }
+                write!(buffer, "{}", ryu::Buffer::new().format(*f))?
+            }
+            Variant::Double(f) => {
+                if !f.is_finite() {
+                    return Err(invalid_float_error("Invalid double value"));
+                }
+                write!(buffer, "{}", ryu::Buffer::new().format(*f))?
+            }
             Variant::Decimal4(decimal) => write!(buffer, "{decimal}")?,
             Variant::Decimal8(decimal) => write!(buffer, "{decimal}")?,
             Variant::Decimal16(decimal) => write!(buffer, "{decimal}")?,
@@ -344,6 +354,10 @@ fn format_time_ntz_str(time: &chrono::NaiveTime) -> String {
             format!("{base}.{micros_str_trimmed}")
         }
     }
+}
+
+fn invalid_float_error(message: &str) -> ArrowError {
+    ArrowError::InvalidArgumentError(message.to_string())
 }
 
 /// Maps a [`serde_json`] serialization failure, keeping writer failures as
@@ -1332,5 +1346,46 @@ mod tests {
         assert!(matches!(normal_double_result, Value::Number(_)));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_non_finite_float_to_json_errors() {
+        let cases = [
+            (Variant::Float(f32::NAN), "Invalid float value"),
+            (Variant::Float(f32::INFINITY), "Invalid float value"),
+            (Variant::Float(f32::NEG_INFINITY), "Invalid float value"),
+            (Variant::Double(f64::NAN), "Invalid double value"),
+            (Variant::Double(f64::INFINITY), "Invalid double value"),
+            (Variant::Double(f64::NEG_INFINITY), "Invalid double value"),
+        ];
+
+        for (variant, expected) in cases {
+            let mut buffer = Vec::new();
+            let err = variant.to_json(&mut buffer).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(buffer.is_empty(), "wrote {buffer:?} before failing");
+
+            let err = variant.to_json_string().unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+
+        // A non-finite float in a nested object or list fails the whole document
+        let mut builder = VariantBuilder::new();
+        let mut object = builder.new_object();
+        object.insert("x", f64::NAN);
+        object.finish();
+        let (metadata, value) = builder.finish();
+        let variant = Variant::try_new(&metadata, &value).unwrap();
+        assert!(variant.to_json_string().is_err());
+
+        let mut builder = VariantBuilder::new();
+        builder.new_list().with_value(f64::INFINITY).finish();
+        let (metadata, value) = builder.finish();
+        let variant = Variant::try_new(&metadata, &value).unwrap();
+        assert!(variant.to_json_string().is_err());
+
+        // Finite floats still serialize to the same JSON numbers
+        assert_eq!(Variant::Float(1.5f32).to_json_string().unwrap(), "1.5");
+        assert_eq!(Variant::Double(1.5f64).to_json_string().unwrap(), "1.5");
     }
 }
