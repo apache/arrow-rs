@@ -8,7 +8,7 @@ use crate::schema::types::SchemaDescriptor;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::ArrowError;
-use arrow_select::filter::{SlicesIterator, filter_record_batch, prep_null_mask_filter};
+use arrow_select::filter::{filter_record_batch, prep_null_mask_filter};
 use std::fmt::{Debug, Formatter};
 
 /// A predicate operating on [`RecordBatch`]
@@ -314,7 +314,7 @@ impl ArrowPredicate for FusedPredicate {
                 None => predicate_selection,
             });
             if idx != last_predicate_idx {
-                filtered_batch = narrow_batch(&filtered_batch, &filter, true_count)?;
+                filtered_batch = filter_record_batch(&filtered_batch, &filter)?;
             }
         }
 
@@ -344,26 +344,6 @@ fn evaluate_predicate(
         0 => filter,
         _ => prep_null_mask_filter(&filter),
     })
-}
-
-/// Restrict `batch` to the rows `filter` accepts, slicing zero-copy when they
-/// form one contiguous range and compacting otherwise.
-///
-/// `filter` must be null-free and accept some but not all rows.
-fn narrow_batch(
-    batch: &RecordBatch,
-    filter: &BooleanArray,
-    true_count: usize,
-) -> Result<RecordBatch, ArrowError> {
-    let mut slices = SlicesIterator::new(filter);
-    let (start, end) = slices
-        .next()
-        .expect("a partially selected filter has a true slice");
-    if end - start == true_count {
-        Ok(batch.slice(start, end - start))
-    } else {
-        filter_record_batch(batch, filter)
-    }
 }
 
 #[cfg(test)]
@@ -601,25 +581,22 @@ mod tests {
     }
 
     #[test]
-    fn narrow_batch_slices_contiguous_survivors() {
-        let batch = int_batch(0..6);
-        let filter = BooleanArray::from(vec![false, false, true, true, true, false]);
-        let narrowed = narrow_batch(&batch, &filter, 3).unwrap();
-        assert_eq!(
-            narrowed.column(0).as_primitive::<Int32Type>().values(),
-            &[2, 3, 4]
-        );
-        // Slicing shares the input buffer instead of copying it.
-        assert_eq!(narrowed.column(0).to_data().buffers()[0].as_ptr(), unsafe {
-            batch.column(0).to_data().buffers()[0].as_ptr().add(2 * 4)
-        });
-
-        let filter = BooleanArray::from(vec![false, true, false, true, false, false]);
-        let narrowed = narrow_batch(&batch, &filter, 2).unwrap();
-        assert_eq!(
-            narrowed.column(0).as_primitive::<Int32Type>().values(),
-            &[1, 3]
-        );
+    fn fused_predicate_slices_contiguous_survivors() {
+        let batch = int_batch(0..50);
+        let input = batch.column(0).as_primitive::<Int32Type>().values();
+        let expected = input.slice(10, 30);
+        let next = Box::new(ArrowPredicateFn::new(ProjectionMask::all(), move |batch| {
+            let values = batch.column(0).as_primitive::<Int32Type>().values();
+            assert!(values.ptr_eq(&expected));
+            Ok(BooleanArray::new(
+                BooleanBuffer::new_set(values.len()),
+                None,
+            ))
+        }));
+        let mut fused = FusedPredicate::new(vec![in_range(), next]);
+        let result = fused.evaluate(batch).unwrap();
+        let expected: BooleanArray = (0..50).map(|i| (10..40).contains(&i)).collect();
+        assert_eq!(result, expected);
     }
 
     /// Fusing predicates into one `ReadPlanBuilder::with_predicate` call
