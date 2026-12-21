@@ -189,31 +189,21 @@ pub(crate) trait ScalarDivRem: Sized {
     ) -> V::Output;
 }
 
-/// Calls `$visitor` with a function that divides by `$d`, a `$divisor`. It matches on the
+/// Calls `$visitor` with a function that divides by `$d` with a `$divisor`. It matches on the
 /// variant once, outside the loop, and moves it into the function, so the loop doesn't branch on
 /// the variant. A power of ten above 1 is never a power of two, so only `AddIndicator` gets its
-/// own arm. `$to` converts a dividend to the divisor's type, and `$from` converts back
+/// own arm
 macro_rules! visit_divisor {
-    ($visitor:expr, $d:expr, $divisor:ident, $to:expr, $from:expr) => {{
-        let (to, from) = ($to, $from);
-        match $divisor::new(to($d)) {
+    ($visitor:expr, $d:expr, $divisor:ident) => {{
+        let plain = $d;
+        match $divisor::new(plain) {
             Some($divisor::AddIndicator(d)) => $visitor.visit(
                 #[inline(always)]
-                move |n| {
-                    let (q, r) = d.wrapping_div_rem(to(n));
-                    (from(q), from(r))
-                },
+                move |n| d.wrapping_div_rem(n),
             ),
-            d => {
-                let plain = $d;
-                $visitor.visit(move |n| match d {
-                    Some(d) => {
-                        let (q, r) = d.wrapping_div_rem(to(n));
-                        (from(q), from(r))
-                    }
-                    None => n.div_rem_wrapping(plain),
-                })
-            }
+            // A downscale never gets here. This arm keeps the result correct for other divisors,
+            // and for a variant that arrow-buffer may add later
+            _ => $visitor.visit(move |n| n.div_rem_wrapping(plain)),
         }
     }};
 }
@@ -229,7 +219,7 @@ macro_rules! impl_scalar_div_rem {
                 _values: &[Self],
                 visitor: V,
             ) -> V::Output {
-                visit_divisor!(visitor, divisor, $divisor, |n: $t| n, |n: $t| n)
+                visit_divisor!(visitor, divisor, $divisor)
             }
         }
     };
@@ -261,16 +251,21 @@ macro_rules! impl_scalar_div_rem {
                         .fold(Self::ZERO, |acc, &v| acc | (v ^ (v >> sign)));
                     if magnitude <= max {
                         // The checks above make `$as_narrow` exact
-                        return visit_divisor!(
-                            visitor,
-                            divisor,
-                            $narrow_divisor,
-                            $as_narrow,
-                            $from_narrow
-                        );
+                        let narrow = $narrow_divisor::new($as_narrow(divisor));
+                        // Any other variant takes the wider divisor, so that only
+                        // `visit_divisor!` compiles a fallback
+                        if let Some($narrow_divisor::AddIndicator(d)) = narrow {
+                            return visitor.visit(
+                                #[inline(always)]
+                                move |n| {
+                                    let (q, r) = d.wrapping_div_rem($as_narrow(n));
+                                    ($from_narrow(q), $from_narrow(r))
+                                },
+                            );
+                        }
                     }
                 }
-                visit_divisor!(visitor, divisor, $divisor, |n: $t| n, |n: $t| n)
+                visit_divisor!(visitor, divisor, $divisor)
             }
         }
     };
