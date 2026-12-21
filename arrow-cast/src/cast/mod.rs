@@ -42,7 +42,8 @@ use crate::cast::dictionary::*;
 use crate::cast::list::*;
 use crate::cast::map::*;
 pub(crate) use crate::cast::numeric::{
-    cast_bool_to_numeric, cast_numeric_arrays, cast_numeric_to_bool, f64_to_f16,
+    cast_bool_to_numeric, cast_f64_to_f16, cast_numeric_arrays, cast_numeric_to_bool,
+    cmp_decimal_to_f16_midpoint, round_to_f16_via_f64,
 };
 pub use crate::cast::numeric::{cast_num_to_bool, num_cast, single_bool_to_numeric};
 use crate::cast::run_array::*;
@@ -206,6 +207,73 @@ where
         })
     };
     Ok(Arc::new(values))
+}
+
+/// Casts a decimal array to `Float16`, rounding each value once. `f16` can't hold
+/// `10^scale` from scale 5 up, so the division happens in `f64`, as in
+/// [`cast_decimal_to_f64`]. Narrowing that `f64` rounds a second time, which goes
+/// wrong only where the `f64` is an `f16` midpoint, and [`round_to_f16_via_f64`]
+/// corrects those values. The sign of `nearest * 10^scale - unscaled`, which
+/// `mul_add` computes with one rounding, says which way each one rounds.
+fn cast_decimal_to_f16<D, F>(
+    array: &dyn Array,
+    as_float: &F,
+    scale: i8,
+) -> Result<ArrayRef, ArrowError>
+where
+    D: DecimalType + ArrowPrimitiveType,
+    F: Fn(D::Native) -> f64,
+{
+    let array = array.as_primitive::<D>();
+    // Compares a value with a midpoint where `mul_add` can't, because the unscaled
+    // value is 2^53 or more or the scale is outside `-22..=22`. Those values already
+    // get their nearest `f64` from their text in `decimal_to_f64_rounded_once`.
+    let text = |x: D::Native, nearest: f64| {
+        cmp_decimal_to_f16_midpoint(&D::format_decimal(x, u8::MAX, 0), scale, nearest)
+    };
+    let values = array.values();
+    // No power of ten outside this range is exactly representable.
+    let values = if !(-22..=22).contains(&scale) {
+        round_to_f16_via_f64(
+            values,
+            |x| decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            text,
+        )
+    } else if scale >= 0 {
+        let pow = 10_f64.powi(scale.into());
+        round_to_f16_via_f64(
+            values,
+            |x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                Some(unscaled) => unscaled / pow,
+                None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            },
+            |x, nearest| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                Some(unscaled) => {
+                    let above = nearest.mul_add(pow, -unscaled);
+                    0.0.partial_cmp(&above).unwrap_or(Ordering::Equal)
+                }
+                None => text(x, nearest),
+            },
+        )
+    } else {
+        let pow = 10_f64.powi(scale.unsigned_abs().into());
+        round_to_f16_via_f64(
+            values,
+            |x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                Some(unscaled) => unscaled * pow,
+                None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            },
+            |x, nearest| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                // Exact for any product small enough to be a midpoint.
+                Some(_) => Ordering::Equal,
+                None => text(x, nearest),
+            },
+        )
+    };
+    Ok(Arc::new(PrimitiveArray::<Float16Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
 }
 
 /// CastOptions provides a way to override the default cast behaviors
@@ -1554,11 +1622,7 @@ pub fn cast_with_options(
         (Float64, Int16) => cast_numeric_arrays::<Float64Type, Int16Type>(array, cast_options),
         (Float64, Int32) => cast_numeric_arrays::<Float64Type, Int32Type>(array, cast_options),
         (Float64, Int64) => cast_numeric_arrays::<Float64Type, Int64Type>(array, cast_options),
-        (Float64, Float16) => Ok(Arc::new(
-            array
-                .as_primitive::<Float64Type>()
-                .unary::<_, Float16Type>(f64_to_f16),
-        )),
+        (Float64, Float16) => Ok(Arc::new(cast_f64_to_f16(array.as_primitive()))),
         (Float64, Float32) => cast_numeric_arrays::<Float64Type, Float32Type>(array, cast_options),
         // end numeric casts
 

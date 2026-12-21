@@ -30,10 +30,6 @@ pub fn extend_nulls(mutable: &mut _MutableArrayData, len: usize) -> Result<(), A
         return Ok(());
     }
 
-    // For REE, we always need to add a value entry when adding a new run
-    // The values array should have one entry per run, not per logical element
-    mutable.child_data[1].try_extend_nulls(1)?;
-
     // Determine the run end type from the data type
     let run_end_type = if let DataType::RunEndEncoded(run_ends_field, _) = &mutable.data_type {
         run_ends_field.data_type()
@@ -48,18 +44,15 @@ pub fn extend_nulls(mutable: &mut _MutableArrayData, len: usize) -> Result<(), A
             let len = <$run_end_type as ArrowNativeType>::from_usize(len);
             let new_value = len
                 .and_then(|len| last_run_end.checked_add(len))
-                .ok_or_else(|| {
-                    ArrowError::InvalidArgumentError(
-                        "run end overflow when extending RunEndEncoded array: \
-                         use a larger run-end type (e.g. Int64 instead of Int32)"
-                            .to_string(),
-                    )
-                })?;
+                .ok_or(ArrowError::RunEndIndexOverflowError)?;
+            let bytes = new_value.to_byte_slice();
             mutable.child_data[0]
                 .data
                 .buffer1
-                .try_extend_from_slice(new_value.to_byte_slice())
+                .try_reserve(bytes.len())
                 .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+            mutable.child_data[1].try_extend_nulls(1)?;
+            mutable.child_data[0].data.buffer1.extend_from_slice(bytes);
         }};
     }
 
@@ -105,13 +98,7 @@ fn build_extend_arrays<T: ArrowNativeType + std::ops::Add<Output = T> + CheckedA
                 };
                 current_run_end = current_run_end
                     .checked_add(&T::usize_as(end_offset - start_offset))
-                    .ok_or_else(|| {
-                        ArrowError::InvalidArgumentError(
-                            "run end overflow when extending RunEndEncoded array: \
-                         use a larger run-end type (e.g. Int64 instead of Int32)"
-                                .to_string(),
-                        )
-                    })?;
+                    .ok_or(ArrowError::RunEndIndexOverflowError)?;
                 run_ends_bytes.extend_from_slice(current_run_end.to_byte_slice());
 
                 // Start the range
@@ -119,13 +106,7 @@ fn build_extend_arrays<T: ArrowNativeType + std::ops::Add<Output = T> + CheckedA
             } else if prev_end >= start && run_end <= end {
                 current_run_end = current_run_end
                     .checked_add(&T::usize_as(run_end - prev_end))
-                    .ok_or_else(|| {
-                        ArrowError::InvalidArgumentError(
-                            "run end overflow when extending RunEndEncoded array: \
-                         use a larger run-end type (e.g. Int64 instead of Int32)"
-                                .to_string(),
-                        )
-                    })?;
+                    .ok_or(ArrowError::RunEndIndexOverflowError)?;
                 run_ends_bytes.extend_from_slice(current_run_end.to_byte_slice());
 
                 // Extend the range
@@ -136,13 +117,7 @@ fn build_extend_arrays<T: ArrowNativeType + std::ops::Add<Output = T> + CheckedA
             } else if prev_end < end && run_end >= end {
                 current_run_end = current_run_end
                     .checked_add(&T::usize_as(end - prev_end))
-                    .ok_or_else(|| {
-                        ArrowError::InvalidArgumentError(
-                            "run end overflow when extending RunEndEncoded array: \
-                         use a larger run-end type (e.g. Int64 instead of Int32)"
-                                .to_string(),
-                        )
-                    })?;
+                    .ok_or(ArrowError::RunEndIndexOverflowError)?;
                 run_ends_bytes.extend_from_slice(current_run_end.to_byte_slice());
 
                 // Extend the range and break
@@ -524,7 +499,7 @@ mod tests {
         // The null count fits in T, but adding it to the existing run end overflows.
         let err = mutable.try_extend_nulls(null_count.as_usize()).unwrap_err();
         assert!(
-            err.to_string().contains("run end overflow"),
+            matches!(err, ArrowError::RunEndIndexOverflowError),
             "unexpected error: {err}"
         );
     }
@@ -554,7 +529,7 @@ mod tests {
         // This should return an error: dest_value + src_value exceeds the run-end type's maximum.
         let err = mutable.try_extend(0, 0, src_value.as_usize()).unwrap_err();
         assert!(
-            err.to_string().contains("run end overflow"),
+            matches!(err, ArrowError::RunEndIndexOverflowError),
             "unexpected error: {err}"
         );
     }
@@ -566,9 +541,9 @@ mod tests {
 
         let mut mutable = MutableArrayData::new(vec![&array], true, 10);
         let err = mutable.try_extend_nulls(i16::MAX as usize + 1).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Invalid argument error: run end overflow when extending RunEndEncoded array: use a larger run-end type (e.g. Int64 instead of Int32)"
+        assert!(
+            matches!(err, ArrowError::RunEndIndexOverflowError),
+            "unexpected error: {err}"
         );
     }
 

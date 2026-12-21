@@ -2880,8 +2880,7 @@ fn pad_to_alignment(alignment: u8, len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use std::hash::Hasher;
-    use std::io::Cursor;
-    use std::io::Seek;
+    use std::io::{Cursor, Seek};
 
     use arrow_array::builder::FixedSizeListBuilder;
     use arrow_array::builder::Float32Builder;
@@ -2903,6 +2902,8 @@ mod tests {
     use crate::root_as_footer;
 
     use super::*;
+    use std::fmt::Write;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     #[rstest]
     #[case::full_slice(0, 2)]
@@ -3026,11 +3027,11 @@ mod tests {
         let mut bytes = Vec::new();
         for batch in batches {
             for buffer in encoder.encode(batch).unwrap() {
-                bytes.write_all(buffer.as_slice()).unwrap();
+                std::io::Write::write_all(&mut bytes, buffer.as_slice()).unwrap();
             }
         }
         for buffer in encoder.finish().unwrap() {
-            bytes.write_all(buffer.as_slice()).unwrap();
+            std::io::Write::write_all(&mut bytes, buffer.as_slice()).unwrap();
         }
         bytes
     }
@@ -3049,8 +3050,6 @@ mod tests {
     // verify the new sans-IO API preserves the existing IPC stream byte layout.
     #[tokio::test]
     async fn test_stream_encoder_async_writer_matches_stream_writer() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "y", "z"])).unwrap();
         let options = IpcWriteOptions::default();
         let expected = write_stream(
@@ -3982,7 +3981,6 @@ mod tests {
             if row_number % 2 == 0 {
                 for list_element in 0..1000 {
                     s.clear();
-                    use std::fmt::Write;
                     write!(&mut s, "value{row_number}-{list_element}").unwrap();
                     ls.values().append_value(&s);
                 }
@@ -4013,7 +4011,6 @@ mod tests {
             if row_number % 2 == 0 {
                 for list_element in 0..1000 {
                     s.clear();
-                    use std::fmt::Write;
                     write!(&mut s, "value{row_number}-{list_element}").unwrap();
                     ls.values().values().append_value(&s);
                 }

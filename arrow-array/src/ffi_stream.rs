@@ -635,6 +635,7 @@ mod tests {
 
     use crate::array::Int32Array;
     use crate::ffi::from_ffi;
+    use std::sync::atomic::Ordering;
 
     struct TestRecordBatchReader {
         schema: SchemaRef,
@@ -971,8 +972,6 @@ mod tests {
 
     #[test]
     fn test_wrap_release_callback() {
-        use std::sync::atomic::Ordering;
-
         let batch_reader = Box::new(TestRecordBatchReader::new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)])),
             Box::new(std::iter::empty()),
