@@ -27,7 +27,7 @@ use arrow_array::{
     FixedSizeBinaryArray, GenericByteArray, LargeBinaryArray, LargeStringArray, StringArray,
     StringViewArray, TypedDictionaryArray,
 };
-use arrow_buffer::{ArrowNativeType, Buffer};
+use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, Buffer};
 use arrow_schema::DataType;
 use std::sync::{Arc, Weak};
 
@@ -757,6 +757,54 @@ pub struct ByteArrayEncoder {
     bloom_filter_target_fpp: f64,
     geo_stats_accumulator: Option<Box<dyn GeoStatsAccumulator>>,
     is_decimal: bool,
+    folded_values: Option<FoldedValues>,
+}
+
+/// The values of a dictionary already folded (included) in the page's
+/// statistics.
+///
+/// This structure is an optimization so later batches with the same dictionary
+/// can avoid comparing string values that have already been included in the
+/// statistics.
+#[derive(Debug)]
+struct FoldedValues {
+    /// The dictionary's values, identified as in [`DictionaryCache`]
+    values: Weak<dyn Array>,
+    /// True for values that has folded into the page's statistics,
+    /// false for those that have not
+    folded: BooleanBufferBuilder,
+    /// Number of values in `values` that have not yet been included in the statistics.
+    unfolded: usize,
+    /// The keys the last call to [`Self::fold`] folded, kept to reuse its allocation
+    newly_folded: Vec<usize>,
+}
+
+impl FoldedValues {
+    fn reset(&mut self, dictionary: &ArrayRef) {
+        self.values = Arc::downgrade(dictionary);
+        self.folded.truncate(0);
+        self.folded.append_n(dictionary.len(), false);
+        self.unfolded = dictionary.len();
+    }
+
+    /// Mark `keys` folded (included in the statistics).
+    ///
+    /// Returns all keys that are not already folded, in original order.
+    fn fold(&mut self, keys: impl Iterator<Item = usize>) -> &[usize] {
+        self.newly_folded.clear();
+        for key in keys {
+            if !self.folded.get_bit(key) {
+                self.folded.set_bit(key, true);
+                self.newly_folded.push(key);
+            }
+        }
+        self.unfolded -= self.newly_folded.len();
+        &self.newly_folded
+    }
+
+    fn estimated_memory_size(&self) -> usize {
+        self.folded.capacity() / 8 + self.newly_folded.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 impl ColumnValueEncoder for ByteArrayEncoder {
@@ -798,6 +846,7 @@ impl ColumnValueEncoder for ByteArrayEncoder {
             max_value: None,
             geo_stats_accumulator,
             is_decimal,
+            folded_values: None,
         })
     }
 
@@ -831,6 +880,24 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         downcast_op!(values.data_type(), values, encode, indices, self)
     }
 
+    fn max_value_bytes(values: &Self::Values) -> Option<usize> {
+        // An offset array has no bound tighter than its whole payload unless
+        // the code reads every offset.
+        let buffers = match values.data_type() {
+            DataType::Utf8View => {
+                let array = values.as_any().downcast_ref::<StringViewArray>().unwrap();
+                array.data_buffers()
+            }
+            DataType::BinaryView => {
+                let array = values.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+                array.data_buffers()
+            }
+            _ => return None,
+        };
+        // Each plain-encoded value carries a 4-byte length prefix.
+        Some(max_view_value_len(buffers) + std::mem::size_of::<u32>())
+    }
+
     fn count_values_within_byte_budget_gather(
         values: &Self::Values,
         indices: &[usize],
@@ -840,10 +907,11 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         // is the relevant method.
         //
         // Two-stage walk for the simple offset-buffer byte array types:
-        //   1. If indices are contiguous, compute the total payload in
-        //      O(1) via a single subtraction on the offsets buffer.
-        //      When the total fits the budget — the overwhelmingly
-        //      common "small values" case — return immediately.
+        //   1. If indices are strictly increasing, bound the total
+        //      payload by a single subtraction on the offsets buffer.
+        //      The order check is one sequential pass over `indices`.
+        //      When the bound fits the budget (the common small-value
+        //      case), return immediately.
         //   2. Otherwise, walk per-value byte sizes from the offsets
         //      buffer (still cheap, no slice/UTF-8 construction) and
         //      exit at the first value that pushes the cumulative sum
@@ -945,7 +1013,13 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         let stats_size = self.min_value.as_ref().map(|v| v.len()).unwrap_or_default()
             + self.max_value.as_ref().map(|v| v.len()).unwrap_or_default();
 
-        encoder_size + bloom_filter_size + stats_size
+        let folded_values_size = self
+            .folded_values
+            .as_ref()
+            .map(|folded_values| folded_values.estimated_memory_size())
+            .unwrap_or_default();
+
+        encoder_size + bloom_filter_size + stats_size + folded_values_size
     }
 
     fn estimated_dict_page_size(&self) -> Option<usize> {
@@ -987,6 +1061,9 @@ impl ColumnValueEncoder for ByteArrayEncoder {
     fn flush_data_page(&mut self) -> Result<DataPageValues<ByteArray>> {
         let min_value = self.min_value.take();
         let max_value = self.max_value.take();
+        if let Some(folded_values) = &mut self.folded_values {
+            folded_values.values = Weak::<StringArray>::new();
+        }
 
         match &mut self.dict_encoder {
             Some(encoder) => Ok(encoder.flush_data_page(min_value, max_value)),
@@ -1042,7 +1119,7 @@ where
     &'a V: ArrayAccessor,
     <&'a V as ArrayAccessor>::Item: Copy + Ord + Default + AsRef<[u8]>,
 {
-    update_statistics(values, indices, encoder);
+    update_dictionary_statistics(values, indices, dictionary, encoder);
     encoder
         .dict_encoder
         .as_mut()
@@ -1051,6 +1128,10 @@ where
 }
 
 /// Updates the statistics of `encoder` with the values at `indices`
+///
+/// Not inlined: `encode` is its only caller for each arrow array type, and the per-row loop
+/// compiles to fewer instructions in its own function than inlined there.
+#[inline(never)]
 fn update_statistics<T>(values: T, indices: &[usize], encoder: &mut ByteArrayEncoder)
 where
     T: ArrayAccessor + Copy,
@@ -1060,28 +1141,72 @@ where
         if let Some(accumulator) = encoder.geo_stats_accumulator.as_mut() {
             update_geo_stats_accumulator(accumulator.as_mut(), values, indices);
         } else if let Some((min, max)) = compute_min_max(values, indices, encoder.is_decimal) {
-            // Compare before copying: `write_gather` runs once per
-            // mini-batch, and a byte-budgeted mini-batch of large values can
-            // hold a single value, so an unconditional copy here would
-            // duplicate every value once for `min` and once for `max`.
-            let min = min.as_ref();
-            if encoder
-                .min_value
-                .as_ref()
-                .is_none_or(|m| is_greater(encoder.is_decimal, m.data(), min))
-            {
-                encoder.min_value = Some(min.to_vec().into());
-            }
-
-            let max = max.as_ref();
-            if encoder
-                .max_value
-                .as_ref()
-                .is_none_or(|m| is_greater(encoder.is_decimal, max, m.data()))
-            {
-                encoder.max_value = Some(max.to_vec().into());
-            }
+            update_min_max(encoder, min.as_ref(), max.as_ref());
         }
+    }
+}
+
+/// [`update_statistics`] for the rows of an arrow dictionary at `indices`, folding each
+/// dictionary value once per page rather than once per row that references it
+///
+/// Folding only a value's first row in the page gives the same statistics as folding every
+/// row: the comparisons are strict, so a repeat of a value already folded never replaces it.
+fn update_dictionary_statistics<'a, K, V>(
+    values: TypedDictionaryArray<'a, K, V>,
+    indices: &[usize],
+    dictionary: &ArrayRef,
+    encoder: &mut ByteArrayEncoder,
+) where
+    K: ArrowDictionaryKeyType,
+    V: Sync + Send,
+    &'a V: ArrayAccessor,
+    <&'a V as ArrayAccessor>::Item: Copy + Ord + Default + AsRef<[u8]>,
+{
+    if encoder.statistics_enabled == EnabledStatistics::None {
+        return;
+    }
+
+    let mut folded_values = encoder
+        .folded_values
+        .take()
+        .unwrap_or_else(|| FoldedValues {
+            values: Weak::<StringArray>::new(),
+            folded: BooleanBufferBuilder::new(dictionary.len()),
+            unfolded: 0,
+            newly_folded: Vec::new(),
+        });
+    if !std::ptr::addr_eq(folded_values.values.as_ptr(), Arc::as_ptr(dictionary)) {
+        folded_values.reset(dictionary);
+    }
+
+    if folded_values.unfolded > 0 {
+        let keys = values.keys().values();
+        let newly_folded = folded_values.fold(indices.iter().map(|&idx| keys[idx].as_usize()));
+        update_statistics(values.values(), newly_folded, encoder);
+    }
+    encoder.folded_values = Some(folded_values);
+}
+
+/// Folds the `min` and `max` of a batch into the encoder's statistics
+#[inline(always)]
+fn update_min_max(encoder: &mut ByteArrayEncoder, min: &[u8], max: &[u8]) {
+    // Compare before copying: `write_gather` runs once per mini-batch, and a byte-budgeted
+    // mini-batch of large values can hold a single value, so an unconditional copy here
+    // would duplicate every value once for `min` and once for `max`.
+    if encoder
+        .min_value
+        .as_ref()
+        .is_none_or(|m| is_greater(encoder.is_decimal, m.data(), min))
+    {
+        encoder.min_value = Some(min.to_vec().into());
+    }
+
+    if encoder
+        .max_value
+        .as_ref()
+        .is_none_or(|m| is_greater(encoder.is_decimal, max, m.data()))
+    {
+        encoder.max_value = Some(max.to_vec().into());
     }
 }
 
@@ -1141,8 +1266,9 @@ fn count_within_budget_views(
 /// `byte_budget` (boundary value included), for offset-buffer byte arrays
 /// (`Utf8`/`LargeUtf8`/`Binary`/`LargeBinary`).
 ///
-/// `indices` are assumed sorted ascending — they always are here, since
-/// they come from `non_null_indices`, which is built in array order.
+/// `indices` come from `non_null_indices`. They are strictly increasing for
+/// most arrays, but a `ListView` can reference its child values in any
+/// order and more than once.
 fn count_within_budget_offsets<T: ByteArrayType>(
     values: &GenericByteArray<T>,
     indices: &[usize],
@@ -1158,14 +1284,16 @@ fn count_within_budget_offsets<T: ByteArrayType>(
     // Each plain-encoded value carries a 4-byte length prefix on the page.
     let prefix_overhead = std::mem::size_of::<u32>();
 
-    // Stage 1: O(1) span upper bound. The span `offsets[last+1] -
-    // offsets[first]` covers every array position in `[first, last]`, a
-    // superset of `indices` — and the skipped positions in a nullable
-    // column are nulls with zero offset delta, so the span still equals the
-    // exact payload. If it fits the budget, every value fits. Covers the
-    // common small-value case for both non-null and (sparse) nullable
-    // columns.
-    if last >= first {
+    // Stage 1: span upper bound. The span `offsets[last+1] - offsets[first]`
+    // covers every array position in `[first, last]`. If it fits the budget,
+    // every value fits. Covers the common small-value case for both non-null
+    // and (sparse) nullable columns.
+    //
+    // The span bounds the payload only when `indices` are strictly
+    // increasing. A `ListView` gather can repeat an index or jump backwards,
+    // so the span can miss values between the jumps. The order check is one
+    // sequential compare per index. Stage 2 reads two offsets per index.
+    if indices.windows(2).all(|w| w[0] < w[1]) {
         let payload = (offsets[last + 1] - offsets[first]).as_usize();
         if payload + n * prefix_overhead <= byte_budget {
             return n;

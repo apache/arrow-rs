@@ -7,9 +7,9 @@ use crate::bigint::div::div_rem;
 use num_bigint::BigInt;
 use num_traits::{
     Bounded, CheckedAdd, CheckedDiv, CheckedMul, CheckedNeg, CheckedRem, CheckedShl, CheckedShr,
-    CheckedSub, ConstOne, ConstZero, FromPrimitive, MulAdd, MulAddAssign, Num, One, SaturatingAdd,
-    SaturatingMul, SaturatingSub, Signed, ToPrimitive, WrappingAdd, WrappingMul, WrappingNeg,
-    WrappingShl, WrappingShr, WrappingSub, Zero, cast::AsPrimitive,
+    CheckedSub, ConstOne, ConstZero, FromBytes, FromPrimitive, MulAdd, MulAddAssign, Num, One,
+    SaturatingAdd, SaturatingMul, SaturatingSub, Signed, ToBytes, ToPrimitive, WrappingAdd,
+    WrappingMul, WrappingNeg, WrappingShl, WrappingShr, WrappingSub, Zero, cast::AsPrimitive,
 };
 use std::cmp::Ordering;
 use std::num::ParseIntError;
@@ -1403,6 +1403,30 @@ impl Not for i256 {
     }
 }
 
+impl ToBytes for i256 {
+    type Bytes = [u8; 32];
+
+    fn to_be_bytes(&self) -> Self::Bytes {
+        (*self).to_be_bytes()
+    }
+
+    fn to_le_bytes(&self) -> Self::Bytes {
+        (*self).to_le_bytes()
+    }
+}
+
+impl FromBytes for i256 {
+    type Bytes = [u8; 32];
+
+    fn from_be_bytes(bytes: &Self::Bytes) -> Self {
+        i256::from_be_bytes(*bytes)
+    }
+
+    fn from_le_bytes(bytes: &Self::Bytes) -> Self {
+        i256::from_le_bytes(*bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,6 +1474,12 @@ mod tests {
         assert_eq!(i256::from_be_bytes(il.to_be_bytes()), il);
         assert_eq!(i256::from_le_bytes(ir.to_le_bytes()), ir);
         assert_eq!(i256::from_be_bytes(ir.to_be_bytes()), ir);
+
+        // Conversions via num_traits
+        assert_eq!(<i256 as FromBytes>::from_le_bytes(&il.to_le_bytes()), il);
+        assert_eq!(<i256 as FromBytes>::from_be_bytes(&il.to_be_bytes()), il);
+        assert_eq!(<i256 as ToBytes>::to_le_bytes(&il), il.to_le_bytes());
+        assert_eq!(<i256 as ToBytes>::to_be_bytes(&il), il.to_be_bytes());
 
         // To i128
         assert_eq!(il.to_i128(), bl.to_i128(), "{bl}");
