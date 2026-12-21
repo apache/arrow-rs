@@ -40,6 +40,26 @@ pub(crate) fn int_size(v: usize) -> OffsetSizeBytes {
     }
 }
 
+#[inline(always)]
+fn append_packed_u32<const SIZE: u8>(dest: &mut [u8], value: usize) -> &mut [u8] {
+    let (head, tail) = dest.split_at_mut(SIZE as usize);
+    head.copy_from_slice(&value.to_le_bytes()[..SIZE as usize]);
+    tail
+}
+
+#[inline(always)]
+fn write_offsets<const SIZE: u8>(
+    mut dst: &mut [u8],
+    offsets: impl Iterator<Item = usize>,
+    data_size: usize,
+) {
+    for offset in offsets {
+        dst = append_packed_u32::<SIZE>(dst, offset);
+    }
+    dst = append_packed_u32::<SIZE>(dst, data_size);
+    debug_assert!(dst.is_empty());
+}
+
 const ONE_TOP_LEVEL_VALUE_MSG: &str =
     "VariantBuilder already contains a top-level variant value; only one is allowed";
 const EMPTY_BUILDER_MSG: &str =
@@ -434,6 +454,16 @@ impl<'a, S: BuilderSpecificState> ParentState<'a, S> {
             builder_state,
             finished: false,
         }
+    }
+
+    #[inline(always)]
+    fn insert_header(&mut self, header_size: usize) -> &mut [u8] {
+        let start = self.saved_value_builder_offset;
+        let buffer = self.value_builder.inner_mut();
+        let end = buffer.len();
+        buffer.resize(end + header_size, 0);
+        buffer.copy_within(start..end, start + header_size);
+        &mut buffer[start..start + header_size]
     }
 
     /// Marks the insertion as having succeeded and invokes
