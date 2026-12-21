@@ -180,21 +180,7 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
         DataType::Struct(fields) => {
             let array = array.as_struct();
             // `StructArray::slice` already slices the child arrays
-            // Columns over the same data share one minified column
-            let mut done: Vec<(ArrayData, ArrayRef)> = vec![];
-            let mut columns = Vec::with_capacity(array.num_columns());
-            for c in array.columns() {
-                let data = c.to_data();
-                let column = match done.iter().find(|(d, _)| d.ptr_eq(&data)) {
-                    Some((_, m)) => Arc::clone(m),
-                    None => {
-                        let m = minify_inner(c.as_ref())?;
-                        done.push((data, Arc::clone(&m)));
-                        m
-                    }
-                };
-                columns.push(column);
-            }
+            let columns = map_distinct_columns(array.columns(), minify_inner)?;
             Ok(Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
                 columns,
@@ -230,6 +216,27 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
             "invalid data type {t}"
         ))),
     }
+}
+
+/// Applies `f` to each column of a struct. Columns over the same rows of the
+/// same buffers share one result.
+fn map_distinct_columns(
+    columns: &[ArrayRef],
+    mut f: impl FnMut(&dyn Array) -> Result<ArrayRef, ArrowError>,
+) -> Result<Vec<ArrayRef>, ArrowError> {
+    let mut done: Vec<(ArrayData, ArrayRef)> = vec![];
+    columns
+        .iter()
+        .map(|c| {
+            let data = c.to_data();
+            if let Some((_, m)) = done.iter().find(|(d, _)| d.ptr_eq(&data)) {
+                return Ok(Arc::clone(m));
+            }
+            let m = f(c.as_ref())?;
+            done.push((data, Arc::clone(&m)));
+            Ok(m)
+        })
+        .collect()
 }
 
 /// Returns `true` if `buffer` owns an allocation that is larger than its
@@ -307,6 +314,8 @@ fn nulls_with_ranges<'a, O: OffsetSizeTrait>(
 /// row. Dense union rows can share child rows, and list views can overlap.
 /// `MutableArrayData` also splits the runs of a run-end encoded array in
 /// its own way, so the result of `minify` would depend on the gather path.
+/// It also copies each struct column on its own, so struct columns over the
+/// same data stop sharing it.
 fn gathers_parts(data_type: &DataType) -> bool {
     match data_type {
         DataType::Union(_, UnionMode::Dense)
@@ -317,7 +326,7 @@ fn gathers_parts(data_type: &DataType) -> bool {
         | DataType::LargeList(f)
         | DataType::FixedSizeList(f, _)
         | DataType::Map(f, _) => gathers_parts(f.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|f| gathers_parts(f.data_type())),
+        DataType::Struct(_) => true,
         DataType::Union(fields, UnionMode::Sparse) => {
             fields.iter().any(|(_, f)| gathers_parts(f.data_type()))
         }
@@ -420,11 +429,7 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
         }
         DataType::Struct(fields) => {
             let array = values.as_struct();
-            let columns = array
-                .columns()
-                .iter()
-                .map(|c| gather_ranges(c.as_ref(), ranges))
-                .collect::<Result<Vec<_>, _>>()?;
+            let columns = map_distinct_columns(array.columns(), |c| gather_ranges(c, ranges))?;
             Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
                 columns,
@@ -1829,6 +1834,28 @@ mod tests {
     }
 
     #[test]
+    fn test_aliased_struct_columns_in_list() {
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1024));
+        let fields = Fields::from(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("y", DataType::Int32, false),
+        ]);
+        let structs = StructArray::new(fields.clone(), vec![values.clone(), values], None);
+        let list = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Struct(fields), false)),
+            OffsetBuffer::new(vec![0, 512, 513, 1024].into()),
+            Arc::new(structs),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        // The null middle row makes `minify` gather the child ranges
+        let minified = minify(&list).unwrap();
+        assert_eq!(minified.to_data(), list.to_data());
+        let child = minified.as_list::<i32>().values().as_struct();
+        assert_eq!(child.len(), 1023);
+        assert!(Arc::ptr_eq(child.column(0), child.column(1)));
+    }
+
+    #[test]
     fn test_aliased_dictionary_values() {
         let values: ArrayRef = Arc::new(StringArray::from_iter_values(
             (0..10_000).map(|i| format!("{i:0100}")),
@@ -2764,6 +2791,7 @@ mod tests {
         assert!(!gathers_parts(&list(DataType::Utf8)));
         assert!(gathers_parts(&list_view));
         assert!(gathers_parts(&list(list_view)));
+        assert!(gathers_parts(&list(DataType::Struct(Fields::empty()))));
     }
 
     #[test]
