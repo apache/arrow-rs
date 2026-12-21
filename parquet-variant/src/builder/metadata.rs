@@ -198,6 +198,8 @@ impl MetadataBuilder for ReadOnlyMetadataBuilder<'_> {
 /// [`VariantBuilder`]: crate::VariantBuilder
 #[derive(Default, Debug)]
 pub struct WritableMetadataBuilder {
+    // We use IndexMap as a set because its raw entry API lets us reuse the
+    // lookup hash on a miss and get the insertion index as the field ID.
     pub(crate) field_names: IndexMap<String, ()>,
 
     pub(crate) is_sorted: bool,
