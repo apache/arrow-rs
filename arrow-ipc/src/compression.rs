@@ -432,11 +432,7 @@ fn decompress_lz4(input: &[u8], decompressed_size: usize) -> Result<Vec<u8>, Arr
     }
 }
 
-/// What [`decompress_lz4_blocks`] made of a frame.
-///
-/// Declining a frame and rejecting one are different answers, so they are kept apart: a frame
-/// whose descriptor is not one taken apart here goes to the streaming decoder, and only a frame
-/// parsed here and found broken is an error for the caller.
+/// The outcome of [`decompress_lz4_blocks`]
 #[cfg(feature = "lz4")]
 enum FastDecode {
     /// A frame of the shape the direct block decode handles, decoded.
@@ -504,8 +500,7 @@ fn decompress_lz4_blocks(input: &[u8], decompressed_size: usize) -> FastDecode {
     if input.len() < at {
         return FastDecode::Unsupported;
     }
-    // The same hash over the same bytes as `lz4_flex`, so a frame failing here fails there too:
-    // nothing is to be gained by handing it over to be rejected a second time.
+    // The same hash over the same bytes as `lz4_flex`
     if header_checksum(&input[4..at - 1]) != input[at - 1] {
         return FastDecode::Malformed(ArrowError::IpcError(
             "Corrupt lz4 frame: its header checksum does not match its header".to_string(),
@@ -559,10 +554,7 @@ fn decode_independent_blocks(
             break;
         }
         let len = (word & !LZ4_UNCOMPRESSED_BLOCK) as usize;
-        // The format caps a block's encoded length at the frame's declared maximum, compressed
-        // or stored alike, so past it the blocks are not the ones the header describes. Checked
-        // here rather than left to the decode: a compressed block over the maximum can still
-        // decompress into the room the maximum allows.
+        // check the encoded block's length against the frame's declared maximum
         if len > block_max {
             return Err(corrupt(
                 "a block's encoded length exceeds the declared block maximum",
