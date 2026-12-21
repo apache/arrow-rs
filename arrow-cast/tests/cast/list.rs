@@ -20,6 +20,8 @@ use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
 use half::f16;
+use std::collections::HashMap;
+
 #[test]
 fn test_cast_i32_to_list_i32() {
     let array = Int32Array::from(vec![5, 6, 7, 8, 9]);
@@ -363,8 +365,6 @@ fn test_cast_fixed_size_list_to_list() {
 
 #[test]
 fn test_cast_fixed_size_list_to_list_preserves_field_metadata() {
-    use std::collections::HashMap;
-
     let metadata: HashMap<String, String> =
         HashMap::from([("PARQUET:field_id".to_string(), "89".to_string())]);
 

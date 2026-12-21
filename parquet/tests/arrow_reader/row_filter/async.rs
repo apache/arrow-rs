@@ -10,13 +10,22 @@ use arrow::{
     compute::{concat_batches, kernels::cmp::eq, or},
     datatypes::{Int32Type, TimestampNanosecondType},
 };
+use arrow_array::TimestampNanosecondArray;
+use arrow_array::{
+    Array, UInt32Array,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
 use arrow_array::{
     ArrayRef, BooleanArray, Int8Array, Int32Array, Int64Array, RecordBatch, Scalar, StringArray,
     StructArray,
 };
+use arrow_buffer::BooleanBuffer;
+use arrow_schema::Fields;
+use arrow_schema::TimeUnit;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures::TryStreamExt;
+use parquet::file::properties::WriterVersion;
 use parquet::{
     arrow::{
         ArrowWriter, ParquetRecordBatchStreamBuilder, ProjectionMask,
@@ -315,13 +324,6 @@ async fn test_mask_stops_after_trailing_skipped_pages() {
 
 #[tokio::test]
 async fn test_mask_nested_projection_with_different_page_boundaries() {
-    use arrow_array::{
-        Array, UInt32Array,
-        builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
-    };
-    use arrow_schema::Fields;
-    use parquet::file::properties::WriterVersion;
-
     let num_rows = 14usize;
     let long_prefix = "x".repeat(500);
     let struct_fields = Fields::from(vec![
@@ -712,9 +714,6 @@ async fn test_row_filter_nested() {
 /// Related issue: https://github.com/apache/arrow-rs/issues/9239
 #[tokio::test]
 async fn test_predicate_pushdown_with_skipped_pages() {
-    use arrow_array::TimestampNanosecondArray;
-    use arrow_schema::TimeUnit;
-
     // Time range constants
     const TIME_IN_RANGE_START: i64 = 1_704_092_400_000_000_000;
     const TIME_IN_RANGE_END: i64 = 1_704_110_400_000_000_000;
@@ -969,8 +968,6 @@ async fn test_multi_predicate_auto_mask_with_sparse_pages() {
 /// with an invalid sparse-page offset.
 #[tokio::test]
 async fn test_mask_from_boolean_buffer_slice_with_sparse_pages() {
-    use arrow_buffer::BooleanBuffer;
-
     let num_rows = 12;
     let values = (0..num_rows).collect::<Vec<i64>>();
     let data = make_two_column_i64_file(&values, 2);
@@ -1030,8 +1027,6 @@ async fn test_mask_word_scan_across_unaligned_loaded_pages(
     #[values(63, 65, 127)] page_rows: usize,
     #[values(1, 3, 7, 63)] offset: usize,
 ) {
-    use arrow_buffer::BooleanBuffer;
-
     // Each page boundary moves relative to the bitmap's 64-bit words. The
     // selected pages also end with unset bits, which must be skipped rather
     // than decoded when the next page has not been fetched.

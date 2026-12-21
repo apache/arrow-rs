@@ -413,6 +413,7 @@ mod tests {
     use crate::cast::AsArray;
     use crate::types::Int32Type;
     use arrow_schema::DataType;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn _test_generic_list_array_builder<O: OffsetSizeTrait>() {
         let values_builder = Int32Builder::with_capacity(10);
@@ -551,8 +552,6 @@ mod tests {
 
     #[test]
     fn test_append_value_rejects_truncated_values_before_extend() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
         let mut builder = list_builder_with_truncated_values();
         let result = catch_unwind(AssertUnwindSafe(|| {
             builder.append_value([Some("2"), Some("3")]);
@@ -566,8 +565,6 @@ mod tests {
 
     #[test]
     fn test_append_rejects_decreasing_offsets() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
         let mut builder = list_builder_with_truncated_values();
         assert!(catch_unwind(AssertUnwindSafe(|| builder.append(true))).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| builder.append_null())).is_err());

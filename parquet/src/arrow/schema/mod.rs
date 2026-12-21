@@ -1245,6 +1245,10 @@ mod tests {
         schema::{parser::parse_message_type, types::SchemaDescriptor},
     };
     use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, UnionFields, UnionMode};
+    #[cfg(feature = "arrow_canonical_extension_types")]
+    use arrow_schema::extension::{Json, Uuid};
+    #[cfg(feature = "variant_experimental")]
+    use parquet_variant_compute::VariantType;
 
     #[test]
     fn test_flat_primitives() {
@@ -3027,7 +3031,6 @@ mod tests {
     #[test]
     #[cfg(feature = "arrow_canonical_extension_types")]
     fn arrow_uuid_to_parquet_uuid() -> Result<()> {
-        use arrow_schema::extension::Uuid;
         let arrow_schema = Schema::new(vec![
             Field::new("uuid", DataType::FixedSizeBinary(16), false).with_extension_type(Uuid),
         ]);
@@ -3048,7 +3051,6 @@ mod tests {
     #[test]
     #[cfg(feature = "arrow_canonical_extension_types")]
     fn arrow_json_to_parquet_json() -> Result<()> {
-        use arrow_schema::extension::Json;
         let arrow_schema = Schema::new(vec![
             Field::new("json", DataType::Utf8, false).with_extension_type(Json::default()),
         ]);
@@ -3072,7 +3074,6 @@ mod tests {
     #[test]
     #[cfg(feature = "variant_experimental")]
     fn arrow_variant_to_parquet_variant() -> Result<()> {
-        use parquet_variant_compute::VariantType;
         let variant_fields = Fields::from(vec![
             Field::new("metadata", DataType::BinaryView, false),
             Field::new("value", DataType::BinaryView, true),
