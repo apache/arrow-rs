@@ -1037,7 +1037,8 @@ fn list_view_child<O: OffsetSizeTrait>(array: &GenericListViewArray<O>) -> ListV
 /// gaps go away. If the valid views cover one range, `minify` slices the
 /// child to it instead of a copy.
 ///
-/// Null rows and empty views get an offset and a size of zero.
+/// Null rows get an offset and a size of zero. Valid empty views also get an
+/// offset of zero, unless `minify` reuses the offsets buffer unchanged.
 fn minify_list_view<O: OffsetSizeTrait>(
     array: &GenericListViewArray<O>,
     field: &FieldRef,
