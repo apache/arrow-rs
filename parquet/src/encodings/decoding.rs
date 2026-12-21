@@ -597,8 +597,10 @@ where
             .get_zigzag_vlq_int()?
             .ok_or_else(|| eof_err!("Not enough data to decode 'min_delta'"))?;
 
-        self.min_delta =
-            T::T::from_i64(min_delta).ok_or_else(|| general_err!("'min_delta' too large"))?;
+        self.min_delta = T::T::from_i64(min_delta).ok_or(ParquetError::InvalidDeltaMinDelta {
+            actual: min_delta,
+            bit_width: std::mem::size_of::<T::T>() * 8,
+        })?;
 
         self.mini_block_bit_widths.clear();
         self.bit_reader
@@ -645,11 +647,10 @@ where
     #[inline]
     fn check_bit_width(&self, bit_width: usize) -> Result<()> {
         if bit_width > std::mem::size_of::<T::T>() * 8 {
-            return Err(general_err!(
-                "Invalid delta bit width {} which is larger than expected {} ",
-                bit_width,
-                std::mem::size_of::<T::T>() * 8
-            ));
+            return Err(ParquetError::InvalidDeltaBitWidth {
+                actual: bit_width,
+                maximum: std::mem::size_of::<T::T>(),
+            });
         }
         Ok(())
     }
