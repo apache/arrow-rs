@@ -223,12 +223,15 @@ impl GeoStatsAccumulator for ParquetGeoStatsAccumulator {
 #[cfg(test)]
 mod test {
     use super::*;
+    #[cfg(feature = "geospatial")]
     use crate::{
         basic::LogicalType,
         geospatial::bounding_box::BoundingBox,
         schema::types::{ColumnDescriptor, ColumnPath, Type},
     };
+    #[cfg(feature = "geospatial")]
     use parquet_geospatial::testing::{wkb_point_xy, wkb_point_xyzm};
+    #[cfg(feature = "geospatial")]
     use std::sync::Arc;
 
     #[test]

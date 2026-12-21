@@ -179,8 +179,11 @@ mod tests {
     use super::*;
     use crate::arrow::ArrowWriter;
     use crate::basic::Encoding;
+    #[cfg(feature = "encryption")]
     use crate::encryption::decrypt::FileDecryptionProperties;
+    #[cfg(feature = "encryption")]
     use crate::encryption::encrypt::FileEncryptionProperties;
+    #[cfg(feature = "encryption")]
     use crate::file::metadata::ParquetMetaDataBuilder;
     use crate::file::metadata::ParquetMetaDataReader;
     use crate::file::properties::WriterProperties;

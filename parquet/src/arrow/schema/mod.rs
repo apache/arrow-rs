@@ -1245,8 +1245,9 @@ mod tests {
         schema::{parser::parse_message_type, types::SchemaDescriptor},
     };
     use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, UnionFields, UnionMode};
-    use arrow_schema::extension::Json;
-    use arrow_schema::extension::Uuid;
+    #[cfg(feature = "arrow_canonical_extension_types")]
+    use arrow_schema::extension::{Json, Uuid};
+    #[cfg(feature = "variant_experimental")]
     use parquet_variant_compute::VariantType;
 
     #[test]

@@ -609,6 +609,7 @@ impl MaxLen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "arrow")]
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use std::io::Read;
 

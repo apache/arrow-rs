@@ -832,6 +832,7 @@ impl Iterator for ReaderIter {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "arrow")]
     use crate::arrow::ArrowWriter;
     use crate::data_type::Int64Type;
     use crate::file::reader::SerializedFileReader;
@@ -839,11 +840,15 @@ mod tests {
     use crate::record::api::RowAccessor;
     use crate::schema::parser::parse_message_type;
     use crate::util::test_common::file_util::{get_test_file, get_test_path};
+    #[cfg(feature = "arrow")]
     use arrow_array::builder::{Int32Builder, ListBuilder};
+    #[cfg(feature = "arrow")]
     use arrow_array::{
         Array, ArrayRef, Int32Array, MapArray, RecordBatch, StringArray, StructArray,
     };
+    #[cfg(feature = "arrow")]
     use arrow_buffer::OffsetBuffer;
+    #[cfg(feature = "arrow")]
     use arrow_schema::{DataType, Field as ArrowField, Fields};
     use bytes::Bytes;
 

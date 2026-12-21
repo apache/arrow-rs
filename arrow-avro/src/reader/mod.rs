@@ -1491,6 +1491,7 @@ mod test {
     #[cfg(feature = "snappy")]
     use arrow_buffer::{Buffer, NullBuffer};
     use arrow_buffer::{IntervalMonthDayNano, OffsetBuffer, ScalarBuffer, i256};
+    #[cfg(feature = "snappy")]
     use arrow_data::ArrayDataBuilder;
     #[cfg(feature = "avro_custom_types")]
     use arrow_schema::{

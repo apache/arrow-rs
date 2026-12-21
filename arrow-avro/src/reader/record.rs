@@ -2851,8 +2851,10 @@ mod tests {
     use crate::codec::AvroFieldBuilder;
     use crate::schema::Array as AvroArray;
     use crate::schema::{Attributes, ComplexType, Field, PrimitiveType, Record, Schema, TypeName};
+    use arrow_array::Array;
+    #[cfg(feature = "avro_custom_types")]
+    use arrow_array::RunArray;
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, RunArray};
     use indexmap::IndexMap;
     use rstest::rstest;
     use std::collections::HashMap;

@@ -1855,9 +1855,12 @@ impl OffsetIndexBuilder {
 mod tests {
     use super::*;
     use crate::basic::{PageType, SortOrder};
+    #[cfg(feature = "encryption")]
     use crate::encryption::decrypt::FileDecryptionProperties;
+    #[cfg(feature = "encryption")]
     use crate::encryption::encrypt::ParquetCipher;
     use crate::file::metadata::page_index::PageIndexBuilder;
+    #[cfg(feature = "encryption")]
     use crate::file::metadata::thrift::encryption::AesParameters;
     use crate::file::metadata::thrift::tests::{
         read_column_chunk, read_column_chunk_with_options, read_row_group,

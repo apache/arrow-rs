@@ -16,10 +16,12 @@ use arrow_array::{
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
+#[cfg(feature = "async")]
 use futures::TryStreamExt;
 use parquet::arrow::arrow_reader::{
     ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
+#[cfg(feature = "async")]
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::column::reader::ColumnReader;
 use parquet::file::reader::{FileReader, SerializedFileReader};

@@ -653,13 +653,13 @@ impl<T: ArrowNativeType> FromIterator<T> for Buffer {
 mod tests {
     use crate::i256;
     #[cfg(feature = "pool")]
-    use crate::pool::TrackingMemoryPool;
+    use crate::pool::{MemoryPool, MemoryReservation, TrackingMemoryPool};
+    #[cfg(feature = "pool")]
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::thread;
 
     use super::*;
-    use crate::pool::{MemoryPool, MemoryReservation};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
     fn test_buffer_data_equality() {
