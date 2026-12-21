@@ -8,7 +8,7 @@
 //! closing a parquet file with many columns while keeping actual data
 //! encoding negligible. This isolates overhead such as `WriterProperties`
 //! per-column lookups, `GenericColumnWriter` allocation, metadata assembly,
-//! and the per-column work repeated by every `write` call.
+//! and the per-column work repeated by every `write` call and every row group.
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
@@ -113,9 +113,40 @@ fn bench_writer_repeated_batches(c: &mut Criterion) {
     }
 }
 
+/// Measures the per-row-group overhead of a wide schema, since column writers
+/// are recreated for every row group.
+fn bench_writer_many_row_groups(c: &mut Criterion) {
+    const ROW_GROUP_COUNT: usize = 32;
+    const ROW_GROUP_ROWS: usize = 32;
+
+    // Skips 10,000 columns to keep each iteration well under a second.
+    for &num_cols in &[1_000, 5_000] {
+        let schema = make_wide_schema(num_cols);
+        let batch = make_batch(&schema, ROW_GROUP_ROWS);
+        let props = make_per_column_props(&schema);
+
+        c.bench_function(
+            &format!("writer_overhead/{num_cols}_cols/many_row_groups"),
+            |b| {
+                b.iter(|| {
+                    let mut writer =
+                        ArrowWriter::try_new(Empty::default(), schema.clone(), Some(props.clone()))
+                            .unwrap();
+                    for _ in 0..ROW_GROUP_COUNT {
+                        writer.write(black_box(&batch)).unwrap();
+                        writer.flush().unwrap();
+                    }
+                    black_box(writer.close()).unwrap();
+                });
+            },
+        );
+    }
+}
+
 criterion_group!(
     benches,
     bench_writer_overhead,
-    bench_writer_repeated_batches
+    bench_writer_repeated_batches,
+    bench_writer_many_row_groups
 );
 criterion_main!(benches);
