@@ -1446,45 +1446,35 @@ fn test_cast_decimal_to_numeric_negative_scale() {
         ]
     );
 
+    let strict = CastOptions {
+        safe: false,
+        format_options: FormatOptions::default(),
+    };
+
+    // 999_999_999 * 10 = 9_999_999_990 fits in Int64, but overflows Int32
     let array = create_decimal32_array(vec![Some(999_999_999)], 9, -1).unwrap();
-    let casted_array = cast_with_options(
+    generate_cast_test_case!(
         &array,
+        Int64Array,
         &DataType::Int64,
-        &CastOptions {
-            safe: false,
-            format_options: FormatOptions::default(),
-        },
+        vec![Some(9_999_999_990)]
     );
+    assert!(matches!(
+        cast_with_options(&array, &DataType::Int32, &strict),
+        Err(ArrowError::CastError(_))
+    ));
     assert_eq!(
-        "Arithmetic overflow: Overflow happened on: 999999999 * 10".to_string(),
-        casted_array.unwrap_err().to_string()
+        cast(&array, &DataType::Int32).unwrap().as_ref(),
+        &Int32Array::from(vec![None])
     );
 
-    let casted_array = cast_with_options(
-        &array,
-        &DataType::Int64,
-        &CastOptions {
-            safe: true,
-            format_options: FormatOptions::default(),
-        },
-    );
-    assert!(casted_array.is_ok());
-    assert!(casted_array.unwrap().is_null(0));
-
+    // Existing exact error-message check for target overflow
     let array = create_decimal64_array(vec![Some(13)], 18, -1).unwrap();
-    let casted_array = cast_with_options(
-        &array,
-        &DataType::Int8,
-        &CastOptions {
-            safe: false,
-            format_options: FormatOptions::default(),
-        },
-    );
+    let casted_array = cast_with_options(&array, &DataType::Int8, &strict);
     assert_eq!(
         "Cast error: value of 130 is out of range Int8".to_string(),
         casted_array.unwrap_err().to_string()
     );
-
     let casted_array = cast_with_options(
         &array,
         &DataType::Int8,
@@ -1495,6 +1485,128 @@ fn test_cast_decimal_to_numeric_negative_scale() {
     );
     assert!(casted_array.is_ok());
     assert!(casted_array.unwrap().is_null(0));
+
+    // Round-trip Int64 -> Decimal32(9, -1) -> Int64 / UInt32 / UInt64
+    let ints = Int64Array::from(vec![Some(3_000_000_000), None]);
+    let dec32 = cast(&ints, &DataType::Decimal32(9, -1)).unwrap();
+    generate_cast_test_case!(
+        dec32.as_ref(),
+        Int64Array,
+        &DataType::Int64,
+        vec![Some(3_000_000_000), None]
+    );
+    generate_cast_test_case!(
+        dec32.as_ref(),
+        UInt32Array,
+        &DataType::UInt32,
+        vec![Some(3_000_000_000), None]
+    );
+    generate_cast_test_case!(
+        dec32.as_ref(),
+        UInt64Array,
+        &DataType::UInt64,
+        vec![Some(3_000_000_000), None]
+    );
+
+    // Same-width unsigned target fits while signed target overflows
+    let dec64 = create_decimal64_array(vec![Some(999_999_999_999_999_999)], 18, -1).unwrap();
+    generate_cast_test_case!(
+        &dec64,
+        UInt64Array,
+        &DataType::UInt64,
+        vec![Some(9_999_999_999_999_999_990)]
+    );
+    assert!(matches!(
+        cast_with_options(&dec64, &DataType::Int64, &strict),
+        Err(ArrowError::CastError(_))
+    ));
+    assert_eq!(
+        cast(&dec64, &DataType::Int64).unwrap().as_ref(),
+        &Int64Array::from(vec![None])
+    );
+
+    // Scale factor overflows source (i32) but fits target (i64)
+    let dec32_s10 = create_decimal32_array(vec![Some(0), Some(1), Some(-1), None], 9, -10).unwrap();
+    generate_cast_test_case!(
+        &dec32_s10,
+        Int64Array,
+        &DataType::Int64,
+        vec![Some(0), Some(10_000_000_000), Some(-10_000_000_000), None]
+    );
+
+    // Scale factor overflows both source and target (scale = i8::MIN)
+    let dec32_min_mixed = create_decimal32_array(vec![None, Some(0), Some(1)], 9, i8::MIN).unwrap();
+    assert_eq!(
+        cast(&dec32_min_mixed, &DataType::Int32).unwrap().as_ref(),
+        &Int32Array::from(vec![None, Some(0), None])
+    );
+    assert!(matches!(
+        cast_with_options(&dec32_min_mixed, &DataType::Int32, &strict),
+        Err(ArrowError::CastError(_))
+    ));
+
+    let dec32_min_zeros = create_decimal32_array(vec![None, Some(0)], 9, i8::MIN).unwrap();
+    generate_cast_test_case!(
+        &dec32_min_zeros,
+        Int32Array,
+        &DataType::Int32,
+        vec![None, Some(0)]
+    );
+
+    let dec32_min_empty = create_decimal32_array(vec![], 9, i8::MIN).unwrap();
+    generate_cast_test_case!(
+        &dec32_min_empty,
+        Int32Array,
+        &DataType::Int32,
+        Vec::<Option<i32>>::new()
+    );
+
+    let dec32_min_nulls = create_decimal32_array(vec![None, None], 9, i8::MIN).unwrap();
+    generate_cast_test_case!(
+        &dec32_min_nulls,
+        Int32Array,
+        &DataType::Int32,
+        vec![None, None]
+    );
+
+    // Scale factor overflows target (i8) while fitting source (i32)
+    let dec32_s3 = create_decimal32_array(vec![None, Some(0), Some(1)], 2, -3).unwrap();
+    assert_eq!(
+        cast(&dec32_s3, &DataType::Int8).unwrap().as_ref(),
+        &Int8Array::from(vec![None, Some(0), None])
+    );
+    assert_eq!(
+        cast_with_options(&dec32_s3, &DataType::Int8, &strict)
+            .unwrap_err()
+            .to_string(),
+        "Cast error: value of 1000 is out of range Int8"
+    );
+
+    // Negative to unsigned and wide Decimal256 coefficient overflowing target before scaling
+    let dec32_neg = create_decimal32_array(vec![Some(-1), Some(0), Some(1)], 2, -1).unwrap();
+    assert_eq!(
+        cast(&dec32_neg, &DataType::UInt64).unwrap().as_ref(),
+        &UInt64Array::from(vec![None, Some(0), Some(10)])
+    );
+    assert!(matches!(
+        cast_with_options(&dec32_neg, &DataType::UInt64, &strict),
+        Err(ArrowError::CastError(_))
+    ));
+
+    let dec256_big = create_decimal256_array(
+        vec![Some(i256::from_i128(i128::from(i64::MAX) + 1))],
+        38,
+        -1,
+    )
+    .unwrap();
+    assert_eq!(
+        cast(&dec256_big, &DataType::Int64).unwrap().as_ref(),
+        &Int64Array::from(vec![None])
+    );
+    assert!(matches!(
+        cast_with_options(&dec256_big, &DataType::Int64, &strict),
+        Err(ArrowError::CastError(_))
+    ));
 }
 
 #[test]
