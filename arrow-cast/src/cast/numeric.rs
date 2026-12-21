@@ -126,7 +126,24 @@ fn round_to_odd_f32(v: f64) -> f32 {
 }
 
 /// Rounds `v` to the nearest `f16`, ties to even.
-pub(crate) fn f64_to_f16(v: f64) -> f16 {
+///
+/// `half`'s `f16::from_f64` and its `NumCast` can round through `f32` first, and
+/// give a neighbor of the nearest `f16` for a value just off a midpoint. NaN stays
+/// NaN, magnitudes from 65520 up become infinity, and magnitudes up to 2^-25 become
+/// zero, keeping the sign.
+///
+/// ```
+/// use arrow_cast::f64_to_f16;
+/// use half::f16;
+///
+/// // Just above 1 + 2^-11, the midpoint of 1.0 and the next f16
+/// let x = 1.0 + 2f64.powi(-11) + 2f64.powi(-40);
+/// assert_eq!(f64_to_f16(x), f16::from_bits(0x3c01));
+/// // The midpoint itself ties to even
+/// assert_eq!(f64_to_f16(1.0 + 2f64.powi(-11)), f16::ONE);
+/// ```
+#[inline]
+pub fn f64_to_f16(v: f64) -> f16 {
     f16::from_f32(round_to_odd_f32(v))
 }
 
@@ -198,7 +215,7 @@ fn fix_f16_midpoints(wide: &[f64], out: &mut [f16], mut cmp: impl FnMut(usize, f
 /// Rounds a value to `f16` given `nearest`, the `f64` nearest it. Every `f16`
 /// midpoint is an `f64`, so only a midpoint can round the wrong way, and only
 /// then is `exact_cmp` called to compare the value with it.
-fn f16_from_nearest_f64(nearest: f64, exact_cmp: impl FnOnce() -> Ordering) -> f16 {
+pub(crate) fn f16_from_nearest_f64(nearest: f64, exact_cmp: impl FnOnce() -> Ordering) -> f16 {
     if !is_f16_midpoint(nearest) {
         return f64_to_f16(nearest);
     }

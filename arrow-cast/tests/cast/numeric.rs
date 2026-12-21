@@ -16,7 +16,7 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_cast::display::FormatOptions;
-use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
+use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options, f64_to_f16};
 use arrow_schema::DataType;
 use arrow_schema::DataType::{
     Boolean, Float16, Float32, Float64, Int8, Int16, Int32, Int64, LargeUtf8, UInt8, UInt16,
@@ -232,6 +232,7 @@ fn test_cast_f64_to_f16_edge_cases() {
     let out = out.as_primitive::<Float16Type>();
     for (i, (v, bits)) in F64_TO_F16.iter().enumerate() {
         assert_eq!(out.value(i).to_bits(), *bits, "{v:e}");
+        assert_eq!(f64_to_f16(*v).to_bits(), *bits, "f64_to_f16({v:e})");
     }
     let nan = cast(&Float64Array::from(vec![f64::NAN, -f64::NAN]), &Float16).unwrap();
     assert!(
@@ -240,6 +241,34 @@ fn test_cast_f64_to_f16_edge_cases() {
             .iter()
             .all(|v| v.is_nan())
     );
+    assert!(f64_to_f16(f64::NAN).is_nan());
+    assert!(f64_to_f16(-f64::NAN).is_nan());
+}
+
+// Every midpoint of two adjacent f16 values, and of f16::MAX and 2^16, ties to
+// even, and the f64 on each side of it rounds to that side.
+#[test]
+#[cfg_attr(miri, ignore)] // Takes too long
+fn test_f64_to_f16_at_every_midpoint() {
+    for bits in 0..=0x7bffu16 {
+        let low = f16::from_bits(bits).to_f64();
+        let high = match bits {
+            0x7bff => 65536.0,
+            _ => f16::from_bits(bits + 1).to_f64(),
+        };
+        let midpoint = f64::midpoint(low, high);
+        let even = bits + (bits & 1);
+        for (sign, s) in [(0, 1.0), (0x8000, -1.0)] {
+            let rounded = |v: f64| f64_to_f16(s * v).to_bits();
+            assert_eq!(rounded(midpoint), even | sign, "{midpoint:e}");
+            assert_eq!(
+                rounded(midpoint.next_up()),
+                (bits + 1) | sign,
+                "{midpoint:e}"
+            );
+            assert_eq!(rounded(midpoint.next_down()), bits | sign, "{midpoint:e}");
+        }
+    }
 }
 
 // Longer than one chunk and not a multiple of it, sliced, and with nulls.

@@ -9,11 +9,12 @@ use arrow_buffer::i256;
 use arrow_cast::display::FormatOptions;
 use arrow_cast::parse::parse_decimal;
 use arrow_cast::{
-    CastOptions, DecimalCast, can_cast_types, cast, cast_with_options,
-    single_decimal_to_float_lossy,
+    CastOptions, DecimalCast, can_cast_types, cast, cast_with_options, single_decimal_to_f16_lossy,
+    single_decimal_to_f32_lossy, single_decimal_to_float_lossy,
 };
 use arrow_schema::{ArrowError, DataType};
 use half::f16;
+use num_traits::ToPrimitive;
 
 #[derive(Clone)]
 struct DecimalCastTestConfig {
@@ -3901,15 +3902,22 @@ fn test_cast_decimal_to_float_is_correctly_rounded() {
         );
     }
 
-    // (unscaled, scale, nearest float). The first three differ from
+    // (unscaled, scale, nearest float). The first four differ from
     // `(f32) (f64) value`, so fixing the f64 path alone leaves them wrong.
     for (unscaled, scale, expected) in [
         (13631072500000000514758830i128, 18i8, 13631073.0f32),
         (72073620000000000000000582908005, 24, 72073624.0),
         (-3273316900000000000957536840, 20, -32733170.0),
+        // Just above 1 + 2^-24, the midpoint of 1.0 and the next f32
+        (
+            1000000059604644775390625000001,
+            30,
+            f32::from_bits(0x3f800001),
+        ),
         (123456, 3, 123.456),
         (-12345678, 3, -12345.678),
         (1, 10, 1e-10),
+        (123, -2, 12300.0),
     ] {
         let out = cast(&decimal128(unscaled, 38, scale), &DataType::Float32).unwrap();
         assert_eq!(
@@ -3917,7 +3925,23 @@ fn test_cast_decimal_to_float_is_correctly_rounded() {
             expected,
             "Decimal128({unscaled}, scale={scale}) -> Float32"
         );
+        let single =
+            single_decimal_to_f32_lossy::<Decimal128Type, _>(&|x| x as f64, unscaled, scale.into());
+        assert_eq!(
+            single, expected,
+            "single_decimal_to_f32_lossy({unscaled}, {scale})"
+        );
     }
+
+    // The other widths
+    let wide = i256::from_string("13631072500000000514758830").unwrap();
+    let as_f64 = |x: i256| x.to_f64().unwrap();
+    let single = single_decimal_to_f32_lossy::<Decimal256Type, _>(&as_f64, wide, 18);
+    assert_eq!(single, 13631073.0);
+    let single = single_decimal_to_f32_lossy::<Decimal64Type, _>(&|x| x as f64, -12345678, 3);
+    assert_eq!(single, -12345.678);
+    let single = single_decimal_to_f32_lossy::<Decimal32Type, _>(&|x| x as f64, 123456, 3);
+    assert_eq!(single, 123.456);
 }
 
 // The f16 nearest each decimal's exact value, ties to even. Rounding through
@@ -3955,6 +3979,13 @@ fn test_cast_decimal_to_float16_is_correctly_rounded() {
             bits,
             "Decimal128({unscaled}, scale={scale}) -> Float16"
         );
+        let single =
+            single_decimal_to_f16_lossy::<Decimal128Type, _>(&|x| x as f64, unscaled, scale.into());
+        assert_eq!(
+            single.to_bits(),
+            bits,
+            "single_decimal_to_f16_lossy({unscaled}, {scale})"
+        );
     }
 
     // The other widths
@@ -3976,6 +4007,21 @@ fn test_cast_decimal_to_float16_is_correctly_rounded() {
     assert_eq!(f16_bits(&d64(826, -1).unwrap()), 0x7008);
     assert_eq!(f16_bits(&d32(100048829, 8).unwrap()), 0x3c01);
     assert_eq!(f16_bits(&d32(2051, 0).unwrap()), 0x6802);
+
+    let as_f64 = |x: i256| x.to_f64().unwrap();
+    let single = |v: &str, s| {
+        let v = i256::from_string(v).unwrap();
+        single_decimal_to_f16_lossy::<Decimal256Type, _>(&as_f64, v, s).to_bits()
+    };
+    assert_eq!(single(&wide("1"), 75), 0x3c01);
+    assert_eq!(single(&wide("0"), 75), 0x3c00);
+    assert_eq!(single("2049", 0), 0x6800);
+    let single = |v, s| single_decimal_to_f16_lossy::<Decimal64Type, _>(&|x| x as f64, v, s);
+    assert_eq!(single(100048828125000001, 17).to_bits(), 0x3c01);
+    assert_eq!(single(826, -1).to_bits(), 0x7008);
+    let single = |v, s| single_decimal_to_f16_lossy::<Decimal32Type, _>(&|x| x as f64, v, s);
+    assert_eq!(single(100048829, 8).to_bits(), 0x3c01);
+    assert_eq!(single(2051, 0).to_bits(), 0x6802);
 }
 
 // Midpoints at every offset within the 64-value blocks and 256-value chunks
@@ -4174,6 +4220,15 @@ fn test_single_decimal_to_float_lossy_scale_outside_i8() {
     }
     for scale in [128, -129] {
         assert_eq!(lossy(scale), 1.0 / 10_f64.powi(scale), "scale={scale}");
+    }
+
+    // The same for `Float16` and `Float32`. A wrapped scale would give infinity
+    // for 1e-128 and zero for 1e129.
+    let f16 = |scale| single_decimal_to_f16_lossy::<Decimal128Type, _>(&as_float, 1, scale);
+    let f32 = |scale| single_decimal_to_f32_lossy::<Decimal128Type, _>(&as_float, 1, scale);
+    for (scale, f16_bits, f32_value) in [(128, 0x0000, 0.0), (-129, 0x7c00, f32::INFINITY)] {
+        assert_eq!(f16(scale).to_bits(), f16_bits, "scale={scale}");
+        assert_eq!(f32(scale), f32_value, "scale={scale}");
     }
 }
 
