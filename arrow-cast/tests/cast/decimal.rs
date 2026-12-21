@@ -3918,6 +3918,9 @@ fn test_cast_decimal_to_float_is_correctly_rounded() {
         (-12345678, 3, -12345.678),
         (1, 10, 1e-10),
         (123, -2, 12300.0),
+        // Just outside the scales and magnitudes that convert by one f32 division
+        (20015001, 4, 2001.5001),
+        (472240, 11, 4.7224e-6),
     ] {
         let out = cast(&decimal128(unscaled, 38, scale), &DataType::Float32).unwrap();
         assert_eq!(
@@ -4229,6 +4232,25 @@ fn test_single_decimal_to_float_lossy_scale_outside_i8() {
     for (scale, f16_bits, f32_value) in [(128, 0x0000, 0.0), (-129, 0x7c00, f32::INFINITY)] {
         assert_eq!(f16(scale).to_bits(), f16_bits, "scale={scale}");
         assert_eq!(f32(scale), f32_value, "scale={scale}");
+    }
+
+    // `10^scale` is 0 below scale -323, and zero divided by it would be NaN.
+    for scale in [-400, i32::MIN] {
+        assert_eq!(
+            single_decimal_to_float_lossy::<Decimal128Type, _>(&as_float, 0, scale),
+            0.0,
+            "scale={scale}"
+        );
+        assert_eq!(
+            single_decimal_to_f32_lossy::<Decimal128Type, _>(&as_float, 0, scale),
+            0.0,
+            "scale={scale}"
+        );
+        assert_eq!(
+            single_decimal_to_f16_lossy::<Decimal128Type, _>(&as_float, 0, scale),
+            f16::ZERO,
+            "scale={scale}"
+        );
     }
 }
 

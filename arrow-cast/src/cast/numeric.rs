@@ -114,9 +114,8 @@ where
 }
 
 /// Rounds to `f32` by round to odd, so that rounding the result to `f16` rounds
-/// `v` once (`f16::from_f64` goes through `f32` and rounds twice). Adding
-/// `0x1fff_ffff` to the 29 dropped bits carries into the lowest kept bit when any
-/// is set. Outside the `f32` normal range `as f32` rounds, but those values are
+/// `v` once (`f16::from_f64` can round twice). Adding `0x1fff_ffff` to the 29
+/// dropped bits carries into the lowest kept bit when any is set. Outside the `f32` normal range `as f32` rounds, but those values are
 /// zero or infinity in `f16` either way.
 #[inline]
 fn round_to_odd_f32(v: f64) -> f32 {
@@ -127,8 +126,9 @@ fn round_to_odd_f32(v: f64) -> f32 {
 
 /// Rounds `v` to the nearest `f16`, ties to even.
 ///
-/// `half`'s `f16::from_f64` and its `NumCast` can round through `f32` first, and
-/// give a neighbor of the nearest `f16` for a value just off a midpoint. NaN stays
+/// `half`'s `NumCast` rounds through `f32` first, and its `f16::from_f64` can round
+/// twice too, so either can give a neighbor of the nearest `f16` for a value just
+/// off a midpoint. NaN stays
 /// NaN, magnitudes from 65520 up become infinity, and magnitudes up to 2^-25 become
 /// zero, keeping the sign.
 ///

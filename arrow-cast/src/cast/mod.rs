@@ -115,6 +115,8 @@ where
     }
     match i8::try_from(scale) {
         Ok(scale) => decimal_to_f64_rounded_once::<D>(x, scale, unscaled),
+        // `10^scale` is 0 below scale -323, which would make zero NaN.
+        Err(_) if unscaled == 0.0 => 0.0,
         Err(_) => unscaled / 10_f64.powi(scale),
     }
 }
@@ -158,6 +160,8 @@ where
     }
     match i8::try_from(scale) {
         Ok(scale) => decimal_to_f32_rounded_once::<D>(x, scale, unscaled),
+        // As in `single_decimal_to_float_lossy`.
+        Err(_) if unscaled == 0.0 => 0.0,
         Err(_) => (unscaled / 10_f64.powi(scale)) as f32,
     }
 }
@@ -193,20 +197,20 @@ where
     match i8::try_from(scale) {
         Ok(scale) => f16_from_nearest_f64(nearest, || {
             let pow = 10_f64.powi(scale.unsigned_abs().into());
-            cmp_decimal_with_f16_midpoint::<D>(x, scale, pow, nearest)
+            cmp_native_decimal_to_f16_midpoint::<D>(x, scale, pow, nearest)
         }),
         Err(_) => f64_to_f16(nearest),
     }
 }
 
-/// Compares the decimal `x * 10^-scale` with `midpoint`, which must be an `f16`
-/// midpoint, given `pow = 10^|scale|`. While the unscaled value is below 2^53 and
-/// the scale is in `-22..=22`, the nearest `f64` comes from one exact division or
-/// multiplication. The sign of `midpoint * 10^scale - x`, which `mul_add` computes
-/// with one rounding, then says which way it rounds. The decimal's digits decide
-/// the rest, whose nearest `f64` already came from their text in
-/// [`decimal_to_f64_rounded_once`].
-fn cmp_decimal_with_f16_midpoint<D: DecimalType>(
+/// Compares the decimal `x * 10^-scale` with `midpoint`, given `pow = 10^|scale|`.
+/// `midpoint` must be an `f16` midpoint and the `f64` nearest the decimal. While
+/// the unscaled value is below 2^53 and the scale is in `-22..=22`, the nearest
+/// `f64` comes from one exact division or multiplication. The sign of
+/// `midpoint * 10^scale - x`, which `mul_add` computes with one rounding, then says
+/// which way it rounds. The decimal's digits decide the rest, whose nearest `f64`
+/// already came from their text in [`decimal_to_f64_rounded_once`].
+fn cmp_native_decimal_to_f16_midpoint<D: DecimalType>(
     x: D::Native,
     scale: i8,
     pow: f64,
@@ -322,7 +326,7 @@ where
 /// `10^scale` from scale 5 up, so the division happens in `f64`, as in
 /// [`cast_decimal_to_f64`]. Narrowing that `f64` rounds a second time, which goes
 /// wrong only where the `f64` is an `f16` midpoint, and [`round_to_f16_via_f64`]
-/// corrects those values with [`cmp_decimal_with_f16_midpoint`].
+/// corrects those values with [`cmp_native_decimal_to_f16_midpoint`].
 fn cast_decimal_to_f16<D, F>(
     array: &dyn Array,
     as_float: &F,
@@ -334,7 +338,7 @@ where
 {
     let array = array.as_primitive::<D>();
     let pow = 10_f64.powi(scale.unsigned_abs().into());
-    let cmp = |x, nearest| cmp_decimal_with_f16_midpoint::<D>(x, scale, pow, nearest);
+    let cmp = |x, nearest| cmp_native_decimal_to_f16_midpoint::<D>(x, scale, pow, nearest);
     let values = array.values();
     // No power of ten outside this range is exactly representable.
     let values = if !(-22..=22).contains(&scale) {
