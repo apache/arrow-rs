@@ -3636,6 +3636,53 @@ mod tests {
     }
 
     #[test]
+    fn test_push_batch_with_filter_sparse_byte_view_bounded_size() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::BinaryView,
+            false,
+        )]));
+        let rows_per_batch = 2048;
+        let num_batches = 64;
+        let target_batch_size = 4 * num_batches;
+        let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), target_batch_size);
+        // Select 3/2048 rows per batch so the sparse fast path compacts many
+        // batches while staying below `target_batch_size`.
+        let filter = BooleanArray::from((0..rows_per_batch).map(|row| row < 3).collect::<Vec<_>>());
+        let mut expected_batches = Vec::with_capacity(num_batches);
+
+        for batch_idx in 0..num_batches {
+            let values: Vec<Vec<u8>> = (0..rows_per_batch)
+                .map(|row| {
+                    format!("batch={batch_idx:04} row={row:04} padding padding padding")
+                        .into_bytes()
+                })
+                .collect();
+            let array = BinaryViewArray::from_iter(values.iter().map(|v| Some(v.as_slice())));
+            assert!(
+                !array.data_buffers().is_empty(),
+                "need non-inline views to exercise the sparse path"
+            );
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)]).unwrap();
+            expected_batches.push(filter_record_batch(&batch, &filter).unwrap());
+            coalescer.push_batch_with_filter(batch, &filter).unwrap();
+        }
+
+        let max_expected_size = 256 * 1024;
+        let retained_size = coalescer.size();
+        assert!(
+            retained_size < max_expected_size,
+            "retained {retained_size} bytes; expected under {max_expected_size}",
+        );
+
+        coalescer.finish_buffered_batch().unwrap();
+        let actual = coalescer.next_completed_batch().unwrap();
+        let expected = concat_batches(&schema, &expected_batches).unwrap();
+        assert_eq!(actual, expected);
+        actual.column(0).to_data().validate_full().unwrap();
+    }
+
+    #[test]
     fn test_push_batch_with_indices_preserves_biggest_bypass() {
         let schema = Arc::new(Schema::new(vec![Field::new("c0", DataType::Int32, false)]));
         let array = Int32Array::from_iter_values(0..1000i32);

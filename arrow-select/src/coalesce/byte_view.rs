@@ -56,10 +56,8 @@ pub(crate) struct InProgressByteViewArray<B: ByteViewType> {
 struct Source {
     /// The array to copy form
     array: ArrayRef,
-    /// Should the strings from the source array be copied into new buffers?
-    need_gc: bool,
-    /// How many bytes were actually used in the source array's buffers?
-    ideal_buffer_size: usize,
+    /// Whether to drop, compact, or reuse the source array's data buffers
+    gc_plan: BufferGcPlan,
 }
 
 // manually implement Debug because ByteViewType doesn't implement Debug
@@ -173,6 +171,112 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         }
     }
 
+    /// Copies the strings of the views at `start..` into this array's own
+    /// buffers and points the views at the copies.
+    ///
+    /// # Safety
+    ///
+    /// - [`B::validate`](ByteViewType::validate) must succeed for
+    ///   `&self.views[start..]` and `buffers`.
+    /// - `selected_bytes` must satisfy `0 < selected_bytes <= i32::MAX as usize`
+    ///   and equal the total length of the non-inline views at `start..`.
+    unsafe fn compact_appended_views(
+        &mut self,
+        start: usize,
+        selected_bytes: usize,
+        buffers: &[Buffer],
+    ) {
+        debug_assert!(start <= self.views.len());
+        debug_assert!(selected_bytes > 0);
+        debug_assert!(i32::try_from(selected_bytes).is_ok());
+        let mut remaining = selected_bytes;
+        let mut dst = match self.current.take() {
+            Some(current) => current,
+            None => self.buffer_source.next_buffer(remaining),
+        };
+        let mut buffer_index: u32 = self.completed.len().try_into().expect("too many buffers");
+        // Moving the views out lets the loop hold them mutably while a rollover
+        // calls `finish_current`, and skips per-view bounds checks.
+        let mut views = std::mem::take(&mut self.views);
+        for view in &mut views[start..] {
+            // From the lowest bit, a non-inline view holds 32 bits each of
+            // length, prefix, buffer index and offset.
+            let raw = *view;
+            if raw as u32 <= MAX_INLINE_VIEW_LEN {
+                continue;
+            }
+            let len = raw as u32 as usize;
+            let max_len = dst.capacity().min(i32::MAX as usize);
+            if max_len.saturating_sub(dst.len()) < len {
+                if !dst.is_empty() {
+                    self.current = Some(dst);
+                    self.finish_current();
+                    buffer_index = self.completed.len().try_into().expect("too many buffers");
+                }
+                dst = self.buffer_source.next_buffer(remaining);
+            }
+            let src_buffer_index = (raw >> 64) as u32 as usize;
+            let offset = (raw >> 96) as usize;
+            let src = &buffers[src_buffer_index][offset..offset + len];
+            debug_assert!(i32::try_from(dst.len() + len).is_ok());
+            debug_assert!(dst.capacity() - dst.len() >= len);
+            *view =
+                (raw as u64 as u128) | ((buffer_index as u128) << 64) | ((dst.len() as u128) << 96);
+            dst.extend_from_slice(src);
+            remaining -= len;
+        }
+        self.views = views;
+        debug_assert_eq!(remaining, 0);
+        self.current = Some(dst);
+    }
+
+    /// Appends `buffers` to `self.completed` and remaps the buffer indices of
+    /// non-inline views at `start..` in place.
+    ///
+    /// # Safety
+    ///
+    /// [`B::validate`](ByteViewType::validate) must succeed for
+    /// `&self.views[start..]` and `buffers`.
+    unsafe fn reuse_appended_views(&mut self, start: usize, buffers: &[Buffer]) {
+        #[cfg(debug_assertions)]
+        for &raw in &self.views[start..] {
+            let len = raw as u32;
+            if len > MAX_INLINE_VIEW_LEN {
+                let buf_idx = (raw >> 64) as u32 as usize;
+                let offset = (raw >> 96) as usize;
+                debug_assert!(buf_idx < buffers.len());
+                debug_assert!(
+                    offset
+                        .checked_add(len as usize)
+                        .is_some_and(|end| end <= buffers[buf_idx].len())
+                );
+            }
+        }
+
+        self.finish_current();
+
+        let buffers_size: usize = buffers.iter().map(|b| b.capacity()).sum();
+        self.completed_buffers_size += buffers_size;
+
+        let starting_buffer = self.completed.len() as u32;
+        self.completed.extend_from_slice(buffers);
+        assert!(
+            u32::try_from(self.completed.len()).is_ok(),
+            "too many buffers"
+        );
+
+        if starting_buffer != 0 {
+            // Non-inline views carry buffer_index in bits 64..96; adding
+            // `starting_buffer` stays within u32 so it never carries into bit 96.
+            let bump = (starting_buffer as u128) << 64;
+            for view in &mut self.views[start..] {
+                if *view as u32 > MAX_INLINE_VIEW_LEN {
+                    *view += bump;
+                }
+            }
+        }
+    }
+
     /// Append views to self.views, updating the buffer index if necessary
     ///
     /// # Safety
@@ -240,14 +344,17 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
     ///
     /// # Arguments
     /// - `views` - the views to append
-    /// - `view_buffer_size` - the total number of bytes pointed to by all
-    ///   views (used to allocate new buffers if needed)
+    /// - `view_buffer_size` - upper bound on the total number of bytes pointed
+    ///   to by non-inline views in `views` (used to allocate new buffers if
+    ///   needed)
     /// - `buffers` - the buffers the views point to
     ///
     /// # Safety
     ///
-    /// [`B::validate`](ByteViewType::validate) must succeed for `views` and
-    /// `buffers`.
+    /// - [`B::validate`](ByteViewType::validate) must succeed for `views` and
+    ///   `buffers`.
+    /// - `view_buffer_size` must fit in `i32` and be at least the total byte
+    ///   length of all non-inline views in `views`.
     #[inline(never)]
     unsafe fn append_views_and_copy_strings(
         &mut self,
@@ -259,6 +366,8 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         // of the current buffer, and to only allocate new buffers when
         // necessary, which is critical for performance.
 
+        debug_assert!(i32::try_from(view_buffer_size).is_ok());
+
         // If there is no current buffer, allocate a new one
         let Some(current) = self.current.take() else {
             let new_buffer = self.buffer_source.next_buffer(view_buffer_size);
@@ -267,9 +376,11 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
             return;
         };
 
-        // If there is a current buffer with enough space, append the views and
-        // copy the strings into the existing buffer.
-        let mut remaining_capacity = current.capacity() - current.len();
+        // If there is a current buffer with enough space (and within the i32
+        // view-offset limit), append the views and copy the strings into it.
+        let max_additional = (i32::MAX as usize).saturating_sub(current.len());
+        let initial_remaining = (current.capacity() - current.len()).min(max_additional);
+        let mut remaining_capacity = initial_remaining;
         if view_buffer_size <= remaining_capacity {
             // SAFETY: the caller guarantees the views and buffers are valid.
             unsafe { self.append_views_and_copy_strings_inner(views, current, buffers) };
@@ -295,7 +406,7 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         }
 
         let first_views = &views[0..num_view_to_current];
-        let string_bytes_to_copy = current.capacity() - current.len() - remaining_capacity;
+        let string_bytes_to_copy = initial_remaining - remaining_capacity;
         let remaining_view_buffer_size = view_buffer_size - string_bytes_to_copy;
 
         // SAFETY: `first_views` is a subset of the caller-validated views.
@@ -371,6 +482,7 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
                 let str_len = b.length as usize;
 
                 // Update view to location in current
+                debug_assert!(i32::try_from(dst_buffer.len() + str_len).is_ok());
                 b.offset = dst_buffer.len() as u32;
                 b.buffer_index = new_buffer_index;
 
@@ -629,6 +741,66 @@ unsafe fn selected_non_inline_bytes(
     Some(total)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BufferGcPlan {
+    /// No views reference external data buffers (all views are inline).
+    InlineOnly,
+    /// Copy referenced non-inline bytes into compacted output buffers.
+    /// Guaranteed `0 < bytes <= i32::MAX as usize`.
+    Compact(usize),
+    /// Reuse the source array's external data buffers.
+    Reuse,
+}
+
+fn buffer_gc_plan(views: &[u128], buffers: &[Buffer]) -> BufferGcPlan {
+    if buffers.is_empty() {
+        return BufferGcPlan::InlineOnly;
+    }
+
+    // A chunk sums at most `u32::MAX` lengths of at most `u32::MAX` bytes, so
+    // only adding chunks together could overflow `u64`.
+    let ideal_buffer_size = views
+        .chunks(u32::MAX as usize)
+        .map(|views| {
+            views
+                .iter()
+                .map(|&view| {
+                    let len = view as u32;
+                    if len > MAX_INLINE_VIEW_LEN {
+                        len as u64
+                    } else {
+                        0
+                    }
+                })
+                .sum::<u64>()
+        })
+        .fold(0u64, u64::saturating_add);
+
+    if ideal_buffer_size == 0 {
+        return BufferGcPlan::InlineOnly;
+    }
+
+    // Compaction may write all referenced bytes into one buffer, where view
+    // offsets must fit in `i32`, so larger selections keep reusing the source
+    // buffers.
+    let Ok(ideal_buffer_size) = i32::try_from(ideal_buffer_size) else {
+        return BufferGcPlan::Reuse;
+    };
+    let ideal_buffer_size = ideal_buffer_size as usize;
+
+    // Copying strings is expensive, so only compact when allocated buffer
+    // capacity exceeds 2x the bytes actually referenced by the views.
+    let threshold = ideal_buffer_size.saturating_mul(2);
+    let mut curr_buffer_size = 0usize;
+    for buffer in buffers {
+        curr_buffer_size = curr_buffer_size.saturating_add(buffer.capacity());
+        if curr_buffer_size > threshold {
+            return BufferGcPlan::Compact(ideal_buffer_size);
+        }
+    }
+    BufferGcPlan::Reuse
+}
+
 impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
     fn supports_dense_indexed_copy(&self) -> bool {
         true
@@ -642,35 +814,9 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
 
         self.source = source.map(|array| {
             let s = array.as_byte_view::<B>();
+            let gc_plan = buffer_gc_plan(s.views(), s.data_buffers());
 
-            let (need_gc, ideal_buffer_size) = if s.data_buffers().is_empty() {
-                (false, 0)
-            } else {
-                let ideal_buffer_size = s.total_buffer_bytes_used();
-                // copying strings is expensive, so only do it if the array is
-                // sparse (uses at least 2x the memory it needs)
-                let need_gc = if ideal_buffer_size != 0 {
-                    let mut is_sparse = false;
-                    let mut curr_buffer_size = 0;
-                    for buffer in s.data_buffers().iter() {
-                        curr_buffer_size += buffer.capacity();
-                        if curr_buffer_size > ideal_buffer_size * 2 {
-                            is_sparse = true;
-                            break;
-                        }
-                    }
-                    is_sparse
-                } else {
-                    false
-                };
-                (need_gc, ideal_buffer_size)
-            };
-
-            Source {
-                array,
-                need_gc,
-                ideal_buffer_size,
-            }
+            Source { array, gc_plan }
         });
     }
 
@@ -696,22 +842,20 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         let buffers = s.data_buffers();
         let views = &s.views().as_ref()[offset..offset + len];
 
-        // If there are no data buffers in s (all inlined views), can append the
-        // views/nulls and done
-        if source.ideal_buffer_size == 0 {
-            self.views.extend_from_slice(views);
-            self.source = Some(source);
-            return Ok(());
-        }
-
-        // Copying the strings into a buffer can be time-consuming so
-        // only do it if the array is sparse
-        if source.need_gc {
-            // SAFETY: `views` and `buffers` come from the same valid byte-view array.
-            unsafe { self.append_views_and_copy_strings(views, source.ideal_buffer_size, buffers) };
-        } else {
-            // SAFETY: `views` and `buffers` come from the same valid byte-view array.
-            unsafe { self.append_views_and_update_buffer_index(views, buffers, true) };
+        match source.gc_plan {
+            BufferGcPlan::InlineOnly => {
+                self.views.extend_from_slice(views);
+            }
+            BufferGcPlan::Compact(ideal_buffer_size) => {
+                // SAFETY: `views` and `buffers` come from the same valid byte-view
+                // array, and `BufferGcPlan::Compact` bounds `ideal_buffer_size` to
+                // `i32::MAX` while covering all non-inline views in the source.
+                unsafe { self.append_views_and_copy_strings(views, ideal_buffer_size, buffers) };
+            }
+            BufferGcPlan::Reuse => {
+                // SAFETY: `views` and `buffers` come from the same valid byte-view array.
+                unsafe { self.append_views_and_update_buffer_index(views, buffers, true) };
+            }
         }
         self.source = Some(source);
         Ok(())
@@ -757,38 +901,27 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         filter: &FilterPredicate,
     ) -> Result<(), ArrowError> {
         let s = source.as_byte_view::<B>();
-        // The source views reference no external buffers, so they must all be
-        // inline and we can copy just the nulls and views.
-        if s.data_buffers().is_empty() {
-            check_filter_len(filter, s.len())?;
-            self.ensure_capacity();
-            self.append_nulls_by_filter(filter, s.nulls());
-            // SAFETY: `check_filter_len` verified the filter is no longer than
-            // `s.views()`.
-            unsafe { self.append_views_by_filter(s.views(), filter) };
-            return Ok(());
-        }
-
-        // The views reference external buffers, so match the filter kernel:
-        // filter the views/nulls, but reuse the source's data buffers rather
-        // than copying the referenced string data.
-        let filtered = filter.filter(source.as_ref())?;
-        let filtered = filtered.as_byte_view::<B>();
-
+        check_filter_len(filter, s.len())?;
         self.ensure_capacity();
-        if let Some(nulls) = filtered.nulls().as_ref() {
-            self.nulls.append_buffer(nulls);
-        } else {
-            self.nulls.append_n_non_nulls(filter.count());
+        self.append_nulls_by_filter(filter, s.nulls());
+        let start = self.views.len();
+        // SAFETY: `check_filter_len` verified the filter is no longer than `s.views()`.
+        unsafe { self.append_views_by_filter(s.views(), filter) };
+
+        let buffers = s.data_buffers();
+        match buffer_gc_plan(&self.views[start..], buffers) {
+            BufferGcPlan::InlineOnly => {}
+            BufferGcPlan::Compact(ideal_buffer_size) => {
+                // SAFETY: the views at `start..` and `buffers` come from the same
+                // valid array, and `BufferGcPlan::Compact` holds the total length
+                // of the non-inline ones, at most `i32::MAX`.
+                unsafe { self.compact_appended_views(start, ideal_buffer_size, buffers) };
+            }
+            BufferGcPlan::Reuse => {
+                // SAFETY: the views at `start..` and `buffers` come from the same valid array.
+                unsafe { self.reuse_appended_views(start, buffers) };
+            }
         }
-        // SAFETY: the views and buffers come from the same valid filtered array.
-        unsafe {
-            self.append_views_and_update_buffer_index(
-                filtered.views(),
-                filtered.data_buffers(),
-                false,
-            )
-        };
         Ok(())
     }
 
@@ -1070,6 +1203,34 @@ mod tests {
 
     #[test]
     fn test_copy_rows_by_filter_from_reuses_non_inline_buffers() {
+        let (array, _) = non_inline_array(32);
+        let source_buffer = array.data_buffers()[0].as_ptr();
+
+        // Select 24/32 rows so allocated buffer capacity stays within 2x used bytes.
+        let filter = BooleanArray::from((0..32).map(|i| i % 4 != 0).collect::<Vec<_>>());
+        let predicate = FilterBuilder::new(&filter).build();
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(32);
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(array.clone()), &predicate)
+            .unwrap();
+        let output = in_progress.finish().unwrap();
+        let output = output.as_binary_view();
+
+        let expected = predicate.filter(&array).unwrap();
+        assert_eq!(output, expected.as_binary_view());
+        assert!(
+            output
+                .data_buffers()
+                .iter()
+                .any(|buffer| std::ptr::addr_eq(buffer.as_ptr(), source_buffer)),
+            "expected dense filtered output to reuse the source data buffer"
+        );
+        output.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_copy_rows_by_filter_from_compacts_sparse_non_inline_buffers() {
         let values = (0..32)
             .map(|i| format!("This value is longer than 12 bytes: {i}").into_bytes())
             .collect::<Vec<_>>();
@@ -1091,17 +1252,275 @@ mod tests {
         assert_eq!(output.value(0), values[3].as_slice());
         assert_eq!(output.value(1), values[29].as_slice());
         assert!(
-            output
+            !output
                 .data_buffers()
                 .iter()
                 .any(|buffer| std::ptr::addr_eq(buffer.as_ptr(), source_buffer)),
-            "expected filtered output to reuse the source data buffer"
+            "expected sparse filtered output to compact into a new data buffer"
+        );
+        output.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_copy_rows_by_filter_from_compacts_across_buffer_rollover() {
+        // Two 20 KiB selections per batch out of 8 x 20 KiB rows guarantee
+        // compaction. Batch 1 fills 40 KiB of a 64 KiB block, so batch 2 rolls
+        // over to a new block mid-batch.
+        let value_len = 20 * 1024;
+        let make_batch = |tag: u8| {
+            let mut values: Vec<Option<Vec<u8>>> = (0..8)
+                .map(|row| Some(vec![tag.wrapping_add(row); value_len]))
+                .collect();
+            values.insert(4, Some(b"short".to_vec()));
+            BinaryViewArray::from_iter(values.iter().map(|v| v.as_deref()))
+        };
+
+        let first = make_batch(1);
+        let second = make_batch(100);
+        let first_bufs: Vec<_> = first.data_buffers().iter().map(|b| b.as_ptr()).collect();
+        let second_bufs: Vec<_> = second.data_buffers().iter().map(|b| b.as_ptr()).collect();
+
+        let filter = BooleanArray::from(vec![
+            false, true, false, false, true, false, true, false, false,
+        ]);
+        let predicate = FilterBuilder::new(&filter).build();
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(8);
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(first.clone()), &predicate)
+            .unwrap();
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(second.clone()), &predicate)
+            .unwrap();
+
+        let output = in_progress.finish().unwrap();
+        let output = output.as_binary_view();
+
+        let expected_first = predicate.filter(&first).unwrap();
+        let expected_second = predicate.filter(&second).unwrap();
+        let expected = concat(&[expected_first.as_ref(), expected_second.as_ref()]).unwrap();
+        assert_eq!(output, expected.as_binary_view());
+        assert!(
+            output.data_buffers().len() >= 2,
+            "expected compaction to roll over across multiple output buffers"
+        );
+        for src_ptr in first_bufs.into_iter().chain(second_bufs) {
+            assert!(
+                !output
+                    .data_buffers()
+                    .iter()
+                    .any(|buffer| std::ptr::addr_eq(buffer.as_ptr(), src_ptr)),
+                "expected sparse source buffer to be compacted"
+            );
+        }
+        output.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_copy_rows_by_filter_from_skips_empty_buffer_on_rollover() {
+        let values: Vec<Vec<u8>> = (0..8).map(|i| vec![b'a' + i; 128]).collect();
+        let array = BinaryViewArray::from_iter(values.iter().map(|v| Some(v.as_slice())));
+        let filter = BooleanArray::from((0..8).map(|i| i == 3).collect::<Vec<_>>());
+        let predicate = FilterBuilder::new(&filter).build();
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(4);
+        in_progress.current = Some(Vec::with_capacity(64));
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(array), &predicate)
+            .unwrap();
+
+        let output = in_progress.finish().unwrap();
+        let output = output.as_binary_view();
+
+        assert_eq!(output.len(), 1);
+        assert_eq!(output.value(0), values[3].as_slice());
+        assert_eq!(output.data_buffers().len(), 1);
+        assert_eq!(output.data_buffers()[0].len(), 128);
+        output.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_copy_rows_by_filter_from_drops_buffers_when_selected_rows_are_inline() {
+        let values: Vec<Option<&[u8]>> = vec![
+            Some(b"short"),
+            Some(b"this value is definitely longer than 12 bytes"),
+            None,
+            Some(b"tiny"),
+        ];
+        let array = BinaryViewArray::from_iter(values);
+        assert!(!array.data_buffers().is_empty());
+
+        let filter = BooleanArray::from(vec![true, false, true, true]);
+        let predicate = FilterBuilder::new(&filter).build();
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(4);
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(array), &predicate)
+            .unwrap();
+        let output = in_progress.finish().unwrap();
+        let output = output.as_binary_view();
+
+        assert_eq!(output.len(), 3);
+        assert_eq!(output.value(0), b"short");
+        assert!(output.is_null(1));
+        assert_eq!(output.value(2), b"tiny");
+        assert!(
+            output.data_buffers().is_empty(),
+            "expected inline/null-only selection to drop external data buffers"
+        );
+        output.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_copy_rows_by_filter_from_mixed_sparse_gc_and_dense_reuse() {
+        let (dense_first_src, _) = non_inline_array(32);
+        let dense_first_buf = dense_first_src.data_buffers()[0].as_ptr();
+        let dense_filter = BooleanArray::from((0..32).map(|i| i % 4 != 0).collect::<Vec<_>>());
+        let dense_pred = FilterBuilder::new(&dense_filter).build();
+
+        let sparse_values: Vec<Option<Vec<u8>>> = (0..32)
+            .map(|i| {
+                if i == 15 {
+                    None
+                } else {
+                    Some(format!("This value is longer than 12 bytes: {i}").into_bytes())
+                }
+            })
+            .collect();
+        let sparse_src = BinaryViewArray::from_iter(sparse_values.iter().map(|v| v.as_deref()));
+        let sparse_buf = sparse_src.data_buffers()[0].as_ptr();
+        let sparse_filter = BooleanArray::from(
+            (0..32)
+                .map(|i| i == 2 || i == 15 || i == 27)
+                .collect::<Vec<_>>(),
+        );
+        let sparse_pred = FilterBuilder::new(&sparse_filter).build();
+
+        let (dense_second_a, _) = non_inline_array(16);
+        let (dense_second_b, _) = non_inline_array(16);
+        let dense_second_src = concat(&[&dense_second_a, &dense_second_b])
+            .unwrap()
+            .as_binary_view()
+            .clone();
+        assert_eq!(dense_second_src.data_buffers().len(), 2);
+        let dense_second_bufs: Vec<_> = dense_second_src
+            .data_buffers()
+            .iter()
+            .map(|buffer| buffer.as_ptr())
+            .collect();
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(64);
+        // Dense selection populates `completed` before any compaction runs.
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(dense_first_src.clone()), &dense_pred)
+            .unwrap();
+        // Sparse selection compacts into `self.current` with non-zero buffer index and nulls.
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(sparse_src.clone()), &sparse_pred)
+            .unwrap();
+        // Dense selection flushes `self.current` to `completed` and remaps buffer indices.
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(dense_second_src.clone()), &dense_pred)
+            .unwrap();
+
+        let output = in_progress.finish().unwrap();
+        let output = output.as_binary_view();
+
+        let expected_first = dense_pred.filter(&dense_first_src).unwrap();
+        let expected_sparse = sparse_pred.filter(&sparse_src).unwrap();
+        let expected_second = dense_pred.filter(&dense_second_src).unwrap();
+        let expected = concat(&[
+            expected_first.as_ref(),
+            expected_sparse.as_ref(),
+            expected_second.as_ref(),
+        ])
+        .unwrap();
+        assert_eq!(output, expected.as_binary_view());
+        assert!(
+            output
+                .data_buffers()
+                .iter()
+                .any(|buffer| std::ptr::addr_eq(buffer.as_ptr(), dense_first_buf)),
+            "expected first dense source buffer to be reused"
+        );
+        assert!(
+            !output
+                .data_buffers()
+                .iter()
+                .any(|buffer| std::ptr::addr_eq(buffer.as_ptr(), sparse_buf)),
+            "expected sparse source buffer to be compacted"
+        );
+        for dense_second_buf in dense_second_bufs {
+            assert!(
+                output
+                    .data_buffers()
+                    .iter()
+                    .any(|buffer| std::ptr::addr_eq(buffer.as_ptr(), dense_second_buf)),
+                "expected second dense source buffers to be reused"
+            );
+        }
+        output.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_copy_rows_by_filter_from_reuses_buffers_beyond_offset_limit() {
+        // All views and buffers share one allocation, so the selection exceeds
+        // `i32::MAX` bytes without using that much memory.
+        let value_len = 16 * 1024 * 1024;
+        let selected = i32::MAX as usize / value_len + 1;
+        let buffer = Buffer::from_vec(vec![0u8; value_len]);
+        let source_buffer = buffer.as_ptr();
+        let view = ByteView::new(value_len as u32, &[0; 4]).as_u128();
+        let array = BinaryViewArray::try_new(
+            vec![view; selected + 1].into(),
+            vec![buffer; 2 * selected + 1],
+            None,
+        )
+        .unwrap();
+
+        let filter = BooleanArray::from((0..=selected).map(|i| i < selected).collect::<Vec<_>>());
+        let predicate = FilterBuilder::new(&filter).build();
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(selected);
+        in_progress
+            .copy_rows_by_filter_from(Arc::new(array), &predicate)
+            .unwrap();
+        let output = in_progress.finish().unwrap();
+        let output = output.as_binary_view();
+
+        assert_eq!(output.len(), selected);
+        assert!(
+            output
+                .data_buffers()
+                .iter()
+                .all(|buffer| std::ptr::addr_eq(buffer.as_ptr(), source_buffer)),
+            "expected a selection too large for one buffer to reuse the source data buffers"
+        );
+        output.to_data().validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_buffer_gc_plan_reuses_buffers_for_4_gib_selection() {
+        // 256 * 16 MiB == 4 GiB (2^32). On 32-bit targets an unchecked `usize`
+        // sum would wrap to 0 and return `InlineOnly`.
+        let value_len = 16 * 1024 * 1024;
+        let count = 256;
+        let buffer = Buffer::from_vec(vec![0u8; value_len]);
+        let view = ByteView::new(value_len as u32, &[0; 4]).as_u128();
+        let array =
+            BinaryViewArray::try_new(vec![view; count].into(), vec![buffer; 2 * count + 1], None)
+                .unwrap();
+
+        assert_eq!(
+            buffer_gc_plan(array.views(), array.data_buffers()),
+            BufferGcPlan::Reuse
         );
     }
 
     /// Build a compacted BinaryViewArray whose values all spill into external
     /// data buffers. `gc()` makes the buffers dense so the coalescer reuses them
-    /// (`need_gc == false`) rather than copying/compacting them.
+    /// (`BufferGcPlan::Reuse`) rather than copying/compacting them.
     fn non_inline_array(n: usize) -> (BinaryViewArray, usize) {
         let values = (0..n)
             .map(|i| format!("This value is longer than 12 bytes: {i}").into_bytes())
