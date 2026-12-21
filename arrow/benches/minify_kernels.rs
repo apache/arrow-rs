@@ -131,6 +131,26 @@ fn add_benchmark(c: &mut Criterion) {
     );
     bench(c, "minify utf8view 1000 small buffers", &views);
 
+    let struct_fields = Fields::from(vec![
+        Field::new("i", DataType::Int32, true),
+        Field::new("s", DataType::Utf8, true),
+    ]);
+    let structs = StructArray::new(
+        struct_fields.clone(),
+        vec![
+            Arc::new(create_primitive_array::<Int32Type>(PARENT, 0.1)),
+            Arc::new(create_string_array::<i32>(PARENT, 0.1)),
+        ],
+        None,
+    );
+    let struct_lists = ListArray::new(
+        Arc::new(Field::new_list_field(DataType::Struct(struct_fields), true)),
+        OffsetBuffer::from_lengths((0..PARENT / 4).map(|_| 4)),
+        Arc::new(structs),
+        Some(NullBuffer::from_iter((0..PARENT / 4).map(|i| i % 7 != 0))),
+    );
+    bench(c, "minify list<struct> slice", mid(&struct_lists).as_ref());
+
     let minimal = minify(mid(&lists).as_ref()).unwrap();
     bench(c, "minify list<utf8> already minimal", minimal.as_ref());
     let minimal = minify(mid(&null_ranges).as_ref()).unwrap();
