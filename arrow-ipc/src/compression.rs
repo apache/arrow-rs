@@ -425,17 +425,18 @@ fn decompress_lz4(input: &[u8], decompressed_size: usize) -> Result<Vec<u8>, Arr
         FastDecode::Decoded(output) => Ok(output),
         FastDecode::Malformed(e) => Err(e),
         // A frame the direct decode does not take apart itself: linked blocks, a block or
-        // content checksum, or a dictionary. Independent blocks with no checksums are what every
-        // Arrow writer produces, so the rest take the streaming decoder rather than more parsing
-        // here.
+        // content checksum, a dictionary, or a reserved bit. Independent blocks with no
+        // checksums are what every Arrow writer produces, so the rest take the streaming decoder
+        // rather than more parsing here.
         FastDecode::Unsupported => decompress_lz4_streaming(input, decompressed_size),
     }
 }
 
 /// What [`decompress_lz4_blocks`] made of a frame.
 ///
-/// A frame it declines is not thereby malformed, so the two outcomes it does not decode are kept
-/// apart: one sends the frame to the streaming decoder, the other is an error for the caller.
+/// Declining a frame and rejecting one are different answers, so they are kept apart: a frame
+/// whose descriptor is not one taken apart here goes to the streaming decoder, and only a frame
+/// parsed here and found broken is an error for the caller.
 #[cfg(feature = "lz4")]
 enum FastDecode {
     /// A frame of the shape the direct block decode handles, decoded.
@@ -444,6 +445,12 @@ enum FastDecode {
     Malformed(ArrowError),
     /// A frame outside that shape; the streaming decoder takes it.
     Unsupported,
+}
+
+/// The checksum byte a frame descriptor -- `FLG` through the last optional field -- must carry.
+#[cfg(feature = "lz4")]
+fn header_checksum(descriptor: &[u8]) -> u8 {
+    (twox_hash::XxHash32::oneshot(0, descriptor) >> 8) as u8
 }
 
 /// Decodes a frame of independent blocks straight into its output buffer.
@@ -472,6 +479,8 @@ fn decompress_lz4_blocks(input: &[u8], decompressed_size: usize) -> FastDecode {
     const CONTENT_SIZE: u8 = 0b0000_1000;
     const CONTENT_CHECKSUM: u8 = 0b0000_0100;
     const DICTIONARY_ID: u8 = 0b0000_0001;
+    const FLG_RESERVED: u8 = 0b0000_0010;
+    const BD_RESERVED: u8 = 0b1000_1111;
 
     let Some(magic) = input.first_chunk::<4>() else {
         return FastDecode::Unsupported;
@@ -483,19 +492,33 @@ fn decompress_lz4_blocks(input: &[u8], decompressed_size: usize) -> FastDecode {
     if flg >> 6 != VERSION
         || flg & INDEPENDENT_BLOCKS == 0
         || flg & (BLOCK_CHECKSUM | CONTENT_CHECKSUM | DICTIONARY_ID) != 0
+        // A reserved bit is a descriptor this does not interpret rather than proof of a broken
+        // frame, so what it means is left to the streaming decoder, which today rejects it.
+        || flg & FLG_RESERVED != 0
+        || input[5] & BD_RESERVED != 0
     {
         return FastDecode::Unsupported;
     }
-    // Magic, FLG, BD, the content size when the frame carries one, then the header checksum. The
-    // checksum is left to the blocks and to the caller's length check: a header corrupt enough to
-    // matter cannot also describe blocks that decode to exactly the expected size.
+    // Magic, FLG, BD, the content size when the frame carries one, then the header checksum.
     let at = 6 + if flg & CONTENT_SIZE != 0 { 8 } else { 0 } + 1;
     if input.len() < at {
         return FastDecode::Unsupported;
     }
+    // The same hash over the same bytes as `lz4_flex`, so a frame failing here fails there too:
+    // nothing is to be gained by handing it over to be rejected a second time.
+    if header_checksum(&input[4..at - 1]) != input[at - 1] {
+        return FastDecode::Malformed(ArrowError::IpcError(
+            "Corrupt lz4 frame: its header checksum does not match its header".to_string(),
+        ));
+    }
+    let content_size = if flg & CONTENT_SIZE != 0 {
+        Some(u64::from_le_bytes(input[6..14].try_into().unwrap()))
+    } else {
+        None
+    };
     // The maximum size a single block of this frame may decompress to. A block size the format
     // does not define goes to the streaming decoder along with the other shapes declined above.
-    let block_max = match (input[5] >> 4) & 0b111 {
+    let block_max = match input[5] >> 4 {
         4 => 64 * 1024,
         5 => 256 * 1024,
         6 => 1024 * 1024,
@@ -503,7 +526,7 @@ fn decompress_lz4_blocks(input: &[u8], decompressed_size: usize) -> FastDecode {
         _ => return FastDecode::Unsupported,
     };
 
-    match decode_independent_blocks(input, at, decompressed_size, block_max) {
+    match decode_independent_blocks(input, at, decompressed_size, block_max, content_size) {
         Ok(output) => FastDecode::Decoded(output),
         Err(e) => FastDecode::Malformed(e),
     }
@@ -515,6 +538,7 @@ fn decode_independent_blocks(
     mut at: usize,
     decompressed_size: usize,
     block_max: usize,
+    content_size: Option<u64>,
 ) -> Result<Vec<u8>, ArrowError> {
     let corrupt = |detail: &str| ArrowError::IpcError(format!("Corrupt lz4 frame: {detail}"));
     let exceeds = || {
@@ -576,6 +600,12 @@ fn decode_independent_blocks(
                 e => ArrowError::ExternalError(Box::new(e)),
             })?;
         }
+    }
+
+    if let Some(content_size) = content_size
+        && content_size != written as u64
+    {
+        return Err(corrupt("its blocks do not add up to the size it declares"));
     }
 
     output.truncate(written);
@@ -772,6 +802,153 @@ mod tests {
             .decompress(compressed.as_slice(), input.len(), &mut context)
             .unwrap();
         assert_eq!(input.as_slice(), result.as_slice());
+    }
+
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_lz4_writers_take_the_direct_block_decode() {
+        // Nothing a caller can see distinguishes the two paths on a well-formed frame, so a
+        // header check that quietly declines what Arrow writes would cost the whole speedup
+        // without failing a test.
+        use lz4_flex::frame::{BlockSize, FrameEncoder, FrameInfo};
+        use std::io::Write;
+
+        let payload: Vec<u8> = (0..300_000).map(|i| ((i / 1000) % 7) as u8).collect();
+        for block_size in [
+            BlockSize::Max64KB,
+            BlockSize::Max256KB,
+            BlockSize::Max1MB,
+            BlockSize::Max4MB,
+        ] {
+            for content_size in [None, Some(payload.len() as u64)] {
+                let mut info = FrameInfo::new();
+                info.block_size = block_size;
+                info.content_size = content_size;
+                let mut encoder = FrameEncoder::with_frame_info(info, Vec::new());
+                encoder.write_all(&payload).unwrap();
+                let frame = encoder.finish().unwrap();
+
+                match super::decompress_lz4_blocks(&frame, payload.len()) {
+                    super::FastDecode::Decoded(output) => assert_eq!(payload, output),
+                    _ => panic!("{block_size:?} with content_size={content_size:?} declined"),
+                }
+            }
+        }
+
+        // And the frame the IPC writer itself produces.
+        let mut frame = Vec::new();
+        super::CompressionCodec::Lz4Frame
+            .compress(&payload, &mut frame, &mut Default::default())
+            .unwrap();
+        assert!(matches!(
+            super::decompress_lz4_blocks(&frame, payload.len()),
+            super::FastDecode::Decoded(_)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_lz4_header_checksum_matches_the_encoder() {
+        // Nothing downstream notices a wrong checksum -- every frame would simply take the
+        // streaming decoder and still decode -- so it is checked against the encoder directly,
+        // over each header shape the direct decode accepts.
+        use lz4_flex::frame::{BlockSize, FrameEncoder, FrameInfo};
+        use std::io::Write;
+
+        for block_size in [
+            BlockSize::Max64KB,
+            BlockSize::Max256KB,
+            BlockSize::Max1MB,
+            BlockSize::Max4MB,
+        ] {
+            for content_size in [None, Some(7u64), Some(u64::MAX)] {
+                let mut info = FrameInfo::new();
+                info.block_size = block_size;
+                info.content_size = content_size;
+                let mut encoder = FrameEncoder::with_frame_info(info, Vec::new());
+                // Written only so the encoder emits the header; the frame itself is not decoded.
+                encoder.write_all(&[0u8; 7]).unwrap();
+                let frame = encoder.into_inner();
+
+                let hc = if content_size.is_some() { 14 } else { 6 };
+                assert_eq!(
+                    super::header_checksum(&frame[4..hc]),
+                    frame[hc],
+                    "block_size={block_size:?} content_size={content_size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_lz4_decompression_rejects_a_corrupt_header_checksum() {
+        let codec = super::CompressionCodec::Lz4Frame;
+        let input = b"hello lz4";
+        let mut compressed = Vec::new();
+        codec
+            .compress(input, &mut compressed, &mut Default::default())
+            .unwrap();
+
+        // This frame has no optional header fields, so byte 6 is the header checksum.
+        compressed[6] ^= 1;
+
+        codec
+            .decompress(&compressed, input.len(), &mut Default::default())
+            .expect_err("a corrupt frame header checksum must be rejected");
+        // Rejected here, not handed to the streaming decoder to be rejected there.
+        assert!(matches!(
+            super::decompress_lz4_blocks(&compressed, input.len()),
+            super::FastDecode::Malformed(_)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_lz4_decompression_rejects_a_reserved_bit() {
+        // A header the format does not allow, but whose checksum holds: only the header itself
+        // can catch it.
+        let mut header = vec![0x04, 0x22, 0x4D, 0x18, 0b0110_0010, 0b0100_0000, 0];
+        header[6] = super::header_checksum(&header[4..6]);
+
+        let mut block = Vec::new();
+        super::CompressionCodec::Lz4Frame
+            .compress(b"hello lz4", &mut block, &mut Default::default())
+            .unwrap();
+        // The blocks and end mark of a well-formed frame, under the header above.
+        header.extend_from_slice(&block[7..]);
+
+        super::CompressionCodec::Lz4Frame
+            .decompress(&header, 9, &mut Default::default())
+            .expect_err("a reserved bit set in FLG must be rejected");
+    }
+
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_lz4_decompression_rejects_a_content_size_mismatch() {
+        use lz4_flex::frame::{FrameEncoder, FrameInfo};
+        use std::io::Write;
+
+        let payload = vec![9u8; 50_000];
+        let mut info = FrameInfo::new();
+        info.content_size = Some(payload.len() as u64);
+        let mut encoder = FrameEncoder::with_frame_info(info, Vec::new());
+        encoder.write_all(&payload).unwrap();
+        let frame = encoder.finish().unwrap();
+
+        // Magic, FLG, BD, the 8-byte content size, the header checksum. The blocks that follow
+        // are repeated, so the frame holds twice what its header declares while its header --
+        // checksum included -- stays as the encoder wrote it.
+        const HEADER: usize = 4 + 1 + 1 + 8 + 1;
+        let blocks = &frame[HEADER..frame.len() - 4];
+        let mut doubled = frame[..HEADER].to_vec();
+        doubled.extend_from_slice(blocks);
+        doubled.extend_from_slice(blocks);
+        doubled.extend_from_slice(&0u32.to_le_bytes());
+
+        super::CompressionCodec::Lz4Frame
+            .decompress(&doubled, payload.len() * 2, &mut Default::default())
+            .expect_err("a frame holding more than its declared content size must be rejected");
     }
 
     #[test]

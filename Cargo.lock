@@ -490,6 +490,7 @@ dependencies = [
  "rstest",
  "tempfile",
  "tokio",
+ "twox-hash",
  "zstd",
 ]
 
