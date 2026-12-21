@@ -23,7 +23,7 @@ use arrow_buffer::ArrowNativeType;
 use arrow_data::decimal::write_decimal;
 use arrow_schema::*;
 use chrono::format::{Item, StrftimeItems};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Offset, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Offset, SecondsFormat, TimeZone, Utc};
 use lexical_core::FormattedSize;
 
 type TimeFormat<'a> = Option<&'a str>;
@@ -744,11 +744,18 @@ macro_rules! decimal_display {
 
 decimal_display!(Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type);
 
-/// Writes a timestamp to `f`, using `timezone` when provided.
-///
-/// When no custom format is given, timestamps with a timezone use RFC 3339 and
-/// timestamps without one use the `NaiveDateTime` display format.
-pub fn write_timestamp(
+impl TemporalFormat for DateTime<Tz> {
+    #[inline]
+    fn write_with_time_format(
+        &self,
+        f: &mut dyn Write,
+        format: &CompiledTimeFormat<'_>,
+    ) -> FormatResult {
+        write_timestamp(f, self.naive_utc(), Some(self.timezone()), format)
+    }
+}
+
+fn write_timestamp(
     f: &mut dyn Write,
     naive: NaiveDateTime,
     timezone: Option<Tz>,
@@ -773,12 +780,7 @@ pub fn write_timestamp(
                 }
             }
         }
-        None => match &format.0 {
-            CompiledTimeFormatInner::Custom(items) => {
-                naive.format_with_items(items.0.iter()).write_to(f)?
-            }
-            CompiledTimeFormatInner::Default => write!(f, "{naive:?}")?,
-        },
+        None => naive.write_with_time_format(f, format)?,
     }
     Ok(())
 }
@@ -786,8 +788,7 @@ pub fn write_timestamp(
 /// A temporal value that can be formatted with a [`CompiledTimeFormat`].
 ///
 /// This trait is implemented for [`NaiveDate`], [`NaiveTime`], and [`NaiveDateTime`].
-/// It enables [`write_temporal_display`] to format these types according to a specified time format.
-pub trait TemporalFormat: Debug {
+pub trait TemporalFormat {
     /// Writes this value using the given compiled time format.
     fn write_with_time_format(
         &self,
@@ -820,16 +821,6 @@ macro_rules! impl_temporal_format {
 }
 
 impl_temporal_format!(NaiveDate, NaiveTime, NaiveDateTime);
-
-/// Writes a given value to f using the specified given format.
-#[inline]
-pub fn write_temporal_display(
-    f: &mut dyn Write,
-    value: &impl TemporalFormat,
-    format: &CompiledTimeFormat<'_>,
-) -> FormatResult {
-    value.write_with_time_format(f, format)
-}
 
 macro_rules! timestamp_display {
     ($($t:ty),+) => {
@@ -886,7 +877,7 @@ macro_rules! temporal_display {
                     ))
                 })?;
 
-                write_temporal_display(f, &naive, fmt)?;
+                naive.write_with_time_format(f, fmt)?;
                 Ok(())
             }
         }

@@ -508,6 +508,7 @@ fn try_perfect_shredding(variant_array: &VariantArray, as_field: &Field) -> Opti
 /// - Getting decimals such as `DataType::Decimal32`, `DataType::Decimal64`, `DataType::Decimal128`,
 ///   `DataType::Decimal256` accept compatible decimal variants, integer variants,
 ///   float variants and string variants.
+///   They return `None` when conversion is not possible.
 /// - Getting string datatypes such as `DataType::Utf8`, `DataType::LargeUtf8`, and
 ///   `DataType::Utf8View` accepts boolean, numeric (integer, floating-point, decimal),
 ///   date, time, timestamp, string, and UUID variants.

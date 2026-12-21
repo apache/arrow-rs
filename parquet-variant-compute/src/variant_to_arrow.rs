@@ -1320,8 +1320,7 @@ impl<'a, B: StringLikeArrayBuilder> VariantToStringArrowBuilder<'a, B> {
         }
 
         // Shredding only supports string Variants, which are handled by the fast path.
-        // Variant::Null has been handled in the fast path, just add it here for safe.
-        if self.cast_options.safe || matches!(value, Variant::Null) {
+        if self.cast_options.safe {
             self.builder.append_null();
             Ok(false)
         } else {
@@ -1793,11 +1792,11 @@ mod tests {
         TimestampNanosecondArray,
     };
     use arrow::compute::{CastOptions, cast_with_options};
-    use arrow::datatypes::{DataType, Field, Fields, UnionFields, UnionMode};
+    use arrow::datatypes::{DataType, Date32Type, Field, Fields, UnionFields, UnionMode};
     use arrow::error::ArrowError;
     use arrow::temporal_conversions::MICROSECONDS_IN_DAY;
     use arrow::util::display::FormatOptions;
-    use chrono::{Datelike, NaiveDate};
+    use chrono::{NaiveDate, NaiveDateTime};
     use parquet_variant::{Variant, VariantBuilder, VariantDecimal4};
     use std::sync::Arc;
     use uuid::Uuid;
@@ -1989,12 +1988,37 @@ mod tests {
         }
     }
 
+    fn temporal_array_inputs() -> Vec<ArrayRef> {
+        let array: Vec<ArrayRef> = vec![
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                NaiveDateTime::MIN.and_utc().timestamp_micros(), // -8_334_601_228_800_000_000
+                NaiveDateTime::MAX.and_utc().timestamp_micros(), // 8_210_266_876_799_999_999,
+            ])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![
+                    NaiveDateTime::MIN.and_utc().timestamp_micros(), // -8_334_601_228_800_000_000
+                    NaiveDateTime::MAX.and_utc().timestamp_micros(), // 8_210_266_876_799_999_999,
+                ])
+                .with_timezone_utc(),
+            ),
+            Arc::new(TimestampNanosecondArray::from(vec![i64::MIN, i64::MAX])),
+            Arc::new(TimestampNanosecondArray::from(vec![i64::MIN, i64::MAX]).with_timezone_utc()),
+            Arc::new(Date32Array::from(vec![
+                Date32Type::from_naive_date(NaiveDate::MIN),
+                Date32Type::from_naive_date(NaiveDate::MAX),
+            ])),
+            Arc::new(Time64MicrosecondArray::from(vec![
+                0,
+                1,
+                MICROSECONDS_IN_DAY - 1,
+            ])),
+        ];
+        array
+    }
+
     #[test]
     fn test_variant_get_string_matches_cast_kernel() {
-        let epoch_days = NaiveDate::from_ymd_opt(1970, 1, 1)
-            .unwrap()
-            .num_days_from_ce();
-        let inputs: Vec<ArrayRef> = vec![
+        let mut inputs: Vec<ArrayRef> = vec![
             Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
             Arc::new(Int8Array::from(vec![i8::MIN, i8::MAX])),
             Arc::new(Int16Array::from(vec![i16::MIN, i16::MAX])),
@@ -2011,29 +2035,8 @@ mod tests {
                 "short",
                 "a string longer than the sixty three bytes a short string can hold",
             ])),
-            Arc::new(TimestampMicrosecondArray::from(vec![
-                -8_334_601_228_800_000_000,
-                8_210_266_876_799_999_999,
-            ])),
-            Arc::new(
-                TimestampMicrosecondArray::from(vec![
-                    -8_334_601_228_800_000_000,
-                    8_210_266_876_799_999_999,
-                ])
-                .with_timezone_utc(),
-            ),
-            Arc::new(TimestampNanosecondArray::from(vec![i64::MIN, i64::MAX])),
-            Arc::new(TimestampNanosecondArray::from(vec![i64::MIN, i64::MAX]).with_timezone_utc()),
-            Arc::new(Date32Array::from(vec![
-                NaiveDate::MIN.num_days_from_ce() - epoch_days,
-                NaiveDate::MAX.num_days_from_ce() - epoch_days,
-            ])),
-            Arc::new(Time64MicrosecondArray::from(vec![
-                0,
-                1,
-                MICROSECONDS_IN_DAY - 1,
-            ])),
         ];
+        inputs.extend(temporal_array_inputs());
         // Strict mode and non-default format options must not change the result.
         let options = CastOptions {
             safe: false,
@@ -2049,33 +2052,7 @@ mod tests {
 
     #[test]
     fn test_variant_get_temporal_string_custom_formats() {
-        let epoch_days = NaiveDate::from_ymd_opt(1970, 1, 1)
-            .unwrap()
-            .num_days_from_ce();
-        let inputs: Vec<ArrayRef> = vec![
-            Arc::new(TimestampMicrosecondArray::from(vec![
-                -8_334_601_228_800_000_000,
-                8_210_266_876_799_999_999,
-            ])),
-            Arc::new(
-                TimestampMicrosecondArray::from(vec![
-                    -8_334_601_228_800_000_000,
-                    8_210_266_876_799_999_999,
-                ])
-                .with_timezone_utc(),
-            ),
-            Arc::new(TimestampNanosecondArray::from(vec![i64::MIN, i64::MAX])),
-            Arc::new(TimestampNanosecondArray::from(vec![i64::MIN, i64::MAX]).with_timezone_utc()),
-            Arc::new(Date32Array::from(vec![
-                NaiveDate::MIN.num_days_from_ce() - epoch_days,
-                NaiveDate::MAX.num_days_from_ce() - epoch_days,
-            ])),
-            Arc::new(Time64MicrosecondArray::from(vec![
-                0,
-                1,
-                MICROSECONDS_IN_DAY - 1,
-            ])),
-        ];
+        let inputs: Vec<ArrayRef> = temporal_array_inputs();
         let options = CastOptions {
             safe: false,
             format_options: FormatOptions::new()
@@ -2106,8 +2083,8 @@ mod tests {
                 FormatOptions::new().with_timestamp_format(Some("%Y-%m-%d %Q")),
             ),
             (
-                Arc::new(TimestampNanosecondArray::from(vec![12345])),
-                FormatOptions::new().with_timestamp_format(Some("%Y-%m-%d %H:%M:%S%z")),
+                Arc::new(TimestampNanosecondArray::from(vec![12345]).with_timezone_utc()),
+                FormatOptions::new().with_timestamp_tz_format(Some("%Y-%m-%d %Q")),
             ),
         ];
 

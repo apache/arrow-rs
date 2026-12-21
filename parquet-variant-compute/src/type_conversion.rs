@@ -17,9 +17,7 @@ use arrow::datatypes::{
     Decimal256Type, DecimalNativeType, DecimalType,
 };
 use arrow::error::{ArrowError, Result};
-use arrow::util::display::{
-    CompiledTimeFormat, FormatError, write_temporal_display, write_timestamp,
-};
+use arrow::util::display::{CompiledTimeFormat, FormatError, TemporalFormat};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use half::f16;
 use lexical_core::FormattedSize;
@@ -767,7 +765,7 @@ impl<'a> CompiledCastFormats<'a> {
 fn format_to_arrow_err(e: FormatError) -> ArrowError {
     match e {
         FormatError::Arrow(e) => e,
-        FormatError::Format(e) => ArrowError::CastError(format!("Format error: {e}")),
+        FormatError::Format(_) => ArrowError::CastError("Format error".to_string()),
     }
 }
 
@@ -795,24 +793,21 @@ pub(crate) fn write_variant_to_string(
         // Top level object can't cast to string
         Variant::Object(_) => return Ok(false),
         Variant::Date(d) => {
-            write_temporal_display(out, d, &formats.date).map_err(format_to_arrow_err)?;
+            d.write_with_time_format(out, &formats.date)
+                .map_err(format_to_arrow_err)?;
         }
         Variant::Time(t) => {
-            write_temporal_display(out, t, &formats.time).map_err(format_to_arrow_err)?;
-        }
-        Variant::TimestampMicros(t) => {
-            write_timestamp(out, t.naive_utc(), Some(formats.utc), &formats.timestamp_tz)
+            t.write_with_time_format(out, &formats.time)
                 .map_err(format_to_arrow_err)?;
         }
-        Variant::TimestampNtzMicros(t) => {
-            write_timestamp(out, *t, None, &formats.timestamp).map_err(format_to_arrow_err)?;
-        }
-        Variant::TimestampNanos(t) => {
-            write_timestamp(out, t.naive_utc(), Some(formats.utc), &formats.timestamp_tz)
+        Variant::TimestampMicros(t) | Variant::TimestampNanos(t) => {
+            t.with_timezone(&formats.utc)
+                .write_with_time_format(out, &formats.timestamp_tz)
                 .map_err(format_to_arrow_err)?;
         }
-        Variant::TimestampNtzNanos(t) => {
-            write_timestamp(out, *t, None, &formats.timestamp).map_err(format_to_arrow_err)?;
+        Variant::TimestampNtzMicros(t) | Variant::TimestampNtzNanos(t) => {
+            t.write_with_time_format(out, &formats.timestamp)
+                .map_err(format_to_arrow_err)?;
         }
         // TODO: Other types need to be implemented
         // Null/String/ShortString has been handled in the caller, add them back when supporting list
