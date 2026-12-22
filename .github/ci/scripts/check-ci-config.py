@@ -45,6 +45,7 @@ CACHE_REFRESH_STEPS = {
 FULL_RUN = "${{ !inputs.cache-refresh-only }}"
 CI_EVENT = "github.event_name != 'push' || github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main'"
 LINT_ONLY = "${{ needs.changes.outputs.fork-pr == 'true' }}"
+CACHE_SAVE = "(github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && "
 
 
 def validate_fork_ci(workflows, ci):
@@ -85,7 +86,9 @@ def validate_cache_refresh(ci, suite, workflow):
         run_steps = {step["name"]: step for step in job["steps"] if "run" in step}
         assert cache_jobs[name] <= run_steps.keys(), f"{suite}/{name}: missing cache setup step"
         for step in job["steps"]:
-            if "run" not in step or step["name"] in cache_jobs[name]:
+            if step.get("uses", "").startswith("actions/cache/save@"):
+                assert step.get("if", "").startswith(CACHE_SAVE), f"{suite}/{name}/{step['name']}: only main and forks save caches"
+            elif "run" not in step or step["name"] in cache_jobs[name]:
                 assert "if" not in step, f"{suite}/{name}: cache setup must run in both modes"
             else:
                 assert step.get("if") == FULL_RUN, f"{suite}/{name}/{step['name']}: runs during cache refresh"
