@@ -350,7 +350,12 @@ impl ExportedArrayStream {
         let private_data = self.get_private_data();
         let reader = &mut private_data.batch_reader;
 
-        match reader.next() {
+        let schema = reader.schema();
+        let next = reader
+            .next()
+            .map(|result| check_batch_types(result?, &schema));
+
+        match next {
             None => {
                 // Marks ArrowArray released to indicate reaching the end of stream.
                 unsafe { std::ptr::write(out, FFI_ArrowArray::empty()) }
@@ -377,6 +382,25 @@ impl ExportedArrayStream {
     pub fn get_last_error(&mut self) -> Option<&CString> {
         self.get_private_data().last_error.as_ref()
     }
+}
+
+// The consumer reads each array with the types of the stream schema, so other
+// types would be read out of bounds
+fn check_batch_types(batch: RecordBatch, schema: &Schema) -> Result<RecordBatch> {
+    let (expected, actual) = (schema.fields(), batch.schema_ref().fields());
+    let matches = expected.len() == actual.len()
+        && expected.iter().zip(actual).all(|(expected, actual)| {
+            let (expected, actual) = (expected.data_type(), actual.data_type());
+            // `contains` allows stricter nullability, `equals_datatype` other nested names
+            expected.contains(actual) || expected.equals_datatype(actual)
+        });
+    if !matches {
+        return Err(ArrowError::SchemaError(format!(
+            "batch schema {} does not match stream schema {schema}",
+            batch.schema_ref()
+        )));
+    }
+    Ok(batch)
 }
 
 fn get_error_code(err: &ArrowError) -> i32 {
@@ -633,7 +657,7 @@ mod tests {
 
     use arrow_schema::Field;
 
-    use crate::array::Int32Array;
+    use crate::array::{Int32Array, StringArray};
     use crate::ffi::from_ffi;
     use std::sync::atomic::Ordering;
 
@@ -767,6 +791,51 @@ mod tests {
 
         _test_round_trip_export(batch.clone(), schema.clone()).unwrap();
         _test_round_trip_import(batch, schema).unwrap();
+    }
+
+    #[test]
+    fn test_export_rejects_batch_of_other_types() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "c",
+            DataType::LargeUtf8,
+            true,
+        )]));
+        let array = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("c", array.clone())]).unwrap();
+        let extra = RecordBatch::try_from_iter([("c", array.clone()), ("d", array)]).unwrap();
+
+        for batch in [batch, extra] {
+            let iter = Box::new(vec![Ok(batch)].into_iter()) as _;
+            let reader = Box::new(TestRecordBatchReader::new(schema.clone(), iter));
+            let stream = FFI_ArrowArrayStream::new(reader);
+            let mut imported = RecordBatchStreamReader::try_new(stream).unwrap();
+
+            let err = imported.next().unwrap().unwrap_err().to_string();
+            assert!(err.contains("does not match stream schema"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_export_accepts_batch_stricter_than_schema() {
+        let list = |name: &str, nullable| {
+            let item = Arc::new(Field::new(name, DataType::Int32, nullable));
+            Arc::new(Schema::new(vec![Field::new(
+                "c",
+                DataType::List(item),
+                true,
+            )]))
+        };
+
+        // A non-null item under a nullable one, then another item name
+        for batch_schema in [list("item", false), list("element", true)] {
+            let batch = RecordBatch::new_empty(batch_schema);
+            let iter = Box::new(vec![Ok(batch)].into_iter()) as _;
+            let reader = Box::new(TestRecordBatchReader::new(list("item", true), iter));
+            let stream = FFI_ArrowArrayStream::new(reader);
+            let mut imported = RecordBatchStreamReader::try_new(stream).unwrap();
+
+            assert_eq!(imported.next().unwrap().unwrap().num_rows(), 0);
+        }
     }
 
     #[test]
