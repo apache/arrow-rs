@@ -456,6 +456,10 @@ impl<'a, S: BuilderSpecificState> ParentState<'a, S> {
         }
     }
 
+    /// Makes room for a `header_size` byte header in front of the value being built.
+    ///
+    /// The header size is only known once all the child values are written, so this shifts them
+    /// right by `header_size` bytes and returns the gap for the caller to fill in.
     #[inline(always)]
     fn insert_header(&mut self, header_size: usize) -> &mut [u8] {
         let start = self.saved_value_builder_offset;

@@ -145,8 +145,10 @@ impl<'a, S: BuilderSpecificState> ListBuilder<'a, S> {
         let is_large = num_elements > u8::MAX as usize;
         let offset_size = int_size(data_size);
 
-        let num_elements_size = if is_large { 4 } else { 1 };
-        let header_size = 1 + num_elements_size + (num_elements + 1) * offset_size as usize;
+        let num_elements_size = if is_large { 4 } else { 1 }; // is_large: 4 bytes, else 1 byte.
+        let header_size = 1 + // header (i.e., `array_header`)
+            num_elements_size + // num_elements
+            (num_elements + 1) * offset_size as usize; // offsets and data size
         let header = self.parent_state.insert_header(header_size);
         header[0] = array_header(is_large, offset_size as u8);
         let dst = if is_large {
