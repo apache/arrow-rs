@@ -409,7 +409,7 @@ impl ReaderBuilder {
                 num_fields,
                 flatten_top_level_arrays: self.flatten_top_level_arrays,
                 allow_non_finite_floats: self.allow_non_finite_floats,
-            }),
+            })?,
             batch_size: self.batch_size,
             schema: self.schema,
         })
@@ -422,6 +422,13 @@ impl ReaderBuilder {
 pub struct Reader<R> {
     reader: R,
     decoder: Decoder,
+}
+
+fn check_capacity<T>(capacity: usize) -> Result<(), ArrowError> {
+    std::alloc::Layout::array::<T>(capacity).map_err(|_| {
+        ArrowError::JsonError("JSON reader allocation capacity overflow".to_string())
+    })?;
+    Ok(())
 }
 
 impl<R> std::fmt::Debug for Reader<R> {
@@ -1220,6 +1227,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use arrow_array::builder;
 
     fn do_read(
         buf: &str,
@@ -2866,6 +2874,59 @@ mod tests {
     }
 
     #[test]
+    fn test_reader_capacity_overflow() {
+        for schema in [
+            Schema::empty(),
+            Schema::new(vec![Field::new("a", DataType::Int32, true)]),
+        ] {
+            for batch_size in [usize::MAX, usize::MAX / 2] {
+                let builder =
+                    ReaderBuilder::new(Arc::new(schema.clone())).with_batch_size(batch_size);
+                assert!(builder.clone().build_decoder().is_err());
+                assert!(builder.build(b"{}".as_slice()).is_err());
+            }
+        }
+    }
+
+    fn read_fixed_size(data_type: DataType, input: &[u8]) -> Result<RecordBatch, ArrowError> {
+        let field = Field::new("a", data_type, true);
+        let mut reader = ReaderBuilder::new_with_field(field).build(input)?;
+        reader.next().unwrap()
+    }
+
+    #[test]
+    fn test_negative_fixed_size_list_width() {
+        let field = Arc::new(Field::new("item", DataType::Int32, true));
+        let result = read_fixed_size(DataType::FixedSizeList(field, -1), b"null");
+        assert!(matches!(result, Err(ArrowError::InvalidArgumentError(_))));
+    }
+
+    #[test]
+    fn test_negative_fixed_size_binary_width() {
+        let result = read_fixed_size(DataType::FixedSizeBinary(-1), b"null");
+        assert!(matches!(result, Err(ArrowError::InvalidArgumentError(_))));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "32")]
+    fn test_fixed_size_list_capacity_overflow() {
+        let field = Arc::new(Field::new("item", DataType::Int32, true));
+        for input in [b"null".as_slice(), b"null\nnull\nnull".as_slice()] {
+            let result = read_fixed_size(DataType::FixedSizeList(field.clone(), i32::MAX), input);
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "32")]
+    fn test_fixed_size_binary_capacity_overflow() {
+        for input in [b"null\nnull".as_slice(), b"null\nnull\nnull".as_slice()] {
+            let result = read_fixed_size(DataType::FixedSizeBinary(i32::MAX), input);
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
     fn test_fixed_size_list() {
         let buf = r#"
         {"a": [1, 2, 3]}
@@ -3484,8 +3545,6 @@ mod tests {
 
     #[test]
     fn test_struct_decoding() {
-        use arrow_array::builder;
-
         let nested_object_json = r#"{"a": {"b": [1, 2], "c": {"d": 3}}}"#;
         let nested_list_json = r#"[[[1, 2], {"d": 3}]]"#;
         let nested_mixed_json = r#"{"a": [[1, 2], {"d": 3}]}"#;
