@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng, random, rng};
-use tempfile::tempfile;
+use tempfile::{TempDir, tempfile};
 
 use crate::arrow::arrow_reader::{
     ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
@@ -291,7 +291,6 @@ where
     println!("test_row_numbers_with_multiple_row_groups seed: {seed}");
     let mut rng = StdRng::seed_from_u64(seed);
 
-    use tempfile::TempDir;
     let tempdir = TempDir::new().expect("Could not create temp dir");
 
     let (bytes, metadata) = generate_file_with_row_numbers(&mut rng);

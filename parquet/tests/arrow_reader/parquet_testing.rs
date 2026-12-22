@@ -6,7 +6,11 @@
 //!
 //! [parquet-testing]: https://github.com/apache/parquet-testing
 
+use arrow::datatypes::DataType;
+use arrow::datatypes::ToByteSlice;
 use arrow::util::test_util::parquet_test_data;
+use arrow_array::Decimal128Array;
+use arrow_array::Float16Array;
 #[cfg(feature = "lz4")]
 use arrow_array::Float64Array;
 use arrow_array::cast::AsArray;
@@ -19,6 +23,7 @@ use arrow_array::{
     types,
 };
 use arrow_data::ArrayData;
+use arrow_schema::DataType::Timestamp;
 use arrow_schema::{ArrowError, Field, Schema, TimeUnit};
 #[cfg(feature = "flate2")]
 use arrow_schema::{DataType as ArrowDataType, Fields};
@@ -89,7 +94,6 @@ fn test_int96_from_spark_file_with_provided_schema() {
     // int96_from_spark.parquet was written based on Spark's microsecond timestamps which trade
     // range for resolution compared to a nanosecond timestamp. We must provide a schema with
     // microsecond resolution for the Parquet reader to interpret these values correctly.
-    use arrow_schema::DataType::Timestamp;
     let test_data = arrow::util::test_util::parquet_test_data();
     let path = format!("{test_data}/int96_from_spark.parquet");
     let file = File::open(path).unwrap();
@@ -142,7 +146,6 @@ fn test_int96_from_spark_file_without_provided_schema() {
     // int96_from_spark.parquet was written based on Spark's microsecond timestamps which trade
     // range for resolution compared to a nanosecond timestamp. Without a provided schema, some
     // values when read as nanosecond resolution overflow and result in garbage values.
-    use arrow_schema::DataType::Timestamp;
     let test_data = arrow::util::test_util::parquet_test_data();
     let path = format!("{test_data}/int96_from_spark.parquet");
     let file = File::open(path).unwrap();
@@ -290,7 +293,6 @@ fn test_json_and_bson_logical_types() {
 
 #[test]
 fn test_read_decimal_file() {
-    use arrow_array::Decimal128Array;
     let testdata = arrow::util::test_util::parquet_test_data();
     let file_variants = vec![
         ("byte_array", 4),
@@ -325,7 +327,6 @@ fn test_read_decimal_file() {
 #[test]
 #[cfg_attr(miri, ignore)] // inline assembly is not supported
 fn test_read_float16_nonzeros_file() {
-    use arrow_array::Float16Array;
     let testdata = arrow::util::test_util::parquet_test_data();
     // see https://github.com/apache/parquet-testing/pull/40
     let path = format!("{testdata}/float16_nonzeros_and_nans.parquet");
@@ -357,7 +358,6 @@ fn test_read_float16_nonzeros_file() {
 
 #[test]
 fn test_read_float16_zeros_file() {
-    use arrow_array::Float16Array;
     let testdata = arrow::util::test_util::parquet_test_data();
     // see https://github.com/apache/parquet-testing/pull/40
     let path = format!("{testdata}/float16_zeros_and_nans.parquet");
@@ -678,9 +678,6 @@ fn test_read_lz4_hadoop_large() {
 
 #[test]
 fn test_read_old_nested_list() {
-    use arrow::datatypes::DataType;
-    use arrow::datatypes::ToByteSlice;
-
     let testdata = arrow::util::test_util::parquet_test_data();
     // message my_record {
     //     REQUIRED group a (LIST) {

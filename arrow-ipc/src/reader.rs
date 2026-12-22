@@ -2119,24 +2119,34 @@ impl<R: Read> MessageReader<R> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::io::Cursor;
-
-    use crate::convert::try_fb_to_schema;
-    use crate::writer::{
-        DictionaryTracker, IpcDataGenerator, IpcWriteOptions, unslice_run_array, write_message,
-    };
-
     use super::*;
-
-    use crate::{root_as_footer, root_as_message, size_prefixed_root_as_message};
+    use std::collections::HashSet;
+    use crate::convert::try_fb_to_schema;
+    use crate::r#gen::File::{Footer, FooterArgs};
+    use crate::r#gen::Message::{
+        DictionaryBatch, DictionaryBatchArgs, RecordBatch as IpcRecordBatch, RecordBatchArgs,
+    };
+    use crate::reader::FileReader;
+    use crate::writer::{
+        DictionaryTracker, FileWriter, IpcDataGenerator, IpcWriteOptions, StreamWriter,
+        unslice_run_array, write_message,
+    };
+    use crate::{MetadataVersion, root_as_footer, root_as_message, size_prefixed_root_as_message};
     use arrow_array::builder::{
-        ListBuilder, ListViewBuilder, PrimitiveRunBuilder, StringViewBuilder, UnionBuilder,
+        GenericListViewBuilder, ListBuilder, ListViewBuilder, PrimitiveRunBuilder,
+        StringViewBuilder, UInt32Builder, UnionBuilder,
     };
     use arrow_array::types::*;
-    use arrow_buffer::{NullBuffer, OffsetBuffer};
-    use arrow_data::ArrayDataBuilder;
+    use arrow_array::{
+        ArrayRef, BooleanArray, GenericListViewArray, Int32Array, RecordBatch, make_array,
+    };
+    use arrow_buffer::{Buffer, MutableBuffer, NullBuffer, OffsetBuffer};
+    use arrow_data::{ArrayData, ArrayDataBuilder};
+    use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit};
+    use flatbuffers::FlatBufferBuilder;
     use rstest::rstest;
+    use std::io::Cursor;
+    use std::sync::Arc;
 
     fn create_test_projection_schema() -> Schema {
         // define field types
@@ -2321,9 +2331,6 @@ mod tests {
 
     #[test]
     fn test_invalid_dictionary_batch_without_data() {
-        use crate::r#gen::Message::*;
-        use flatbuffers::FlatBufferBuilder;
-
         let schema = Schema::new(vec![Field::new(
             "col",
             DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
@@ -2365,9 +2372,6 @@ mod tests {
 
     #[test]
     fn test_missing_buffer_metadata_error() {
-        use crate::r#gen::Message::*;
-        use flatbuffers::FlatBufferBuilder;
-
         let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Int32, true)]));
 
         // create RecordBatch buffer metadata with invalid buffer count
@@ -2375,7 +2379,7 @@ mod tests {
         let mut fbb = FlatBufferBuilder::new();
         let nodes = fbb.create_vector(&[FieldNode::new(2, 0)]);
         let buffers = fbb.create_vector(&[crate::Buffer::new(0, 8)]);
-        let batch_offset = RecordBatch::create(
+        let batch_offset = IpcRecordBatch::create(
             &mut fbb,
             &RecordBatchArgs {
                 length: 2,
@@ -2387,7 +2391,7 @@ mod tests {
         );
         fbb.finish_minimal(batch_offset);
         let batch_bytes = fbb.finished_data().to_vec();
-        let batch = flatbuffers::root::<RecordBatch>(&batch_bytes).unwrap();
+        let batch = flatbuffers::root::<IpcRecordBatch>(&batch_bytes).unwrap();
 
         let data_buffer = Buffer::from(vec![0u8; 8]);
         let dictionaries: HashMap<i64, ArrayRef> = HashMap::new();
@@ -2414,16 +2418,13 @@ mod tests {
 
     #[test]
     fn test_read_record_batch_buffer_out_of_bounds() {
-        use crate::r#gen::Message::*;
-        use flatbuffers::FlatBufferBuilder;
-
         let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Int32, false)]));
         let body = Buffer::from(vec![0u8; 8]);
         let mut fbb = FlatBufferBuilder::new();
         let nodes = fbb.create_vector(&[FieldNode::new(2, 0)]);
         // Empty validity buffer followed by two Int32 values whose range exceeds the body.
         let buffers = fbb.create_vector(&[crate::Buffer::new(0, 0), crate::Buffer::new(4, 8)]);
-        let batch = RecordBatch::create(
+        let batch = IpcRecordBatch::create(
             &mut fbb,
             &RecordBatchArgs {
                 length: 2,
@@ -2433,7 +2434,7 @@ mod tests {
             },
         );
         fbb.finish_minimal(batch);
-        let batch = flatbuffers::root::<RecordBatch>(fbb.finished_data()).unwrap();
+        let batch = flatbuffers::root::<IpcRecordBatch>(fbb.finished_data()).unwrap();
 
         read_record_batch(
             &body,
@@ -2448,8 +2449,6 @@ mod tests {
 
     #[test]
     fn test_union_short_buffers() {
-        use crate::r#gen::Message::*;
-
         let fields = UnionFields::from_fields([Field::new("child", DataType::Null, true)]);
         // All buffer ranges fit in the body. Only the union length is inconsistent:
         // sparse has one type id for two rows, dense has one offset for two rows
@@ -2470,7 +2469,7 @@ mod tests {
             let mut fbb = flatbuffers::FlatBufferBuilder::new();
             let nodes = fbb.create_vector(&[FieldNode::new(2, 0), FieldNode::new(2, 2)]);
             let buffers = fbb.create_vector(&buffers);
-            let batch = RecordBatch::create(
+            let batch = IpcRecordBatch::create(
                 &mut fbb,
                 &RecordBatchArgs {
                     length: 2,
@@ -2480,7 +2479,7 @@ mod tests {
                 },
             );
             fbb.finish_minimal(batch);
-            let batch = flatbuffers::root::<RecordBatch>(fbb.finished_data()).unwrap();
+            let batch = flatbuffers::root::<IpcRecordBatch>(fbb.finished_data()).unwrap();
 
             read_record_batch(
                 &Buffer::from(vec![0u8; 16]),
@@ -2496,9 +2495,6 @@ mod tests {
 
     #[test]
     fn test_offsets_buffer_with_trailing_bytes() {
-        use crate::r#gen::Message::*;
-        use flatbuffers::FlatBufferBuilder;
-
         let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Utf8, false)]));
 
         // The offsets buffer is 14 bytes: three i32 offsets and two trailing
@@ -2511,7 +2507,7 @@ mod tests {
             crate::Buffer::new(0, 14),
             crate::Buffer::new(16, 5),
         ]);
-        let batch_offset = RecordBatch::create(
+        let batch_offset = IpcRecordBatch::create(
             &mut fbb,
             &RecordBatchArgs {
                 length: 2,
@@ -2523,7 +2519,7 @@ mod tests {
         );
         fbb.finish_minimal(batch_offset);
         let batch_bytes = fbb.finished_data().to_vec();
-        let batch = flatbuffers::root::<RecordBatch>(&batch_bytes).unwrap();
+        let batch = flatbuffers::root::<IpcRecordBatch>(&batch_bytes).unwrap();
 
         let mut body = Buffer::from_slice_ref([0_i32, 2, 5]).as_slice().to_vec();
         body.extend_from_slice(&[0; 4]);
@@ -2543,9 +2539,6 @@ mod tests {
     /// A `Utf8View` batch whose variadic buffer count is `count`, with two buffers
     /// in the message. Returns the error from reading it with the given projection.
     fn read_batch_with_variadic_count(count: i64, projection: Option<&[usize]>) -> ArrowError {
-        use crate::r#gen::Message::*;
-        use flatbuffers::FlatBufferBuilder;
-
         let schema = Arc::new(Schema::new(vec![Field::new(
             "col",
             DataType::Utf8View,
@@ -2556,7 +2549,7 @@ mod tests {
         let nodes = fbb.create_vector(&[FieldNode::new(1, 0)]);
         let buffers = fbb.create_vector(&[crate::Buffer::new(0, 8), crate::Buffer::new(8, 8)]);
         let variadic_buffer_counts = fbb.create_vector(&[count]);
-        let batch_offset = RecordBatch::create(
+        let batch_offset = IpcRecordBatch::create(
             &mut fbb,
             &RecordBatchArgs {
                 length: 1,
@@ -2568,7 +2561,7 @@ mod tests {
         );
         fbb.finish_minimal(batch_offset);
         let batch_bytes = fbb.finished_data().to_vec();
-        let batch = flatbuffers::root::<RecordBatch>(&batch_bytes).unwrap();
+        let batch = flatbuffers::root::<IpcRecordBatch>(&batch_bytes).unwrap();
 
         let data_buffer = Buffer::from(vec![0u8; 16]);
         let dictionaries: HashMap<i64, ArrayRef> = HashMap::new();
@@ -2616,9 +2609,6 @@ mod tests {
 
     #[test]
     fn test_missing_footer_schema_error() {
-        use crate::r#gen::File::{Footer, FooterArgs};
-        use flatbuffers::FlatBufferBuilder;
-
         // a footer that verifies but has no schema table. record batches present
         // (so the earlier ok_or_else passes) but schema absent, which used to panic.
         let mut fbb = FlatBufferBuilder::new();
@@ -2654,9 +2644,6 @@ mod tests {
     /// Test that the reader can read legacy files where empty list arrays were written with a 0-byte offsets buffer.
     #[test]
     fn test_read_legacy_empty_list_without_offsets_buffer() {
-        use crate::r#gen::Message::*;
-        use flatbuffers::FlatBufferBuilder;
-
         let schema = Arc::new(Schema::new(vec![Field::new_list(
             "items",
             Field::new_list_field(DataType::Int32, true),
@@ -2676,7 +2663,7 @@ mod tests {
             crate::Buffer::new(0, 0), // child validity
             crate::Buffer::new(0, 0), // child values
         ]);
-        let batch_offset = RecordBatch::create(
+        let batch_offset = IpcRecordBatch::create(
             &mut fbb,
             &RecordBatchArgs {
                 length: 0,
@@ -2688,7 +2675,7 @@ mod tests {
         );
         fbb.finish_minimal(batch_offset);
         let batch_bytes = fbb.finished_data().to_vec();
-        let batch = flatbuffers::root::<RecordBatch>(&batch_bytes).unwrap();
+        let batch = flatbuffers::root::<IpcRecordBatch>(&batch_bytes).unwrap();
 
         let body = Buffer::from(Vec::<u8>::new());
         let dictionaries: HashMap<i64, ArrayRef> = HashMap::new();
@@ -2713,9 +2700,6 @@ mod tests {
     /// Test that the reader can read legacy files where empty Utf8/Binary arrays were written with a 0-byte offsets buffer.
     #[test]
     fn test_read_legacy_empty_utf8_and_binary_without_offsets_buffer() {
-        use crate::r#gen::Message::*;
-        use flatbuffers::FlatBufferBuilder;
-
         let schema = Arc::new(Schema::new(vec![
             Field::new("name", DataType::Utf8, true),
             Field::new("payload", DataType::Binary, true),
@@ -2736,7 +2720,7 @@ mod tests {
             crate::Buffer::new(0, 0), // binary offsets (legacy empty buffer)
             crate::Buffer::new(0, 0), // binary values
         ]);
-        let batch_offset = RecordBatch::create(
+        let batch_offset = IpcRecordBatch::create(
             &mut fbb,
             &RecordBatchArgs {
                 length: 0,
@@ -2748,7 +2732,7 @@ mod tests {
         );
         fbb.finish_minimal(batch_offset);
         let batch_bytes = fbb.finished_data().to_vec();
-        let batch = flatbuffers::root::<RecordBatch>(&batch_bytes).unwrap();
+        let batch = flatbuffers::root::<IpcRecordBatch>(&batch_bytes).unwrap();
 
         let body = Buffer::from(Vec::<u8>::new());
         let dictionaries: HashMap<i64, ArrayRef> = HashMap::new();
@@ -3291,9 +3275,6 @@ mod tests {
     // reader never consumes one, shifting every later buffer by one.
     #[test]
     fn test_roundtrip_stream_run_array_v4() {
-        use crate::MetadataVersion;
-        use crate::writer::{IpcWriteOptions, StreamWriter};
-
         let run_ends = Int32Array::from(vec![2, 5]);
         let values = Int32Array::from(vec![10, 20]);
         let array = RunArray::<Int32Type>::try_new(&run_ends, &values).unwrap();
@@ -4388,15 +4369,6 @@ mod tests {
     // This catches cases where skipping the ListView consumes the wrong number of buffers.
     #[test]
     fn test_projection_skip_list_view() {
-        use crate::reader::FileReader;
-        use crate::writer::FileWriter;
-        use arrow_array::{
-            GenericListViewArray, Int32Array, RecordBatch,
-            builder::{GenericListViewBuilder, UInt32Builder},
-        };
-        use arrow_schema::{DataType, Field, Schema};
-        use std::sync::Arc;
-
         // Build a small ListView column with a mix of valid and null entries
         let mut builder = GenericListViewBuilder::<i32, _>::new(UInt32Builder::new());
 
@@ -4446,15 +4418,6 @@ mod tests {
     // V4 Union columns include a null buffer and type ids (and offsets for dense unions).
     #[test]
     fn test_projection_skip_union_v4() {
-        use crate::MetadataVersion;
-        use crate::reader::FileReader;
-        use crate::writer::{FileWriter, IpcWriteOptions};
-        use arrow_array::{
-            ArrayRef, Int32Array, RecordBatch, builder::UnionBuilder, types::Int32Type,
-        };
-        use arrow_schema::{DataType, Field, Schema};
-        use std::sync::Arc;
-
         // Build a dense Union column with simple Int32 values
         let mut builder = UnionBuilder::new_dense();
         builder.append::<Int32Type>("a", 1).unwrap();
@@ -4501,16 +4464,6 @@ mod tests {
     // Verifies that skipping these types does not affect subsequent column decoding.
     #[test]
     fn test_projection_skip_fixed_width_types() {
-        use std::sync::Arc;
-
-        use arrow_array::{ArrayRef, BooleanArray, Int32Array, RecordBatch, make_array};
-        use arrow_buffer::{Buffer, MutableBuffer};
-        use arrow_data::ArrayData;
-        use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit};
-
-        use crate::reader::FileReader;
-        use crate::writer::FileWriter;
-
         // Create a minimal array for a given fixed-width or boolean type
         fn make_array_for_type(data_type: DataType) -> ArrayRef {
             let len = 3;

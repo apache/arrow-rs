@@ -186,6 +186,7 @@ mod tests {
     use crate::arrow::array_reader::test_util::make_int32_page_reader;
     use arrow::buffer::Buffer;
     use arrow::datatypes::Field;
+    use arrow::datatypes::Int32Type;
     use arrow_array::cast::AsArray;
     use arrow_array::{Array, ListArray};
     use arrow_schema::Fields;
@@ -234,7 +235,6 @@ mod tests {
 
     #[test]
     fn test_struct_array_reader_list() {
-        use arrow::datatypes::Int32Type;
         // [
         //    {foo: [1, 2, null],
         //    {foo: []},

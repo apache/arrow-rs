@@ -9,6 +9,8 @@ use crate::arrow::arrow_writer::ArrowWriterOptions;
 use crate::arrow::schema::{ArrowBinaryType, ArrowListType, ArrowStringType};
 use crate::basic::EncodingMask;
 use crate::schema::types::SchemaDescriptor;
+use arrow_array::types::Int32Type as ArrowInt32Type;
+use arrow_array::{BinaryArray, LargeListArray, LargeStringArray};
 
 #[test]
 fn test_arrow_reader_all_columns() {
@@ -1294,13 +1296,10 @@ fn test_raw_repetition() {
 
 #[test]
 fn test_arrow_schema_precedence() {
-    use arrow_array::types::Int32Type;
-    use arrow_array::{BinaryArray, LargeListArray, LargeStringArray};
-
     let col1 = Arc::new(LargeStringArray::from(vec!["a", "b"])) as Arc<dyn Array>;
     let col2 =
         Arc::new(BinaryArray::from_opt_vec(vec![Some(b"one"), Some(b"two")])) as Arc<dyn Array>;
-    let col3 = Arc::new(LargeListArray::from_iter_primitive::<Int32Type, _, _>(
+    let col3 = Arc::new(LargeListArray::from_iter_primitive::<ArrowInt32Type, _, _>(
         vec![Some([Some(1)]), Some([Some(2)])],
     )) as Arc<dyn Array>;
 
