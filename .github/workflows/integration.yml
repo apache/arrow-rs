@@ -151,6 +151,8 @@ jobs:
 
       # PRs can only reuse caches saved on main, so these also run in
       # cache-refresh-only mode, where existing caches are not downloaded.
+      # .NET is not cached because restoring it takes about 25s and building it
+      # takes about 32s. The Build step below builds it.
       - name: Prepare C++ build
         uses: $/.github/actions/archery-peer-build
         with:
