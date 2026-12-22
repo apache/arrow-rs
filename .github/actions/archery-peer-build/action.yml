@@ -4,8 +4,8 @@
 
 name: Archery peer build
 description: >-
-  Build one language with apache/arrow's integration_arrow_build.sh and cache
-  the result. The build commands are upstream's; this only adds the cache.
+  Restore cached Archery integration build artifacts for a language (unless
+  lookup-only is set), or build and cache them on a miss.
 
 inputs:
   language:
