@@ -80,6 +80,23 @@ const F64_EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
 /// Integers below 2^24 convert to an `f32` exactly.
 const F32_EXACT_INT_LIMIT: f64 = 16_777_216.0;
 
+/// A sign, the 77 digits of the largest `i256`, `e`, and an exponent of up to 4
+/// characters.
+const DECIMAL_LITERAL_LEN: usize = 83;
+
+/// Writes the exact value of a decimal as `<unscaled>e<-scale>` into `buf`.
+fn decimal_literal<D: DecimalType>(
+    buf: &mut [u8; DECIMAL_LITERAL_LEN],
+    x: D::Native,
+    scale: i8,
+) -> Option<&str> {
+    use std::io::Write;
+    let mut cursor = &mut buf[..];
+    write!(cursor, "{x}e{}", -<i32 as From<i8>>::from(scale)).ok()?;
+    let len = DECIMAL_LITERAL_LEN - cursor.len();
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
 /// The unscaled value as an `f64` when its magnitude is below `limit`, where it
 /// converts exactly. `as_float` gives the same value there, but calls
 /// `__floattidf` for `i128` and `i256::to_f64` for `i256`, which converting
@@ -236,11 +253,13 @@ fn cmp_native_decimal_to_f16_midpoint<D: DecimalType>(
 #[cold]
 #[inline(never)]
 fn decimal_to_f64_rounded_once<D: DecimalType>(x: D::Native, scale: i8, unscaled: f64) -> f64 {
-    // `format_decimal` always writes a decimal literal, so the parse cannot fail.
-    // The fallback is there to keep that from being a panic, not because it runs.
-    D::format_decimal(x, u8::MAX, scale)
-        .parse::<f64>()
-        .unwrap_or_else(|_| unscaled / 10_f64.powi(scale.into()))
+    // The buffer fits every decimal and the text always parses. The fallback is there
+    // to keep a mistake in either from being a panic, not because it runs.
+    let mut buf = [0u8; DECIMAL_LITERAL_LEN];
+
+    decimal_literal::<D>(&mut buf, x, scale)
+        .and_then(|text| text.parse::<f64>().ok())
+        .unwrap_or_else(|| unscaled / 10_f64.powi(scale.into()))
 }
 
 /// As [`decimal_to_f64_rounded_once`], but narrowing to `f32` in one step.
@@ -250,10 +269,11 @@ fn decimal_to_f64_rounded_once<D: DecimalType>(x: D::Native, scale: i8, unscaled
 #[cold]
 #[inline(never)]
 fn decimal_to_f32_rounded_once<D: DecimalType>(x: D::Native, scale: i8, unscaled: f64) -> f32 {
-    // Unreachable, as in [`decimal_to_f64_rounded_once`].
-    D::format_decimal(x, u8::MAX, scale)
-        .parse::<f32>()
-        .unwrap_or_else(|_| unscaled as f32 / 10_f32.powi(scale.into()))
+    // The fallback is unreachable, as in [`decimal_to_f64_rounded_once`].
+    let mut buf = [0u8; DECIMAL_LITERAL_LEN];
+    decimal_literal::<D>(&mut buf, x, scale)
+        .and_then(|text| text.parse::<f32>().ok())
+        .unwrap_or_else(|| unscaled as f32 / 10_f32.powi(scale.into()))
 }
 
 /// Casts a decimal array to `Float64`, rounding each value once.
