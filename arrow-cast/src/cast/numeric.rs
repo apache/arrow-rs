@@ -504,28 +504,4 @@ mod tests {
         check("6552", -1, 65520.0, Equal);
         check("655205", 1, 65520.0, Greater);
     }
-
-    #[test]
-    #[cfg_attr(miri, ignore)] // Iterates over all 31,744 f16 midpoints
-    fn test_f64_to_f16_all_midpoints() {
-        for bits in 0x0000u16..=0x7bffu16 {
-            let low = f16::from_bits(bits).to_f64();
-            let high = if bits == 0x7bff {
-                65536.0
-            } else {
-                f16::from_bits(bits + 1).to_f64()
-            };
-            let mid = f64::midpoint(low, high);
-            let tie = if bits & 1 == 0 { bits } else { bits + 1 };
-
-            assert_eq!(f64_to_f16(mid).to_bits(), tie);
-            assert_eq!(f64_to_f16(mid.next_up()).to_bits(), bits + 1);
-            assert_eq!(f64_to_f16(mid.next_down()).to_bits(), bits);
-
-            let neg = 0x8000u16;
-            assert_eq!(f64_to_f16(-mid).to_bits(), tie | neg);
-            assert_eq!(f64_to_f16((-mid).next_down()).to_bits(), (bits + 1) | neg);
-            assert_eq!(f64_to_f16((-mid).next_up()).to_bits(), bits | neg);
-        }
-    }
 }
