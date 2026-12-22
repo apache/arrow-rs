@@ -979,16 +979,21 @@ mod tests {
             .collect()
     }
 
+    /// Clone `base` with outlier spikes at the last step of lane 0 (row 31 of its run), the first
+    /// step of lane 16, and the last step of lane 31.
+    fn with_lane_edge_spikes(base: &[i32]) -> Vec<i32> {
+        let mut values = base.to_vec();
+        values[31] = -9_000_000;
+        values[32] = 77;
+        values[1023] = 1 << 30;
+        values
+    }
+
     #[test]
     fn test_fastlanes_round_trips_and_adds_the_lane_bases() {
         let mut rng = Rng(2_463_534_242);
         let smooth = smooth(2348, 2_463_534_242);
-        let mut spikes = smooth.clone();
-        // Spikes at the last step of lane 0 (row 31 of its run), the first step of lane 16, and
-        // the last step of lane 31.
-        spikes[31] = -9_000_000;
-        spikes[32] = 77;
-        spikes[1023] = 1 << 30;
+        let spikes = with_lane_edge_spikes(&smooth);
         let random: Vec<i32> = (0..2048).map(|_| rng.next() as i32).collect();
         let constant = vec![42i32; 1024];
         let step: Vec<i32> = (0..1024).map(|i| 7 * i).collect();
@@ -1068,7 +1073,11 @@ mod tests {
         let page = forced_delta_page(&values, true);
         let at = HEADER_SIZE + read_offset(&page[HEADER_SIZE..], 0);
         let info = vector_info::<i32>(&page, 0);
-        let positions_at = at + 7 + 4 + STORED_LANE_BASES * 4 + 128 * info.bit_width as usize;
+        let positions_at = at
+            + <i32 as PforInt>::INFO_SIZE
+            + 4
+            + STORED_LANE_BASES * 4
+            + 128 * info.bit_width as usize;
         let rows: Vec<usize> = (0..info.num_exceptions as usize)
             .map(|e| {
                 let b = &page[positions_at + 2 * e..];
@@ -1190,12 +1199,7 @@ mod tests {
             .collect();
         let ramp: Vec<i32> = (0..BLOCK_SIZE as i32).map(|i| i * 3).collect();
         let smooth = smooth(BLOCK_SIZE, 9);
-        let mut spikes = smooth.clone();
-        // Spikes at the last step of lane 0, the first step of lane 16, and the last step of
-        // lane 31.
-        spikes[31] = -9_000_000;
-        spikes[32] = 77;
-        spikes[1023] = 1 << 30;
+        let spikes = with_lane_edge_spikes(&smooth);
         let full_width: Vec<i32> = (0..BLOCK_SIZE)
             .map(|i| if i % 2 == 0 { i32::MIN } else { i32::MAX })
             .collect();

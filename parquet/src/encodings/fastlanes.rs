@@ -21,8 +21,8 @@
 //!
 //! The decode kernel for one block of an FL_ORDER delta vector, [`prefix_sum_and_untranspose`],
 //! runs each lane's running sum from its base down the chain rows, over a block the container has
-//! already unpacked, and writes the result in file order.
-//! Where the target has one, an explicit SIMD form of that kernel replaces the plain loops.
+//! already unpacked, and writes the result in file order. Where the target has one, an explicit
+//! SIMD form of that kernel replaces the plain loops.
 
 mod simd;
 
@@ -266,8 +266,9 @@ mod tests {
         }
     }
 
-    /// The reference implementation's transposition of the identity block: entry `p` is the file
-    /// index that lands at position `p`. Dumped from the reference, not computed from the formula.
+    /// The FastLanes C++ reference implementation's (Afroozeh and Boncz, `cwida/FastLanes`)
+    /// transposition of the identity block: entry `p` is the file index that lands at position `p`.
+    /// Dumped from that reference, not computed from the formula.
     const REFERENCE_FILE_INDEX: [u16; BLOCK_SIZE] = [
         0, 64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 32, 96, 160,
         224, 288, 352, 416, 480, 544, 608, 672, 736, 800, 864, 928, 992, 16, 80, 144, 208, 272,

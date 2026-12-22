@@ -29,7 +29,7 @@
 //!
 //! Run with `cargo bench -p parquet --features experimental --bench pfor_fastlanes_delta`.
 
-use std::sync::Arc;
+use std::{hint::black_box, sync::Arc};
 
 use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use bytes::Bytes;
@@ -217,7 +217,7 @@ fn decompress_and_decode(
 
 fn bench_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("pfor_fastlanes_delta/decode");
-    group.throughput(Throughput::Bytes((4 * NUM_VALUES) as u64));
+    group.throughput(Throughput::Elements(NUM_VALUES as u64));
     for bit_width in [3, 7, 11, 16, 24] {
         let values = ascending(bit_width);
         for (layout, fastlanes_delta) in [("sequential", false), ("fastlanes", true)] {
@@ -236,7 +236,10 @@ fn bench_decode(c: &mut Criterion) {
             assert_eq!(out, values, "{layout} width={bit_width}");
             let id = BenchmarkId::new(layout, format!("width={bit_width}"));
             group.bench_function(id, |b| {
-                b.iter(|| decode_pages(decoder.as_mut(), &pages, &mut out))
+                b.iter(|| {
+                    decode_pages(decoder.as_mut(), black_box(&pages), &mut out);
+                    black_box(out.as_slice());
+                })
             });
         }
     }
@@ -306,10 +309,11 @@ fn bench_compare(c: &mut Criterion) {
                     decompress_and_decode(
                         codec.as_mut(),
                         plain_decoder.as_mut(),
-                        &compressed,
+                        black_box(&compressed),
                         &mut buffer,
                         &mut out,
-                    )
+                    );
+                    black_box(out.as_slice());
                 })
             });
         }
@@ -327,7 +331,10 @@ fn bench_compare(c: &mut Criterion) {
             assert_eq!(out, values, "{scheme} {name}");
             println!("page_bytes {scheme} {name}: {}", page.len());
             group.bench_function(BenchmarkId::new(scheme, &name), |b| {
-                b.iter(|| decode(decoder.as_mut(), &page, &mut out))
+                b.iter(|| {
+                    decode(decoder.as_mut(), black_box(&page), &mut out);
+                    black_box(out.as_slice());
+                })
             });
         }
     }
