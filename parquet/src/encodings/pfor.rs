@@ -49,10 +49,10 @@ pub(crate) const HEADER_SIZE: usize = 3 + std::mem::size_of::<i32>();
 /// Packing mode: frame of reference plus bit-packing, currently the only mode.
 pub(crate) const PACKING_MODE_FOR_BIT_PACK: u8 = 0;
 
-pub(crate) const BIT_WIDTH_MASK: u8 = 0x7F;
+const BIT_WIDTH_MASK: u8 = 0x7F;
 
 /// Bit 7 of the info block's width byte, set for a delta vector.
-pub(crate) const DELTA_FLAG: u8 = 0x80;
+const DELTA_FLAG: u8 = 0x80;
 
 /// Bits an exception costs on the wire: its position plus a full-width value.
 pub(crate) const fn exception_bits(byte_width: usize) -> i64 {

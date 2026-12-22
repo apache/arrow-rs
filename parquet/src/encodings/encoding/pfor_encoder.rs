@@ -99,10 +99,10 @@ impl<T: DataType> PforEncoder<T> {
         Ok(self)
     }
 
-    /// Sets whether every vector is differenced even where the raw form is cheaper.
+    /// Sets whether every vector is differenced even where the non-delta form is cheaper.
     ///
     /// Off by default. It lets a test write the differenced payload of an input the planner would
-    /// leave raw. The vector it writes is an ordinary delta vector that any reader decodes.
+    /// leave non-delta. The vector it writes is an ordinary delta vector that any reader decodes.
     /// It has no effect while differencing is disabled.
     #[cfg(test)]
     pub(crate) fn with_force_delta(mut self, force_delta: bool) -> Self {
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn test_forced_delta_differences_every_vector() {
-        // Unclustered draws, which the planner leaves raw.
+        // Unclustered draws, which the planner leaves non-delta.
         let mut rng = Rng(0xFEED_FACE_0BAD_F00D);
         let values: Vec<i32> = (0..2048).map(|_| (rng.next() % 4096) as i32).collect();
 

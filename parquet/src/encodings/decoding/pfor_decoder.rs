@@ -383,8 +383,8 @@ fn unpack_residuals<V: PforInt>(
 /// Patch the exceptions over `out`, taking their positions and values from the two arrays that
 /// close the vector.
 ///
-/// An exception carries whatever the packed stream carries: a value in a plain vector, a difference
-/// in a differenced one.
+/// An exception carries whatever the packed stream carries: a value in a non-delta vector, a
+/// difference in a differenced one.
 fn patch_exceptions<V: PforInt>(out: &mut [V], positions: &[u8], values: &[u8]) -> Result<()> {
     let num_exceptions = positions.len() / POSITION_SIZE;
 

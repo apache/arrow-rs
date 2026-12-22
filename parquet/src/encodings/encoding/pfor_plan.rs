@@ -331,8 +331,8 @@ pub(super) struct PforVectorPlan<T> {
 
 /// Decide how to encode one vector.
 ///
-/// Both transforms use the same cost model. On return, `delta_scratch` contains the differences
-/// only when the plan selects them.
+/// Both transforms use the same cost model. When the returned plan has `delta == true`,
+/// `delta_scratch` contains the differences; otherwise its contents are unspecified.
 pub(super) fn choose_vector_plan<T: PforInt>(
     values: &[T],
     delta_scratch: &mut Vec<T>,
@@ -362,7 +362,7 @@ pub(super) fn choose_vector_plan<T: PforInt>(
     let start_value_bits = (T::BYTE_WIDTH * 8) as i64;
 
     // Skip delta materialization and its frame search when the sampled estimate cannot beat the
-    // raw plan.
+    // non-delta plan.
     if !force_delta
         && estimate_delta_cost_bits(values) + start_value_bits + info_bits >= plan.cost_bits
     {

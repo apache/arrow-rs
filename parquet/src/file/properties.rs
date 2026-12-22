@@ -1203,7 +1203,7 @@ impl WriterPropertiesBuilder {
     ///
     /// The encoder differences a vector only where that costs fewer bits than packing its values.
     /// With the mode off it never does, and the page can be read by a reader that supports only
-    /// plain vectors. A column with any other encoding ignores this setting. Available with the
+    /// non-delta vectors. A column with any other encoding ignores this setting. Available with the
     /// `experimental` feature.
     #[cfg(any(feature = "experimental", test))]
     #[doc(hidden)]
