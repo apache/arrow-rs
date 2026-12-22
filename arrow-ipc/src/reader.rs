@@ -2120,7 +2120,6 @@ impl<R: Read> MessageReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use crate::convert::try_fb_to_schema;
     use crate::r#gen::File::{Footer, FooterArgs};
     use crate::r#gen::Message::{
@@ -2145,6 +2144,7 @@ mod tests {
     use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit};
     use flatbuffers::FlatBufferBuilder;
     use rstest::rstest;
+    use std::collections::HashSet;
     use std::io::Cursor;
     use std::sync::Arc;
 
