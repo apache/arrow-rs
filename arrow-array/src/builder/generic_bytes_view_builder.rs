@@ -70,6 +70,7 @@ pub struct GenericByteViewBuilder<T: ByteViewType + ?Sized> {
     null_buffer_builder: NullBufferBuilder,
     completed: Vec<Buffer>,
     in_progress: Vec<u8>,
+    current_value: Vec<u8>,
     block_size: BlockSizeGrowthStrategy,
     /// Some if deduplicating strings
     /// map `<string hash> -> <index to the views>`
@@ -91,6 +92,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
             null_buffer_builder: NullBufferBuilder::new(capacity),
             completed: vec![],
             in_progress: vec![],
+            current_value: vec![],
             block_size: BlockSizeGrowthStrategy::Exponential {
                 current_size: STARTING_BLOCK_SIZE,
             },
@@ -347,6 +349,23 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     #[inline]
     pub fn try_append_value(&mut self, value: impl AsRef<T::Native>) -> Result<(), ArrowError> {
         let v: &[u8] = value.as_ref().as_ref();
+
+        if !self.current_value.is_empty() {
+            let mut current = std::mem::take(&mut self.current_value);
+            current.extend_from_slice(v);
+            let result = self.try_append_value_inner(&current);
+            if result.is_ok() {
+                current.clear();
+            }
+            self.current_value = current;
+            return result;
+        }
+
+        self.try_append_value_inner(v)
+    }
+
+    #[inline]
+    fn try_append_value_inner(&mut self, v: &[u8]) -> Result<(), ArrowError> {
         let length: u32 = v.len().try_into().map_err(|_| {
             ArrowError::InvalidArgumentError(format!("String length {} exceeds u32::MAX", v.len()))
         })?;
@@ -498,6 +517,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     /// Builds the [`GenericByteViewArray`] and reset this builder
     pub fn finish(&mut self) -> GenericByteViewArray<T> {
         self.flush_in_progress();
+        self.current_value.clear();
         let completed = std::mem::take(&mut self.completed);
         let nulls = self.null_buffer_builder.finish();
         if let Some((ht, _)) = self.string_tracker.as_mut() {
@@ -533,11 +553,12 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
         let null = self.null_buffer_builder.allocated_size();
         let buffer_size = self.completed.iter().map(|b| b.capacity()).sum::<usize>();
         let in_progress = self.in_progress.capacity();
+        let current_value = self.current_value.capacity();
         let tracker = match &self.string_tracker {
             Some((ht, _)) => ht.capacity() * std::mem::size_of::<usize>(),
             None => 0,
         };
-        buffer_size + in_progress + tracker + views + null
+        buffer_size + in_progress + current_value + tracker + views + null
     }
 }
 
@@ -553,6 +574,7 @@ impl<T: ByteViewType + ?Sized> std::fmt::Debug for GenericByteViewBuilder<T> {
         f.debug_struct("")
             .field("views_buffer", &self.views_buffer)
             .field("in_progress", &self.in_progress)
+            .field("current_value", &self.current_value)
             .field("completed", &self.completed)
             .field("null_buffer_builder", &self.null_buffer_builder)
             .finish()
@@ -601,6 +623,11 @@ impl<T: ByteViewType + ?Sized, V: AsRef<T::Native>> Extend<Option<V>>
 /// Values can be appended using [`GenericByteViewBuilder::append_value`], and nulls with
 /// [`GenericByteViewBuilder::append_null`] as normal.
 ///
+/// This builder also implements [`std::fmt::Write`] with any written data
+/// included in the next appended value. This allows using [`std::fmt::Display`]
+/// with standard Rust idioms like `write!` and `writeln!` to write data
+/// directly to the builder without intermediate allocations.
+///
 /// # Example
 /// ```
 /// # use arrow_array::builder::StringViewBuilder;
@@ -615,7 +642,35 @@ impl<T: ByteViewType + ?Sized, V: AsRef<T::Native>> Extend<Option<V>>
 /// let actual: Vec<_> = array.iter().collect();
 /// assert_eq!(expected, actual);
 /// ```
+///
+/// # Example incrementally writing strings with `std::fmt::Write`
+///
+/// ```
+/// # use std::fmt::Write;
+/// # use arrow_array::builder::StringViewBuilder;
+/// let mut builder = StringViewBuilder::new();
+///
+/// write!(builder, "foo").unwrap();
+/// write!(builder, "bar").unwrap();
+/// // The next call finishes the current string, including prior writes
+/// builder.append_value("baz");
+///
+/// write!(builder, "v2").unwrap();
+/// // Finish the value by appending an empty string
+/// builder.append_value("");
+///
+/// let array = builder.finish();
+/// assert_eq!(array.value(0), "foobarbaz");
+/// assert_eq!(array.value(1), "v2");
+/// ```
 pub type StringViewBuilder = GenericByteViewBuilder<StringViewType>;
+
+impl std::fmt::Write for StringViewBuilder {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.current_value.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
 
 impl StringLikeArrayBuilder for StringViewBuilder {
     fn type_name() -> &'static str {
@@ -720,10 +775,45 @@ pub fn make_view(data: &[u8], block_id: u32, offset: u32) -> u128 {
 #[cfg(test)]
 mod tests {
     use core::str;
+    use std::fmt::Write;
 
     use arrow_buffer::ArrowNativeType;
 
     use super::*;
+
+    #[test]
+    fn test_string_view_fmt_write() {
+        let mut builder = StringViewBuilder::new();
+
+        write!(builder, "foo").unwrap();
+        let segment = "bar";
+        write!(builder, "{segment}").unwrap();
+        builder.append_value("baz");
+
+        write!(builder, "a longer ").unwrap();
+        write!(builder, "string value").unwrap();
+        builder.append_value("");
+
+        write!(builder, "pending").unwrap();
+        builder.append_null();
+        builder.append_value(" value");
+
+        let array = builder.finish();
+        assert_eq!(
+            array.iter().collect::<Vec<_>>(),
+            vec![
+                Some("foobarbaz"),
+                Some("a longer string value"),
+                None,
+                Some("pending value")
+            ]
+        );
+        array.to_data().validate_full().unwrap();
+
+        builder.append_value("after finish");
+        let array = builder.finish();
+        assert_eq!(array.value(0), "after finish");
+    }
 
     #[test]
     fn test_string_max_deduplication_len() {
