@@ -176,8 +176,12 @@ impl PackedDecoder {
 
     /// Skips `level_num` definition levels
     ///
-    /// Returns the number of values skipped and the number of levels skipped
-    pub(crate) fn skip(&mut self, level_num: usize) -> Result<(usize, usize)> {
+    /// Returns the number of values skipped and the number of levels skipped.
+    /// The number of values is only counted if `COUNT_VALUES`, otherwise it is 0
+    pub(crate) fn skip<const COUNT_VALUES: bool>(
+        &mut self,
+        level_num: usize,
+    ) -> Result<(usize, usize)> {
         let mut skipped_value = 0;
         let mut skipped_level = 0;
         while skipped_level != level_num {
@@ -185,15 +189,17 @@ impl PackedDecoder {
                 let to_skip = self.rle_left.min(level_num - skipped_level);
                 self.rle_left -= to_skip;
                 skipped_level += to_skip;
-                if self.rle_value {
+                if COUNT_VALUES && self.rle_value {
                     skipped_value += to_skip;
                 }
             } else if self.packed_count != self.packed_offset {
                 let to_skip =
                     (self.packed_count - self.packed_offset).min(level_num - skipped_level);
-                let offset = self.data_offset * 8 + self.packed_offset;
-                let bit_chunk = UnalignedBitChunk::new(self.data.as_ref(), offset, to_skip);
-                skipped_value += bit_chunk.count_ones();
+                if COUNT_VALUES {
+                    let offset = self.data_offset * 8 + self.packed_offset;
+                    let bit_chunk = UnalignedBitChunk::new(self.data.as_ref(), offset, to_skip);
+                    skipped_value += bit_chunk.count_ones();
+                }
                 self.packed_offset += to_skip;
                 skipped_level += to_skip;
                 if self.packed_offset == self.packed_count {
@@ -287,7 +293,8 @@ mod tests {
             }
             let to_read_or_skip_level = rng.random_range(1..=remaining_levels);
             if rng.random_bool(0.5) {
-                let (skip_val_num, skip_level_num) = decoder.skip(to_read_or_skip_level).unwrap();
+                let (skip_val_num, skip_level_num) =
+                    decoder.skip::<true>(to_read_or_skip_level).unwrap();
                 skip_value += skip_val_num;
                 skip_level += skip_level_num
             } else {
@@ -328,7 +335,7 @@ mod tests {
         let mut decoder = PackedDecoder::new();
         decoder.set_data(Encoding::RLE, Bytes::from_static(&[0x7F, 0x55, 0x55, 0x55]));
 
-        let result = decoder.skip(504);
+        let result = decoder.skip::<true>(504);
 
         assert!(matches!(result, Err(ParquetError::EOF(_))));
     }

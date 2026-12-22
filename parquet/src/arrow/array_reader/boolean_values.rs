@@ -108,7 +108,9 @@ impl RleBits {
     }
 
     fn skip(&mut self, num_values: usize) -> Result<usize> {
-        let (_, skipped) = self.decoder.skip(num_values.min(self.values_left))?;
+        let (_, skipped) = self
+            .decoder
+            .skip::<false>(num_values.min(self.values_left))?;
         self.values_left -= skipped;
         Ok(skipped)
     }
