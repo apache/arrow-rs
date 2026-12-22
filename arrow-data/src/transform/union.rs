@@ -44,7 +44,7 @@ pub(super) fn build_extend_sparse(array: &ArrayData) -> Extend<'_> {
                 ))
             })?;
             for child in &mut mutable.child_data {
-                child.try_extend(index, child_start, child_end)?;
+                child.try_extend_inner(index, child_start, child_end)?;
             }
             Ok(())
         },
@@ -77,7 +77,11 @@ pub(super) fn build_extend_dense(array: &ArrayData) -> Extend<'_> {
 
                 // Extend offsets
                 mutable.buffer2.push(dst_offset as i32);
-                mutable.child_data[child_index].try_extend(index, src_offset, src_offset + 1)?;
+                mutable.child_data[child_index].try_extend_inner(
+                    index,
+                    src_offset,
+                    src_offset + 1,
+                )?;
             }
             Ok(())
         },

@@ -35,7 +35,7 @@ pub(super) fn build_extend(array: &ArrayData) -> Extend<'_> {
                     ))
                 })?;
             for child in &mut mutable.child_data {
-                child.try_extend(index, child_start, child_end)?;
+                child.try_extend_inner(index, child_start, child_end)?;
             }
             Ok(())
         },
