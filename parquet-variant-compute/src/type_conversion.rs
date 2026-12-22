@@ -7,9 +7,9 @@
 use arrow::array::ArrowNativeTypeOp;
 use arrow::compute::kernels::cast_utils::parse_decimal;
 use arrow::compute::{
-    CastOptions, DecimalCast, cast_num_to_bool, cast_single_string_to_boolean_default,
+    CastOptions, DecimalCast, cast_num_to_bool, cast_single_string_to_boolean_default, f64_to_f16,
     float_to_decimal_opt, num_cast, rescale_decimal, single_bool_to_numeric,
-    single_decimal_to_float_lossy,
+    single_decimal_to_f16_lossy, single_decimal_to_float_lossy,
 };
 use arrow::datatypes::{
     self, ArrowPrimitiveType, ArrowTimestampType, Decimal32Type, Decimal64Type, Decimal128Type,
@@ -199,44 +199,25 @@ where
 }
 
 fn as_f16(variant: &Variant) -> Option<f16> {
-    use arrow::datatypes::i256;
-    use std::cmp::Ordering;
-
-    let value = match *variant {
-        Variant::Double(v) => v,
-        Variant::Decimal4(_) | Variant::Decimal8(_) | Variant::Decimal16(_) => as_num(variant)?,
-        _ => return as_num(variant),
-    };
-    let nearest = value as f32;
-
-    // Rounding to f32 first can only change the result at an f16 midpoint.
-    // Normal values discard 13 bits. Subnormals have a fixed step of 2^-24.
-    let magnitude = nearest.abs();
-    let halfway = if magnitude < f16::MIN_POSITIVE.to_f32() {
-        (magnitude / f16::MIN_POSITIVE_SUBNORMAL.to_f32()).fract() == 0.5
-    } else {
-        nearest.to_bits() & 0x1fff == 0x1000 && magnitude <= 65_520.0
-    };
-    if !halfway {
-        return Some(f16::from_f32(nearest));
+    match *variant {
+        Variant::Double(d) => Some(f64_to_f16(d)),
+        Variant::Decimal4(d) => Some(single_decimal_to_f16_lossy::<Decimal32Type, _>(
+            &|x| x as f64,
+            d.integer(),
+            d.scale().into(),
+        )),
+        Variant::Decimal8(d) => Some(single_decimal_to_f16_lossy::<Decimal64Type, _>(
+            &|x| x as f64,
+            d.integer(),
+            d.scale().into(),
+        )),
+        Variant::Decimal16(d) => Some(single_decimal_to_f16_lossy::<Decimal128Type, _>(
+            &|x| x as f64,
+            d.integer(),
+            d.scale().into(),
+        )),
+        _ => as_num(variant),
     }
-
-    let side = if value == nearest as f64
-        && let Some(d) = variant.as_decimal16()
-    {
-        // The decimal may have rounded to the midpoint even in f64. Every
-        // midpoint is a multiple of 2^-25, so compare as exact integers.
-        let midpoint = i256::from_i128((value * 2_f64.powi(25)) as i128);
-        let scale = i256::from_i128(10_i128.checked_pow(d.scale().into())?);
-        (i256::from_i128(d.integer()) << 25_u8).cmp(&(midpoint * scale))
-    } else {
-        value.total_cmp(&(nearest as f64))
-    };
-    Some(f16::from_f32(match side {
-        Ordering::Less => nearest.next_down(),
-        Ordering::Equal => nearest,
-        Ordering::Greater => nearest.next_up(),
-    }))
 }
 
 fn cast_naive_date(value: &Variant<'_, '_>) -> Option<NaiveDate> {
