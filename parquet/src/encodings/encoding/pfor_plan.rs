@@ -25,7 +25,7 @@ fn build_residual_histogram<T: PforInt>(values: &[T], frame: T, out: &mut [i32; 
     }
 }
 
-/// Pick the width that minimises packed bits plus exception bits.
+/// Pick the width that minimizes packed bits plus exception bits.
 ///
 /// Returns the width and its cost in bits.
 fn best_width_from_histogram<T: PforInt>(histogram: &[i32; 65], num_elements: usize) -> (u8, i64) {

@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn test_decode_rejects_a_flagged_width_byte() {
         // A later revision of the format may flag a vector in bit 7 of the width byte. The flag
-        // takes the width past every value this decoder can honour, so the vector is rejected
+        // takes the width past every value this decoder can honor, so the vector is rejected
         // rather than read as plain.
         #[rustfmt::skip]
         let vector = vec![
@@ -706,7 +706,7 @@ mod tests {
 
     #[test]
     fn test_decode_rejects_a_width_the_type_cannot_hold() {
-        // Width 33 on an INT32 column. Nothing packs to it, and honouring it would read past the
+        // Width 33 on an INT32 column. Nothing packs to it, and honoring it would read past the
         // vector.
         let mut vector = vec![0u8; 7];
         vector[4] = 33;

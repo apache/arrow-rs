@@ -251,6 +251,25 @@ mod tests {
         MAX_LOG_VECTOR_SIZE, MIN_LOG_VECTOR_SIZE, max_compressed_size, read_offset,
     };
 
+    fn round_trip_named<T: DataType>(values: &[T::T], vector_size: usize, name: &str) -> Bytes
+    where
+        T::T: PforInt,
+    {
+        let page = encode_page::<T>(values, vector_size);
+        let bound = max_compressed_size::<T::T>(values.len(), vector_size).unwrap();
+        assert!(
+            page.len() <= bound,
+            "shape {name} (vector_size {vector_size}): page of {} bytes exceeds the bound of {bound}",
+            page.len()
+        );
+        assert_eq!(
+            decode_page::<T>(&page, values.len()).unwrap(),
+            values,
+            "shape {name} (vector_size {vector_size})"
+        );
+        page
+    }
+
     fn round_trip<T: DataType>(values: &[T::T], vector_size: usize) -> Bytes
     where
         T::T: PforInt,
@@ -354,9 +373,9 @@ mod tests {
             ("steps", (0..1000).map(|i| (i / 50) * 1_000_000).collect()),
         ];
 
-        for (_name, values) in shapes {
+        for (name, values) in shapes {
             for vector_size in [8usize, 64, 1024] {
-                round_trip::<Int32Type>(&values, vector_size);
+                round_trip_named::<Int32Type>(&values, vector_size, name);
             }
         }
     }
@@ -389,9 +408,9 @@ mod tests {
             ),
         ];
 
-        for (_name, values) in shapes {
+        for (name, values) in shapes {
             for vector_size in [8usize, 1024] {
-                round_trip::<Int64Type>(&values, vector_size);
+                round_trip_named::<Int64Type>(&values, vector_size, name);
             }
         }
     }
