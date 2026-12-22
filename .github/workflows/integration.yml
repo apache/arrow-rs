@@ -161,35 +161,35 @@ jobs:
           paths: /build/cpp
           # Upstream's C++ build also installs into ARROW_HOME.
           after-restore: cmake --install /build/cpp && ldconfig
-          lookup-only: ${{ inputs.cache-refresh-only }}
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
       - name: Prepare Go build
         uses: $/.github/actions/archery-peer-build
         with:
           language: GO
           source: go
           paths: /build/go go/arrow/internal/cdata_integration
-          lookup-only: ${{ inputs.cache-refresh-only }}
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
       - name: Prepare Java build
         uses: $/.github/actions/archery-peer-build
         with:
           language: JAVA
           source: java
           paths: /build/java
-          lookup-only: ${{ inputs.cache-refresh-only }}
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
       - name: Prepare JavaScript build
         uses: $/.github/actions/archery-peer-build
         with:
           language: JS
           source: js
           paths: /build/js
-          lookup-only: ${{ inputs.cache-refresh-only }}
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
       - name: Prepare nanoarrow build
         uses: $/.github/actions/archery-peer-build
         with:
           language: NANOARROW
           source: nanoarrow
           paths: /build/nanoarrow
-          lookup-only: ${{ inputs.cache-refresh-only }}
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
 
       - name: Build
         if: ${{ !inputs.cache-refresh-only }}

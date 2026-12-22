@@ -5,7 +5,7 @@
 name: Archery peer build
 description: >-
   Restore cached Archery integration build artifacts for a language (unless
-  lookup-only is set), or build and cache them on a miss.
+  cache-refresh-only is set), or build and cache them on a miss.
 
 inputs:
   language:
@@ -20,8 +20,8 @@ inputs:
   after-restore:
     description: Command to run after restoring a cached build
     default: ''
-  lookup-only:
-    description: Only check that the cache exists
+  cache-refresh-only:
+    description: Build and cache on a miss, but do not restore an existing cache
     default: 'false'
 
 runs:
@@ -59,10 +59,10 @@ runs:
         path: ${{ runner.temp }}/archery-${{ inputs.language }}.tar
         # Exact matches only: never accept an older source or build environment.
         key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
-        lookup-only: ${{ inputs.lookup-only }}
+        lookup-only: ${{ inputs.cache-refresh-only }}
 
     - name: Restore build
-      if: steps.cache.outputs.cache-hit == 'true' && inputs.lookup-only != 'true'
+      if: steps.cache.outputs.cache-hit == 'true' && inputs.cache-refresh-only != 'true'
       shell: bash
       env:
         LANGUAGE: ${{ inputs.language }}
