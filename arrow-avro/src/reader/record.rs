@@ -229,7 +229,6 @@ enum Decoder {
     Int64ToFloat32(Vec<f32>),
     Int64ToFloat64(Vec<f64>),
     Float32ToFloat64(Vec<f64>),
-    BytesToString(OffsetBufferBuilder<i32>, Vec<u8>),
     StringToBytes(OffsetBufferBuilder<i32>, Vec<u8>),
     Binary(OffsetBufferBuilder<i32>, Vec<u8>),
     /// String data encoded as UTF-8 bytes, mapped to Arrow's StringArray
@@ -347,10 +346,6 @@ impl Decoder {
             (Codec::Float64, Some(Promotion::FloatToDouble)) => {
                 Self::Float32ToFloat64(Vec::with_capacity(DEFAULT_CAPACITY))
             }
-            (Codec::Utf8 | Codec::Utf8View, Some(Promotion::BytesToString)) => Self::BytesToString(
-                OffsetBufferBuilder::new(DEFAULT_CAPACITY),
-                Vec::with_capacity(DEFAULT_CAPACITY),
-            ),
             (Codec::Binary, Some(Promotion::StringToBytes)) => Self::StringToBytes(
                 OffsetBufferBuilder::new(DEFAULT_CAPACITY),
                 Vec::with_capacity(DEFAULT_CAPACITY),
@@ -725,7 +720,6 @@ impl Decoder {
             Self::Binary(offsets, _)
             | Self::String(offsets, _)
             | Self::StringView(offsets, _)
-            | Self::BytesToString(offsets, _)
             | Self::StringToBytes(offsets, _)
             | Self::Array(_, offsets, _)
             | Self::Map(_, _, offsets, _, _) => {
@@ -1056,9 +1050,7 @@ impl Decoder {
                     "Default for bytes must be bytes".to_string(),
                 )),
             },
-            Self::BytesToString(offsets, values)
-            | Self::String(offsets, values)
-            | Self::StringView(offsets, values) => match lit {
+            Self::String(offsets, values) | Self::StringView(offsets, values) => match lit {
                 AvroLiteral::String(s) => {
                     let b = s.as_bytes();
                     offsets.push_length(b.len());
@@ -1327,7 +1319,6 @@ impl Decoder {
             Self::Int64ToFloat64(values) => values.push(buf.get_long()? as f64),
             Self::Float32ToFloat64(values) => values.push(buf.get_float()? as f64),
             Self::StringToBytes(offsets, values)
-            | Self::BytesToString(offsets, values)
             | Self::Binary(offsets, values)
             | Self::String(offsets, values)
             | Self::StringView(offsets, values) => {
@@ -1494,9 +1485,7 @@ impl Decoder {
                 ))),
             },
             Promotion::BytesToString => match self {
-                Self::String(offsets, values)
-                | Self::StringView(offsets, values)
-                | Self::BytesToString(offsets, values) => {
+                Self::String(offsets, values) | Self::StringView(offsets, values) => {
                     let data = buf.get_bytes()?;
                     offsets.push_length(data.len());
                     values.extend_from_slice(data);
@@ -1666,7 +1655,7 @@ impl Decoder {
                 let values = flush_values(values).into();
                 Arc::new(BinaryArray::try_new(offsets, values, nulls)?)
             }
-            Self::BytesToString(offsets, values) | Self::String(offsets, values) => {
+            Self::String(offsets, values) => {
                 let offsets = flush_offsets(offsets);
                 let values = flush_values(values).into();
                 Arc::new(StringArray::try_new(offsets, values, nulls)?)
@@ -3226,7 +3215,7 @@ mod tests {
     #[test]
     fn test_schema_resolution_promotion_bytes_to_string_utf8() {
         let mut dec = decoder_for_promotion(PrimitiveType::Bytes, PrimitiveType::String, false);
-        assert!(matches!(dec, Decoder::BytesToString(_, _)));
+        assert!(matches!(dec, Decoder::String(_, _)));
         for s in ["hello", "world", "héllo"] {
             let data = encode_avro_bytes(s.as_bytes());
             let mut cur = AvroCursor::new(&data);
@@ -3242,12 +3231,12 @@ mod tests {
     #[test]
     fn test_schema_resolution_promotion_bytes_to_string_utf8view_enabled() {
         let mut dec = decoder_for_promotion(PrimitiveType::Bytes, PrimitiveType::String, true);
-        assert!(matches!(dec, Decoder::BytesToString(_, _)));
+        assert!(matches!(dec, Decoder::StringView(_, _)));
         let data = encode_avro_bytes(b"abc");
         let mut cur = AvroCursor::new(&data);
         dec.decode(&mut cur).unwrap();
         let arr = dec.flush(None).unwrap();
-        let a = arr.as_any().downcast_ref::<StringArray>().unwrap();
+        let a = arr.as_any().downcast_ref::<StringViewArray>().unwrap();
         assert_eq!(a.value(0), "abc");
     }
 
