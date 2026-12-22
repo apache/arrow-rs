@@ -946,7 +946,7 @@ impl<'a> MutableArrayData<'a> {
 
     /// [`Self::try_extend`] without the rollback, for extending children: the
     /// rollback of the top level array already covers them.
-    pub(super) fn try_extend_inner(
+    fn try_extend_inner(
         &mut self,
         index: usize,
         start: usize,
