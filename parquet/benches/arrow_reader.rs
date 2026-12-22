@@ -1973,6 +1973,16 @@ fn bench_boolean(
         assert_eq!(count, EXPECTED_VALUE_COUNT);
     });
 
+    let data = build_encoded_bool_page_iterator(mandatory_column_desc.clone(), 0.0, Encoding::RLE);
+    group.bench_function("rle encoded skip, mandatory, no NULLs", |b| {
+        b.iter(|| {
+            let array_reader =
+                create_primitive_array_reader(data.clone(), mandatory_column_desc.clone());
+            count = bench_array_reader_skip(array_reader);
+        });
+        assert_eq!(count, EXPECTED_VALUE_COUNT);
+    });
+
     let data = build_encoded_bool_page_iterator(optional_column_desc.clone(), 0.0, Encoding::RLE);
     group.bench_function("rle encoded, optional, no NULLs", |b| {
         b.iter(|| {
