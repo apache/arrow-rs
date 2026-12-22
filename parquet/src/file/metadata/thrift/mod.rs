@@ -473,6 +473,16 @@ fn read_column_metadata(
         if field_ident.field_type == FieldType::Stop {
             break;
         }
+        // A field whose wire type differs from the one in parquet.thrift was
+        // written for another purpose (e.g. by an old fork reusing the id) and
+        // is skipped, as generated Thrift readers do.
+        if let Some(expected) = column_metadata_field_type(field_ident.id)
+            && expected != field_ident.field_type
+        {
+            prot.skip(field_ident.field_type)?;
+            last_field_id = field_ident.id;
+            continue;
+        }
         match field_ident.id {
             // 1: type is never used, we can use the column descriptor
             1 => {
@@ -510,7 +520,11 @@ fn read_column_metadata(
                 column.index_page_offset = Some(i64::read_thrift(&mut *prot)?);
             }
             11 => {
-                column.dictionary_page_offset = Some(i64::read_thrift(&mut *prot)?);
+                // Offset 0 holds the file's magic bytes, so it can't be a page.
+                // Some writers set it anyway when the dictionary page is at
+                // data_page_offset (ARROW-5322); treat it as unset.
+                let offset = i64::read_thrift(&mut *prot)?;
+                column.dictionary_page_offset = (offset != 0).then_some(offset);
             }
             12 if !skip_col_stats => {
                 column.statistics =
@@ -552,6 +566,17 @@ fn read_column_metadata(
     }
 
     Ok(seen_mask)
+}
+
+/// Wire type of each `ColumnMetaData` field in parquet.thrift.
+fn column_metadata_field_type(id: i16) -> Option<FieldType> {
+    match id {
+        1 | 4 | 15 => Some(FieldType::I32),
+        2 | 3 | 8 | 13 => Some(FieldType::List),
+        5 | 6 | 7 | 9 | 10 | 11 | 14 => Some(FieldType::I64),
+        12 | 16 | 17 => Some(FieldType::Struct),
+        _ => None,
+    }
 }
 
 // using ThriftSliceInputProtocol rather than ThriftCompactInputProtocol trait because
