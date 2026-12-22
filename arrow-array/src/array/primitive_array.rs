@@ -1096,8 +1096,12 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
 
         let nulls = null_builder.finish();
         let values = values.into();
-        let nulls = unsafe { NullBuffer::new_unchecked(nulls, out_null_count) };
-        PrimitiveArray::new(values, Some(nulls))
+        let nulls = if out_null_count == 0 {
+            None
+        } else {
+            Some(unsafe { NullBuffer::new_unchecked(nulls, out_null_count) })
+        };
+        PrimitiveArray::new(values, nulls)
     }
 
     /// Applies a unary infallible function to each value in an array, producing a
@@ -3002,6 +3006,19 @@ mod tests {
         let r = expected.unary_opt::<_, Int32Type>(|x| (x % 3 != 0).then_some(x));
         let expected = Int32Array::from(vec![Some(1), None, None, None, Some(5), None, Some(7)]);
         assert_eq!(r, expected);
+    }
+
+    #[test]
+    fn test_unary_opt_drops_null_buffer_when_no_nulls() {
+        let array = Int32Array::from(vec![1, 2, 3]);
+        let r = array.unary_opt::<_, Int32Type>(|x| Some(x));
+        assert_eq!(r.nulls(), None);
+        assert_eq!(r, Int32Array::from(vec![1, 2, 3]));
+
+        // Input nulls are preserved, so the null buffer stays.
+        let array = Int32Array::from(vec![Some(1), None, Some(3)]);
+        let r = array.unary_opt::<_, Int32Type>(|x| Some(x));
+        assert_eq!(r.nulls().map(|n| n.null_count()), Some(1));
     }
 
     #[test]
