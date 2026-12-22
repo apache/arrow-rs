@@ -9,7 +9,7 @@ description: >-
 
 inputs:
   language:
-    description: Archery switch suffix, such as CPP or JAVA
+    description: One of CPP, DOTNET, GO, JAVA, JS, NANOARROW, RUBY or RUST
     required: true
   source:
     description: Checkout whose revision identifies the source
