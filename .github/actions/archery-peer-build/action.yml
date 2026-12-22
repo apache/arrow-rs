@@ -15,7 +15,7 @@ inputs:
     description: Checkout whose revision identifies the source
     required: true
   paths:
-    description: Space-separated absolute paths that hold the build output
+    description: Space-separated build output paths, absolute or relative to the workspace
     required: true
   after-restore:
     description: Command to run after restoring a cached build
