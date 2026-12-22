@@ -45,6 +45,10 @@ plus 32 MiB. `compressed_buffer_length` covers two inputs. An honest stream of a
 decodes to a large buffer from a few bytes. A stream that states a wrong length can make a reader
 allocate that length.
 
+Every target sets `with_max_decompressed_bytes` to 32 MiB on its reader. An honest stream of a
+constant column has a high compression ratio, so only this opt-in limit bounds its decoded size.
+Without the limit, `compressed_buffer_length` fails on an input of a few bytes.
+
 ## Not covered
 
 - The writers, `StreamReader`, `FileReader` with a projection, `skip_validation`, and

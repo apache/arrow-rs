@@ -15,7 +15,7 @@ use std::sync::Arc;
 use arbitrary::Arbitrary;
 use arrow_array::{Int8Array, Int32Array, RecordBatch};
 use arrow_buffer::Buffer;
-use arrow_ipc::reader::{FileReader, StreamDecoder};
+use arrow_ipc::reader::{FileReaderBuilder, StreamDecoder};
 use arrow_ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
 use arrow_ipc::{CompressionType, MessageHeader, root_as_message};
 use arrow_schema::{DataType, Field, Schema};
@@ -26,6 +26,13 @@ use arrow_schema::{DataType, Field, Schema};
 /// bytes. The cap adds 32 MiB to that. A reader that needs more for an input of a few KiB
 /// has no bound on its allocations, and the run must fail instead of pass.
 const DECODE_CAP_BYTES: isize = 96 << 20;
+
+/// Limit on the decompressed bytes of one message, set on every reader.
+///
+/// A compressed buffer states its own length, and an honest stream of a constant column
+/// decodes to a large buffer from a few bytes. Only the opt-in limit bounds that. The cap is
+/// well under [`DECODE_CAP_BYTES`], because a growing output can hold up to twice the limit.
+const MAX_DECOMPRESSED_BYTES: usize = 32 << 20;
 
 thread_local! {
     /// Net heap bytes the current thread allocated since [`Capped::new`], or `None` when unarmed.
@@ -94,6 +101,11 @@ impl Drop for Capped {
     }
 }
 
+/// A [`StreamDecoder`] with the limit on decompressed bytes that every target sets.
+fn decoder() -> StreamDecoder {
+    StreamDecoder::new().with_max_decompressed_bytes(Some(MAX_DECOMPRESSED_BYTES))
+}
+
 /// Feed a stream to [`StreamDecoder`] in chunks.
 ///
 /// The first byte selects the chunk size, the rest is the stream. A chunk size of 1 forces
@@ -107,7 +119,7 @@ pub fn stream_decoder(data: &[u8]) {
         n => usize::from(n),
     };
     let _cap = Capped::new();
-    let mut decoder = StreamDecoder::new();
+    let mut decoder = decoder();
     for chunk in stream.chunks(chunk_size) {
         let mut buffer = Buffer::from_slice_ref(chunk);
         while !buffer.is_empty() {
@@ -126,7 +138,9 @@ pub fn stream_decoder(data: &[u8]) {
 /// Read every record batch of an IPC file held in memory.
 pub fn file_reader(data: &[u8]) {
     let _cap = Capped::new();
-    let Ok(reader) = FileReader::try_new(Cursor::new(data), None) else {
+    let builder =
+        FileReaderBuilder::new().with_max_decompressed_bytes(Some(MAX_DECOMPRESSED_BYTES));
+    let Ok(reader) = builder.build(Cursor::new(data)) else {
         return;
     };
     for batch in reader {
@@ -273,7 +287,7 @@ pub fn compressed_buffer_length(stream: &CompressedStream) {
     let bytes = stream.bytes();
     let mut buffer = Buffer::from_vec(bytes);
     let _cap = Capped::new();
-    let mut decoder = StreamDecoder::new();
+    let mut decoder = decoder();
     while !buffer.is_empty() {
         match decoder.decode(&mut buffer) {
             Ok(Some(batch)) => {
@@ -308,7 +322,7 @@ mod tests {
     }
 
     fn decode_all(bytes: Vec<u8>) -> Result<usize, arrow_schema::ArrowError> {
-        let mut decoder = StreamDecoder::new();
+        let mut decoder = decoder();
         let mut buffer = Buffer::from_vec(bytes);
         let mut rows = 0;
         while !buffer.is_empty() {
@@ -328,6 +342,20 @@ mod tests {
                 "{codec:?}"
             );
         }
+    }
+
+    #[test]
+    fn limit_refuses_an_honest_stream_that_decodes_past_it() {
+        let bomb = CompressedStream {
+            codec: Codec::Zstd,
+            rows_log2: 26,
+            rows_extra: 0,
+            value: 0,
+            lie: None,
+        };
+        let bytes = bomb.bytes();
+        assert!(bytes.len() < 1 << 20, "{} bytes", bytes.len());
+        assert!(decode_all(bytes).is_err());
     }
 
     #[test]
