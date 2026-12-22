@@ -12,7 +12,7 @@ inputs:
     description: One of CPP, DOTNET, GO, JAVA, JS, NANOARROW, RUBY or RUST
     required: true
   source:
-    description: Checkout whose revision identifies the source
+    description: Location of the language's git checkout
     required: true
   paths:
     description: Space-separated build output paths, absolute or relative to the workspace
