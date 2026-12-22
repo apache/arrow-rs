@@ -510,17 +510,13 @@ impl i256 {
             (Self::from_digits(div), Self::from_digits(rem))
         };
 
+        // `(x ^ sign) - sign` negates `x` when `sign` is -1. Mixed-sign input mispredicts a branch
+        // on the sign
+        let rem_sign = self.sign_mask();
+        let div_sign = rem_sign ^ other.sign_mask();
         Ok((
-            if self.is_negative() == other.is_negative() {
-                div
-            } else {
-                div.wrapping_neg()
-            },
-            if self.is_negative() {
-                rem.wrapping_neg()
-            } else {
-                rem
-            },
+            (div ^ div_sign).wrapping_sub(div_sign),
+            (rem ^ rem_sign).wrapping_sub(rem_sign),
         ))
     }
 
