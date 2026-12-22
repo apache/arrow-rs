@@ -8,7 +8,10 @@ use arrow::{
     array::AsArray,
     compute::{concat_batches, kernels::cmp::eq, or},
 };
+use arrow_array::Array;
+use arrow_array::builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder};
 use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, RecordBatchReader};
+use arrow_schema::Fields;
 use arrow_schema::{DataType as ArrowDataType, Field, Schema};
 use bytes::Bytes;
 use parquet::{
@@ -194,8 +197,6 @@ fn test_row_filter_full_page_skip_is_handled() {
 /// struct children to disagree on record counts.
 #[test]
 fn test_row_selection_list_column_v2_page_boundary_skip() {
-    use arrow_array::builder::{Int32Builder, ListBuilder};
-
     let num_rows = 10usize;
 
     // Schema: { id: int32, values: list<int32> }
@@ -314,10 +315,6 @@ fn test_row_selection_list_column_v2_page_boundary_skip() {
 /// correct.
 #[test]
 fn test_list_struct_page_boundary_desync_produces_length_mismatch() {
-    use arrow_array::Array;
-    use arrow_array::builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder};
-    use arrow_schema::Fields;
-
     let num_rows = 14usize;
     // Long string forces the string column to flush pages much sooner
     // than the int32 column, creating different page boundaries.

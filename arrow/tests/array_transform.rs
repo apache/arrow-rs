@@ -4,11 +4,11 @@
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
-    FixedSizeListBuilder, Int16Array, Int32Array, Int64Array, Int64Builder, ListArray, ListBuilder,
-    MapBuilder, NullArray, StringArray, StringBuilder, StringDictionaryBuilder, StructArray,
-    UInt8Array, UInt16Array, UInt16Builder, UnionArray,
+    FixedSizeListBuilder, Int8Array, Int16Array, Int32Array, Int64Array, Int64Builder, ListArray,
+    ListBuilder, MapBuilder, NullArray, StringArray, StringBuilder, StringDictionaryBuilder,
+    StructArray, UInt8Array, UInt16Array, UInt16Builder, UnionArray,
 };
-use arrow::datatypes::{Int16Type, IntervalMonthDayNanoType};
+use arrow::datatypes::{Int8Type, Int16Type, IntervalMonthDayNanoType};
 use arrow_array::StringViewArray;
 use arrow_buffer::{Buffer, ScalarBuffer};
 use arrow_data::ArrayData;
@@ -310,6 +310,20 @@ fn test_dictionary() {
 
     let expected = Int16Array::from(vec![Some(1), None]);
     assert_eq!(result.keys(), &expected);
+}
+
+#[test]
+fn test_copy_dictionary_with_more_values_than_keys_can_index() {
+    let values = Int32Array::from_iter_values(0..129);
+    let keys = Int8Array::from(vec![0, 127, 1]);
+    let array = DictionaryArray::<Int8Type>::new(keys, Arc::new(values)).into_data();
+    for arrays in [vec![&array], vec![&array, &array]] {
+        let last = arrays.len() - 1;
+        let mut mutable = MutableArrayData::try_new(arrays, false, 0).unwrap();
+        mutable.try_extend(last, 0, 2).unwrap();
+        let result = DictionaryArray::<Int8Type>::from(mutable.freeze());
+        assert_eq!(result.keys(), &Int8Array::from(vec![0, 127]));
+    }
 }
 
 #[test]

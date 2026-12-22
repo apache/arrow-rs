@@ -781,6 +781,7 @@ mod tests {
         ShortString, Variant, VariantBuilder, VariantDecimal4, VariantDecimal8, VariantDecimal16,
         VariantPath, VariantPathElement,
     };
+    use parquet_variant::{ParentState, ValueBuilder, VariantMetadata};
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -2206,7 +2207,6 @@ mod tests {
 
         // Helper to correctly create a variant object using a row's existing metadata
         let object_with_foo_field = |i| {
-            use parquet_variant::{ParentState, ValueBuilder, VariantMetadata};
             let metadata = VariantMetadata::new(binary_array_value(metadata.as_ref(), i).unwrap());
             let mut metadata_builder = ReadOnlyMetadataBuilder::new(&metadata);
             let mut value_builder = ValueBuilder::new();

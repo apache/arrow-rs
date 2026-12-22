@@ -4,11 +4,15 @@
 
 use criterion::*;
 
-use parquet_variant::{Variant, VariantBuilder};
+use parquet_variant::{
+    MetadataBuilder, ReadOnlyMetadataBuilder, Variant, VariantBuilder, VariantMetadata,
+    WritableMetadataBuilder,
+};
 use rand::{
     RngExt, SeedableRng,
     distr::{Alphanumeric, uniform::SampleUniform},
     rngs::StdRng,
+    seq::SliceRandom,
 };
 use std::{hint, ops::Range};
 
@@ -492,6 +496,98 @@ fn bench_extend_metadata_builder(c: &mut Criterion) {
     });
 }
 
+fn bench_writable_metadata(c: &mut Criterion) {
+    let mut group = c.benchmark_group("writable_metadata");
+    for n in [16, 1600] {
+        let names: Vec<_> = (0..n).map(|i| format!("property_key_{i:04}")).collect();
+        let mut existing = WritableMetadataBuilder::from_iter(&names);
+        group.throughput(Throughput::Elements(n as u64));
+        group.bench_function(BenchmarkId::new("existing", n), |b| {
+            b.iter(|| {
+                for name in &names {
+                    hint::black_box(existing.upsert_field_name(hint::black_box(name)));
+                }
+            })
+        });
+
+        let unique: Vec<_> = names.iter().collect();
+        let mixed: Vec<_> = names.iter().take(n / 2).cycle().take(n).collect();
+        let mut shuffled = mixed.clone();
+        shuffled.shuffle(&mut StdRng::seed_from_u64(42));
+        for (case, keys, rows) in [
+            ("mixed", &mixed, 1),
+            ("shuffled", &shuffled, 1),
+            ("unique", &unique, 1),
+            ("finish_rows", &unique, 8),
+        ] {
+            group.throughput(Throughput::Elements((n * rows) as u64));
+            group.bench_function(BenchmarkId::new(case, n), |b| {
+                b.iter(|| {
+                    let mut builder = WritableMetadataBuilder::default();
+                    for _ in 0..rows {
+                        for name in keys {
+                            hint::black_box(builder.upsert_field_name(hint::black_box(name)));
+                        }
+                        hint::black_box(builder.finish());
+                    }
+                    hint::black_box(builder.into_inner())
+                })
+            });
+        }
+    }
+
+    let wide: Vec<_> = (0..1600).map(|i| format!("property_key_{i:04}")).collect();
+    group.throughput(Throughput::Elements(16 * 8));
+    group.bench_function("after_wide_row", |b| {
+        b.iter_batched(
+            || {
+                let mut builder = WritableMetadataBuilder::from_iter(&wide);
+                builder.finish();
+                builder
+            },
+            |mut builder| {
+                for _ in 0..8 {
+                    for name in &wide[..16] {
+                        hint::black_box(builder.upsert_field_name(hint::black_box(name)));
+                    }
+                    hint::black_box(builder.finish());
+                }
+                hint::black_box(builder)
+            },
+            BatchSize::PerIteration,
+        )
+    });
+    group.finish();
+}
+
+fn bench_read_only_metadata(c: &mut Criterion) {
+    let mut group = c.benchmark_group("read_only_metadata");
+    for n in [16, 64, 256, 1024] {
+        let mut names: Vec<_> = (0..n).map(|i| format!("field_{i:04}")).collect();
+        let mut dictionary = WritableMetadataBuilder::from_iter(names.iter().rev());
+        dictionary.finish();
+        let bytes = dictionary.into_inner();
+        let metadata = VariantMetadata::try_new(&bytes).unwrap();
+
+        let mut bench = |case: &str, keys: &[String]| {
+            group.bench_function(BenchmarkId::new(case, n), |b| {
+                b.iter(|| {
+                    let mut builder = ReadOnlyMetadataBuilder::new(&metadata);
+                    for name in keys {
+                        hint::black_box(builder.try_upsert_field_name(name).unwrap());
+                    }
+                })
+            });
+        };
+        bench("last", &names[..1]);
+        bench("last_six", &names[..6]);
+        bench("all", &names);
+        names.shuffle(&mut StdRng::seed_from_u64(42));
+        bench("shuffled", &names);
+    }
+    group.finish();
+}
+
 fn bench_object_insert_unique_fields(c: &mut Criterion) {
     let keys: Vec<_> = (0..128).map(|index| format!("field_{index}")).collect();
     let mut group = c.benchmark_group("object_insert_unique_fields");
@@ -531,6 +627,8 @@ criterion_group!(
     bench_validation_validated_vs_unvalidated,
     bench_iteration_performance,
     bench_extend_metadata_builder,
+    bench_writable_metadata,
+    bench_read_only_metadata,
     bench_object_insert_unique_fields
 );
 
