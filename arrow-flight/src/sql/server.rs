@@ -446,32 +446,14 @@ pub trait FlightSqlService: Sync + Send + Sized + 'static {
 
     // do_action
 
-    /// Handle custom actions and unhandled `CancelFlightInfo` or `RenewFlightEndpoint` requests.
-    ///
-    /// These two actions also reach this method when their bodies cannot be decoded
-    /// as standard Flight messages, so existing custom handlers can read the original bytes.
+    /// Implementors may override to handle additional calls to do_action()
     async fn do_action_fallback(
         &self,
         request: Request<Action>,
     ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
-        let action = request.into_inner();
-        match action.r#type.as_str() {
-            CANCEL_FLIGHT_INFO => {
-                CancelFlightInfoRequest::decode(action.body).map_err(decode_error_to_status)?;
-            }
-            RENEW_FLIGHT_ENDPOINT => {
-                RenewFlightEndpointRequest::decode(action.body).map_err(decode_error_to_status)?;
-            }
-            _ => {
-                return Err(Status::invalid_argument(format!(
-                    "do_action: The defined request is invalid: {:?}",
-                    action.r#type
-                )));
-            }
-        }
-        Err(Status::unimplemented(format!(
-            "{} has no default implementation",
-            action.r#type
+        Err(Status::invalid_argument(format!(
+            "do_action: The defined request is invalid: {:?}",
+            request.get_ref().r#type
         )))
     }
 
@@ -557,22 +539,26 @@ pub trait FlightSqlService: Sync + Send + Sized + 'static {
         ))
     }
 
-    /// Cancel a running flight, or return `Ok(None)` to pass the action to [`Self::do_action_fallback`].
+    /// Cancel a running flight.
     async fn do_action_cancel_flight_info(
         &self,
         _query: CancelFlightInfoRequest,
-        _request: &Request<Action>,
-    ) -> Result<Option<CancelFlightInfoResult>, Status> {
-        Ok(None)
+        _request: Request<Action>,
+    ) -> Result<CancelFlightInfoResult, Status> {
+        Err(Status::unimplemented(
+            "do_action_cancel_flight_info has no default implementation",
+        ))
     }
 
-    /// Renew a flight endpoint, or return `Ok(None)` to pass the action to [`Self::do_action_fallback`].
+    /// Renew a flight endpoint.
     async fn do_action_renew_flight_endpoint(
         &self,
         _query: RenewFlightEndpointRequest,
-        _request: &Request<Action>,
-    ) -> Result<Option<FlightEndpoint>, Status> {
-        Ok(None)
+        _request: Request<Action>,
+    ) -> Result<FlightEndpoint, Status> {
+        Err(Status::unimplemented(
+            "do_action_renew_flight_endpoint has no default implementation",
+        ))
     }
 
     /// Cancel a query
@@ -1028,28 +1014,21 @@ where
             })]);
             return Ok(Response::new(Box::pin(output)));
         } else if request.get_ref().r#type == CANCEL_FLIGHT_INFO {
-            let body = request.get_ref().body.clone();
-            if let Ok(query) = CancelFlightInfoRequest::decode(body)
-                && let Some(result) = self.do_action_cancel_flight_info(query, &request).await?
-            {
-                let response = crate::Result::new(result.encode_to_vec());
-                let output = futures::stream::iter([Ok(response)]);
-                return Ok(Response::new(Box::pin(output)));
-            }
+            let query = CancelFlightInfoRequest::decode(request.get_ref().body.clone())
+                .map_err(decode_error_to_status)?;
+            let result = self.do_action_cancel_flight_info(query, request).await?;
+            let response = crate::Result::new(result.encode_to_vec());
+            let output = futures::stream::iter([Ok(response)]);
+            return Ok(Response::new(Box::pin(output)));
         } else if request.get_ref().r#type == RENEW_FLIGHT_ENDPOINT {
-            let body = request.get_ref().body.clone();
-            if let Ok(query) = RenewFlightEndpointRequest::decode(body)
-                && let Some(result) = self
-                    .do_action_renew_flight_endpoint(query, &request)
-                    .await?
-            {
-                let response = crate::Result::new(result.encode_to_vec());
-                let output = futures::stream::iter([Ok(response)]);
-                return Ok(Response::new(Box::pin(output)));
-            }
+            let query = RenewFlightEndpointRequest::decode(request.get_ref().body.clone())
+                .map_err(decode_error_to_status)?;
+            let result = self.do_action_renew_flight_endpoint(query, request).await?;
+            let response = crate::Result::new(result.encode_to_vec());
+            let output = futures::stream::iter([Ok(response)]);
+            return Ok(Response::new(Box::pin(output)));
         }
 
-        // Existing fallbacks may handle either Flight action with a custom payload.
         self.do_action_fallback(request).await
     }
 

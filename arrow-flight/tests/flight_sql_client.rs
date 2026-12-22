@@ -107,11 +107,23 @@ async fn test_cancel_flight_info_stream_error() {
 }
 
 #[tokio::test]
-async fn test_default_flight_action_status() {
-    struct DefaultService;
+async fn test_flight_actions_bypass_custom_fallback() {
+    struct FallbackService;
 
-    impl FlightSqlService for DefaultService {
+    #[tonic::async_trait]
+    impl FlightSqlService for FallbackService {
         type FlightService = Self;
+
+        async fn do_action_fallback(
+            &self,
+            request: Request<Action>,
+        ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
+            assert_eq!(
+                request.into_inner(),
+                Action::new("CustomAction", "custom body")
+            );
+            Ok(Response::new(Box::pin(futures::stream::empty())))
+        }
     }
 
     for (name, body) in [
@@ -129,20 +141,26 @@ async fn test_default_flight_action_status() {
             (vec![0xff], tonic::Code::InvalidArgument),
         ] {
             let action = Request::new(Action::new(name, body));
-            let Err(status) = DefaultService.do_action(action).await else {
+            let Err(status) = FallbackService.do_action(action).await else {
                 panic!("unexpected success for {name}")
             };
             assert_eq!(status.code(), code, "{name}");
         }
     }
+
+    let custom = Action::new("CustomAction", "custom body");
+    FallbackService
+        .do_action(Request::new(custom))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
-async fn test_flight_actions_preserve_custom_fallback() {
-    struct FallbackService;
+async fn test_list_actions_preserves_custom_description() {
+    struct CustomActionsService;
 
     #[tonic::async_trait]
-    impl FlightSqlService for FallbackService {
+    impl FlightSqlService for CustomActionsService {
         type FlightService = Self;
 
         async fn list_custom_actions(&self) -> Option<Vec<Result<ActionType, Status>>> {
@@ -151,29 +169,13 @@ async fn test_flight_actions_preserve_custom_fallback() {
                 description: "Custom renewal".into(),
             })])
         }
-
-        async fn do_action_fallback(
-            &self,
-            request: Request<Action>,
-        ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
-            let Action { r#type, body } = request.into_inner();
-            let output = [
-                arrow_flight::Result::new(r#type),
-                arrow_flight::Result::new(body),
-            ];
-            Ok(Response::new(Box::pin(futures::stream::iter(
-                output.map(Ok),
-            ))))
-        }
     }
 
-    let fixture = TestFixture::new(FlightServiceServer::new(FallbackService)).await;
-    let channel = fixture.channel().await;
-    let mut client = FlightSqlServiceClient::new(channel.clone());
-    let actions: Vec<_> = FlightClient::new(channel)
-        .list_actions()
+    let actions: Vec<_> = CustomActionsService
+        .list_actions(Request::new(arrow_flight::Empty {}))
         .await
         .unwrap()
+        .into_inner()
         .try_collect()
         .await
         .unwrap();
@@ -185,36 +187,6 @@ async fn test_flight_actions_preserve_custom_fallback() {
             .iter()
             .any(|a| a.r#type == "RenewFlightEndpoint" && a.description == "Custom renewal")
     );
-
-    for action in [
-        Action::new(
-            "CancelFlightInfo",
-            CancelFlightInfoRequest::new(FlightInfo::new()).encode_to_vec(),
-        ),
-        Action::new(
-            "RenewFlightEndpoint",
-            RenewFlightEndpointRequest::new(FlightEndpoint::new()).encode_to_vec(),
-        ),
-        Action::new("CancelFlightInfo", vec![0xff]),
-        Action::new("RenewFlightEndpoint", vec![0xff]),
-        Action::new("CustomAction", "custom body"),
-    ] {
-        let results: Vec<_> = client
-            .do_action(action.clone())
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(
-            results,
-            [
-                arrow_flight::Result::new(action.r#type),
-                arrow_flight::Result::new(action.body)
-            ]
-        );
-    }
-    fixture.shutdown_and_wait().await;
 }
 
 #[tokio::test]
@@ -432,8 +404,8 @@ impl FlightSqlService for FlightSqlServiceImpl {
     async fn do_action_cancel_flight_info(
         &self,
         query: CancelFlightInfoRequest,
-        request: &Request<Action>,
-    ) -> Result<Option<CancelFlightInfoResult>, Status> {
+        request: Request<Action>,
+    ) -> Result<CancelFlightInfoResult, Status> {
         assert_eq!(
             request.metadata().get("authorization").unwrap(),
             "Bearer test-token"
@@ -442,14 +414,14 @@ impl FlightSqlService for FlightSqlServiceImpl {
             query.info.unwrap().endpoint[0].ticket,
             Some(Ticket::new("original"))
         );
-        Ok(Some(CancelFlightInfoResult::new(CancelStatus::Cancelled)))
+        Ok(CancelFlightInfoResult::new(CancelStatus::Cancelled))
     }
 
     async fn do_action_renew_flight_endpoint(
         &self,
         query: RenewFlightEndpointRequest,
-        request: &Request<Action>,
-    ) -> Result<Option<FlightEndpoint>, Status> {
+        request: Request<Action>,
+    ) -> Result<FlightEndpoint, Status> {
         assert_eq!(
             request.metadata().get("x-test-header").unwrap(),
             "test-value"
@@ -457,12 +429,10 @@ impl FlightSqlService for FlightSqlServiceImpl {
         let endpoint = query
             .endpoint
             .ok_or_else(|| Status::invalid_argument("missing endpoint"))?;
-        Ok(Some(endpoint.with_expiration_time(
-            prost_types::Timestamp {
-                seconds: 42,
-                nanos: 0,
-            },
-        )))
+        Ok(endpoint.with_expiration_time(prost_types::Timestamp {
+            seconds: 42,
+            nanos: 0,
+        }))
     }
 
     async fn do_action_begin_transaction(
