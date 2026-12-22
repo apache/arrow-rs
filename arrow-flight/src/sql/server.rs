@@ -858,6 +858,20 @@ where
                 Response Message: ActionCancelQueryResult"
                 .into(),
         };
+        let cancel_flight_info_action_type = ActionType {
+            r#type: CANCEL_FLIGHT_INFO.to_string(),
+            description: "Cancels a running flight.\n
+                Request Message: CancelFlightInfoRequest\n
+                Response Message: CancelFlightInfoResult"
+                .into(),
+        };
+        let renew_flight_endpoint_action_type = ActionType {
+            r#type: RENEW_FLIGHT_ENDPOINT.to_string(),
+            description: "Renews a flight endpoint.\n
+                Request Message: RenewFlightEndpointRequest\n
+                Response Message: FlightEndpoint"
+                .into(),
+        };
         let mut actions: Vec<Result<ActionType, Status>> = vec![
             Ok(create_prepared_statement_action_type),
             Ok(close_prepared_statement_action_type),
@@ -867,32 +881,12 @@ where
             Ok(begin_savepoint_action_type),
             Ok(end_savepoint_action_type),
             Ok(cancel_query_action_type),
+            Ok(cancel_flight_info_action_type),
+            Ok(renew_flight_endpoint_action_type),
         ];
 
         if let Some(mut custom_actions) = self.list_custom_actions().await {
             actions.append(&mut custom_actions);
-        }
-
-        for (name, description) in [
-            (
-                CANCEL_FLIGHT_INFO,
-                "Cancels a running flight.\n
-                Request Message: CancelFlightInfoRequest\n
-                Response Message: CancelFlightInfoResult",
-            ),
-            (
-                RENEW_FLIGHT_ENDPOINT,
-                "Renews a flight endpoint.\n
-                Request Message: RenewFlightEndpointRequest\n
-                Response Message: FlightEndpoint",
-            ),
-        ] {
-            if !actions.iter().flatten().any(|action| action.r#type == name) {
-                actions.push(Ok(ActionType {
-                    r#type: name.into(),
-                    description: description.into(),
-                }));
-            }
         }
 
         let output = futures::stream::iter(actions);

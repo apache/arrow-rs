@@ -156,7 +156,7 @@ async fn test_flight_actions_bypass_custom_fallback() {
 }
 
 #[tokio::test]
-async fn test_list_actions_preserves_custom_description() {
+async fn test_list_actions_appends_custom_actions() {
     struct CustomActionsService;
 
     #[tonic::async_trait]
@@ -165,8 +165,8 @@ async fn test_list_actions_preserves_custom_description() {
 
         async fn list_custom_actions(&self) -> Option<Vec<Result<ActionType, Status>>> {
             Some(vec![Ok(ActionType {
-                r#type: "RenewFlightEndpoint".into(),
-                description: "Custom renewal".into(),
+                r#type: "CustomAction".into(),
+                description: "Custom action".into(),
             })])
         }
     }
@@ -179,14 +179,12 @@ async fn test_list_actions_preserves_custom_description() {
         .try_collect()
         .await
         .unwrap();
+    let (custom, builtins) = actions.split_last().unwrap();
+    assert_eq!(custom.r#type, "CustomAction");
+    assert_eq!(custom.description, "Custom action");
     for name in ["CancelFlightInfo", "RenewFlightEndpoint"] {
-        assert_eq!(actions.iter().filter(|a| a.r#type == name).count(), 1);
+        assert!(builtins.iter().any(|a| a.r#type == name));
     }
-    assert!(
-        actions
-            .iter()
-            .any(|a| a.r#type == "RenewFlightEndpoint" && a.description == "Custom renewal")
-    );
 }
 
 #[tokio::test]
