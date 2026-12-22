@@ -2119,6 +2119,7 @@ impl<R: Read> MessageReader<R> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::Cursor;
 
     use crate::convert::try_fb_to_schema;
@@ -4716,32 +4717,28 @@ mod tests {
         .unwrap()
     }
 
-    /// How many buffers of `batch`, its children's, null buffers and dictionary values
-    /// included, are slices of `input`'s allocation, and how many are not.
-    fn buffers_sharing(batch: &RecordBatch, input: &Buffer) -> (usize, usize) {
-        fn count(data: &ArrayData, input: &Buffer, counts: &mut (usize, usize)) {
+    /// Every buffer of `batch`: its children's, its null buffers and its dictionary values
+    /// included.
+    fn batch_buffers(batch: &RecordBatch) -> Vec<Buffer> {
+        fn collect(data: &ArrayData, out: &mut Vec<Buffer>) {
             let nulls = data.nulls().map(|nulls| nulls.buffer());
-            for buffer in data.buffers().iter().chain(nulls) {
-                if buffer.data_ptr() == input.data_ptr() {
-                    counts.0 += 1;
-                } else {
-                    counts.1 += 1;
-                }
-            }
+            out.extend(data.buffers().iter().chain(nulls).cloned());
             for child in data.child_data() {
-                count(child, input, counts);
+                collect(child, out);
             }
         }
-        let mut counts = (0, 0);
+        let mut out = Vec::new();
         for column in batch.columns() {
-            count(&column.to_data(), input, &mut counts);
+            collect(&column.to_data(), &mut out);
         }
-        counts
+        out
     }
 
-    /// With `copy_buffers`, no buffer is a slice of the input; without it, the buffers
-    /// that are not decompressed are. Under a codec some buffers are decompressed, which
-    /// shows that the batch has buffers on both paths.
+    /// With `copy_buffers`, every buffer has an allocation of its own: none is a slice of
+    /// the input, and no two share one. Without it, buffers that are not decompressed are
+    /// slices of the message body, which is the input itself when it arrives contiguously
+    /// and the decoder's scratch buffer when it is reassembled from several chunks. Under a
+    /// codec some buffers are decompressed, which shows the batch has buffers on both paths.
     fn check_copy_buffers(
         decoded: &RecordBatch,
         input: &Buffer,
@@ -4749,13 +4746,32 @@ mod tests {
         copy_buffers: bool,
     ) {
         assert_eq!(decoded, &copy_buffers_batch());
-        let (shared, own) = buffers_sharing(decoded, input);
+        let buffers = batch_buffers(decoded);
+        // An empty buffer owns no allocation, so it says nothing about sharing
+        let non_empty: Vec<_> = buffers.iter().filter(|buffer| !buffer.is_empty()).collect();
+        let allocations: HashSet<_> = non_empty.iter().map(|buffer| buffer.data_ptr()).collect();
+        let from_input = non_empty
+            .iter()
+            .filter(|buffer| buffer.data_ptr() == input.data_ptr())
+            .count();
+
         if copy_buffers {
-            assert_eq!(shared, 0, "buffers sharing the input");
+            assert_eq!(from_input, 0, "buffers sharing the input");
+            assert_eq!(
+                allocations.len(),
+                non_empty.len(),
+                "buffers sharing one allocation"
+            );
         } else {
-            assert_ne!(shared, 0, "the default decodes zero-copy");
+            assert!(
+                allocations.len() < non_empty.len(),
+                "the default decodes zero-copy"
+            );
             if compression.is_some() {
-                assert_ne!(own, 0, "no buffer was decompressed");
+                assert!(
+                    allocations.len() > 1,
+                    "no buffer was decompressed into one of its own"
+                );
             }
         }
     }
@@ -4764,6 +4780,41 @@ mod tests {
         IpcWriteOptions::default()
             .try_with_compression(compression)
             .unwrap()
+    }
+
+    /// As [`test_stream_decoder_copy_buffers`], but the input arrives in chunks too small to
+    /// hold a message body, so each body is reassembled in the decoder's own scratch buffer.
+    #[rstest]
+    #[case::uncompressed(None)]
+    #[cfg_attr(feature = "lz4", case::lz4(Some(crate::CompressionType::LZ4_FRAME)))]
+    #[cfg_attr(feature = "zstd", case::zstd(Some(crate::CompressionType::ZSTD)))]
+    fn test_stream_decoder_copy_buffers_chunked(
+        #[case] compression: Option<crate::CompressionType>,
+        #[values(false, true)] copy_buffers: bool,
+    ) {
+        let batch = copy_buffers_batch();
+        let mut out = Vec::new();
+        let options = copy_buffers_write_options(compression);
+        let mut writer =
+            crate::writer::StreamWriter::try_new_with_options(&mut out, &batch.schema(), options)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let input = Buffer::from_vec(out);
+        let mut decoder = StreamDecoder::new().with_copy_buffers(copy_buffers);
+        let mut decoded = None;
+        for start in (0..input.len()).step_by(64) {
+            let len = 64.min(input.len() - start);
+            let mut chunk = input.slice_with_length(start, len);
+            while !chunk.is_empty() {
+                if let Some(batch) = decoder.decode(&mut chunk).unwrap() {
+                    decoded = Some(batch);
+                }
+            }
+        }
+        check_copy_buffers(&decoded.unwrap(), &input, compression, copy_buffers);
     }
 
     #[rstest]
