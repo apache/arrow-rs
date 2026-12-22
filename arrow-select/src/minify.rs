@@ -110,13 +110,6 @@ pub fn minify(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     Ok(minified)
 }
 
-// This module uses a `::new_unchecked` constructor only where the
-// `minify_kernels` benchmarks show a gain over the safe constructor. The
-// byte array and byte view constructors skip a check of the offsets or views
-// and of the UTF-8 bytes. `rebase_offsets` skips a check of offsets that it
-// reuses. `minify_union` skips a check of the dense union offsets that it
-// remaps. `RunArray::new_unchecked` keeps the field names of `data_type`,
-// which `RunArray::try_new` replaces with default names.
 fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     downcast_primitive_array! {
         array => Ok(Arc::new(minify_primitive(array))),
