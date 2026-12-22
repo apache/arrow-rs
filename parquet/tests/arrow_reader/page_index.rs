@@ -9,6 +9,9 @@ use parquet::file::metadata::{
 };
 
 use crate::custom_page_index_provider::create_test_file;
+use arrow_array::Array;
+use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 
 fn assert_page_index_cells(
     metadata: &parquet::file::metadata::ParquetMetaData,
@@ -35,8 +38,6 @@ fn assert_page_index_cells(
 
 #[test]
 fn test_arrow_reader_options_page_index_masks() {
-    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-
     let file = create_test_file();
     let column_mask = ColumnChunkMask::row_groups_and_columns([1], [0]);
     let offset_mask = ColumnChunkMask::columns([2]);
@@ -293,10 +294,6 @@ fn test_empty_page_index_mask_clears_index() {
 
 #[test]
 fn test_partial_page_statistics_remain_aligned() {
-    use arrow_array::Array;
-    use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-
     let file = create_test_file();
     let options = ArrowReaderOptions::new()
         .with_page_index_policy(PageIndexPolicy::Required)

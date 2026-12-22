@@ -27,8 +27,9 @@ use arrow_array::builder::{
 };
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal32Array, Decimal64Array,
-    Decimal128Array, Decimal256Array, Float16Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeBinaryArray, Time32MillisecondArray,
+    Decimal128Array, Decimal256Array, DurationMicrosecondArray, DurationMillisecondArray,
+    DurationNanosecondArray, DurationSecondArray, Float16Array, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, Time32MillisecondArray,
     Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
     UInt16Array, UInt32Array, UInt64Array, new_null_array,
@@ -581,6 +582,22 @@ macro_rules! get_statistics {
                     }
                 })
             },
+            DataType::Duration(unit) => {
+                Ok(match unit {
+                    TimeUnit::Second => Arc::new(DurationSecondArray::from_iter(
+                        $int64_iter::new($iterator).map(|x| x.copied()),
+                    )),
+                    TimeUnit::Millisecond => Arc::new(DurationMillisecondArray::from_iter(
+                        $int64_iter::new($iterator).map(|x| x.copied()),
+                    )),
+                    TimeUnit::Microsecond => Arc::new(DurationMicrosecondArray::from_iter(
+                        $int64_iter::new($iterator).map(|x| x.copied()),
+                    )),
+                    TimeUnit::Nanosecond => Arc::new(DurationNanosecondArray::from_iter(
+                        $int64_iter::new($iterator).map(|x| x.copied()),
+                    )),
+                })
+            },
             DataType::Binary => Ok(Arc::new(BinaryArray::from_iter(
                 $byte_array_iter::new($iterator)
             ))),
@@ -702,7 +719,6 @@ macro_rules! get_statistics {
             }
 
             DataType::Map(_,_) |
-            DataType::Duration(_) |
             DataType::Interval(_) |
             DataType::Date64 |  // required to cover $physical_type match guard
             DataType::Null |

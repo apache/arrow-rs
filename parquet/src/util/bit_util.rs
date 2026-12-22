@@ -4,6 +4,7 @@
 
 use std::{cmp, mem::size_of};
 
+use arrow_bit_utils::bit_chunk_iterator::UnalignedBitChunk;
 use bytes::Bytes;
 
 use crate::data_type::{AsBytes, ByteArray, FixedLenByteArray, Int96};
@@ -793,34 +794,6 @@ impl BitWriter {
 /// MAX_VLQ_BYTE_LEN = 5 for i32, and MAX_VLQ_BYTE_LEN = 10 for i64
 pub const MAX_VLQ_BYTE_LEN: usize = 10;
 
-/// Counts set bits directly over byte slices, including unaligned endpoints.
-fn count_set_bits(bytes: &[u8], range: std::ops::Range<usize>) -> usize {
-    assert!(range.start <= range.end);
-    if range.start == range.end {
-        return 0;
-    }
-    let data = &bytes[range.start / 8..range.end.div_ceil(8)];
-    let (words, tail) = data.as_chunks::<8>();
-    let mut count = words
-        .iter()
-        .map(|word| u64::from_le_bytes(*word).count_ones() as usize)
-        .sum::<usize>();
-    if !tail.is_empty() {
-        let word = match data.last_chunk::<8>() {
-            Some(word) => u64::from_le_bytes(*word) >> ((8 - tail.len()) * 8),
-            None => read_num_bytes::<u64>(tail.len(), tail),
-        };
-        count += word.count_ones() as usize;
-    }
-    if !range.start.is_multiple_of(8) {
-        count -= (data[0] & ((1 << (range.start % 8)) - 1)).count_ones() as usize;
-    }
-    if !range.end.is_multiple_of(8) {
-        count -= (data[data.len() - 1] >> (range.end % 8)).count_ones() as usize;
-    }
-    count
-}
-
 /// Reads bit packed values from an in-memory buffer.
 ///
 /// `BitReader` is the dual of [`BitWriter`] and reads values that are either
@@ -1101,7 +1074,7 @@ impl BitReader {
         let start = self.byte_offset * 8 + self.bit_offset;
         let skipped = self.skip(num_bits, 1);
         (
-            count_set_bits(&self.buffer, start..start + skipped),
+            UnalignedBitChunk::new(&self.buffer, start, skipped).count_ones(),
             skipped,
         )
     }
@@ -1253,6 +1226,7 @@ impl From<Vec<u8>> for BitReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
     use crate::util::test_common::rand_gen::random_numbers;
     use rand::distr::{Distribution, StandardUniform};
@@ -1353,6 +1327,10 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_bit_reader_skip_and_count_zero_width() {
         let mut reader = BitReader::new(Bytes::new());
         assert_eq!(
             reader.skip_and_count(usize::MAX, 0, 0),
@@ -1361,62 +1339,64 @@ mod tests {
         assert_eq!(reader.skip_and_count(123, 0, 1), (0, 123));
     }
 
-    #[test]
-    fn test_bit_reader_count_unaligned() {
+    #[rstest]
+    fn test_bit_reader_count_unaligned(#[values(1, 2, 3, 4, 5, 8, 16, 32, 64)] width: usize) {
         let data = Bytes::from((0..19).map(|i| (i * 73 + 19) as u8).collect::<Vec<_>>());
-        for width in [1, 2, 3, 4, 5, 8, 16, 32, 64] {
-            for prefix in 0..=data.len() * 8 {
-                let mut reference = BitReader::new(data.clone());
-                reference.skip(prefix, 1);
-                let mut values = vec![0_u64; (data.len() * 8 - prefix) / width];
-                assert_eq!(reference.get_batch(&mut values, width), values.len());
-                for value in [0, values.first().copied().unwrap_or(0)] {
-                    for requested in [0, 1, 7, usize::MAX] {
-                        let mut reader = BitReader::new(data.clone());
-                        reader.skip(prefix, 1);
-                        let skipped = requested.min(values.len());
-                        let matching = values[..skipped].iter().filter(|&&v| v == value).count();
-                        assert_eq!(
-                            reader.skip_and_count(requested, width, value),
-                            (matching, skipped)
-                        );
-                        let mut rest = vec![0_u64; values.len() - skipped];
-                        assert_eq!(reader.get_batch(&mut rest, width), rest.len());
-                        assert_eq!(rest, values[skipped..]);
-                    }
+        for prefix in 0..=data.len() * 8 {
+            let mut reference = BitReader::new(data.clone());
+            reference.skip(prefix, 1);
+            let mut values = vec![0_u64; (data.len() * 8 - prefix) / width];
+            assert_eq!(reference.get_batch(&mut values, width), values.len());
+            for value in [0, values.first().copied().unwrap_or(0)] {
+                for requested in [0, 1, 7, usize::MAX] {
+                    let mut reader = BitReader::new(data.clone());
+                    reader.skip(prefix, 1);
+                    let skipped = requested.min(values.len());
+                    let matching = values[..skipped].iter().filter(|&&v| v == value).count();
+                    assert_eq!(
+                        reader.skip_and_count(requested, width, value),
+                        (matching, skipped)
+                    );
+                    let mut rest = vec![0_u64; values.len() - skipped];
+                    assert_eq!(reader.get_batch(&mut rest, width), rest.len());
+                    assert_eq!(rest, values[skipped..]);
                 }
             }
         }
     }
 
-    #[test]
-    fn test_bit_reader_skip_and_count_ones() {
+    #[rstest]
+    fn test_bit_reader_skip_and_count_ones(
+        #[values(0, 1, 7, 8, 31, 63, 64, 65, 151, 152)] prefix: usize,
+    ) {
         let bits: Vec<u8> = (0..152).map(|i| u8::from(i % 3 == 1)).collect();
         let mut writer = BitWriter::new(19);
         for &bit in &bits {
             writer.put_value(bit as u64, 1);
         }
         let data = Bytes::from(writer.consume());
-        for prefix in [0, 1, 7, 8, 31, 63, 64, 65, 151, 152] {
-            for requested in [0, 1, 7, 63, 64, 65, 130, usize::MAX] {
-                let mut reader = BitReader::new(data.clone());
-                let first = prefix.min(64);
-                reader.get_value::<u64>(first).unwrap();
-                if prefix > first {
-                    assert_eq!(reader.skip(prefix - first, 1), prefix - first);
-                }
-                let skipped = requested.min(bits.len() - prefix);
-                let count = bits[prefix..prefix + skipped]
-                    .iter()
-                    .map(|&b| b as usize)
-                    .sum();
-                assert_eq!(reader.skip_and_count_ones(requested), (count, skipped));
-                let mut remaining = vec![0; bits.len() - prefix - skipped];
-                assert_eq!(reader.get_batch(&mut remaining, 1), remaining.len());
-                assert_eq!(remaining, bits[prefix + skipped..]);
-                assert_eq!(reader.skip_and_count_ones(1), (0, 0));
+        for requested in [0, 1, 7, 63, 64, 65, 130, usize::MAX] {
+            let mut reader = BitReader::new(data.clone());
+            let first = prefix.min(64);
+            reader.get_value::<u64>(first).unwrap();
+            if prefix > first {
+                assert_eq!(reader.skip(prefix - first, 1), prefix - first);
             }
+            let skipped = requested.min(bits.len() - prefix);
+            let count = bits[prefix..prefix + skipped]
+                .iter()
+                .map(|&b| b as usize)
+                .sum();
+            assert_eq!(reader.skip_and_count_ones(requested), (count, skipped));
+            let mut remaining = vec![0; bits.len() - prefix - skipped];
+            assert_eq!(reader.get_batch(&mut remaining, 1), remaining.len());
+            assert_eq!(remaining, bits[prefix + skipped..]);
+            assert_eq!(reader.skip_and_count_ones(1), (0, 0));
         }
+    }
+
+    #[test]
+    fn test_bit_reader_skip_and_count_ones_empty() {
         assert_eq!(
             BitReader::new(Bytes::new()).skip_and_count_ones(usize::MAX),
             (0, 0)

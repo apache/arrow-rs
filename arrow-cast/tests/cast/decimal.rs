@@ -9,11 +9,12 @@ use arrow_buffer::i256;
 use arrow_cast::display::FormatOptions;
 use arrow_cast::parse::parse_decimal;
 use arrow_cast::{
-    CastOptions, DecimalCast, can_cast_types, cast, cast_with_options,
-    single_decimal_to_float_lossy,
+    CastOptions, DecimalCast, can_cast_types, cast, cast_with_options, single_decimal_to_f16_lossy,
+    single_decimal_to_f32_lossy, single_decimal_to_float_lossy,
 };
 use arrow_schema::{ArrowError, DataType};
 use half::f16;
+use num_traits::ToPrimitive;
 
 #[derive(Clone)]
 struct DecimalCastTestConfig {
@@ -3901,15 +3902,25 @@ fn test_cast_decimal_to_float_is_correctly_rounded() {
         );
     }
 
-    // (unscaled, scale, nearest float). The first three differ from
+    // (unscaled, scale, nearest float). The first four differ from
     // `(f32) (f64) value`, so fixing the f64 path alone leaves them wrong.
     for (unscaled, scale, expected) in [
         (13631072500000000514758830i128, 18i8, 13631073.0f32),
         (72073620000000000000000582908005, 24, 72073624.0),
         (-3273316900000000000957536840, 20, -32733170.0),
+        // Just above 1 + 2^-24, the midpoint of 1.0 and the next f32
+        (
+            1000000059604644775390625000001,
+            30,
+            f32::from_bits(0x3f800001),
+        ),
         (123456, 3, 123.456),
         (-12345678, 3, -12345.678),
         (1, 10, 1e-10),
+        (123, -2, 12300.0),
+        // Just outside the scales and magnitudes that convert by one f32 division
+        (20015001, 4, 2001.5001),
+        (472240, 11, 4.7224e-6),
     ] {
         let out = cast(&decimal128(unscaled, 38, scale), &DataType::Float32).unwrap();
         assert_eq!(
@@ -3917,6 +3928,156 @@ fn test_cast_decimal_to_float_is_correctly_rounded() {
             expected,
             "Decimal128({unscaled}, scale={scale}) -> Float32"
         );
+        let single =
+            single_decimal_to_f32_lossy::<Decimal128Type, _>(&|x| x as f64, unscaled, scale.into());
+        assert_eq!(
+            single, expected,
+            "single_decimal_to_f32_lossy({unscaled}, {scale})"
+        );
+    }
+
+    // The other widths
+    let wide = i256::from_string("13631072500000000514758830").unwrap();
+    let as_f64 = |x: i256| x.to_f64().unwrap();
+    let single = single_decimal_to_f32_lossy::<Decimal256Type, _>(&as_f64, wide, 18);
+    assert_eq!(single, 13631073.0);
+    let single = single_decimal_to_f32_lossy::<Decimal64Type, _>(&|x| x as f64, -12345678, 3);
+    assert_eq!(single, -12345.678);
+    let single = single_decimal_to_f32_lossy::<Decimal32Type, _>(&|x| x as f64, 123456, 3);
+    assert_eq!(single, 123.456);
+}
+
+// The f16 nearest each decimal's exact value, ties to even. Rounding through
+// f32 or f64 first gets the values just off a midpoint wrong.
+#[test]
+fn test_cast_decimal_to_float16_is_correctly_rounded() {
+    for (unscaled, scale, bits) in [
+        (100048829i128, 8i8, 0x3c01u16),
+        (10004882812500000000000000000000000001, 37, 0x3c01),
+        (-10004882812500000000000000000000000001, 37, 0xbc01),
+        (10004882812499999999999999999999999999, 37, 0x3c00),
+        (100048828125, 11, 0x3c00), // the midpoint of 0x3c00 and 0x3c01
+        (65519999999999999999999999999999999999, 33, 0x7bff),
+        (6552, -1, 0x7c00), // the midpoint of f16::MAX and 2^16 rounds to infinity
+        (6551, -1, 0x7bff),
+        (298023223876953125, 25, 0x0000), // 2^-25
+        (298023223876953125000000000001, 37, 0x0001),
+        // Small enough to convert by one f64 division, which lands on a midpoint
+        (9005069732666016, 19, 0x1361),
+        (9000301361083984, 19, 0x135f),
+        // Midpoints that are the decimal's exact value, at each sign of the scale
+        (2049, 0, 0x6800),
+        (2051, 0, 0x6802),
+        (15005, 1, 0x65dc),
+        (826, -1, 0x7008),
+        (827, -1, 0x700a),
+        // Too many digits for one f64 division
+        (1500500000000000000000000000000000, 30, 0x65dc),
+        (1500500000000000000000000000000001, 30, 0x65dd),
+        (-1500500000000000000000000000000001, 30, 0xe5dd),
+    ] {
+        let out = cast(&decimal128(unscaled, 38, scale), &DataType::Float16).unwrap();
+        assert_eq!(
+            out.as_primitive::<Float16Type>().value(0).to_bits(),
+            bits,
+            "Decimal128({unscaled}, scale={scale}) -> Float16"
+        );
+        let single =
+            single_decimal_to_f16_lossy::<Decimal128Type, _>(&|x| x as f64, unscaled, scale.into());
+        assert_eq!(
+            single.to_bits(),
+            bits,
+            "single_decimal_to_f16_lossy({unscaled}, {scale})"
+        );
+    }
+
+    // The other widths
+    let f16_bits = |array: &dyn Array| {
+        let out = cast(array, &DataType::Float16).unwrap();
+        out.as_primitive::<Float16Type>().value(0).to_bits()
+    };
+    let d32 = |v, s| Decimal32Array::from(vec![v]).with_precision_and_scale(9, s);
+    let d64 = |v, s| Decimal64Array::from(vec![v]).with_precision_and_scale(18, s);
+    let d256 = |v: &str, s| {
+        let v = i256::from_string(v).unwrap();
+        Decimal256Array::from(vec![v]).with_precision_and_scale(76, s)
+    };
+    let wide = |last: &str| format!("1000488281250{}{last}", "0".repeat(62));
+    assert_eq!(f16_bits(&d256(&wide("1"), 75).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d256(&wide("0"), 75).unwrap()), 0x3c00);
+    assert_eq!(f16_bits(&d256("2049", 0).unwrap()), 0x6800);
+    assert_eq!(f16_bits(&d64(100048828125000001, 17).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d64(826, -1).unwrap()), 0x7008);
+    assert_eq!(f16_bits(&d32(100048829, 8).unwrap()), 0x3c01);
+    assert_eq!(f16_bits(&d32(2051, 0).unwrap()), 0x6802);
+
+    let as_f64 = |x: i256| x.to_f64().unwrap();
+    let single = |v: &str, s| {
+        let v = i256::from_string(v).unwrap();
+        single_decimal_to_f16_lossy::<Decimal256Type, _>(&as_f64, v, s).to_bits()
+    };
+    assert_eq!(single(&wide("1"), 75), 0x3c01);
+    assert_eq!(single(&wide("0"), 75), 0x3c00);
+    assert_eq!(single("2049", 0), 0x6800);
+    let single = |v, s| single_decimal_to_f16_lossy::<Decimal64Type, _>(&|x| x as f64, v, s);
+    assert_eq!(single(100048828125000001, 17).to_bits(), 0x3c01);
+    assert_eq!(single(826, -1).to_bits(), 0x7008);
+    let single = |v, s| single_decimal_to_f16_lossy::<Decimal32Type, _>(&|x| x as f64, v, s);
+    assert_eq!(single(100048829, 8).to_bits(), 0x3c01);
+    assert_eq!(single(2051, 0).to_bits(), 0x6802);
+}
+
+// Midpoints at every offset within the 64-value blocks and 256-value chunks
+// the cast works in, with nulls, at each kind of scale.
+#[test]
+fn test_cast_long_decimal_array_to_float16_with_midpoints() {
+    let n = 1000;
+    // Repeats every 5, which no block or chunk length is a multiple of
+    const PATTERN: [Option<usize>; 5] = [Some(0), Some(1), Some(2), None, Some(0)];
+    for (scale, values, bits) in [
+        // One f64 division, which lands on midpoints, and a midpoint with too
+        // many digits for it
+        (
+            19i8,
+            [
+                9005069732666016i128,
+                9000301361083984,
+                100048828125 * 10i128.pow(8),
+            ],
+            [0x1361u16, 0x135f, 0x3c00],
+        ),
+        (0, [2049, 2051, 2050], [0x6800, 0x6802, 0x6801]),
+        (-1, [826, 827, 6552], [0x7008, 0x700a, 0x7c00]),
+        // Text path: too many digits, and a scale with no exact power of ten
+        (
+            30,
+            [
+                1500500000000000000000000000000001,
+                1500500000000000000000000000000000,
+                -1500500000000000000000000000000001,
+            ],
+            [0x65dd, 0x65dc, 0xe5dd],
+        ),
+        (
+            25,
+            [298023223876953125, 298023223876953126, 0],
+            [0x0000, 0x0001, 0x0000],
+        ),
+    ] {
+        let array: Decimal128Array = (0..n).map(|i| PATTERN[i % 5].map(|k| values[k])).collect();
+        let array = array.with_precision_and_scale(38, scale).unwrap();
+        let sliced = array.slice(3, n - 5);
+        let out = cast(&sliced, &DataType::Float16).unwrap();
+        let out = out.as_primitive::<Float16Type>();
+        assert_eq!(out.len(), n - 5);
+        for i in 0..out.len() {
+            let actual = out.is_valid(i).then(|| out.value(i).to_bits());
+            assert_eq!(
+                actual,
+                PATTERN[(i + 3) % 5].map(|k| bits[k]),
+                "scale {scale}, index {i}"
+            );
+        }
     }
 }
 
@@ -4062,6 +4223,34 @@ fn test_single_decimal_to_float_lossy_scale_outside_i8() {
     }
     for scale in [128, -129] {
         assert_eq!(lossy(scale), 1.0 / 10_f64.powi(scale), "scale={scale}");
+    }
+
+    // The same for `Float16` and `Float32`. A wrapped scale would give infinity
+    // for 1e-128 and zero for 1e129.
+    let f16 = |scale| single_decimal_to_f16_lossy::<Decimal128Type, _>(&as_float, 1, scale);
+    let f32 = |scale| single_decimal_to_f32_lossy::<Decimal128Type, _>(&as_float, 1, scale);
+    for (scale, f16_bits, f32_value) in [(128, 0x0000, 0.0), (-129, 0x7c00, f32::INFINITY)] {
+        assert_eq!(f16(scale).to_bits(), f16_bits, "scale={scale}");
+        assert_eq!(f32(scale), f32_value, "scale={scale}");
+    }
+
+    // `10^scale` is 0 below scale -323, and zero divided by it would be NaN.
+    for scale in [-400, i32::MIN] {
+        assert_eq!(
+            single_decimal_to_float_lossy::<Decimal128Type, _>(&as_float, 0, scale),
+            0.0,
+            "scale={scale}"
+        );
+        assert_eq!(
+            single_decimal_to_f32_lossy::<Decimal128Type, _>(&as_float, 0, scale),
+            0.0,
+            "scale={scale}"
+        );
+        assert_eq!(
+            single_decimal_to_f16_lossy::<Decimal128Type, _>(&as_float, 0, scale),
+            f16::ZERO,
+            "scale={scale}"
+        );
     }
 }
 

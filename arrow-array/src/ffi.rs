@@ -1428,7 +1428,10 @@ mod tests_from_ffi {
 
     use super::Result;
 
+    #[cfg(not(feature = "force_validate"))]
+    use super::ImportedArrowArray;
     use crate::builder::GenericByteViewBuilder;
+    use crate::builder::{Int32Builder, LargeListBuilder, ListBuilder, MapBuilder, StringBuilder};
     use crate::types::{BinaryViewType, ByteViewType, Int32Type, StringViewType};
     use crate::{
         ArrayRef, GenericByteViewArray, ListArray,
@@ -1440,6 +1443,8 @@ mod tests_from_ffi {
         ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi, to_ffi},
         make_array,
     };
+    #[cfg(not(feature = "force_validate"))]
+    use arrow_buffer::{MutableBuffer, OffsetBuffer};
 
     fn test_round_trip(expected: &ArrayData) -> Result<()> {
         // here we export the array
@@ -1694,9 +1699,6 @@ mod tests_from_ffi {
     #[test]
     #[cfg(not(feature = "force_validate"))]
     fn test_empty_string_with_non_zero_offset() -> Result<()> {
-        use super::ImportedArrowArray;
-        use arrow_buffer::{MutableBuffer, OffsetBuffer};
-
         // Simulate an empty string array with a non-zero offset from a producer
         let data: Buffer = MutableBuffer::new(0).into();
         let offsets = OffsetBuffer::new(vec![123].into());
@@ -1917,10 +1919,6 @@ mod tests_from_ffi {
     /// own length, so the lone offset of an empty slice stays within it.
     #[test]
     fn test_empty_slice_of_lists() -> Result<()> {
-        use crate::builder::{
-            Int32Builder, LargeListBuilder, ListBuilder, MapBuilder, StringBuilder,
-        };
-
         let mut list = ListBuilder::new(Int32Builder::new());
         list.append_value([Some(1), Some(2)]);
         list.append_value([Some(3)]);
