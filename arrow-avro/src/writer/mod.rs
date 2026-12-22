@@ -150,6 +150,11 @@ mod encoder;
 /// Logic for different Avro container file formats.
 pub mod format;
 
+#[cfg(feature = "async")]
+pub mod async_writer;
+#[cfg(feature = "async")]
+pub use async_writer::AsyncArrowWriter;
+
 /// A contiguous set of Avro encoded rows.
 ///
 /// `EncodedRows` stores:
