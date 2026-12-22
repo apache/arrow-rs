@@ -94,6 +94,50 @@ fn criterion_benchmark(c: &mut Criterion) {
             }
         });
     });
+
+    // Random signs against the same magnitudes non-negative, for a power of ten divisor and for
+    // a divisor of random sign. The first three widths take different paths in `i256::div_rem`: a
+    // u128 division, the long division by a u64, and the long division by a wider divisor. The
+    // last also takes the u128 division, which is cheapest on small values, so the signs are a
+    // larger share of its time. Their own generator keeps the inputs above unchanged.
+    let mut rng = StdRng::seed_from_u64(11);
+    for (width, digits, divisor_digits) in [
+        ("38 by 10 digits", 38, 10),
+        ("48 by 14 digits", 48, 14),
+        ("60 by 30 digits", 60, 30),
+        ("9 by 1 digits", 9, 1),
+    ] {
+        let mut signed = |digits: u32| -> Vec<i256> {
+            let bound = i256::from_i128(10).wrapping_pow(digits);
+            (0..8192)
+                .map(|_| {
+                    let v = i256::from_parts(rng.random(), rng.random());
+                    v.wrapping_rem(bound)
+                })
+                .collect()
+        };
+        let numerators = signed(digits);
+        let divisors: Vec<_> = signed(divisor_digits)
+            .into_iter()
+            .map(|d| if d == i256::ZERO { i256::ONE } else { d })
+            .collect();
+        let abs = |v: &[i256]| v.iter().map(|v| v.wrapping_abs()).collect::<Vec<_>>();
+        let power = vec![i256::from_i128(10).wrapping_pow(divisor_digits); 8192];
+        for (name, numerators, divisors) in [
+            ("non-negative by power of ten", &abs(&numerators), &power),
+            ("mixed sign by power of ten", &numerators, &power),
+            ("non-negative", &abs(&numerators), &abs(&divisors)),
+            ("mixed sign", &numerators, &divisors),
+        ] {
+            c.bench_function(&format!("i256_wrapping_div_rem {width} {name}"), |b| {
+                b.iter(|| {
+                    for (n, d) in numerators.iter().zip(divisors) {
+                        hint::black_box(n.wrapping_div_rem(*d));
+                    }
+                });
+            });
+        }
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);
