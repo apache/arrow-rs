@@ -2428,9 +2428,12 @@ fn view_range<O: OffsetSizeTrait>(
 /// views get size `0`, because their original values can lie outside the range.
 ///
 /// The offsets and sizes buffers pass through unchanged when the range starts
-/// at `0` and every other view already lies inside the range. A range that
-/// starts at most `len / 8` values in is treated as starting at `0`, because a
-/// rebase copies both buffers to drop only a few child values.
+/// at `0` and every other view already lies inside the range. A range with a
+/// small gap before it is treated as starting at `0`, because a rebase copies
+/// the offsets to drop only a few child bytes. The gap is small if it takes at
+/// most 1/8 of the bytes of the offsets. This applies only to primitive
+/// children. The size of a gap in any other child is not known without a look
+/// at its values, and a single value can be large.
 fn get_list_view_array_buffers<O: OffsetSizeTrait>(data: &ArrayData) -> ListViewBuffers {
     let element_size = size_of::<O>();
     let byte_offset = data.offset() * element_size;
@@ -2457,10 +2460,13 @@ fn get_list_view_array_buffers<O: OffsetSizeTrait>(data: &ArrayData) -> ListView
             child: data.child_data()[0].slice(0, 0),
         };
     }
-    // Rebasing copies both buffers. When it drops only a few leading child
-    // values, writing those values is cheaper.
-    let start = if start <= data.len() / 8 { 0 } else { start };
-    let child = data.child_data()[0].slice(start, end - start);
+    let child = &data.child_data()[0];
+    let small_gap = child
+        .data_type()
+        .primitive_width()
+        .is_some_and(|width| start * width <= byte_len / 8);
+    let start = if small_gap { 0 } else { start };
+    let child = child.slice(start, end - start);
     if start == 0 && other_end <= end {
         return ListViewBuffers {
             offsets,
@@ -5876,8 +5882,8 @@ mod tests {
         roundtrip_sliced_stream_sizes(Arc::new(list), 0, 1);
     }
 
-    /// A range that starts a few values in keeps the buffers zero-copy and
-    /// writes those few values.
+    /// A small gap before a primitive range keeps the buffers zero-copy, and the
+    /// writer writes the values in the gap.
     #[test]
     fn list_view_with_small_leading_gap_passes_buffers_through() {
         let list = ListViewArray::new(
@@ -5896,5 +5902,50 @@ mod tests {
         assert_eq!(offsets.as_ptr(), data.buffers()[0].as_ptr());
         assert_eq!(sizes.as_ptr(), data.buffers()[1].as_ptr());
         assert_eq!((child.offset(), child.len()), (0, 101));
+    }
+
+    /// The first value is not referenced and is large. The writer drops it, even
+    /// though it is only one of many values.
+    #[test]
+    fn sliced_list_view_drops_large_leading_value() {
+        const LARGE: usize = 1024 * 1024;
+        let strings = StringArray::from_iter_values(
+            std::iter::once("x".repeat(LARGE)).chain((0..8).map(|i| format!("v{i}"))),
+        );
+        let binary = FixedSizeBinaryArray::new(
+            LARGE as i32 / 8,
+            Buffer::from_vec(vec![0u8; LARGE / 8 * 9]),
+            None,
+        );
+        let decimals = Decimal256Array::from_iter_values((0..9).map(arrow_buffer::i256::from));
+        let children: [ArrayRef; 3] = [Arc::new(strings), Arc::new(binary), Arc::new(decimals)];
+        for child in children {
+            let list = ListViewArray::new(
+                Arc::new(Field::new_list_field(child.data_type().clone(), true)),
+                ScalarBuffer::from_iter(0..9),
+                ScalarBuffer::from(vec![1; 9]),
+                child,
+                None,
+            );
+            let data = list.slice(1, 8).to_data();
+            let ListViewBuffers {
+                offsets,
+                sizes,
+                child,
+            } = get_list_view_array_buffers::<i32>(&data);
+            assert_eq!(offsets.typed_data::<i32>(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(sizes.typed_data::<i32>(), &[1; 8]);
+            assert_eq!(
+                (child.offset(), child.len()),
+                (1, 8),
+                "{}",
+                child.data_type()
+            );
+
+            let (whole, sliced) = roundtrip_sliced_stream_sizes(Arc::new(list), 1, 8);
+            if child.data_type() == &DataType::Utf8 {
+                assert!(sliced < 1024, "whole: {whole}, sliced: {sliced}");
+            }
+        }
     }
 }
