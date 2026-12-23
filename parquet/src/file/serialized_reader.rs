@@ -1128,8 +1128,12 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         .map(|x| x.first_row_index as usize)
                         .unwrap_or(*total_rows);
 
+                    let num_rows = next_rows
+                        .checked_sub(page.first_row_index as usize)
+                        .ok_or_else(|| general_err!("invalid first_row_index in offset index"))?;
+
                     Ok(Some(PageMetadata {
-                        num_rows: Some(next_rows - page.first_row_index as usize),
+                        num_rows: Some(num_rows),
                         num_levels: None,
                         is_dict: false,
                     }))
