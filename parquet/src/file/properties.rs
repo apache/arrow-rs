@@ -5,7 +5,9 @@
 //! Configuration via [`WriterProperties`] and [`ReaderProperties`]
 use crate::basic::{Compression, Encoding};
 use crate::compression::{CodecOptions, CodecOptionsBuilder};
-pub use crate::encodings::encoding::DeltaBinaryPackedEncoderOptions;
+pub use crate::encodings::encoding::{
+    DeltaBinaryPackedEncoderOptions, PforDeltaMode, PforEncoderOptions,
+};
 #[cfg(feature = "encryption")]
 use crate::encryption::encrypt::FileEncryptionProperties;
 use crate::errors::{ParquetError, Result};
@@ -24,8 +26,6 @@ pub const DEFAULT_WRITER_VERSION: WriterVersion = WriterVersion::PARQUET_1_0;
 pub const DEFAULT_COMPRESSION: Compression = Compression::UNCOMPRESSED;
 /// Default value for [`WriterProperties::dictionary_enabled`]
 pub const DEFAULT_DICTIONARY_ENABLED: bool = true;
-/// Default value for PFOR's delta mode, see [`ResolvedColumnProperties::pfor_delta_enabled`]
-pub(crate) const DEFAULT_PFOR_DELTA_ENABLED: bool = true;
 /// Default value for [`WriterProperties::dictionary_page_size_limit`]
 pub const DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT: usize = DEFAULT_PAGE_SIZE;
 /// Default value for [`WriterProperties::data_page_row_count_limit`]
@@ -583,11 +583,11 @@ impl WriterProperties {
         resolve_dictionary_enabled(self.column_override(col), &self.default_column_properties)
     }
 
-    /// Returns `true` if a column written with [`Encoding::PFOR`] may store a vector as the
-    /// differences of its values.
-    #[cfg(test)]
-    pub(crate) fn pfor_delta_enabled(&self, col: &ColumnPath) -> bool {
-        resolve_pfor_delta_enabled(self.column_override(col), &self.default_column_properties)
+    /// Returns the [`PforEncoderOptions`] for a column, if configured.
+    ///
+    /// For more details see [`WriterPropertiesBuilder::set_pfor_encoder_options`].
+    pub fn pfor_encoder_options(&self, col: &ColumnPath) -> Option<PforEncoderOptions> {
+        resolve_pfor_encoder_options(self.column_override(col), &self.default_column_properties)
     }
 
     /// Returns which statistics are written for a column.
@@ -642,7 +642,7 @@ impl WriterProperties {
             encoding: resolve_encoding(column, default),
             compression: resolve_compression(column, default),
             dictionary_enabled: resolve_dictionary_enabled(column, default),
-            pfor_delta_enabled: resolve_pfor_delta_enabled(column, default),
+            pfor_encoder_options: resolve_pfor_encoder_options(column, default),
             statistics_enabled: resolve_statistics_enabled(column, default),
             write_page_header_statistics: resolve_write_page_header_statistics(column, default),
             data_page_size_limit: resolve_data_page_size_limit(column, default),
@@ -1198,17 +1198,12 @@ impl WriterPropertiesBuilder {
         self
     }
 
-    /// Sets default flag for PFOR's delta mode: whether a column written with [`Encoding::PFOR`]
-    /// may store a vector as the differences of its values (defaults to `true`).
+    /// Sets default [`PforEncoderOptions`] for columns written with [`Encoding::PFOR`].
     ///
-    /// The encoder differences a vector only where that costs fewer bits than packing its values.
-    /// With the mode off it never does, and the page can be read by a reader that supports only
-    /// non-delta vectors. A column with any other encoding ignores this setting. Available with the
-    /// `experimental` feature.
-    #[cfg(any(feature = "experimental", test))]
-    #[doc(hidden)]
-    pub fn set_pfor_delta_enabled(mut self, value: bool) -> Self {
-        self.default_column_properties.set_pfor_delta_enabled(value);
+    /// A column with any other encoding ignores this setting.
+    pub fn set_pfor_encoder_options(mut self, value: PforEncoderOptions) -> Self {
+        self.default_column_properties
+            .set_pfor_encoder_options(value);
         self
     }
 
@@ -1378,13 +1373,15 @@ impl WriterPropertiesBuilder {
         self
     }
 
-    /// Sets PFOR's delta mode for a specific column.
+    /// Sets [`PforEncoderOptions`] for a specific column.
     ///
-    /// Takes precedence over [`Self::set_pfor_delta_enabled`].
-    #[cfg(any(feature = "experimental", test))]
-    #[doc(hidden)]
-    pub fn set_column_pfor_delta_enabled(mut self, col: ColumnPath, value: bool) -> Self {
-        self.get_mut_props(col).set_pfor_delta_enabled(value);
+    /// Takes precedence over [`Self::set_pfor_encoder_options`].
+    pub fn set_column_pfor_encoder_options(
+        mut self,
+        col: ColumnPath,
+        value: PforEncoderOptions,
+    ) -> Self {
+        self.get_mut_props(col).set_pfor_encoder_options(value);
         self
     }
 
@@ -1800,7 +1797,7 @@ struct ColumnProperties {
     data_page_row_count_limit: Option<usize>,
     dictionary_page_size_limit: Option<usize>,
     dictionary_enabled: Option<bool>,
-    pfor_delta_enabled: Option<bool>,
+    pfor_encoder_options: Option<PforEncoderOptions>,
     statistics_enabled: Option<EnabledStatistics>,
     write_page_header_statistics: Option<bool>,
     /// bloom filter related properties
@@ -1849,10 +1846,9 @@ impl ColumnProperties {
         self.dictionary_enabled = Some(enabled);
     }
 
-    /// Sets PFOR's delta mode for this column.
-    #[cfg(any(feature = "experimental", test))]
-    fn set_pfor_delta_enabled(&mut self, enabled: bool) {
-        self.pfor_delta_enabled = Some(enabled);
+    /// Sets [`PforEncoderOptions`] for this column.
+    fn set_pfor_encoder_options(&mut self, value: PforEncoderOptions) {
+        self.pfor_encoder_options = Some(value);
     }
 
     /// Sets dictionary page size limit for this column.
@@ -1949,9 +1945,9 @@ impl ColumnProperties {
         self.dictionary_enabled
     }
 
-    /// Returns PFOR's delta mode setting for this column, if one was provided.
-    fn pfor_delta_enabled(&self) -> Option<bool> {
-        self.pfor_delta_enabled
+    /// Returns [`PforEncoderOptions`] for this column, if one was provided.
+    fn pfor_encoder_options(&self) -> Option<PforEncoderOptions> {
+        self.pfor_encoder_options
     }
 
     /// Returns optional dictionary page size limit for this column.
@@ -2020,8 +2016,8 @@ pub(crate) struct ResolvedColumnProperties {
     pub(crate) compression: Compression,
     /// See [`WriterProperties::dictionary_enabled`].
     pub(crate) dictionary_enabled: bool,
-    /// Whether a PFOR column may store a vector as the differences of its values.
-    pub(crate) pfor_delta_enabled: bool,
+    /// See [`WriterProperties::pfor_encoder_options`].
+    pub(crate) pfor_encoder_options: Option<PforEncoderOptions>,
     /// See [`WriterProperties::statistics_enabled`].
     pub(crate) statistics_enabled: EnabledStatistics,
     /// See [`WriterProperties::write_page_header_statistics`].
@@ -2075,12 +2071,11 @@ fn resolve_dictionary_enabled(
         .unwrap_or(DEFAULT_DICTIONARY_ENABLED)
 }
 
-fn resolve_pfor_delta_enabled(
+fn resolve_pfor_encoder_options(
     column: Option<&ColumnProperties>,
     default: &ColumnProperties,
-) -> bool {
-    column_or_default(column, default, ColumnProperties::pfor_delta_enabled)
-        .unwrap_or(DEFAULT_PFOR_DELTA_ENABLED)
+) -> Option<PforEncoderOptions> {
+    column_or_default(column, default, ColumnProperties::pfor_encoder_options)
 }
 
 fn resolve_statistics_enabled(
@@ -2404,9 +2399,10 @@ mod tests {
             props.statistics_enabled(&ColumnPath::from("col")),
             DEFAULT_STATISTICS_ENABLED
         );
-        assert_eq!(
-            props.pfor_delta_enabled(&ColumnPath::from("col")),
-            DEFAULT_PFOR_DELTA_ENABLED
+        assert!(
+            props
+                .pfor_encoder_options(&ColumnPath::from("col"))
+                .is_none()
         );
         assert!(
             props
@@ -2453,17 +2449,19 @@ mod tests {
     }
 
     #[test]
-    fn test_writer_properties_pfor_delta_enabled() {
+    fn test_writer_properties_pfor_encoder_options() {
+        let default = PforEncoderOptions::new().with_delta_mode(PforDeltaMode::Disabled);
+        let overridden = PforEncoderOptions::new().with_delta_mode(PforDeltaMode::Sequential);
         let props = WriterProperties::builder()
-            .set_pfor_delta_enabled(false)
-            .set_column_pfor_delta_enabled(ColumnPath::from("overridden"), true)
+            .set_pfor_encoder_options(default)
+            .set_column_pfor_encoder_options(ColumnPath::from("overridden"), overridden)
             .build();
-        for (col, enabled) in [("inherited", false), ("overridden", true)] {
+        for (col, expected) in [("inherited", default), ("overridden", overridden)] {
             let col = ColumnPath::from(col);
-            assert_eq!(props.pfor_delta_enabled(&col), enabled);
+            assert_eq!(props.pfor_encoder_options(&col), Some(expected));
             assert_eq!(
-                props.resolve_column_properties(&col).pfor_delta_enabled,
-                enabled
+                props.resolve_column_properties(&col).pfor_encoder_options,
+                Some(expected)
             );
         }
     }

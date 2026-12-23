@@ -20,7 +20,7 @@ pub use alp_encoder::AlpEncoder;
 pub use byte_stream_split_encoder::{ByteStreamSplitEncoder, VariableWidthByteStreamSplitEncoder};
 use bytes::Bytes;
 pub use dict_encoder::DictEncoder;
-pub use pfor_encoder::PforEncoder;
+pub use pfor_encoder::{PforDeltaMode, PforEncoder, PforEncoderOptions};
 
 mod alp_encoder;
 mod byte_stream_split_encoder;
@@ -92,12 +92,12 @@ pub(crate) fn get_encoder_with_properties<T: DataType>(
 
 pub(crate) mod private {
     use super::*;
-    use crate::file::properties::DEFAULT_PFOR_DELTA_ENABLED;
 
-    /// Whether a PFOR column may difference its vectors, from the column's properties if it has
-    /// them.
-    fn pfor_delta_enabled(options: Option<&ResolvedColumnProperties>) -> bool {
-        options.map_or(DEFAULT_PFOR_DELTA_ENABLED, |props| props.pfor_delta_enabled)
+    /// Resolved [`PforEncoderOptions`] for a PFOR column.
+    fn pfor_encoder_options(options: Option<&ResolvedColumnProperties>) -> PforEncoderOptions {
+        options
+            .and_then(|props| props.pfor_encoder_options)
+            .unwrap_or_default()
     }
 
     /// A trait that allows getting an [`Encoder`] implementation for a [`DataType`]
@@ -205,9 +205,9 @@ pub(crate) mod private {
             options: Option<&ResolvedColumnProperties>,
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
-                Encoding::PFOR => Ok(Box::new(
-                    PforEncoder::new().with_delta_enabled(pfor_delta_enabled(options))?,
-                )),
+                Encoding::PFOR => Ok(Box::new(PforEncoder::new_with_options(
+                    pfor_encoder_options(options),
+                ))),
                 _ => get_encoder_default(descr, encoding, options),
             }
         }
@@ -224,9 +224,9 @@ pub(crate) mod private {
             options: Option<&ResolvedColumnProperties>,
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
-                Encoding::PFOR => Ok(Box::new(
-                    PforEncoder::new().with_delta_enabled(pfor_delta_enabled(options))?,
-                )),
+                Encoding::PFOR => Ok(Box::new(PforEncoder::new_with_options(
+                    pfor_encoder_options(options),
+                ))),
                 _ => get_encoder_default(descr, encoding, options),
             }
         }

@@ -36,6 +36,41 @@ struct VectorScratch<V> {
 /// pending tail at its unpacked size. The page itself is assembled at [`Encoder::flush_buffer`],
 /// because its offset array is sized by the number of vectors and so cannot be written before the
 /// last value has arrived.
+/// Delta mode for [`PforEncoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PforDeltaMode {
+    /// Always pack raw values without delta encoding.
+    Disabled,
+    /// Choose per vector between raw values and sequential differences (packing mode 0).
+    #[default]
+    Sequential,
+}
+
+/// Configuration options for [`PforEncoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PforEncoderOptions {
+    delta_mode: PforDeltaMode,
+}
+
+impl PforEncoderOptions {
+    /// Creates options with the default settings ([`PforDeltaMode::Sequential`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the delta mode used by [`PforEncoder`].
+    pub fn with_delta_mode(mut self, delta_mode: PforDeltaMode) -> Self {
+        self.delta_mode = delta_mode;
+        self
+    }
+
+    /// Returns the configured [`PforDeltaMode`].
+    pub fn delta_mode(&self) -> PforDeltaMode {
+        self.delta_mode
+    }
+}
+
 /// Encoder for [`Encoding::PFOR`].
 pub struct PforEncoder<T: DataType> {
     /// Values put since the last full vector.
@@ -63,6 +98,11 @@ impl<T: DataType> Default for PforEncoder<T> {
 impl<T: DataType> PforEncoder<T> {
     /// Creates an encoder at the default vector size.
     pub fn new() -> Self {
+        Self::new_with_options(PforEncoderOptions::default())
+    }
+
+    /// Creates an encoder with the given [`PforEncoderOptions`].
+    pub fn new_with_options(options: PforEncoderOptions) -> Self {
         Self {
             pending: Vec::new(),
             encoded: Vec::new(),
@@ -74,7 +114,7 @@ impl<T: DataType> PforEncoder<T> {
                 exception_values: Vec::new(),
             },
             vector_size: DEFAULT_VECTOR_SIZE,
-            delta_enabled: true,
+            delta_enabled: options.delta_mode() != PforDeltaMode::Disabled,
             force_delta: false,
             _phantom: PhantomData,
         }
@@ -91,11 +131,11 @@ impl<T: DataType> PforEncoder<T> {
         Ok(self)
     }
 
-    /// Sets whether the planner may difference a vector. Every vector of a page is planned with
+    /// Sets the [`PforDeltaMode`] used by this encoder. Every vector of a page is planned with
     /// the same setting, so it cannot change once values have been put.
-    pub(crate) fn with_delta_enabled(mut self, delta_enabled: bool) -> Result<Self> {
-        self.check_nothing_buffered("delta setting")?;
-        self.delta_enabled = delta_enabled;
+    pub fn with_delta_mode(mut self, delta_mode: PforDeltaMode) -> Result<Self> {
+        self.check_nothing_buffered("delta mode")?;
+        self.delta_enabled = delta_mode != PforDeltaMode::Disabled;
         Ok(self)
     }
 
@@ -639,7 +679,7 @@ mod tests {
         assert!(vector_info::<i32>(&with_delta, 0).is_delta);
 
         let mut encoder = PforEncoder::<Int32Type>::new()
-            .with_delta_enabled(false)
+            .with_delta_mode(PforDeltaMode::Disabled)
             .unwrap();
         encoder.put(&values).unwrap();
         let without_delta = encoder.flush_buffer().unwrap();
@@ -748,7 +788,7 @@ mod tests {
             encoder
         };
         assert!(buffered().with_vector_size(16).is_err());
-        assert!(buffered().with_delta_enabled(false).is_err());
+        assert!(buffered().with_delta_mode(PforDeltaMode::Disabled).is_err());
     }
 
     #[test]
@@ -838,7 +878,7 @@ mod tests {
 
         // Differencing off wins over the force.
         let mut encoder = PforEncoder::<Int32Type>::new()
-            .with_delta_enabled(false)
+            .with_delta_mode(PforDeltaMode::Disabled)
             .unwrap()
             .with_force_delta(true);
         encoder.put(&values).unwrap();
@@ -907,11 +947,19 @@ mod tests {
     fn test_golden_pages_round_trip_byte_for_byte() {
         check_golden_pages::<Int32Type>(
             ".raw.page",
-            Some(|| PforEncoder::new().with_delta_enabled(false).unwrap()),
+            Some(|| {
+                PforEncoder::new()
+                    .with_delta_mode(PforDeltaMode::Disabled)
+                    .unwrap()
+            }),
         );
         check_golden_pages::<Int64Type>(
             ".i64.raw.page",
-            Some(|| PforEncoder::new().with_delta_enabled(false).unwrap()),
+            Some(|| {
+                PforEncoder::new()
+                    .with_delta_mode(PforDeltaMode::Disabled)
+                    .unwrap()
+            }),
         );
         check_golden_pages::<Int32Type>(".auto.page", Some(PforEncoder::new));
         check_golden_pages::<Int64Type>(".i64.auto.page", Some(PforEncoder::new));

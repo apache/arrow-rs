@@ -4195,7 +4195,11 @@ mod tests {
         let props = WriterProperties::builder()
             .set_dictionary_enabled(false)
             .set_encoding(Encoding::PFOR)
-            .set_column_pfor_delta_enabled(ColumnPath::from("ids"), false)
+            .set_column_pfor_encoder_options(
+                ColumnPath::from("ids"),
+                crate::file::properties::PforEncoderOptions::new()
+                    .with_delta_mode(crate::file::properties::PforDeltaMode::Disabled),
+            )
             .build();
         let file = write_and_read_back(&batch, props);
         assert!(!first_vector_is_delta(&first_pfor_page(&file, 0, false)));
