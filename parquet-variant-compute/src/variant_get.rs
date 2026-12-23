@@ -2407,14 +2407,6 @@ mod test {
             elements_ax
         );
 
-        let path_ax_alt = VariantPath::try_from("$.a.x").unwrap();
-        let elements_ax_alt: Vec<_> = path_ax_alt.iter().collect();
-        println!(
-            "  '$.a.x' -> {} elements: {:?}",
-            elements_ax_alt.len(),
-            elements_ax_alt
-        );
-
         let path_nested = VariantPath::try_from("$.a").unwrap().join("x");
         let elements_nested: Vec<_> = path_nested.iter().collect();
         println!(

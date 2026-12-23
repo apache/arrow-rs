@@ -194,20 +194,16 @@ fn read_quoted(
     escapes: QuotedKeyEscapes,
 ) -> Option<(Cow<'_, str>, &str)> {
     let stop = |c: char| c == quote || (c == '\\' && escapes == QuotedKeyEscapes::Decode);
-    let end = quoted.find(stop)?;
-    if quoted[end..].starts_with(quote) {
-        return Some((Cow::Borrowed(&quoted[..end]), &quoted[end + 1..]));
-    }
-
-    let mut name = quoted[..end].to_string();
-    let mut rest = &quoted[end..];
+    let (name, mut rest) = quoted.split_at(quoted.find(stop)?);
+    let mut name = Cow::Borrowed(name);
     while let Some(escape) = rest.strip_prefix('\\') {
-        rest = &escape[unescape(escape, quote, &mut name)?..];
+        let name = name.to_mut();
+        rest = &escape[unescape(escape, quote, name)?..];
         let end = rest.find(stop)?;
         name.push_str(&rest[..end]);
         rest = &rest[end..];
     }
-    Some((Cow::Owned(name), &rest[1..]))
+    Some((name, &rest[1..]))
 }
 
 /// Decode the escape after a backslash into `out`, returning its length.
