@@ -5511,15 +5511,11 @@ mod test {
 
     #[test]
     fn get_variant_as_union_prefers_most_exact_field() {
-        let fields = UnionFields::try_new(
-            [0, 1, 2],
-            [
-                Field::new("big", Int64, true),
-                Field::new("medium", Int32, true),
-                Field::new("small", Int8, true),
-            ],
-        )
-        .unwrap();
+        let fields = UnionFields::from_fields([
+            Field::new("big", Int64, true),
+            Field::new("medium", Int32, true),
+            Field::new("small", Int8, true),
+        ]);
         let array = ArrayRef::from(VariantArray::from_iter([
             Variant::Int8(1),
             Variant::Int16(1),
@@ -5530,7 +5526,7 @@ mod test {
         ]));
 
         let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
-        let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
+        let union = result.as_union();
         assert_eq!(union.type_ids(), &[2, 2, 2, 2, 1, 0]);
         assert_eq!(union.child(2).as_ref(), &Int8Array::from(vec![1, 1, 1, 1]));
         assert_eq!(union.child(1).as_ref(), &Int32Array::from(vec![128]));
@@ -5542,15 +5538,11 @@ mod test {
 
     #[test]
     fn get_variant_as_union_with_equivalent_timestamps() {
-        let fields = UnionFields::try_new(
-            [0],
-            [Field::new(
-                "ts",
-                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-                true,
-            )],
-        )
-        .unwrap();
+        let fields = UnionFields::from_fields([Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        )]);
         let array = ArrayRef::from(VariantArray::from_iter([
             Variant::TimestampMicros(DateTime::from_timestamp_micros(1).unwrap()),
             Variant::TimestampNanos(DateTime::from_timestamp_nanos(1_000)),
@@ -5558,7 +5550,7 @@ mod test {
         ]));
 
         let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
-        let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
+        let union = result.as_union();
         let expected = arrow::array::TimestampMicrosecondArray::from(vec![Some(1), Some(1), None])
             .with_timezone("UTC");
         assert_eq!(union.child(0).as_ref(), &expected);
@@ -5566,14 +5558,10 @@ mod test {
 
     #[test]
     fn get_variant_as_union_with_exact_decimal_children() {
-        let fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("integer", DataType::Decimal32(9, 0), true),
-                Field::new("fraction", DataType::Decimal64(18, 2), true),
-            ],
-        )
-        .unwrap();
+        let fields = UnionFields::from_fields([
+            Field::new("integer", DataType::Decimal32(9, 0), true),
+            Field::new("fraction", DataType::Decimal64(18, 2), true),
+        ]);
         let array = ArrayRef::from(VariantArray::from_iter([
             Variant::Int64(1),
             Variant::Decimal8(VariantDecimal8::try_new(125, 2).unwrap()),
@@ -5582,7 +5570,7 @@ mod test {
         ]));
 
         let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
-        let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
+        let union = result.as_union();
         assert_eq!(union.type_ids(), &[0, 1, 1, 0]);
         let integers = Decimal32Array::from(vec![Some(1), None])
             .with_precision_and_scale(9, 0)
@@ -5605,13 +5593,13 @@ mod test {
             (-1, vec![Some(-12), None, Some(0)]),
             (i8::MIN, vec![None, None, Some(0)]),
         ] {
-            let fields = UnionFields::try_new(
-                [0],
-                [Field::new("decimal", DataType::Decimal32(2, scale), true)],
-            )
-            .unwrap();
+            let fields = UnionFields::from_fields([Field::new(
+                "decimal",
+                DataType::Decimal32(2, scale),
+                true,
+            )]);
             let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
-            let union = result.as_any().downcast_ref::<UnionArray>().unwrap();
+            let union = result.as_union();
             let expected = Decimal32Array::from(expected)
                 .with_precision_and_scale(2, scale)
                 .unwrap();

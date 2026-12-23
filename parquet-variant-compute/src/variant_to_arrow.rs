@@ -877,22 +877,23 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
         (Variant::Int32(_), Int32) => 0,
         (Variant::Int32(_), Int64) => 1,
         (Variant::Int64(_), Int64) => 0,
-        (
-            Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_),
-            Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..),
-        ) if variant_fits_decimal(value, data_type) => 4,
+        (Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_), dt)
+            if dt.is_decimal() =>
+        {
+            4
+        }
         (Variant::Float(_), Float32) => 0,
         (Variant::Float(_), Float64) => 1,
         (Variant::Double(_), Float64) => 0,
-        (Variant::Decimal4(_), Decimal32(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal4(_), Decimal64(..)) if variant_fits_decimal(value, data_type) => 1,
-        (Variant::Decimal4(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 2,
-        (Variant::Decimal4(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 3,
-        (Variant::Decimal8(_), Decimal64(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal8(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 1,
-        (Variant::Decimal8(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 2,
-        (Variant::Decimal16(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal16(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 1,
+        (Variant::Decimal4(_), Decimal32(..)) => 0,
+        (Variant::Decimal4(_), Decimal64(..)) => 1,
+        (Variant::Decimal4(_), Decimal128(..)) => 2,
+        (Variant::Decimal4(_), Decimal256(..)) => 3,
+        (Variant::Decimal8(_), Decimal64(..)) => 0,
+        (Variant::Decimal8(_), Decimal128(..)) => 1,
+        (Variant::Decimal8(_), Decimal256(..)) => 2,
+        (Variant::Decimal16(_), Decimal128(..)) => 0,
+        (Variant::Decimal16(_), Decimal256(..)) => 1,
         (Variant::Date(_), Date32) => 0,
         (Variant::Date(_), Date64) => 1,
         (Variant::TimestampMicros(_), Timestamp(TimeUnit::Microsecond, Some(_))) => 0,
@@ -915,17 +916,18 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
         (Variant::List(_), LargeListView(_)) => 3,
         _ => return None,
     };
-    Some(rank)
+    match *data_type {
+        Decimal32(precision, scale)
+        | Decimal64(precision, scale)
+        | Decimal128(precision, scale)
+        | Decimal256(precision, scale) => {
+            variant_fits_decimal(value, precision, scale).then_some(rank)
+        }
+        _ => Some(rank),
+    }
 }
 
-fn variant_fits_decimal(value: &Variant<'_, '_>, data_type: &DataType) -> bool {
-    let (DataType::Decimal32(precision, scale)
-    | DataType::Decimal64(precision, scale)
-    | DataType::Decimal128(precision, scale)
-    | DataType::Decimal256(precision, scale)) = *data_type
-    else {
-        return false;
-    };
+fn variant_fits_decimal(value: &Variant<'_, '_>, precision: u8, scale: i8) -> bool {
     let Some(decimal) = value.as_decimal16() else {
         return false;
     };
