@@ -12,24 +12,27 @@
 //! Prints a table rather than timing anything. Run with:
 //!
 //! ```text
-//! cargo bench -p arrow --features pool --bench memory_accounting
+//! cargo bench -p arrow --features pool,ffi --bench memory_accounting
 //! ```
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::any::Any;
 use std::cell::Cell;
 use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Int32Array, Int64Array, Int64Builder, StringArray,
-    StringBuilder, UInt32Array,
+    StringBuilder, StringViewBuilder, UInt8Array, UInt32Array, make_array,
 };
+use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::compute::kernels::{cmp, numeric, substring};
 use arrow::compute::{
     BatchCoalescer, SortColumn, SortOptions, cast, concat, filter, interleave, lexsort_to_indices,
     like, sort, sort_to_indices, take,
 };
 use arrow::datatypes::{DataType, Field, Schema};
+use arrow::ffi::{from_ffi, to_ffi};
 use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, Rows, SortField};
 use arrow_buffer::{MemoryPool, TrackingMemoryPool};
@@ -108,26 +111,35 @@ struct Measurement {
     retained: usize,
     /// Highest heap above the starting point while the case ran.
     peak: usize,
-    /// `get_array_memory_size` of the output, or `Rows::size` for rows.
+    /// `get_array_memory_size` of the output, `Rows::size` for rows, or what
+    /// an unfinished builder's capacity methods add up to.
     reported: usize,
     /// Bytes charged to a `TrackingMemoryPool` by `claim` on the output.
-    /// `None` for rows, which can't be claimed.
+    /// `None` for rows and builders, which can't be claimed.
     claimed: Option<usize>,
 }
 
 /// The output of a case: what `get_array_memory_size` and `claim` are asked about.
 enum Output {
     Array(ArrayRef),
+    Arrays(Vec<ArrayRef>),
     Batches(Vec<RecordBatch>),
     Rows(Rows),
+    /// An unfinished builder, and the bytes its own methods say it holds.
+    Builder {
+        _builder: Box<dyn Any>,
+        reported: usize,
+    },
 }
 
 impl Output {
     fn reported(&self) -> usize {
         match self {
             Output::Array(a) => a.get_array_memory_size(),
+            Output::Arrays(a) => a.iter().map(|a| a.get_array_memory_size()).sum(),
             Output::Batches(b) => b.iter().map(RecordBatch::get_array_memory_size).sum(),
             Output::Rows(r) => r.size(),
+            Output::Builder { reported, .. } => *reported,
         }
     }
 
@@ -135,8 +147,9 @@ impl Output {
         let pool = TrackingMemoryPool::default();
         match self {
             Output::Array(a) => a.claim(&pool),
+            Output::Arrays(a) => a.iter().for_each(|a| a.claim(&pool)),
             Output::Batches(b) => b.iter().for_each(|b| b.claim(&pool)),
-            Output::Rows(_) => return None,
+            Output::Rows(_) | Output::Builder { .. } => return None,
         }
         Some(pool.used())
     }
@@ -373,6 +386,64 @@ fn cases() -> Vec<Case> {
             }
             Output::Array(Arc::new(b.finish()))
         }),
+        ("Int64Builder unfinished", |i| {
+            let mut b = Int64Builder::new();
+            for v in i.ints.as_any().downcast_ref::<Int64Array>().unwrap() {
+                b.append_option(v);
+            }
+            let reported = b.capacity() * size_of::<i64>() + b.validity_capacity();
+            Output::Builder {
+                _builder: Box::new(b),
+                reported,
+            }
+        }),
+        ("StringBuilder unfinished", |i| {
+            let mut b = StringBuilder::new();
+            for v in i.strings.as_any().downcast_ref::<StringArray>().unwrap() {
+                b.append_option(v);
+            }
+            let reported = b.values_capacity()
+                + b.offsets_capacity() * size_of::<i32>()
+                + b.validity_capacity();
+            Output::Builder {
+                _builder: Box::new(b),
+                reported,
+            }
+        }),
+        ("StringViewBuilder unfinished", |i| {
+            let mut b = StringViewBuilder::new();
+            for v in i.strings.as_any().downcast_ref::<StringArray>().unwrap() {
+                b.append_option(v);
+            }
+            let reported = b.allocated_size();
+            Output::Builder {
+                _builder: Box::new(b),
+                reported,
+            }
+        }),
+        ("bytes::Bytes 1% slice", |i| {
+            // Only the slice is wrapped, but it keeps the whole allocation alive.
+            let bytes = bytes::Bytes::from(vec![1u8; i.rows * 8]);
+            let slice = bytes.slice(0..i.rows * 8 / 100);
+            drop(bytes);
+            let values = ScalarBuffer::<u8>::from(Buffer::from(slice));
+            Output::Array(Arc::new(UInt8Array::new(values, None)))
+        }),
+        ("bytes::Bytes wrapped twice", |i| {
+            // Two buffers over the same memory, each with its own reservation.
+            let bytes = bytes::Bytes::from(vec![1u8; i.rows * 8]);
+            let arrays = (0..2)
+                .map(|_| {
+                    let values = ScalarBuffer::<u8>::from(Buffer::from(bytes.clone()));
+                    Arc::new(UInt8Array::new(values, None)) as ArrayRef
+                })
+                .collect();
+            Output::Arrays(arrays)
+        }),
+        ("FFI import i64", |i| ffi_round_trip(i.rows, i.rows)),
+        ("FFI import i64 1% slice", |i| {
+            ffi_round_trip(i.rows, i.rows / 100)
+        }),
         ("Int32Array from Vec", |i| {
             let v: Vec<i32> = (0..i.rows as i32).collect();
             Output::Array(Arc::new(Int32Array::from(v)))
@@ -401,6 +472,19 @@ fn cases() -> Vec<Case> {
     ]
 }
 
+/// Exports the first `len` of `rows` new `i64` values through the C data
+/// interface and imports them, dropping the original. The import holds the
+/// exported array's buffers alive through its release callback.
+#[expect(unsafe_code)]
+fn ffi_round_trip(rows: usize, len: usize) -> Output {
+    let array = Int64Array::from_iter_values(0..rows as i64).slice(0, len);
+    let (ffi_array, ffi_schema) = to_ffi(&array.to_data()).unwrap();
+    drop(array);
+    // SAFETY: both structs were just created by `to_ffi` and are moved in once.
+    let data = unsafe { from_ffi(ffi_array, &ffi_schema) }.unwrap();
+    Output::Array(make_array(data))
+}
+
 fn mib(bytes: usize) -> String {
     format!("{:.2}", bytes as f64 / (1024.0 * 1024.0))
 }
@@ -415,14 +499,14 @@ fn main() {
         large.rows
     );
     println!(
-        "{:<22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>14}",
+        "{:<30} {:>9} {:>9} {:>9} {:>9} {:>9} {:>14}",
         "case", "retained", "reported", "claimed", "peak", "scratch", "scratch @100k"
     );
     for (name, case) in cases() {
         let s = measure(|| case(&small));
         let l = measure(|| case(&large));
         println!(
-            "{:<22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>14}",
+            "{:<30} {:>9} {:>9} {:>9} {:>9} {:>9} {:>14}",
             name,
             mib(l.retained),
             mib(l.reported),

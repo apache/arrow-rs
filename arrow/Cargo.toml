@@ -331,7 +331,7 @@ required-features = ["chrono-tz"]
 [[bench]]
 name = "memory_accounting"
 harness = false
-required-features = ["pool", "csv", "json", "ipc"]
+required-features = ["pool", "csv", "json", "ipc", "ffi"]
 
 [[test]]
 name = "csv"
