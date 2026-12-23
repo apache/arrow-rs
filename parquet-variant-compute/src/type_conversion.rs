@@ -13,7 +13,7 @@ use arrow::compute::{
 };
 use arrow::datatypes::{
     self, ArrowPrimitiveType, ArrowTimestampType, Decimal32Type, Decimal64Type, Decimal128Type,
-    Decimal256Type, DecimalNativeType, DecimalType,
+    DecimalNativeType, DecimalType,
 };
 use arrow::error::{ArrowError, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
@@ -385,34 +385,17 @@ where
     O::Native: DecimalCast,
 {
     match variant {
-        Variant::Int8(i) => rescale_decimal::<Decimal32Type, O>(
-            *i as i32,
-            VariantDecimal4::MAX_PRECISION,
-            0,
-            precision,
-            scale,
-        ),
-        Variant::Int16(i) => rescale_decimal::<Decimal32Type, O>(
-            *i as i32,
-            VariantDecimal4::MAX_PRECISION,
-            0,
-            precision,
-            scale,
-        ),
-        Variant::Int32(i) => rescale_decimal::<Decimal32Type, O>(
-            *i,
-            VariantDecimal4::MAX_PRECISION,
-            0,
-            precision,
-            scale,
-        ),
-        Variant::Int64(i) => rescale_decimal::<Decimal64Type, O>(
-            *i,
-            VariantDecimal8::MAX_PRECISION,
-            0,
-            precision,
-            scale,
-        ),
+        // `rescale_decimal` skips overflow checks based on the input precision, and an i32 or i64
+        // can have more digits than Decimal4 or Decimal8 allow.
+        Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) => {
+            rescale_decimal::<Decimal128Type, O>(
+                variant.as_int64()?.into(),
+                VariantDecimal16::MAX_PRECISION,
+                0,
+                precision,
+                scale,
+            )
+        }
         Variant::Float(f) => {
             float_to_decimal_opt::<O>(<f64 as From<f32>>::from(*f), precision, scale)
         }
@@ -455,22 +438,42 @@ pub(crate) fn shred_variant_to_unscaled_decimal<O>(
     scale: i8,
 ) -> Option<O::Native>
 where
-    O: ShredDecimalVariant,
+    O: DecimalType,
     O::Native: DecimalCast,
 {
     match variant {
-        Variant::Int8(_)
-        | Variant::Int16(_)
-        | Variant::Int32(_)
-        | Variant::Int64(_)
-        | Variant::Decimal4(_)
-        | Variant::Decimal8(_)
-        | Variant::Decimal16(_) => O::shred_variant(variant, precision, scale),
+        Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) => {
+            convert_to_unscaled_decimal::<Decimal128Type, O>(
+                variant.as_int64()?.into(),
+                VariantDecimal16::MAX_PRECISION,
+                0,
+                precision,
+                scale,
+            )
+        }
+        Variant::Decimal4(d) => convert_to_unscaled_decimal::<Decimal32Type, O>(
+            d.integer(),
+            VariantDecimal4::MAX_PRECISION,
+            d.scale() as i8,
+            precision,
+            scale,
+        ),
+        Variant::Decimal8(d) => convert_to_unscaled_decimal::<Decimal64Type, O>(
+            d.integer(),
+            VariantDecimal8::MAX_PRECISION,
+            d.scale() as i8,
+            precision,
+            scale,
+        ),
+        Variant::Decimal16(d) => convert_to_unscaled_decimal::<Decimal128Type, O>(
+            d.integer(),
+            VariantDecimal16::MAX_PRECISION,
+            d.scale() as i8,
+            precision,
+            scale,
+        ),
         _ => None,
     }
-}
-pub(crate) trait ShredDecimalVariant: DecimalType {
-    fn shred_variant(value: &Variant<'_, '_>, precision: u8, scale: i8) -> Option<Self::Native>;
 }
 
 fn convert_to_unscaled_decimal<I, O>(
@@ -506,186 +509,6 @@ where
     }
 
     None
-}
-
-impl ShredDecimalVariant for Decimal32Type {
-    fn shred_variant(value: &Variant<'_, '_>, precision: u8, scale: i8) -> Option<Self::Native> {
-        match *value {
-            Variant::Int8(i) => convert_to_unscaled_decimal::<Decimal32Type, Decimal32Type>(
-                i as i32,
-                VariantDecimal4::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int16(i) => convert_to_unscaled_decimal::<Decimal32Type, Decimal32Type>(
-                i as i32,
-                VariantDecimal4::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int32(i) => convert_to_unscaled_decimal::<Decimal32Type, Decimal32Type>(
-                i,
-                VariantDecimal4::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int64(i) => {
-                let i32_value = <i64 as TryInto<i32>>::try_into(i).ok()?;
-                convert_to_unscaled_decimal::<Decimal32Type, Decimal32Type>(
-                    i32_value,
-                    VariantDecimal4::MAX_PRECISION,
-                    0,
-                    precision,
-                    scale,
-                )
-            }
-            Variant::Decimal4(d) => convert_to_unscaled_decimal::<Decimal32Type, Decimal32Type>(
-                d.integer(),
-                VariantDecimal4::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            Variant::Decimal8(d) => convert_to_unscaled_decimal::<Decimal64Type, Decimal32Type>(
-                d.integer(),
-                VariantDecimal8::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            Variant::Decimal16(d) => convert_to_unscaled_decimal::<Decimal128Type, Decimal32Type>(
-                d.integer(),
-                VariantDecimal16::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            _ => None,
-        }
-    }
-}
-
-impl ShredDecimalVariant for Decimal64Type {
-    fn shred_variant(value: &Variant<'_, '_>, precision: u8, scale: i8) -> Option<Self::Native> {
-        match *value {
-            Variant::Int8(i) => convert_to_unscaled_decimal::<Decimal64Type, Decimal64Type>(
-                i as i64,
-                VariantDecimal8::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int16(i) => convert_to_unscaled_decimal::<Decimal64Type, Decimal64Type>(
-                i as i64,
-                VariantDecimal8::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int32(i) => convert_to_unscaled_decimal::<Decimal64Type, Decimal64Type>(
-                i as i64,
-                VariantDecimal8::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int64(i) => convert_to_unscaled_decimal::<Decimal64Type, Decimal64Type>(
-                i,
-                VariantDecimal8::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Decimal4(d) => convert_to_unscaled_decimal::<Decimal32Type, Decimal64Type>(
-                d.integer(),
-                VariantDecimal4::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            Variant::Decimal8(d) => convert_to_unscaled_decimal::<Decimal64Type, Decimal64Type>(
-                d.integer(),
-                VariantDecimal8::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            Variant::Decimal16(d) => convert_to_unscaled_decimal::<Decimal128Type, Decimal64Type>(
-                d.integer(),
-                VariantDecimal16::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            _ => None,
-        }
-    }
-}
-
-impl ShredDecimalVariant for Decimal128Type {
-    fn shred_variant(value: &Variant<'_, '_>, precision: u8, scale: i8) -> Option<Self::Native> {
-        match *value {
-            Variant::Int8(i) => convert_to_unscaled_decimal::<Decimal128Type, Decimal128Type>(
-                i as i128,
-                VariantDecimal4::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int16(i) => convert_to_unscaled_decimal::<Decimal128Type, Decimal128Type>(
-                i as i128,
-                VariantDecimal4::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int32(i) => convert_to_unscaled_decimal::<Decimal128Type, Decimal128Type>(
-                i as i128,
-                VariantDecimal4::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Int64(i) => convert_to_unscaled_decimal::<Decimal128Type, Decimal128Type>(
-                i as i128,
-                VariantDecimal4::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            ),
-            Variant::Decimal4(d) => convert_to_unscaled_decimal::<Decimal32Type, Decimal128Type>(
-                d.integer(),
-                VariantDecimal4::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            Variant::Decimal8(d) => convert_to_unscaled_decimal::<Decimal64Type, Decimal128Type>(
-                d.integer(),
-                VariantDecimal8::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            Variant::Decimal16(d) => convert_to_unscaled_decimal::<Decimal128Type, Decimal128Type>(
-                d.integer(),
-                VariantDecimal16::MAX_PRECISION,
-                d.scale() as i8,
-                precision,
-                scale,
-            ),
-            _ => None,
-        }
-    }
-}
-
-impl ShredDecimalVariant for Decimal256Type {
-    fn shred_variant(_value: &Variant<'_, '_>, _precision: u8, _scale: i8) -> Option<Self::Native> {
-        None // always return none because we'll never shred to decimal256
-    }
 }
 
 pub(crate) fn variant_to_boolean(

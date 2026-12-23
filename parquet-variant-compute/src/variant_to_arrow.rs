@@ -7,9 +7,9 @@ use crate::shred_variant::{
     make_variant_to_shredded_variant_arrow_row_builder,
 };
 use crate::type_conversion::{
-    PrimitiveFromVariant, ShredDecimalVariant, TimestampFromVariant, VariantCastMode,
-    shred_variant_to_unscaled_decimal, variant_cast_with_options, variant_to_boolean,
-    variant_to_unscaled_decimal, write_variant_to_string,
+    PrimitiveFromVariant, TimestampFromVariant, VariantCastMode, shred_variant_to_unscaled_decimal,
+    variant_cast_with_options, variant_to_boolean, variant_to_unscaled_decimal,
+    write_variant_to_string,
 };
 use crate::variant_array::ShreddedVariantFieldArray;
 use crate::{VariantArray, VariantValueArrayBuilder};
@@ -1352,7 +1352,7 @@ where
 
 impl<'a, T> VariantToDecimalArrowRowBuilder<'a, T>
 where
-    T: ShredDecimalVariant,
+    T: DecimalType,
     T::Native: DecimalCast,
 {
     fn new(

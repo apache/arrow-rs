@@ -766,13 +766,14 @@ mod tests {
     use crate::VariantArrayBuilder;
     use crate::variant_array::{all_null_value_column, binary_array_value, variant_from_arrays_at};
     use arrow::array::{
-        Array, BinaryViewArray, Decimal32Array, Decimal64Array, Decimal128Array,
+        Array, AsArray, BinaryViewArray, Decimal32Array, Decimal64Array, Decimal128Array,
         FixedSizeBinaryArray, Float64Array, GenericListArray, GenericListViewArray, Int64Array,
         LargeBinaryArray, LargeStringArray, ListArray, ListLikeArray, OffsetSizeTrait,
         PrimitiveArray, StringArray, StructArray,
     };
     use arrow::datatypes::{
-        ArrowPrimitiveType, DataType, Field, Fields, Int64Type, TimeUnit, UnionFields, UnionMode,
+        ArrowPrimitiveType, DataType, Decimal32Type, Decimal128Type, Field, Fields, Int64Type,
+        TimeUnit, UnionFields, UnionMode,
     };
     use arrow_schema::IntervalUnit;
     use chrono::{DateTime, NaiveDate, NaiveTime};
@@ -2823,6 +2824,41 @@ mod tests {
             expected_array,
             6,
             0
+        );
+    }
+
+    #[test]
+    fn test_shredding_integers_to_decimal_checks_precision() {
+        let input = VariantArray::from_iter([
+            Variant::Int32(999_999_999),
+            Variant::Int32(1_000_000_000),
+            Variant::Int64(-1_000_000_000),
+            Variant::Int64(i64::MAX),
+        ]);
+
+        // Values wider than the target precision stay in `value`
+        let result = shred_variant(&input, &DataType::Decimal32(9, 0)).unwrap();
+        let typed_value = result.typed_value_column().unwrap();
+        assert_eq!(
+            typed_value.as_primitive::<Decimal32Type>(),
+            &Decimal32Array::from(vec![Some(999_999_999), None, None, None])
+                .with_precision_and_scale(9, 0)
+                .unwrap()
+        );
+        assert_eq!(result.value(1), Variant::Int32(1_000_000_000));
+
+        let result = shred_variant(&input, &DataType::Decimal128(19, 0)).unwrap();
+        let typed_value = result.typed_value_column().unwrap();
+        assert_eq!(
+            typed_value.as_primitive::<Decimal128Type>(),
+            &Decimal128Array::from(vec![
+                999_999_999,
+                1_000_000_000,
+                -1_000_000_000,
+                i64::MAX.into()
+            ])
+            .with_precision_and_scale(19, 0)
+            .unwrap()
         );
     }
 
