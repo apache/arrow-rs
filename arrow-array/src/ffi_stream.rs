@@ -121,6 +121,8 @@ unsafe extern "C" fn release_stream(stream: *mut FFI_ArrowArrayStream) {
 
 struct StreamPrivateData {
     batch_reader: Box<dyn RecordBatchReader + Send>,
+    // Kept so that `get_next` checks against the schema that `get_schema` exports
+    schema: SchemaRef,
     last_error: Option<CString>,
 }
 
@@ -164,6 +166,7 @@ impl FFI_ArrowArrayStream {
     /// Creates a new [`FFI_ArrowArrayStream`].
     pub fn new(batch_reader: Box<dyn RecordBatchReader + Send>) -> Self {
         let private_data = Box::new(StreamPrivateData {
+            schema: batch_reader.schema(),
             batch_reader,
             last_error: None,
         });
@@ -327,9 +330,8 @@ impl ExportedArrayStream {
 
     pub fn get_schema(&mut self, out: *mut FFI_ArrowSchema) -> i32 {
         let private_data = self.get_private_data();
-        let reader = &private_data.batch_reader;
 
-        let schema = FFI_ArrowSchema::try_from(reader.schema().as_ref());
+        let schema = FFI_ArrowSchema::try_from(private_data.schema.as_ref());
 
         match schema {
             Ok(schema) => {
@@ -350,10 +352,9 @@ impl ExportedArrayStream {
         let private_data = self.get_private_data();
         let reader = &mut private_data.batch_reader;
 
-        let schema = reader.schema();
         let next = reader
             .next()
-            .map(|result| check_batch_types(result?, &schema));
+            .map(|result| check_batch_types(result?, &private_data.schema));
 
         match next {
             None => {
@@ -384,16 +385,14 @@ impl ExportedArrayStream {
     }
 }
 
-// The consumer reads each array with the types of the stream schema, so other
-// types would be read out of bounds
+// The consumer reads each column with the type in the stream schema, so a column
+// laid out differently would be read out of bounds
 fn check_batch_types(batch: RecordBatch, schema: &Schema) -> Result<RecordBatch> {
-    let (expected, actual) = (schema.fields(), batch.schema_ref().fields());
-    let matches = expected.len() == actual.len()
-        && expected.iter().zip(actual).all(|(expected, actual)| {
-            let (expected, actual) = (expected.data_type(), actual.data_type());
-            // `contains` allows stricter nullability, `equals_datatype` other nested names
-            expected.contains(actual) || expected.equals_datatype(actual)
-        });
+    let fields = schema.fields();
+    let mut matches = fields.len() == batch.num_columns();
+    for (field, column) in fields.iter().zip(batch.columns()) {
+        matches = matches && same_layout(field.data_type(), column.data_type())?;
+    }
     if !matches {
         return Err(ArrowError::SchemaError(format!(
             "batch schema {} does not match stream schema {schema}",
@@ -401,6 +400,29 @@ fn check_batch_types(batch: RecordBatch, schema: &Schema) -> Result<RecordBatch>
         )));
     }
     Ok(batch)
+}
+
+fn same_layout(expected: &DataType, actual: &DataType) -> Result<bool> {
+    if expected == actual {
+        return Ok(true);
+    }
+    let expected = FFI_ArrowSchema::try_from(expected)?;
+    let actual = FFI_ArrowSchema::try_from(actual)?;
+    Ok(same_formats(&expected, &actual))
+}
+
+// Format strings carry types, sizes and union type ids, but no names or nullability
+fn same_formats(expected: &FFI_ArrowSchema, actual: &FFI_ArrowSchema) -> bool {
+    expected.format() == actual.format()
+        && expected.children().count() == actual.children().count()
+        && expected
+            .children()
+            .zip(actual.children())
+            .all(|(expected, actual)| same_formats(expected, actual))
+        && match (expected.dictionary(), actual.dictionary()) {
+            (Some(expected), Some(actual)) => same_formats(expected, actual),
+            (expected, actual) => expected.is_none() && actual.is_none(),
+        }
 }
 
 fn get_error_code(err: &ArrowError) -> i32 {
@@ -655,11 +677,12 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    use arrow_schema::Field;
+    use arrow_schema::{Field, UnionFields, UnionMode};
 
     use crate::array::{Int32Array, StringArray};
     use crate::ffi::from_ffi;
-    use std::sync::atomic::Ordering;
+    use crate::new_empty_array;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct TestRecordBatchReader {
         schema: SchemaRef,
@@ -795,24 +818,82 @@ mod tests {
 
     #[test]
     fn test_export_rejects_batch_of_other_types() {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "c",
-            DataType::LargeUtf8,
-            true,
-        )]));
+        let schema = |data_type| Arc::new(Schema::new(vec![Field::new("c", data_type, true)]));
         let array = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("c", array.clone())]).unwrap();
         let extra = RecordBatch::try_from_iter([("c", array.clone()), ("d", array)]).unwrap();
 
-        for batch in [batch, extra] {
+        // A batch can hold a union column listing its fields in another order than its schema
+        let union = |ids: [i8; 2]| {
+            let types = [DataType::Int32, DataType::Utf8];
+            let fields =
+                ids.map(|id| Field::new(format!("f{id}"), types[id as usize].clone(), true));
+            DataType::Union(
+                UnionFields::try_new(ids, fields).unwrap(),
+                UnionMode::Sparse,
+            )
+        };
+        let reordered = RecordBatch::try_new_with_options(
+            schema(union([0, 1])),
+            vec![new_empty_array(&union([1, 0]))],
+            &RecordBatchOptions::new().with_match_field_names(false),
+        )
+        .unwrap();
+
+        for (schema, batch) in [
+            (schema(DataType::LargeUtf8), batch),
+            (schema(DataType::Utf8), extra),
+            (schema(union([0, 1])), reordered),
+        ] {
             let iter = Box::new(vec![Ok(batch)].into_iter()) as _;
-            let reader = Box::new(TestRecordBatchReader::new(schema.clone(), iter));
+            let reader = Box::new(TestRecordBatchReader::new(schema, iter));
             let stream = FFI_ArrowArrayStream::new(reader);
             let mut imported = RecordBatchStreamReader::try_new(stream).unwrap();
 
             let err = imported.next().unwrap().unwrap_err().to_string();
             assert!(err.contains("does not match stream schema"), "{err}");
         }
+    }
+
+    #[test]
+    fn test_export_checks_batches_against_exported_schema() {
+        // Reports the schema of its batch from the second call on
+        struct ChangingReader {
+            batch: RecordBatch,
+            asked: AtomicBool,
+        }
+
+        impl Iterator for ChangingReader {
+            type Item = Result<RecordBatch>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                Some(Ok(self.batch.clone()))
+            }
+        }
+
+        impl RecordBatchReader for ChangingReader {
+            fn schema(&self) -> SchemaRef {
+                if self.asked.swap(true, Ordering::SeqCst) {
+                    return self.batch.schema();
+                }
+                Arc::new(Schema::new(vec![Field::new(
+                    "c",
+                    DataType::LargeUtf8,
+                    true,
+                )]))
+            }
+        }
+
+        let array = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+        let reader = Box::new(ChangingReader {
+            batch: RecordBatch::try_from_iter([("c", array)]).unwrap(),
+            asked: AtomicBool::new(false),
+        });
+        let stream = FFI_ArrowArrayStream::new(reader);
+        let mut imported = RecordBatchStreamReader::try_new(stream).unwrap();
+
+        let err = imported.next().unwrap().unwrap_err().to_string();
+        assert!(err.contains("does not match stream schema"), "{err}");
     }
 
     #[test]
