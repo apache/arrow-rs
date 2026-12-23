@@ -11,17 +11,17 @@ use arrow_array::types::{
 };
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float16Array, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, PrimitiveArray, StringArray,
+    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow_buffer::{BooleanBuffer, NullBuffer};
+use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow_cast::display::FormatOptions;
 use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options, f64_to_f16};
-use arrow_schema::DataType;
 use arrow_schema::DataType::{
     Boolean, Float16, Float32, Float64, Int8, Int16, Int32, Int64, LargeUtf8, UInt8, UInt16,
     UInt32, UInt64, Utf8, Utf8View,
 };
+use arrow_schema::{ArrowError, DataType};
 use half::f16;
 
 #[test]
@@ -1596,4 +1596,463 @@ where
         }
     }
     v
+}
+
+trait TestInt: Copy + Default + PartialEq + std::fmt::Debug {
+    fn from_i128(v: i128) -> Option<Self>;
+    fn to_i128(self) -> i128;
+    fn arbitrary(seed: u64) -> Self;
+    fn min_i128() -> i128;
+    fn max_i128() -> i128;
+}
+
+macro_rules! impl_test_int {
+    ($t:ty, $arbitrary:expr) => {
+        impl TestInt for $t {
+            fn from_i128(v: i128) -> Option<Self> {
+                <$t>::try_from(v).ok()
+            }
+
+            fn to_i128(self) -> i128 {
+                self as i128
+            }
+
+            fn arbitrary(seed: u64) -> Self {
+                ($arbitrary)(seed)
+            }
+
+            fn min_i128() -> i128 {
+                <$t>::MIN as i128
+            }
+
+            fn max_i128() -> i128 {
+                <$t>::MAX as i128
+            }
+        }
+    };
+}
+
+impl_test_int!(u8, |seed: u64| seed as u8);
+impl_test_int!(u16, |seed: u64| seed as u16);
+impl_test_int!(u32, |seed: u64| seed as u32);
+impl_test_int!(u64, |seed: u64| seed);
+impl_test_int!(i8, |seed: u64| seed as i8);
+impl_test_int!(i16, |seed: u64| seed as i16);
+impl_test_int!(i32, |seed: u64| seed as i32);
+impl_test_int!(i64, |seed: u64| seed as i64);
+
+struct TestRng(u64);
+
+impl TestRng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+}
+
+fn make_test_array<F: ArrowPrimitiveType>(
+    values: Vec<F::Native>,
+    valid: Option<Vec<bool>>,
+) -> PrimitiveArray<F> {
+    let nulls = valid.map(|valid| NullBuffer::new(BooleanBuffer::from(valid.as_slice())));
+    PrimitiveArray::new(ScalarBuffer::from(values), nulls)
+}
+
+fn edge_values<F, T>(in_range: &impl Fn(F::Native) -> bool) -> Vec<F::Native>
+where
+    F: ArrowPrimitiveType,
+    T: ArrowPrimitiveType,
+    F::Native: TestInt,
+    T::Native: TestInt,
+{
+    let s_min = F::Native::min_i128();
+    let s_max = F::Native::max_i128();
+    let t_min = T::Native::min_i128();
+    let t_max = T::Native::max_i128();
+    let candidates = [
+        s_min,
+        s_min.saturating_add(1),
+        s_max.saturating_sub(1),
+        s_max,
+        t_min.saturating_sub(1),
+        t_min,
+        t_min.saturating_add(1),
+        t_min / 2,
+        t_max / 2,
+        t_max.saturating_sub(1),
+        t_max,
+        t_max.saturating_add(1),
+        -129,
+        -128,
+        -127,
+        -1,
+        0,
+        1,
+        126,
+        127,
+        128,
+        255,
+        256,
+        32_767,
+        32_768,
+        65_535,
+        65_536,
+    ];
+    let mut values = Vec::new();
+    for value in candidates {
+        if let Some(value) = F::Native::from_i128(value) {
+            values.push(value);
+        }
+    }
+    for seed in 0..64u64 {
+        values.push(F::Native::arbitrary(
+            seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        ));
+    }
+    assert!(values.iter().any(|v| !in_range(*v)));
+    values
+}
+
+fn check_cast_result<F, T>(
+    label: &str,
+    array: &PrimitiveArray<F>,
+    safe: bool,
+    in_range: impl Fn(F::Native) -> bool,
+) where
+    F: ArrowPrimitiveType,
+    T: ArrowPrimitiveType,
+    F::Native: TestInt,
+    T::Native: TestInt,
+{
+    let options = CastOptions {
+        safe,
+        ..Default::default()
+    };
+    let result = cast_with_options(array, &T::DATA_TYPE, &options);
+
+    let mut expected_values = vec![T::Native::default(); array.len()];
+    let mut expected_valid = vec![true; array.len()];
+    let mut first_error: Option<F::Native> = None;
+    for i in 0..array.len() {
+        if array.is_null(i) {
+            expected_valid[i] = false;
+            continue;
+        }
+        let value = array.value(i);
+        if in_range(value) {
+            expected_values[i] = T::Native::from_i128(value.to_i128()).unwrap();
+        } else if safe {
+            expected_valid[i] = false;
+        } else {
+            first_error = Some(value);
+            break;
+        }
+    }
+
+    if let Some(value) = first_error {
+        let expected = format!("Can't cast value {value:?} to type {}", T::DATA_TYPE);
+        match result {
+            Err(ArrowError::CastError(message)) => {
+                assert_eq!(message, expected, "{label} safe={safe}");
+            }
+            Err(other) => panic!("{label} safe={safe}: unexpected error {other:?}"),
+            Ok(_) => panic!("{label} safe={safe}: expected error but cast succeeded"),
+        }
+        return;
+    }
+
+    let actual = result.unwrap_or_else(|e| panic!("{label} safe={safe}: unexpected error {e:?}"));
+    let actual = actual.as_primitive::<T>();
+    let expected_nulls = expected_valid.iter().filter(|valid| !**valid).count();
+    assert_eq!(actual.len(), array.len(), "{label} safe={safe}: length");
+    assert_eq!(
+        actual.null_count(),
+        expected_nulls,
+        "{label} safe={safe}: null_count"
+    );
+    for i in 0..array.len() {
+        assert_eq!(
+            actual.is_valid(i),
+            expected_valid[i],
+            "{label} safe={safe}: validity at {i}"
+        );
+        if expected_valid[i] {
+            assert_eq!(
+                actual.value(i),
+                expected_values[i],
+                "{label} safe={safe}: value at {i}"
+            );
+        }
+    }
+}
+
+fn check_array_both_modes<F, T>(
+    label: &str,
+    array: &PrimitiveArray<F>,
+    in_range: &impl Fn(F::Native) -> bool,
+) where
+    F: ArrowPrimitiveType,
+    T: ArrowPrimitiveType,
+    F::Native: TestInt,
+    T::Native: TestInt,
+{
+    check_cast_result::<F, T>(label, array, true, in_range);
+    check_cast_result::<F, T>(label, array, false, in_range);
+}
+
+fn check_integer_pair<F, T>(name: &str, in_range: impl Fn(F::Native) -> bool)
+where
+    F: ArrowPrimitiveType,
+    T: ArrowPrimitiveType,
+    F::Native: TestInt,
+    T::Native: TestInt,
+{
+    let edges = edge_values::<F, T>(&in_range);
+    let invalid1 = *edges.iter().find(|v| !in_range(**v)).unwrap();
+    let invalid2 = edges
+        .iter()
+        .copied()
+        .find(|&v| !in_range(v) && v != invalid1)
+        .unwrap_or(invalid1);
+    let zero = F::Native::from_i128(0).unwrap();
+
+    let no_nulls = make_test_array::<F>(edges.clone(), None);
+    check_array_both_modes::<F, T>(&format!("{name} edges"), &no_nulls, &in_range);
+
+    let valid: Vec<bool> = (0..edges.len()).map(|i| i % 3 != 0).collect();
+    let mut values = edges.clone();
+    for (value, &valid) in values.iter_mut().zip(&valid) {
+        if !valid {
+            *value = invalid1;
+        }
+    }
+    let with_nulls = make_test_array::<F>(values, Some(valid));
+    check_array_both_modes::<F, T>(&format!("{name} edges_with_nulls"), &with_nulls, &in_range);
+
+    let null_only: Vec<bool> = (0..137).map(|i| i % 10 != 0).collect();
+    let values = (0..137)
+        .map(|i| if null_only[i] { zero } else { invalid1 })
+        .collect();
+    let null_only = make_test_array::<F>(values, Some(null_only));
+    check_array_both_modes::<F, T>(&format!("{name} null_slot_overflow"), &null_only, &in_range);
+
+    let all_null_values = (0..130)
+        .map(|i| if i % 2 == 0 { invalid1 } else { invalid2 })
+        .collect();
+    let all_null = make_test_array::<F>(all_null_values, Some(vec![false; 130]));
+    check_array_both_modes::<F, T>(&format!("{name} all_null"), &all_null, &in_range);
+    let all_null_zero = make_test_array::<F>(vec![zero; 130], Some(vec![false; 130]));
+    check_array_both_modes::<F, T>(&format!("{name} all_null_zero"), &all_null_zero, &in_range);
+
+    let dense_valid: Vec<bool> = (0..131).map(|i| i % 10 != 1).collect();
+    let dense_values = (0..131)
+        .map(|i| if dense_valid[i] { invalid1 } else { invalid2 })
+        .collect();
+    let dense = make_test_array::<F>(dense_values, Some(dense_valid));
+    check_array_both_modes::<F, T>(&format!("{name} dense_overflow"), &dense, &in_range);
+
+    let mut first_values = vec![zero; 130];
+    let mut first_valid = vec![true; 130];
+    first_values[5] = invalid2;
+    first_valid[5] = false;
+    first_values[10] = invalid1;
+    first_values[20] = invalid2;
+    let first = make_test_array::<F>(first_values, Some(first_valid));
+    check_array_both_modes::<F, T>(&format!("{name} first_error_order"), &first, &in_range);
+
+    for &len in &[
+        0usize, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 129, 511, 512, 513,
+    ] {
+        let values: Vec<F::Native> = (0..len).map(|i| edges[i % edges.len()]).collect();
+        let array = make_test_array::<F>(values, None);
+        check_array_both_modes::<F, T>(&format!("{name} len_{len}"), &array, &in_range);
+    }
+
+    let empty = make_test_array::<F>(Vec::new(), None);
+    check_array_both_modes::<F, T>(&format!("{name} empty"), &empty, &in_range);
+    let empty_nulls = make_test_array::<F>(Vec::new(), Some(Vec::new()));
+    check_array_both_modes::<F, T>(&format!("{name} empty_nulls"), &empty_nulls, &in_range);
+
+    let mut rng = TestRng::new(0x12857 ^ name.len() as u64);
+    for distribution in [10u64, 50, 90] {
+        let len = 257;
+        let valid: Vec<bool> = (0..len).map(|_| rng.next() % 100 >= distribution).collect();
+        let values: Vec<F::Native> = (0..len)
+            .map(|_| match rng.next() % 4 {
+                0 => invalid1,
+                1 => invalid2,
+                2 => zero,
+                _ => edges[(rng.next() as usize) % edges.len()],
+            })
+            .collect();
+        let array = make_test_array::<F>(values, Some(valid));
+        check_array_both_modes::<F, T>(
+            &format!("{name} random_nulls_{distribution}"),
+            &array,
+            &in_range,
+        );
+    }
+
+    let parent_len = 400;
+    let parent_valid: Vec<bool> = (0..parent_len).map(|i| i % 10 != 0).collect();
+    let parent_values: Vec<F::Native> = (0..parent_len)
+        .map(|i| match i % 7 {
+            0 => invalid1,
+            1 => invalid2,
+            _ => edges[i % edges.len()],
+        })
+        .collect();
+    let parent = make_test_array::<F>(parent_values, Some(parent_valid));
+    for &(offset, len) in &[
+        (1usize, 70usize),
+        (3, 300),
+        (7, 65),
+        (8, 64),
+        (63, 70),
+        (64, 300),
+        (65, 300),
+        (1, 0),
+        (399, 1),
+    ] {
+        let sliced = parent.slice(offset, len);
+        check_array_both_modes::<F, T>(
+            &format!("{name} sliced_{offset}_{len}"),
+            &sliced,
+            &in_range,
+        );
+    }
+    let parent_all_valid = make_test_array::<F>(vec![zero; 200], Some(vec![true; 200]));
+    check_array_both_modes::<F, T>(
+        &format!("{name} sliced_all_valid"),
+        &parent_all_valid.slice(65, 70),
+        &in_range,
+    );
+    let parent_all_null = make_test_array::<F>(vec![invalid1; 200], Some(vec![false; 200]));
+    check_array_both_modes::<F, T>(
+        &format!("{name} sliced_all_null"),
+        &parent_all_null.slice(63, 70),
+        &in_range,
+    );
+
+    for pos in 0..300 {
+        let mut values = vec![zero; 300];
+        values[pos] = invalid1;
+        let array = make_test_array::<F>(values, None);
+        check_array_both_modes::<F, T>(
+            &format!("{name} single_invalid_pos_{pos}"),
+            &array,
+            &in_range,
+        );
+    }
+}
+
+#[test]
+fn test_fallible_integer_cast_matrix() {
+    check_integer_pair::<UInt8Type, Int8Type>("u8_to_i8", |v: u8| i8::try_from(v).is_ok());
+    check_integer_pair::<UInt16Type, UInt8Type>("u16_to_u8", |v: u16| u8::try_from(v).is_ok());
+    check_integer_pair::<UInt16Type, Int8Type>("u16_to_i8", |v: u16| i8::try_from(v).is_ok());
+    check_integer_pair::<UInt16Type, Int16Type>("u16_to_i16", |v: u16| i16::try_from(v).is_ok());
+    check_integer_pair::<UInt32Type, UInt8Type>("u32_to_u8", |v: u32| u8::try_from(v).is_ok());
+    check_integer_pair::<UInt32Type, UInt16Type>("u32_to_u16", |v: u32| u16::try_from(v).is_ok());
+    check_integer_pair::<UInt32Type, Int8Type>("u32_to_i8", |v: u32| i8::try_from(v).is_ok());
+    check_integer_pair::<UInt32Type, Int16Type>("u32_to_i16", |v: u32| i16::try_from(v).is_ok());
+    check_integer_pair::<UInt32Type, Int32Type>("u32_to_i32", |v: u32| i32::try_from(v).is_ok());
+    check_integer_pair::<UInt64Type, UInt8Type>("u64_to_u8", |v: u64| u8::try_from(v).is_ok());
+    check_integer_pair::<UInt64Type, UInt16Type>("u64_to_u16", |v: u64| u16::try_from(v).is_ok());
+    check_integer_pair::<UInt64Type, UInt32Type>("u64_to_u32", |v: u64| u32::try_from(v).is_ok());
+    check_integer_pair::<UInt64Type, Int8Type>("u64_to_i8", |v: u64| i8::try_from(v).is_ok());
+    check_integer_pair::<UInt64Type, Int16Type>("u64_to_i16", |v: u64| i16::try_from(v).is_ok());
+    check_integer_pair::<UInt64Type, Int32Type>("u64_to_i32", |v: u64| i32::try_from(v).is_ok());
+    check_integer_pair::<UInt64Type, Int64Type>("u64_to_i64", |v: u64| i64::try_from(v).is_ok());
+    check_integer_pair::<Int8Type, UInt8Type>("i8_to_u8", |v: i8| u8::try_from(v).is_ok());
+    check_integer_pair::<Int8Type, UInt16Type>("i8_to_u16", |v: i8| u16::try_from(v).is_ok());
+    check_integer_pair::<Int8Type, UInt32Type>("i8_to_u32", |v: i8| u32::try_from(v).is_ok());
+    check_integer_pair::<Int8Type, UInt64Type>("i8_to_u64", |v: i8| u64::try_from(v).is_ok());
+    check_integer_pair::<Int16Type, UInt8Type>("i16_to_u8", |v: i16| u8::try_from(v).is_ok());
+    check_integer_pair::<Int16Type, UInt16Type>("i16_to_u16", |v: i16| u16::try_from(v).is_ok());
+    check_integer_pair::<Int16Type, UInt32Type>("i16_to_u32", |v: i16| u32::try_from(v).is_ok());
+    check_integer_pair::<Int16Type, UInt64Type>("i16_to_u64", |v: i16| u64::try_from(v).is_ok());
+    check_integer_pair::<Int16Type, Int8Type>("i16_to_i8", |v: i16| i8::try_from(v).is_ok());
+    check_integer_pair::<Int32Type, UInt8Type>("i32_to_u8", |v: i32| u8::try_from(v).is_ok());
+    check_integer_pair::<Int32Type, UInt16Type>("i32_to_u16", |v: i32| u16::try_from(v).is_ok());
+    check_integer_pair::<Int32Type, UInt32Type>("i32_to_u32", |v: i32| u32::try_from(v).is_ok());
+    check_integer_pair::<Int32Type, UInt64Type>("i32_to_u64", |v: i32| u64::try_from(v).is_ok());
+    check_integer_pair::<Int32Type, Int8Type>("i32_to_i8", |v: i32| i8::try_from(v).is_ok());
+    check_integer_pair::<Int32Type, Int16Type>("i32_to_i16", |v: i32| i16::try_from(v).is_ok());
+    check_integer_pair::<Int64Type, UInt8Type>("i64_to_u8", |v: i64| u8::try_from(v).is_ok());
+    check_integer_pair::<Int64Type, UInt16Type>("i64_to_u16", |v: i64| u16::try_from(v).is_ok());
+    check_integer_pair::<Int64Type, UInt32Type>("i64_to_u32", |v: i64| u32::try_from(v).is_ok());
+    check_integer_pair::<Int64Type, UInt64Type>("i64_to_u64", |v: i64| u64::try_from(v).is_ok());
+    check_integer_pair::<Int64Type, Int8Type>("i64_to_i8", |v: i64| i8::try_from(v).is_ok());
+    check_integer_pair::<Int64Type, Int16Type>("i64_to_i16", |v: i64| i16::try_from(v).is_ok());
+    check_integer_pair::<Int64Type, Int32Type>("i64_to_i32", |v: i64| i32::try_from(v).is_ok());
+}
+
+#[test]
+fn test_strict_error_after_null_slot_overflow_across_chunks() {
+    // A null-slot overflow in an earlier chunk (including local slot 6) must not
+    // hide a valid failure in a later chunk, and its stored error value must be
+    // the first valid failing value, not the null-slot payload.
+    let mut values = vec![0i64; 300];
+    let mut valid = vec![true; 300];
+    for p in [0usize, 6, 63, 128, 200] {
+        valid[p] = false;
+        values[p] = 4_000_000_000;
+    }
+    values[70] = 3_000_000_000;
+    values[80] = 5_000_000_000;
+    let array = PrimitiveArray::<Int64Type>::new(
+        ScalarBuffer::from(values),
+        Some(NullBuffer::new(BooleanBuffer::from(valid.as_slice()))),
+    );
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let expect_error = |array: &PrimitiveArray<Int64Type>| match cast_with_options(
+        array,
+        &DataType::Int32,
+        &options,
+    ) {
+        Err(ArrowError::CastError(message)) => {
+            assert_eq!(message, "Can't cast value 3000000000 to type Int32")
+        }
+        other => panic!("unexpected result: {other:?}"),
+    };
+    expect_error(&array);
+
+    // Slice with a nonzero value/bitmap offset keeps null-slot exclusion and
+    // first-valid-error ordering.
+    let sliced = array.slice(69, 100);
+    expect_error(&sliced);
+
+    // Strict success when every out-of-range value is under a null slot across
+    // multiple chunks, including a remainder chunk and a nonzero slice offset.
+    let mut values = vec![0i64; 200];
+    let mut valid = vec![true; 200];
+    for p in (3..200).step_by(17) {
+        valid[p] = false;
+        values[p] = 4_000_000_000;
+    }
+    let array = PrimitiveArray::<Int64Type>::new(
+        ScalarBuffer::from(values),
+        Some(NullBuffer::new(BooleanBuffer::from(valid.as_slice()))),
+    );
+    let out = cast_with_options(&array, &DataType::Int32, &options).unwrap();
+    let out = out.as_primitive::<Int32Type>();
+    assert_eq!(out.len(), 200);
+    assert_eq!(out.null_count(), array.null_count());
+
+    let sliced = array.slice(3, 150);
+    let out = cast_with_options(&sliced, &DataType::Int32, &options).unwrap();
+    assert_eq!(out.len(), 150);
+    assert_eq!(out.null_count(), sliced.null_count());
 }

@@ -5,8 +5,266 @@
 //! Cast support for numeric and boolean arrays.
 
 use crate::cast::*;
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
+
+/// Uniform cast between two integer types, with an exact range check matching
+/// [`num_cast`]. The wrapping conversion is only observed for slots that are
+/// null in the output (input null slots or out-of-range values in safe mode).
+pub(crate) trait IntCastTo<O>: Copy {
+    fn wrapping_cast(self) -> O;
+    fn in_range(self) -> bool;
+}
+
+macro_rules! int_cast_checked {
+    ($from:ty, $to:ty) => {
+        impl IntCastTo<$to> for $from {
+            #[inline(always)]
+            fn wrapping_cast(self) -> $to {
+                self as $to
+            }
+
+            #[inline(always)]
+            fn in_range(self) -> bool {
+                <$to>::try_from(self).is_ok()
+            }
+        }
+    };
+}
+
+macro_rules! impl_int_cast_category {
+    ($macro:ident, $($from:ty => $to:ty),* $(,)?) => {$(
+        $macro!($from, $to);
+    )*};
+}
+
+impl_int_cast_category! {
+    int_cast_checked,
+    i16 => i8,
+    i32 => i8, i32 => i16,
+    i64 => i8, i64 => i16, i64 => i32,
+    i8 => u8, i8 => u16, i8 => u32, i8 => u64,
+    i16 => u8, i16 => u16, i16 => u32, i16 => u64,
+    i32 => u8, i32 => u16, i32 => u32, i32 => u64,
+    i64 => u8, i64 => u16, i64 => u32, i64 => u64,
+    u8 => i8,
+    u16 => i8, u16 => i16, u16 => u8,
+    u32 => i8, u32 => i16, u32 => i32,
+    u32 => u8, u32 => u16,
+    u64 => i8, u64 => i16, u64 => i32, u64 => i64,
+    u64 => u8, u64 => u16, u64 => u32,
+}
+
+/// Number of slots per chunk in the fallible integer cast fast path.
+///
+/// A 64-element chunk is large enough for LLVM to vectorize the conversion
+/// and range checks, and small enough to keep chunk flag propagation simple.
+const FALLIBLE_INTEGER_CHUNK: usize = 64;
+
+/// Formats a strict integer cast failure with the same text as [`num_cast`]
+/// callers historically produced.
+#[cold]
+fn cast_integer_error<T: std::fmt::Debug, TO: ArrowPrimitiveType>(value: T) -> ArrowError {
+    ArrowError::CastError(format!(
+        "Can't cast value {value:?} to type {}",
+        TO::DATA_TYPE
+    ))
+}
+
+/// Original fallible numeric cast kernels, used for fallback and all-null/empty
+/// cases.
+#[inline]
+fn cast_fallible_integer_slow<FROM, TO>(
+    from: &PrimitiveArray<FROM>,
+    safe: bool,
+) -> Result<PrimitiveArray<TO>, ArrowError>
+where
+    FROM: ArrowPrimitiveType,
+    TO: ArrowPrimitiveType,
+    FROM::Native: NumCast + NumericNative,
+    TO::Native: NumCast + NumericNative,
+{
+    if safe {
+        Ok(from.unary_opt(num_cast))
+    } else {
+        from.try_unary(|v| num_cast(v).ok_or_else(|| cast_integer_error::<_, TO>(v)))
+    }
+}
+
+/// On portable x86-64 builds without AVX2, the existing safe kernel is faster
+/// for 64-bit sources cast to 8/16-bit targets and for signed 8/16-bit sources
+/// cast to `u64`. Keep that path rather than regressing those conversions;
+/// AVX2 builds vectorize the new kernel.
+const fn keep_portable_safe_path(from: NumericKind, to: NumericKind) -> bool {
+    if !cfg!(all(target_arch = "x86_64", not(target_feature = "avx2"))) {
+        return false;
+    }
+    (from.bits == 64 && to.bits <= 16) || (from.signed && from.bits <= 16 && to.bits == 64)
+}
+
+/// Fallible integer cast fast path.
+///
+/// Safe mode converts every slot in chunks and keeps an overflow flag without
+/// returning early, only building a range bitmap when a slot was out of range.
+/// Strict mode checks the chunk flag after conversion and reports the first
+/// valid out-of-range value directly; null-only overflow does not fail.
+#[inline]
+fn cast_fallible_integer<FROM, TO>(
+    from: &PrimitiveArray<FROM>,
+    safe: bool,
+) -> Result<PrimitiveArray<TO>, ArrowError>
+where
+    FROM: ArrowPrimitiveType,
+    TO: ArrowPrimitiveType,
+    FROM::Native: NumCast + NumericNative + IntCastTo<TO::Native>,
+    TO::Native: NumCast + NumericNative,
+{
+    let len = from.len();
+    if len == 0 {
+        return cast_fallible_integer_slow::<FROM, TO>(from, safe);
+    }
+    if from.null_count() == len {
+        let values = vec![TO::Native::default(); len];
+        return Ok(PrimitiveArray::new(values.into(), from.nulls().cloned()));
+    }
+    if safe
+        && const {
+            keep_portable_safe_path(
+                <FROM::Native as NumericNative>::KIND,
+                <TO::Native as NumericNative>::KIND,
+            )
+        }
+    {
+        return cast_fallible_integer_slow::<FROM, TO>(from, true);
+    }
+
+    let input_values = from.values();
+    let mut values: Vec<TO::Native> = Vec::with_capacity(len);
+    if safe {
+        let mut overflow = false;
+        for chunk in input_values.chunks(FALLIBLE_INTEGER_CHUNK) {
+            let mut chunk_overflow = false;
+            values.extend(chunk.iter().map(|&v| {
+                chunk_overflow |= !v.in_range();
+                v.wrapping_cast()
+            }));
+            overflow |= chunk_overflow;
+        }
+        if !overflow {
+            return Ok(PrimitiveArray::new(values.into(), from.nulls().cloned()));
+        }
+
+        let nulls = from.nulls();
+        let out_of_range = BooleanBuffer::collect_bool(len, |i| !input_values[i].in_range());
+        if !any_valid_overflow(nulls, &out_of_range) {
+            // Only null slots were out of range.
+            return Ok(PrimitiveArray::new(values.into(), nulls.cloned()));
+        }
+        let in_range = !&out_of_range;
+        let validity = match nulls {
+            Some(nulls) => nulls.inner() & &in_range,
+            None => in_range,
+        };
+        // Existing safe casts leave null slots at Default. Preserve that for the
+        // output slots this path turns null.
+        clear_invalid_slots(&mut values, &validity);
+        let nulls = NullBuffer::new(validity);
+        Ok(PrimitiveArray::new(values.into(), Some(nulls)))
+    } else {
+        let nulls = from.nulls();
+        let validity_chunks = nulls
+            .filter(|nulls| nulls.null_count() > 0)
+            .map(|nulls| nulls.inner().bit_chunks());
+        for (chunk_index, chunk) in input_values.chunks(FALLIBLE_INTEGER_CHUNK).enumerate() {
+            let mut chunk_overflow = false;
+            values.extend(chunk.iter().map(|&v| {
+                chunk_overflow |= !v.in_range();
+                v.wrapping_cast()
+            }));
+            if chunk_overflow {
+                let word = match &validity_chunks {
+                    Some(chunks) if chunk_index < chunks.chunk_len() => chunks.chunk(chunk_index),
+                    Some(chunks) => chunks.remainder_bits(),
+                    None => u64::MAX,
+                };
+                // On AVX2, scan with a branchless mask: null-slot-only overflow
+                // touches every overflowing chunk and a branchy scan is much
+                // slower there. Otherwise keep the early-exit scan; its smaller
+                // setup avoids regressing early errors and generic builds.
+                if cfg!(target_feature = "avx2") {
+                    if let Some(v) = first_valid_overflow::<FROM::Native, TO::Native>(chunk, word) {
+                        return Err(cast_integer_error::<_, TO>(v));
+                    }
+                } else {
+                    for (i, &v) in chunk.iter().enumerate() {
+                        if !v.in_range() && (word & (1u64 << i)) != 0 {
+                            return Err(cast_integer_error::<_, TO>(v));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(PrimitiveArray::new(values.into(), nulls.cloned()))
+    }
+}
+
+/// Returns the first valid out-of-range value in a chunk, if any.
+#[inline(never)]
+fn first_valid_overflow<F, T>(chunk: &[F], valid_bits: u64) -> Option<F>
+where
+    F: IntCastTo<T>,
+{
+    let mut out_of_range_bits = 0u64;
+    for (i, &v) in chunk.iter().enumerate() {
+        out_of_range_bits |= <u64 as From<bool>>::from(!v.in_range()) << i;
+    }
+    let first = out_of_range_bits & valid_bits;
+    (first != 0).then(|| chunk[first.trailing_zeros() as usize])
+}
+
+/// Returns true if any valid row is marked in `out_of_range`.
+fn any_valid_overflow(nulls: Option<&NullBuffer>, out_of_range: &BooleanBuffer) -> bool {
+    match nulls {
+        None => true,
+        Some(nulls) if nulls.null_count() == 0 => true,
+        Some(nulls) if nulls.null_count() == nulls.len() => false,
+        Some(nulls) => nulls
+            .inner()
+            .bit_chunks()
+            .iter_padded()
+            .zip(out_of_range.bit_chunks().iter_padded())
+            .any(|(valid, out_of_range)| valid & out_of_range != 0),
+    }
+}
+
+/// Resets the slots whose bit is unset in `valid` to `T::default()`.
+fn clear_invalid_slots<T: Copy + Default>(values: &mut [T], valid: &BooleanBuffer) {
+    let chunks = valid.bit_chunks();
+    let mut words = chunks
+        .iter()
+        .chain(std::iter::once(chunks.remainder_bits()));
+    // Validity bit chunks each cover 64 slots, independently of the conversion
+    // chunk size.
+    for chunk in values.chunks_mut(64) {
+        let word = words.next().unwrap_or(0);
+        let valid_mask = if chunk.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << chunk.len()) - 1
+        };
+        let mut mask = !word & valid_mask;
+        if mask == valid_mask && valid_mask != 0 {
+            chunk.fill(T::default());
+        } else {
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                chunk[idx] = T::default();
+                mask &= mask - 1;
+            }
+        }
+    }
+}
 
 /// Convert Array into a PrimitiveArray of type, and apply numeric cast
 pub(crate) fn cast_numeric_arrays<FROM, TO>(
@@ -39,6 +297,23 @@ where
             })
         })?
     };
+    Ok(Arc::new(array))
+}
+
+/// Convert an integer array to another integer type, using a fast path for
+/// fallible casts.
+pub(crate) fn cast_integer_arrays<FROM, TO>(
+    from: &dyn Array,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    FROM: ArrowPrimitiveType,
+    TO: ArrowPrimitiveType,
+    FROM::Native: NumCast + NumericNative + IntCastTo<TO::Native>,
+    TO::Native: NumCast + NumericNative,
+{
+    let from = from.as_primitive::<FROM>();
+    let array: PrimitiveArray<TO> = cast_fallible_integer(from, cast_options.safe)?;
     Ok(Arc::new(array))
 }
 
