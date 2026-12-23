@@ -70,7 +70,6 @@ pub struct GenericByteViewBuilder<T: ByteViewType + ?Sized> {
     null_buffer_builder: NullBufferBuilder,
     completed: Vec<Buffer>,
     in_progress: Vec<u8>,
-    current_value: Vec<u8>,
     block_size: BlockSizeGrowthStrategy,
     /// Some if deduplicating strings
     /// map `<string hash> -> <index to the views>`
@@ -92,7 +91,6 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
             null_buffer_builder: NullBufferBuilder::new(capacity),
             completed: vec![],
             in_progress: vec![],
-            current_value: vec![],
             block_size: BlockSizeGrowthStrategy::Exponential {
                 current_size: STARTING_BLOCK_SIZE,
             },
@@ -206,7 +204,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
         let b = unsafe { b.get_unchecked(start..end) };
 
         let view = make_view(b, block, offset);
-        self.views_buffer.push(view);
+        self.push_view(view);
         self.null_buffer_builder.append_non_null();
     }
 
@@ -219,6 +217,10 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     /// Panics if the builder would hold more than `u32::MAX` data buffers
     pub fn append_array(&mut self, array: &GenericByteViewArray<T>) {
         self.flush_in_progress();
+        let pending = self.has_current_value();
+        if pending {
+            self.views_buffer.pop();
+        }
         // keep original views if this array is the first to be added or if there are no data buffers (all inline views)
         let keep_views = self.completed.is_empty() || array.data_buffers().is_empty();
         let starting_buffer = self.completed.len() as u32;
@@ -254,6 +256,9 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
         } else {
             self.null_buffer_builder.append_n_non_nulls(array.len());
         }
+        if pending {
+            self.views_buffer.push(0);
+        }
     }
 
     /// Try to append a view of the given `block`, `offset` and `length`
@@ -288,9 +293,30 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     /// Flushes the in progress block if any
     #[inline]
     fn flush_in_progress(&mut self) {
-        if !self.in_progress.is_empty() {
-            let f = Buffer::from_vec(std::mem::take(&mut self.in_progress));
-            self.push_completed(f)
+        if self.in_progress.is_empty() || self.has_current_value() {
+            return;
+        }
+        let completed = Buffer::from_vec(std::mem::take(&mut self.in_progress));
+        self.push_completed(completed);
+    }
+
+    #[inline]
+    fn has_current_value(&self) -> bool {
+        debug_assert!(
+            self.views_buffer.len() == self.null_buffer_builder.len()
+                || self.views_buffer.len() == self.null_buffer_builder.len() + 1
+        );
+        self.views_buffer.len() != self.null_buffer_builder.len()
+    }
+
+    #[inline]
+    fn push_view(&mut self, view: u128) {
+        if self.has_current_value() {
+            self.views_buffer.pop();
+            self.views_buffer.push(view);
+            self.views_buffer.push(0);
+        } else {
+            self.views_buffer.push(view);
         }
     }
 
@@ -310,6 +336,9 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     ///
     /// Panics if `index >= self.len()`
     pub fn get_value(&self, index: usize) -> &[u8] {
+        if self.has_current_value() {
+            assert!(index < self.null_buffer_builder.len());
+        }
         let view = self.views_buffer.as_slice().get(index).unwrap();
         let len = *view as u32;
         if len <= MAX_INLINE_VIEW_LEN {
@@ -350,22 +379,21 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     pub fn try_append_value(&mut self, value: impl AsRef<T::Native>) -> Result<(), ArrowError> {
         let v: &[u8] = value.as_ref().as_ref();
 
-        if !self.current_value.is_empty() {
-            let mut current = std::mem::take(&mut self.current_value);
-            current.extend_from_slice(v);
-            let result = self.try_append_value_inner(&current);
-            if result.is_ok() {
-                current.clear();
-            }
-            self.current_value = current;
-            return result;
+        if T::IS_UTF8 && self.has_current_value() {
+            return self.try_append_written_value(v);
         }
 
-        self.try_append_value_inner(v)
+        self.try_append_value_no_pending(v)
     }
 
-    #[inline]
-    fn try_append_value_inner(&mut self, v: &[u8]) -> Result<(), ArrowError> {
+    #[inline(always)]
+    pub(crate) fn append_value_no_pending(&mut self, value: impl AsRef<T::Native>) {
+        self.try_append_value_no_pending(value.as_ref().as_ref())
+            .unwrap()
+    }
+
+    #[inline(always)]
+    fn try_append_value_no_pending(&mut self, v: &[u8]) -> Result<(), ArrowError> {
         let length: u32 = v.len().try_into().map_err(|_| {
             ArrowError::InvalidArgumentError(format!("String length {} exceeds u32::MAX", v.len()))
         })?;
@@ -451,6 +479,59 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
         Ok(())
     }
 
+    #[cold]
+    fn try_append_written_value(&mut self, value: &[u8]) -> Result<(), ArrowError> {
+        let length = self
+            .in_progress
+            .len()
+            .checked_add(value.len())
+            .ok_or_else(|| {
+                ArrowError::InvalidArgumentError("String length exceeds u32::MAX".to_string())
+            })?;
+        let length: u32 = length.try_into().map_err(|_| {
+            ArrowError::InvalidArgumentError(format!("String length {length} exceeds u32::MAX"))
+        })?;
+
+        self.in_progress.extend_from_slice(value);
+        self.views_buffer.pop();
+
+        // Deduplication needs to compare against values already stored in the
+        // in-progress block. Keep this uncommon combination on the slow path.
+        if self.string_tracker.is_some() {
+            let current = std::mem::take(&mut self.in_progress);
+            let current = T::Native::from_bytes_checked(&current).expect("valid current value");
+            return self.try_append_value(current);
+        }
+
+        let current = &self.in_progress;
+        if length <= MAX_INLINE_VIEW_LEN {
+            let mut view_buffer = [0; 16];
+            view_buffer[0..4].copy_from_slice(&length.to_le_bytes());
+            view_buffer[4..4 + current.len()].copy_from_slice(current);
+            self.views_buffer.push(u128::from_le_bytes(view_buffer));
+            self.in_progress.clear();
+        } else {
+            let prefix = u32::from_le_bytes(current[..4].try_into().unwrap());
+            let buffer_index: u32 = self.completed.len().try_into().map_err(|_| {
+                ArrowError::InvalidArgumentError(format!(
+                    "Buffer count {} exceeds u32::MAX",
+                    self.completed.len()
+                ))
+            })?;
+            self.views_buffer.push(
+                ByteView {
+                    length,
+                    prefix,
+                    buffer_index,
+                    offset: 0,
+                }
+                .into(),
+            );
+        }
+        self.null_buffer_builder.append_non_null();
+        Ok(())
+    }
+
     /// Append an `Option` value into the builder
     #[inline]
     pub fn append_option(&mut self, value: Option<impl AsRef<T::Native>>) {
@@ -510,14 +591,23 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     /// Append a null value into the builder
     #[inline]
     pub fn append_null(&mut self) {
+        self.push_view(0);
         self.null_buffer_builder.append_null();
+    }
+
+    #[inline(always)]
+    pub(crate) fn append_null_no_pending(&mut self) {
         self.views_buffer.push(0);
+        self.null_buffer_builder.append_null();
     }
 
     /// Builds the [`GenericByteViewArray`] and reset this builder
     pub fn finish(&mut self) -> GenericByteViewArray<T> {
+        if self.has_current_value() {
+            self.views_buffer.pop();
+            self.in_progress.clear();
+        }
         self.flush_in_progress();
-        self.current_value.clear();
         let completed = std::mem::take(&mut self.completed);
         let nulls = self.null_buffer_builder.finish();
         if let Some((ht, _)) = self.string_tracker.as_mut() {
@@ -531,11 +621,12 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     /// Builds the [`GenericByteViewArray`] without resetting the builder
     pub fn finish_cloned(&self) -> GenericByteViewArray<T> {
         let mut completed = self.completed.clone();
-        if !self.in_progress.is_empty() {
+        let pending = self.has_current_value();
+        if !self.in_progress.is_empty() && !pending {
             completed.push(Buffer::from_slice_ref(&self.in_progress));
         }
-        let len = self.views_buffer.len();
-        let views = Buffer::from_slice_ref(self.views_buffer.as_slice());
+        let len = self.null_buffer_builder.len();
+        let views = Buffer::from_slice_ref(&self.views_buffer[..len]);
         let views = ScalarBuffer::new(views, 0, len);
         let nulls = self.null_buffer_builder.finish_cloned();
         // SAFETY: valid by construction
@@ -553,12 +644,11 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
         let null = self.null_buffer_builder.allocated_size();
         let buffer_size = self.completed.iter().map(|b| b.capacity()).sum::<usize>();
         let in_progress = self.in_progress.capacity();
-        let current_value = self.current_value.capacity();
         let tracker = match &self.string_tracker {
             Some((ht, _)) => ht.capacity() * std::mem::size_of::<usize>(),
             None => 0,
         };
-        buffer_size + in_progress + current_value + tracker + views + null
+        buffer_size + in_progress + tracker + views + null
     }
 }
 
@@ -574,7 +664,6 @@ impl<T: ByteViewType + ?Sized> std::fmt::Debug for GenericByteViewBuilder<T> {
         f.debug_struct("")
             .field("views_buffer", &self.views_buffer)
             .field("in_progress", &self.in_progress)
-            .field("current_value", &self.current_value)
             .field("completed", &self.completed)
             .field("null_buffer_builder", &self.null_buffer_builder)
             .finish()
@@ -667,7 +756,19 @@ pub type StringViewBuilder = GenericByteViewBuilder<StringViewType>;
 
 impl std::fmt::Write for StringViewBuilder {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.current_value.extend_from_slice(s.as_bytes());
+        if s.is_empty() {
+            return Ok(());
+        }
+        if !self.has_current_value() {
+            self.flush_in_progress();
+            self.views_buffer.push(0);
+        }
+        self.in_progress
+            .len()
+            .checked_add(s.len())
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or(std::fmt::Error)?;
+        self.in_progress.extend_from_slice(s.as_bytes());
         Ok(())
     }
 }
@@ -780,6 +881,7 @@ mod tests {
     use arrow_buffer::ArrowNativeType;
 
     use super::*;
+    use crate::StringViewArray;
 
     #[test]
     fn test_string_view_fmt_write() {
@@ -813,6 +915,55 @@ mod tests {
         builder.append_value("after finish");
         let array = builder.finish();
         assert_eq!(array.value(0), "after finish");
+    }
+
+    #[test]
+    fn test_string_view_fmt_write_builder_state() {
+        let mut builder = StringViewBuilder::new();
+        builder.append_value("first long value");
+
+        write!(builder, "pending ").unwrap();
+        let block = builder.append_block(Buffer::from(&b"external block"[..]));
+        builder.try_append_view(block, 0, 8).unwrap();
+        builder.append_array(&StringViewArray::from(vec![
+            "array inline",
+            "array long value",
+        ]));
+
+        let cloned = builder.finish_cloned();
+        assert_eq!(
+            cloned.iter().collect::<Vec<_>>(),
+            vec![
+                Some("first long value"),
+                Some("external"),
+                Some("array inline"),
+                Some("array long value")
+            ]
+        );
+
+        builder.append_value("value");
+        let array = builder.finish();
+        assert_eq!(
+            array.iter().collect::<Vec<_>>(),
+            vec![
+                Some("first long value"),
+                Some("external"),
+                Some("array inline"),
+                Some("array long value"),
+                Some("pending value")
+            ]
+        );
+        array.to_data().validate_full().unwrap();
+
+        let value = "a repeated long value";
+        let mut builder = StringViewBuilder::new().with_deduplicate_strings();
+        builder.append_value(value);
+        write!(builder, "a repeated ").unwrap();
+        builder.append_value("long value");
+        let array = builder.finish();
+        assert_eq!(array.value(0), value);
+        assert_eq!(array.value(1), value);
+        assert_eq!(array.views()[0], array.views()[1]);
     }
 
     #[test]
