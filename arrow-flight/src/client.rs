@@ -19,10 +19,13 @@ use futures::{
 };
 use prost::Message;
 use tonic::codegen::{Body, StdError};
-use tonic::{metadata::MetadataMap, transport::Channel};
+use tonic::{Request, metadata::MetadataMap, transport::Channel};
 
 use crate::error::{FlightError, Result};
 use crate::streams::{FallibleRequestStream, FallibleTonicResponseStream};
+
+pub(crate) const CANCEL_FLIGHT_INFO: &str = "CancelFlightInfo";
+pub(crate) const RENEW_FLIGHT_ENDPOINT: &str = "RenewFlightEndpoint";
 
 /// A "Mid level" [Apache Arrow Flight](https://arrow.apache.org/docs/format/Flight.html) client.
 ///
@@ -610,9 +613,8 @@ where
         &mut self,
         request: CancelFlightInfoRequest,
     ) -> Result<CancelFlightInfoResult> {
-        let action = Action::new("CancelFlightInfo", request.encode_to_vec());
-        self.decode_action_result(action, "cancel_flight_info")
-            .await
+        let request = self.make_request(request);
+        self.inner.cancel_flight_info(request).await
     }
 
     /// Make a `RenewFlightEndpoint` call to the server and return
@@ -645,18 +647,50 @@ where
         &mut self,
         request: RenewFlightEndpointRequest,
     ) -> Result<FlightEndpoint> {
-        let action = Action::new("RenewFlightEndpoint", request.encode_to_vec());
+        let request = self.make_request(request);
+        self.inner.renew_flight_endpoint(request).await
+    }
+
+    /// return a Request, adding any configured metadata
+    fn make_request<R>(&self, t: R) -> Request<R> {
+        // Pass along metadata
+        let mut request = Request::new(t);
+        *request.metadata_mut() = self.metadata.clone();
+        request
+    }
+}
+
+impl<T> FlightServiceClient<T>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    pub(crate) async fn cancel_flight_info(
+        &mut self,
+        request: Request<CancelFlightInfoRequest>,
+    ) -> Result<CancelFlightInfoResult> {
+        let action = request.map(|r| Action::new(CANCEL_FLIGHT_INFO, r.encode_to_vec()));
+        self.decode_action_result(action, "cancel_flight_info")
+            .await
+    }
+
+    pub(crate) async fn renew_flight_endpoint(
+        &mut self,
+        request: Request<RenewFlightEndpointRequest>,
+    ) -> Result<FlightEndpoint> {
+        let action = request.map(|r| Action::new(RENEW_FLIGHT_ENDPOINT, r.encode_to_vec()));
         self.decode_action_result(action, "renew_flight_endpoint")
             .await
     }
 
     async fn decode_action_result<R: Message + Default>(
         &mut self,
-        action: Action,
+        action: Request<Action>,
         name: &str,
     ) -> Result<R> {
-        let request = self.make_request(action);
-        let mut stream = self.inner.do_action(request).await?.into_inner();
+        let mut stream = self.do_action(action).await?.into_inner();
         let result = stream.message().await?.ok_or_else(|| {
             FlightError::protocol(format!("Received no response for {name} call"))
         })?;
@@ -664,14 +698,6 @@ where
         // The server can still report an error in the final gRPC status.
         stream.trailers().await?;
         Ok(result)
-    }
-
-    /// return a Request, adding any configured metadata
-    fn make_request<R>(&self, t: R) -> tonic::Request<R> {
-        // Pass along metadata
-        let mut request = tonic::Request::new(t);
-        *request.metadata_mut() = self.metadata.clone();
-        request
     }
 }
 

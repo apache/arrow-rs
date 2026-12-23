@@ -128,6 +128,10 @@ def validate_config(root=ROOT):
     assert events["merge_group"] == {"types": ["checks_requested"]}, "Missing queue trigger"
     assert events["push"] == {"branches-ignore": ["asf-site", "gh-readonly-queue/**", "dependabot/**"]}, "Fork branches must trigger CI without queue-branch or Dependabot push runs"
     validate_fork_ci(workflows, ci)
+    builder = load_yaml(root / ".github/actions/setup-builder/action.yaml")
+    for step in builder["runs"]["steps"]:
+        if step.get("uses", "").startswith("actions/cache/save@"):
+            assert step.get("if", "").startswith(CACHE_SAVE), f"setup-builder/{step['name']}: only main and forks save caches"
 
     gate = jobs["required-checks"]
     assert set(gate["needs"]) == set(jobs) - {"required-checks"}, "Required Checks omits a job"
