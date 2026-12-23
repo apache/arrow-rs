@@ -231,16 +231,11 @@ fn get_path_from_bytes(
             }
             continue;
         };
-        let found = row_value(metadata.value(i), value)
-            .and_then(|row| row.get_path(path))
-            .and_then(|found| found.map(|found| found.try_to_variant()).transpose());
-        match found {
-            Ok(Some(found)) => {
-                builder.append_value(found)?;
+        match row_value(metadata.value(i), value)?.get_path(path)? {
+            Some(found) => {
+                builder.append_value(found.try_to_variant()?)?;
             }
-            Ok(None) => builder.append_null()?,
-            Err(_) if cast_options.safe => builder.append_null()?,
-            Err(e) => return Err(e),
+            None => builder.append_null()?,
         }
     }
     builder.finish()
@@ -315,17 +310,9 @@ fn shredded_get_path(
             for i in 0..target.len() {
                 if target.is_null(i) {
                     builder.append_null()?;
-                } else if !cast_options.safe {
+                } else {
                     let value = target.try_value(i)?;
                     builder.append_value(value)?;
-                } else {
-                    let _ = match target.try_value(i) {
-                        Ok(v) => builder.append_value(v)?,
-                        Err(_) => {
-                            builder.append_null()?;
-                            false // add this to make match arms have the same return type
-                        }
-                    };
                 }
             }
             builder.finish()
@@ -545,6 +532,9 @@ pub struct GetOptions<'a> {
     /// if `as_type` is `Some(type)` the field is returned as the specified type.
     pub as_type: Option<FieldRef>,
     /// Controls the casting behavior (e.g. error vs substituting null on cast error).
+    ///
+    /// `safe` only covers valid values that cannot be cast to the requested type. If `variant_get`
+    /// reads invalid Variant data, it returns an error even when `safe` is true.
     pub cast_options: CastOptions<'a>,
 }
 
@@ -612,7 +602,7 @@ mod test {
     use chrono::NaiveDate;
     use parquet_variant::{
         EMPTY_VARIANT_METADATA_BYTES, Variant, VariantDecimal4, VariantDecimal8, VariantDecimal16,
-        VariantDecimalType, VariantPath,
+        VariantDecimalType, VariantPath, VariantPathElement,
     };
 
     fn single_variant_get_test(input_json: &str, path: VariantPath, expected_json: &str) {
@@ -4815,6 +4805,101 @@ mod test {
 
         for i in 0..3 {
             assert!(result.is_null(i));
+        }
+    }
+
+    /// Asserts that `variant_get` fails with `expected` in both safe and strict mode.
+    fn assert_invalid_data_error(
+        array: VariantArray,
+        path: &[VariantPathElement<'_>],
+        as_type: &str,
+        expected: &str,
+    ) {
+        let array = ArrayRef::from(array);
+        let field = FieldRef::from(Field::new("result", as_type.parse().unwrap(), true));
+        for safe in [true, false] {
+            let options = GetOptions::new_with_path(VariantPath::from(path))
+                .with_as_type(Some(field.clone()))
+                .with_cast_options(CastOptions {
+                    safe,
+                    ..Default::default()
+                });
+            let err = variant_get(&array, options).unwrap_err();
+            assert!(err.to_string().contains(expected), "safe={safe}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_corrupt_variant_bytes_error_in_safe_mode() {
+        const METADATA: &[u8] = &[0x11, 1, 0, 1, b'a'];
+        const VALUE: &[u8] = &[0x02, 1, 0, 0, 2, 0x0c, 1]; // {"a": 1}
+        let row = |metadata: &[u8], value: &[u8], typed_value: Option<ArrayRef>| {
+            VariantArray::from_parts(
+                Arc::new(BinaryViewArray::from_iter_values([metadata])),
+                Arc::new(BinaryViewArray::from_iter_values([value])),
+                typed_value,
+                None,
+            )
+        };
+        // Shredding only the missing field `b` leaves `a` in the `value` column.
+        let shredded = shred_variant(
+            &row(METADATA, VALUE, None),
+            &"Struct(\"b\": Int64)".parse().unwrap(),
+        )
+        .unwrap();
+        let typed_value = shredded.typed_value_column().cloned();
+
+        let bad_offset: &[u8] = &[0x02, 1, 0, 200, 2, 0x0c, 1];
+        let bad_field_type: &[u8] = &[0x02, 1, 0, 0, 2, 0xfc, 1];
+        for (metadata, value, expected) in [
+            (METADATA, bad_offset, "from 7-byte buffer"),
+            (METADATA, bad_field_type, "unknown primitive type: 63"),
+            (&[], VALUE, "Received empty bytes"),
+        ] {
+            let unshredded = row(metadata, value, None);
+            assert_invalid_data_error(unshredded, &["a".into()], "Int64", expected);
+            let shredded = row(metadata, value, typed_value.clone());
+            assert_invalid_data_error(shredded.clone(), &["a".into()], "Int64", expected);
+            assert_invalid_data_error(shredded, &[], "Struct(\"a\": Int64)", expected);
+        }
+
+        let array = row(METADATA, &[0xfc], None);
+        assert_invalid_data_error(array, &[], "Int64", "unknown primitive type: 63");
+    }
+
+    #[test]
+    fn test_invalid_shredded_values_error_in_safe_mode() {
+        let cases: [(ArrayRef, ArrayRef, _); 2] = [
+            (
+                Arc::new(BinaryViewArray::from_iter_values([[0x0c, 1]])),
+                Arc::new(Int64Array::from(vec![2])),
+                "conflicting value and typed_value",
+            ),
+            (
+                all_null_value_column(1),
+                Arc::new(Time64MicrosecondArray::from(vec![86_401_000_000])),
+                "Invalid microsecond from midnight: 86401000000",
+            ),
+        ];
+        for (value, typed_value, expected) in cases {
+            let metadata: ArrayRef = Arc::new(BinaryViewArray::from_iter_values([
+                EMPTY_VARIANT_METADATA_BYTES,
+            ]));
+            let array = VariantArray::from_parts(
+                metadata.clone(),
+                value.clone(),
+                Some(typed_value.clone()),
+                None,
+            );
+            assert_invalid_data_error(array, &[], "Utf8", expected);
+
+            let field = ShreddedVariantFieldArray::from_parts(value, Some(typed_value), None);
+            let object = StructArrayAssembler::new()
+                .with_field("a", ArrayRef::from(field), false)
+                .build()
+                .unwrap();
+            let array = VariantArray::perfectly_shredded(metadata, Arc::new(object), None);
+            assert_invalid_data_error(array, &["a".into()], "Utf8", expected);
         }
     }
 
