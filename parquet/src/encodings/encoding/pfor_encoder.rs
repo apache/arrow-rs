@@ -87,7 +87,8 @@ fn encode_vector<V: PforInt>(values: &[V], scratch: &mut VectorScratch<V>, out: 
 /// pending tail at its unpacked size. The page itself is assembled at [`Encoder::flush_buffer`],
 /// because its offset array is sized by the number of vectors and so cannot be written before the
 /// last value has arrived.
-pub(crate) struct PforEncoder<T: DataType> {
+/// Encoder for [`Encoding::PFOR`].
+pub struct PforEncoder<T: DataType> {
     /// Values put since the last full vector.
     pending: Vec<T::T>,
     /// The full vectors encoded so far, back to back.
@@ -108,7 +109,7 @@ impl<T: DataType> Default for PforEncoder<T> {
 
 impl<T: DataType> PforEncoder<T> {
     /// Creates an encoder at the default vector size.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             pending: Vec::new(),
             encoded: Vec::new(),
@@ -205,11 +206,15 @@ where
                 i32::MAX
             ));
         }
+        let log_vector_size = validate_vector_size(self.vector_size)?;
+
+        let saved_encoded_len = self.encoded.len();
+        let saved_starts_len = self.vector_starts.len();
         if !self.pending.is_empty() {
-            self.encode_pending();
+            self.vector_starts.push(self.encoded.len());
+            encode_vector(&self.pending, &mut self.scratch, &mut self.encoded);
         }
 
-        let log_vector_size = validate_vector_size(self.vector_size)?;
         let header = PforHeader {
             packing_mode: PACKING_MODE_FOR_BIT_PACK,
             log_vector_size,
@@ -223,9 +228,12 @@ where
         // stored in 32 bits.
         let offset_array_size = num_vectors * OFFSET_SIZE;
         if offset_array_size + self.encoded.len() > u32::MAX as usize {
+            let page_size = HEADER_SIZE + offset_array_size + self.encoded.len();
+            self.encoded.truncate(saved_encoded_len);
+            self.vector_starts.truncate(saved_starts_len);
             return Err(general_err!(
                 "PFOR page of {} bytes is too large for its 32-bit vector offsets",
-                HEADER_SIZE + offset_array_size + self.encoded.len()
+                page_size
             ));
         }
 
@@ -236,6 +244,7 @@ where
         }
         out.extend_from_slice(&self.encoded);
 
+        self.pending.clear();
         self.encoded.clear();
         self.vector_starts.clear();
         Ok(out.into())

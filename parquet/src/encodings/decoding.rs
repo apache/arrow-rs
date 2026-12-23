@@ -17,6 +17,7 @@ pub use crate::encodings::decoding::alp_decoder::AlpDecoder;
 pub use crate::encodings::decoding::byte_stream_split_decoder::{
     ByteStreamSplitDecoder, VariableWidthByteStreamSplitDecoder,
 };
+pub use crate::encodings::decoding::pfor_decoder::PforDecoder;
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::{self, BitPacking, BitReader};
@@ -24,8 +25,6 @@ use crate::util::bit_util::{self, BitPacking, BitReader};
 pub(crate) mod alp_decoder;
 mod byte_stream_split_decoder;
 mod pfor_decoder;
-
-pub(crate) use pfor_decoder::PforDecoder;
 
 pub(crate) mod private {
     use super::*;

@@ -20,7 +20,7 @@ pub use alp_encoder::AlpEncoder;
 pub use byte_stream_split_encoder::{ByteStreamSplitEncoder, VariableWidthByteStreamSplitEncoder};
 use bytes::Bytes;
 pub use dict_encoder::DictEncoder;
-pub(crate) use pfor_encoder::PforEncoder;
+pub use pfor_encoder::PforEncoder;
 
 mod alp_encoder;
 mod byte_stream_split_encoder;

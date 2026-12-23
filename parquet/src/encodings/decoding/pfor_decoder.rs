@@ -22,7 +22,7 @@ use crate::util::bit_util::BitReader;
 ///
 /// Decodes one vector at a time into an internal buffer, allowing [`Decoder::get`] to stop and
 /// resume within a vector.
-pub(crate) struct PforDecoder<T: DataType> {
+pub struct PforDecoder<T: DataType> {
     /// The page, from its header on. `None` until [`Decoder::set_data`].
     data: Option<Bytes>,
     header: PforHeader,
@@ -42,7 +42,8 @@ impl<T: DataType> Default for PforDecoder<T> {
 }
 
 impl<T: DataType> PforDecoder<T> {
-    pub(crate) fn new() -> Self {
+    /// Creates a new [`PforDecoder`].
+    pub fn new() -> Self {
         Self {
             data: None,
             header: PforHeader {
@@ -234,6 +235,12 @@ where
             ));
         }
         let payload_size = data.len() - HEADER_SIZE;
+        if num_vectors == 0 && payload_size > 0 {
+            return Err(general_err!(
+                "PFOR empty page has {} trailing bytes",
+                payload_size
+            ));
+        }
         validate_offsets(&data[HEADER_SIZE..], num_vectors, payload_size)?;
 
         self.values_left = header.num_elements as usize;
@@ -306,6 +313,12 @@ impl<V: PforInt> VectorLayout<V> {
                 "PFOR vector needs {} bytes but only {} remain",
                 values_end,
                 src.len()
+            ));
+        }
+        if values_end < src.len() {
+            return Err(general_err!(
+                "PFOR vector has {} trailing bytes",
+                src.len() - values_end
             ));
         }
 
