@@ -787,7 +787,7 @@ fn write_timestamp(
 
 /// A temporal value that can be formatted with a [`CompiledTimeFormat`].
 ///
-/// This trait is implemented for [`NaiveDate`], [`NaiveTime`], and [`NaiveDateTime`].
+/// This trait is implemented for [`NaiveDate`], [`NaiveTime`], [`NaiveDateTime`], and [`DateTime<Tz>`].
 pub trait TemporalFormat {
     /// Writes this value using the given compiled time format.
     fn write_with_time_format(
