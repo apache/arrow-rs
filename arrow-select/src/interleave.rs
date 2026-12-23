@@ -729,11 +729,7 @@ fn interleave_run_end<R: RunEndIndexType>(
     }
 
     let n = indices.len();
-    R::Native::from_usize(n).ok_or_else(|| {
-        ArrowError::ComputeError(format!(
-            "interleave_run_end: output length {n} does not fit run-end type"
-        ))
-    })?;
+    let final_run_end = R::Native::from_usize(n).ok_or(ArrowError::RunEndIndexOverflowError)?;
 
     let runs: Vec<&RunArray<R>> = values.iter().map(|a| a.as_run::<R>()).collect();
     let value_arrays: Vec<&dyn Array> = runs.iter().map(|r| r.values().as_ref()).collect();
@@ -773,7 +769,7 @@ fn interleave_run_end<R: RunEndIndexType>(
             dedup_pairs.push(phys_pairs[i]);
         }
     }
-    run_ends_buf.push(R::Native::from_usize(n).unwrap());
+    run_ends_buf.push(final_run_end);
 
     let taken_values = interleave(&value_arrays, &dedup_pairs)?;
     let run_ends = PrimitiveArray::<R>::from_iter_values(run_ends_buf);
@@ -1072,6 +1068,8 @@ pub fn interleave_record_batch(
 mod tests {
     use super::*;
     use arrow_array::Int32RunArray;
+    use arrow_array::builder::MapBuilder;
+    use arrow_array::builder::StringBuilder;
     use arrow_array::builder::{
         GenericListBuilder, Int32Builder, PrimitiveBuilder, PrimitiveRunBuilder,
     };
@@ -2214,6 +2212,22 @@ mod tests {
     }
 
     #[test]
+    fn test_interleave_run_end_index_overflow() {
+        let array = RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![20_000]),
+            &Int32Array::from(vec![7]),
+        )
+        .unwrap();
+        let indices = vec![(0, 0); 40_000];
+
+        let err = interleave(&[&array], &indices).unwrap_err();
+        assert!(
+            matches!(err, ArrowError::RunEndIndexOverflowError),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn test_interleave_run_end_encoded_sliced() {
         let mut builder = PrimitiveRunBuilder::<Int32Type, Int32Type>::new();
         builder.extend([1, 1, 2, 2, 2, 3].into_iter().map(Some));
@@ -2720,9 +2734,6 @@ mod tests {
 
     #[test]
     fn test_interleave_map() {
-        use arrow_array::builder::MapBuilder;
-        use arrow_array::builder::StringBuilder;
-
         // a: [{k1: 1, k2: 2}, {k3: 3}]
         let mut a_builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
         a_builder.keys().append_value("k1");
@@ -2775,9 +2786,6 @@ mod tests {
 
     #[test]
     fn test_interleave_map_with_nulls() {
-        use arrow_array::builder::MapBuilder;
-        use arrow_array::builder::StringBuilder;
-
         // a: [{k1: 1}, null]
         let mut a_builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
         a_builder.keys().append_value("k1");

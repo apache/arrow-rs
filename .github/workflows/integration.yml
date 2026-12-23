@@ -232,14 +232,16 @@ jobs:
           rustup toolchain install ${{ matrix.rust }}
           rustup default ${{ matrix.rust }}
           rustup component add rustfmt clippy
-      - name: Cache Cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: /home/runner/.cargo
           key: cargo-maturin-cache-${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: cargo-maturin-cache-
-      - name: Cache Rust dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - name: Restore Rust dependencies cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: arrow-pyarrow-integration-testing/target
           # this key is not equal because maturin uses different compilation flags.
@@ -285,3 +287,17 @@ jobs:
           source venv/bin/activate
           cd arrow-pyarrow-integration-testing
           pytest -v .
+      # PR and merge queue caches cannot be restored by later runs, so only
+      # main (and forks) save; PRs restore main's cache via restore-keys.
+      - name: Save Cargo cache
+        if: (github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: /home/runner/.cargo
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Save Rust dependencies cache
+        if: (github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: arrow-pyarrow-integration-testing/target
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}

@@ -6,8 +6,9 @@
 
 use crate::compression::{CODEC_METADATA_KEY, CompressionCodec};
 use crate::errors::AvroError;
-use crate::schema::{AvroSchema, AvroSchemaOptions, SCHEMA_METADATA_KEY};
+use crate::schema::SCHEMA_METADATA_KEY;
 use crate::writer::encoder::write_long;
+use crate::writer::writer_avro_schema;
 use arrow_schema::Schema;
 use rand::Rng;
 use std::fmt::Debug;
@@ -50,17 +51,8 @@ impl AvroFormat for AvroOcfFormat {
     ) -> Result<(), AvroError> {
         let mut rng = rand::rng();
         rng.fill_bytes(&mut self.sync_marker);
-        // Choose the Avro schema JSON that the file will advertise.
-        // If `schema.metadata[SCHEMA_METADATA_KEY]` exists, AvroSchema::try_from
-        // uses it verbatim; otherwise it is generated from the Arrow schema.
-        let avro_schema = AvroSchema::from_arrow_with_options(
-            schema,
-            Some(AvroSchemaOptions {
-                null_order: None,
-                strip_metadata: true,
-            }),
-        )
-        .map_err(|e| AvroError::SchemaError(format!("{e:?}")))?;
+        let avro_schema =
+            writer_avro_schema(schema).map_err(|e| AvroError::SchemaError(format!("{e:?}")))?;
         // Magic
         writer.write_all(b"Obj\x01")?;
         // File metadata map: { "avro.schema": <json>, "avro.codec": <codec> }
@@ -169,7 +161,12 @@ fn write_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), AvroError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::read_header_info;
+    use arrow_schema::TimeUnit;
     use arrow_schema::{DataType, Field, Schema};
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::Arc;
 
     fn test_schema() -> Schema {
         Schema::new(vec![Field::new("x", DataType::Int32, false)])
@@ -206,6 +203,53 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Compression not supported for Avro SOE streaming")
+        );
+    }
+
+    #[test]
+    fn avro_ocf_format_uses_avro_schema_metadata_verbatim() {
+        let custom_json = r#"{"fields":[{"field-id":1,"type":["long","null"],"name":"x"}],"name":"r","type":"record"}"#;
+        let schema = Schema::new_with_metadata(
+            vec![Field::new("x", DataType::Int64, true)],
+            HashMap::from([(SCHEMA_METADATA_KEY.to_string(), custom_json.to_string())]),
+        );
+
+        let mut buf = Vec::new();
+        let mut format = AvroOcfFormat::default();
+        format.start_stream(&mut buf, &schema, None).unwrap();
+
+        let header = read_header_info(Cursor::new(buf)).unwrap();
+        assert_eq!(header.writer_schema().unwrap().json_string, custom_json);
+    }
+
+    #[test]
+    fn avro_ocf_format_without_avro_schema_metadata_strips_internal_extras() {
+        let schema = Schema::new(vec![
+            Field::new(
+                "ts_ns",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+            Field::new(
+                "items",
+                DataType::LargeList(Arc::new(Field::new("item", DataType::Int32, false))),
+                false,
+            ),
+        ]);
+
+        let mut buf = Vec::new();
+        let mut format = AvroOcfFormat::default();
+        format.start_stream(&mut buf, &schema, None).unwrap();
+
+        let header = read_header_info(Cursor::new(buf)).unwrap();
+        let json = header.writer_schema().unwrap().json_string;
+        assert!(
+            !json.contains("arrowTimeUnit"),
+            "unexpected extra in: {json}"
+        );
+        assert!(
+            !json.contains("arrowLargeList"),
+            "unexpected extra in: {json}"
         );
     }
 }
