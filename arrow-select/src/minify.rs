@@ -825,7 +825,7 @@ fn keeps_view_buffer(buffer: &Buffer, referenced: usize) -> bool {
 
 /// A data buffer smaller than this is small. This is the first block size of
 /// `GenericByteViewBuilder`.
-const SMALL_VIEW_BUFFER: usize = 8 * 1024;
+pub(crate) const SMALL_VIEW_BUFFER: usize = 8 * 1024;
 
 /// Clears `kept` for the small kept buffers if the result would otherwise
 /// hold two or more small buffers, counting the new buffer of the copied
