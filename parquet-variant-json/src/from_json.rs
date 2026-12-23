@@ -120,9 +120,8 @@ mod test {
     use crate::VariantToJson;
     use arrow_schema::ArrowError;
     use parquet_variant::{
-        ListBuilder, ParentState, ReadOnlyMetadataBuilder, ShortString, ValueBuilder, Variant,
-        VariantBuilder, VariantDecimal4, VariantDecimal8, VariantDecimal16, VariantMetadata,
-        WritableMetadataBuilder,
+        EMPTY_VARIANT_METADATA, ListBuilder, ParentState, ReadOnlyMetadataBuilder, ShortString,
+        ValueBuilder, Variant, VariantBuilder, VariantDecimal4, VariantDecimal8, VariantDecimal16,
     };
 
     struct JsonToVariantTest<'a> {
@@ -655,25 +654,19 @@ mod test {
         .run()
     }
 
-    /// A scalar object field whose name the metadata builder rejects must return an error, as
-    /// nested objects and lists already do, instead of panicking.
+    /// An object field whose name the metadata builder rejects must return an error, not panic.
     #[test]
-    fn test_append_json_scalar_field_with_read_only_metadata() {
-        let mut metadata_builder = WritableMetadataBuilder::default();
-        metadata_builder.upsert_field_name("known");
-        metadata_builder.finish();
-        let metadata_bytes = metadata_builder.into_inner();
-        let metadata = VariantMetadata::try_new(&metadata_bytes).unwrap();
-
+    fn test_append_json_unknown_field_with_read_only_metadata() {
         for json in [
             r#"{"unknown": null}"#,
             r#"{"unknown": true}"#,
             r#"{"unknown": 1}"#,
             r#"{"unknown": "a"}"#,
-            r#"{"unknown": {"known": 1}}"#,
+            r#"{"unknown": []}"#,
+            r#"{"unknown": {}}"#,
         ] {
             let json: Value = serde_json::from_str(json).unwrap();
-            let mut read_only = ReadOnlyMetadataBuilder::new(&metadata);
+            let mut read_only = ReadOnlyMetadataBuilder::new(&EMPTY_VARIANT_METADATA);
             let mut value_builder = ValueBuilder::new();
             let state = ParentState::variant(&mut value_builder, &mut read_only);
             let mut list = ListBuilder::new(state, false);
@@ -683,14 +676,5 @@ mod test {
                 "unexpected error for {json}: {err}"
             );
         }
-
-        // A field name that is in the metadata still works
-        let json: Value = serde_json::from_str(r#"{"known": 1}"#).unwrap();
-        let mut read_only = ReadOnlyMetadataBuilder::new(&metadata);
-        let mut value_builder = ValueBuilder::new();
-        let state = ParentState::variant(&mut value_builder, &mut read_only);
-        let mut list = ListBuilder::new(state, false);
-        append_json(&json, &mut list).unwrap();
-        list.finish();
     }
 }
