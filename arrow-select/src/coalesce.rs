@@ -1305,11 +1305,9 @@ mod tests {
             let input = builder.finish();
             let source = input.data_buffers()[0].as_ptr();
             let input_capacity: usize = input.data_buffers().iter().map(Buffer::capacity).sum();
-            let batch = RecordBatch::try_from_iter([(
-                "value",
-                Arc::new(input.clone()) as ArrayRef,
-            )])
-            .unwrap();
+            let batch =
+                RecordBatch::try_from_iter([("value", Arc::new(input.clone()) as ArrayRef)])
+                    .unwrap();
             let filter = BooleanArray::from_iter(
                 (0..INPUT_ROWS).map(|i| Some(i % (INPUT_ROWS / SELECTED) == 0)),
             );
@@ -1325,7 +1323,10 @@ mod tests {
             if compact {
                 assert!(output_capacity < input_capacity);
                 assert!(
-                    output.data_buffers().iter().all(|b| !std::ptr::addr_eq(b.as_ptr(), source))
+                    output
+                        .data_buffers()
+                        .iter()
+                        .all(|b| !std::ptr::addr_eq(b.as_ptr(), source))
                 );
             } else {
                 assert_eq!(output_capacity, input_capacity);
