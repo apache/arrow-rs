@@ -2345,6 +2345,13 @@ fn get_list_array_buffers<O: OffsetSizeTrait>(data: &ArrayData) -> (Buffer, Arra
     (offsets, child_data)
 }
 
+/// The buffers and child data that the writer encodes for a ListView array.
+struct ListViewBuffers {
+    offsets: Buffer,
+    sizes: Buffer,
+    child: ArrayData,
+}
+
 /// The child range of the views in [`get_list_view_array_buffers`].
 struct ViewRange {
     /// The smallest offset of a referencing view, or `usize::MAX` if no view references values.
@@ -2411,7 +2418,7 @@ fn view_range<O: OffsetSizeTrait>(
     range
 }
 
-/// Returns the offsets, sizes, and child data buffers for a ListView array.
+/// Returns the [`ListViewBuffers`] for a ListView array.
 ///
 /// The child data is narrowed to the range that the valid, non-empty views of
 /// the slice reference, and the offsets are rebased to the start of that range.
@@ -2424,9 +2431,7 @@ fn view_range<O: OffsetSizeTrait>(
 /// at `0` and every other view already lies inside the range. A range that
 /// starts at most `len / 8` values in is treated as starting at `0`, because a
 /// rebase copies both buffers to drop only a few child values.
-fn get_list_view_array_buffers<O: OffsetSizeTrait>(
-    data: &ArrayData,
-) -> (Buffer, Buffer, ArrayData) {
+fn get_list_view_array_buffers<O: OffsetSizeTrait>(data: &ArrayData) -> ListViewBuffers {
     let element_size = size_of::<O>();
     let byte_offset = data.offset() * element_size;
     let byte_len = data.len() * element_size;
@@ -2446,14 +2451,22 @@ fn get_list_view_array_buffers<O: OffsetSizeTrait>(
     };
     if start == usize::MAX {
         let zeros: Buffer = MutableBuffer::from_len_zeroed(byte_len).into();
-        return (zeros.clone(), zeros, data.child_data()[0].slice(0, 0));
+        return ListViewBuffers {
+            offsets: zeros.clone(),
+            sizes: zeros,
+            child: data.child_data()[0].slice(0, 0),
+        };
     }
     // Rebasing copies both buffers. When it drops only a few leading child
     // values, writing those values is cheaper.
     let start = if start <= data.len() / 8 { 0 } else { start };
-    let child_data = data.child_data()[0].slice(start, end - start);
+    let child = data.child_data()[0].slice(start, end - start);
     if start == 0 && other_end <= end {
-        return (offsets, sizes, child_data);
+        return ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        };
     }
 
     // The closures are `move`. With captures by reference, LLVM reloads them
@@ -2489,7 +2502,11 @@ fn get_list_view_array_buffers<O: OffsetSizeTrait>(
             .collect(),
         _ => sizes.clone(),
     };
-    (new_offsets, new_sizes, child_data)
+    ListViewBuffers {
+        offsets: new_offsets,
+        sizes: new_sizes,
+        child,
+    }
 }
 
 /// Returns the sliced views [`Buffer`] for a BinaryView/Utf8View array.
@@ -2692,7 +2709,11 @@ fn write_array_data(
         assert_eq!(array_data.buffers().len(), 2); // offsets + sizes
         assert_eq!(array_data.child_data().len(), 1);
 
-        let (offsets, sizes, child_data) = match data_type {
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = match data_type {
             DataType::ListView(_) => get_list_view_array_buffers::<i32>(array_data),
             DataType::LargeListView(_) => get_list_view_array_buffers::<i64>(array_data),
             _ => unreachable!(),
@@ -2718,7 +2739,7 @@ fn write_array_data(
         )?;
 
         offset = write_array_data(
-            &child_data,
+            &child,
             meta,
             sink,
             offset,
@@ -5600,7 +5621,11 @@ mod tests {
         assert!(sliced * 20 < whole, "whole: {whole}, sliced: {sliced}");
 
         let data = list.slice(1, 5).to_data();
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&data);
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&data);
         assert_eq!(offsets.typed_data::<i32>(), &[3, 0, 0, 2, 0]);
         assert_eq!(sizes.typed_data::<i32>(), &[3, 4, 0, 2, 0]);
         assert_eq!(child.offset(), 5000);
@@ -5620,7 +5645,11 @@ mod tests {
         assert!(sliced * 5 < whole, "whole: {whole}, sliced: {sliced}");
 
         let data = list.slice(1, 2).to_data();
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i64>(&data);
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i64>(&data);
         assert_eq!(offsets.typed_data::<i64>(), &[0, 0]);
         assert_eq!(sizes.typed_data::<i64>(), &[0, 0]);
         assert_eq!(child.len(), 0);
@@ -5668,7 +5697,11 @@ mod tests {
         assert!(sliced * 5 < whole, "whole: {whole}, sliced: {sliced}");
 
         let data = list.slice(1, 2).to_data();
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&data);
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&data);
         assert_eq!(offsets.typed_data::<i32>(), &[0, 0]);
         assert_eq!(sizes.typed_data::<i32>(), &[0, 2]);
         assert_eq!(child.offset(), 500);
@@ -5689,7 +5722,11 @@ mod tests {
                 Some(NullBuffer::from(vec![true, false, true])),
             )
         };
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&list.to_data());
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&list.to_data());
         assert_eq!(offsets.typed_data::<i32>(), &[0, 0, 1]);
         assert_eq!(sizes.typed_data::<i32>(), &[2, 0, 2]);
         assert_eq!(child.len(), 3);
@@ -5741,7 +5778,11 @@ mod tests {
             None,
         );
         let data = list.to_data();
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&data);
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&data);
         assert_eq!(offsets.as_ptr(), data.buffers()[0].as_ptr());
         assert_eq!(sizes.as_ptr(), data.buffers()[1].as_ptr());
         assert_eq!(offsets.typed_data::<i32>(), &[2, 0, 3, 1]);
@@ -5759,7 +5800,11 @@ mod tests {
             None,
         );
         let data = list.slice(1, 2).to_data();
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&data);
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&data);
         assert_eq!(offsets.typed_data::<i32>(), &[0, 980]);
         assert_eq!(sizes.typed_data::<i32>(), &[1, 1]);
         assert_eq!(child.offset(), 10);
@@ -5777,7 +5822,11 @@ mod tests {
             Arc::new(Int32Array::from_iter_values(0..10)),
             None,
         );
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&list.to_data());
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&list.to_data());
         assert_eq!(offsets.typed_data::<i32>(), &[0, 0, 2]);
         assert_eq!(sizes.typed_data::<i32>(), &[0, 2, 3]);
         assert_eq!((child.offset(), child.len()), (5, 5));
@@ -5795,7 +5844,11 @@ mod tests {
             Some(NullBuffer::from(vec![true, false, true, true])),
         );
         let data = list.to_data();
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&data);
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&data);
         assert_eq!(offsets.typed_data::<i32>(), &[0, 0, 2, 4]);
         assert_eq!(sizes.as_ptr(), data.buffers()[1].as_ptr());
         assert_eq!((child.offset(), child.len()), (5, 5));
@@ -5812,7 +5865,11 @@ mod tests {
             Arc::new(Int32Array::from_iter_values(0..5)),
             None,
         );
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&list.to_data());
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&list.to_data());
         assert_eq!(offsets.typed_data::<i32>(), &[0]);
         assert_eq!(sizes.typed_data::<i32>(), &[0]);
         assert_eq!(child.len(), 0);
@@ -5831,7 +5888,11 @@ mod tests {
             Some(NullBuffer::from_iter((0..100).map(|i| i != 0))),
         );
         let data = list.to_data();
-        let (offsets, sizes, child) = get_list_view_array_buffers::<i32>(&data);
+        let ListViewBuffers {
+            offsets,
+            sizes,
+            child,
+        } = get_list_view_array_buffers::<i32>(&data);
         assert_eq!(offsets.as_ptr(), data.buffers()[0].as_ptr());
         assert_eq!(sizes.as_ptr(), data.buffers()[1].as_ptr());
         assert_eq!((child.offset(), child.len()), (0, 101));
