@@ -1860,7 +1860,7 @@ mod tests {
     /// Casts `values` from `D(D::MAX_PRECISION, scale)` to `T` with `safe` true and false, and
     /// checks the values, null buffer, and error against a division written out per value. The
     /// cast picks its division per array, so this casts `values` as one array, empty, sliced, with
-    /// nulls, and one value at a time
+    /// nulls, all null, and one value at a time
     fn check_to_integer<D: DecimalType, T: ArrowPrimitiveType>(values: &[D::Native], scale: i8)
     where
         T::Native: NumCast,
@@ -1912,8 +1912,11 @@ mod tests {
         check(array.slice(1, array.len() - 2));
         for valid in [0, 1] {
             let nulls = NullBuffer::from_iter((0..values.len()).map(|i| i % 2 == valid));
-            check(PrimitiveArray::new(array.values().clone(), Some(nulls)));
+            let array = PrimitiveArray::new(array.values().clone(), Some(nulls));
+            check(array.slice(1, array.len() - 2));
+            check(array);
         }
+        check(PrimitiveArray::new_null(values.len()));
         let nulls = NullBuffer::new_valid(values.len());
         check(PrimitiveArray::new(array.values().clone(), Some(nulls)));
         for &value in values {
