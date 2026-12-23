@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Avro Encoder for Arrow types.
 
@@ -2391,6 +2378,8 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::{AvroFieldBuilder, Codec};
+    use crate::schema::{AvroSchema, FingerprintAlgorithm};
     use arrow_array::types::Int32Type;
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int32Array,
@@ -2398,7 +2387,12 @@ mod tests {
         StringArray,
     };
     use arrow_buffer::Buffer;
+    use arrow_buffer::i256;
     use arrow_schema::{DataType, Field, Fields, UnionFields};
+    #[cfg(feature = "avro_custom_types")]
+    use rstest::rstest;
+    use std::collections::HashMap;
+    use std::io;
 
     fn zigzag_i64(v: i64) -> u64 {
         ((v << 1) ^ (v >> 63)) as u64
@@ -2670,7 +2664,6 @@ mod tests {
 
     #[test]
     fn decimal_bytes_256() {
-        use arrow_buffer::i256;
         // Use Decimal256 with small positives and negatives
         let dec = Decimal256Array::from(vec![
             i256::from_i128(1),
@@ -3125,49 +3118,21 @@ mod tests {
         assert_bytes_eq(&got_b, &expected_b);
     }
 
-    #[test]
     #[cfg(feature = "avro_custom_types")]
-    fn duration_encoding_seconds() {
-        let arr: PrimitiveArray<DurationSecondType> = vec![0i64, -1, 2].into();
+    #[rstest]
+    #[case::seconds(DurationSecondType {}, [0, -1, 2])]
+    #[case::milliseconds(DurationMillisecondType {}, [1, 0, -2])]
+    #[case::microseconds(DurationMicrosecondType {}, [5, -6, 7])]
+    #[case::nanoseconds(DurationNanosecondType {}, [8, 9, -10])]
+    fn duration_encoding<T: ArrowPrimitiveType<Native = i64>>(
+        #[case] duration_type: T,
+        #[case] values: [i64; 3],
+    ) {
+        let _ = duration_type;
+        let arr = PrimitiveArray::<T>::from_iter_values(values);
         let mut expected = Vec::new();
-        for v in [0i64, -1, 2] {
-            expected.extend_from_slice(&avro_long_bytes(v));
-        }
-        let got = encode_all(&arr, &FieldPlan::Scalar, None);
-        assert_bytes_eq(&got, &expected);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn duration_encoding_milliseconds() {
-        let arr: PrimitiveArray<DurationMillisecondType> = vec![1i64, 0, -2].into();
-        let mut expected = Vec::new();
-        for v in [1i64, 0, -2] {
-            expected.extend_from_slice(&avro_long_bytes(v));
-        }
-        let got = encode_all(&arr, &FieldPlan::Scalar, None);
-        assert_bytes_eq(&got, &expected);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn duration_encoding_microseconds() {
-        let arr: PrimitiveArray<DurationMicrosecondType> = vec![5i64, -6, 7].into();
-        let mut expected = Vec::new();
-        for v in [5i64, -6, 7] {
-            expected.extend_from_slice(&avro_long_bytes(v));
-        }
-        let got = encode_all(&arr, &FieldPlan::Scalar, None);
-        assert_bytes_eq(&got, &expected);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn duration_encoding_nanoseconds() {
-        let arr: PrimitiveArray<DurationNanosecondType> = vec![8i64, 9, -10].into();
-        let mut expected = Vec::new();
-        for v in [8i64, 9, -10] {
-            expected.extend_from_slice(&avro_long_bytes(v));
+        for value in values {
+            expected.extend_from_slice(&avro_long_bytes(value));
         }
         let got = encode_all(&arr, &FieldPlan::Scalar, None);
         assert_bytes_eq(&got, &expected);
@@ -3316,8 +3281,6 @@ mod tests {
     #[test]
     fn fieldplan_decimal_precision_scale_mismatch_errors() {
         // Avro expects (10,2), Arrow has (12,2)
-        use crate::codec::Codec;
-        use std::collections::HashMap;
         let arrow_field = Field::new("d", DataType::Decimal128(12, 2), true);
         let avro_dt = AvroDataType::new(Codec::Decimal(10, Some(2), None), HashMap::new(), None);
         let err = FieldPlan::build(&avro_dt, &arrow_field).unwrap_err();
@@ -3724,8 +3687,6 @@ mod tests {
 
     #[test]
     fn encode_rows_with_prefix() {
-        use crate::codec::AvroFieldBuilder;
-        use crate::schema::AvroSchema;
         let schema = ArrowSchema::new(vec![Field::new("x", DataType::Int32, false)]);
         let arr = Int32Array::from(vec![42]);
         let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(arr)]).unwrap();
@@ -3872,10 +3833,6 @@ mod tests {
 
     #[test]
     fn encode_prefix_write_error() {
-        use crate::codec::AvroFieldBuilder;
-        use crate::schema::{AvroSchema, FingerprintAlgorithm};
-        use std::io;
-
         struct FailWriter {
             failed: bool,
         }

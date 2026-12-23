@@ -1,20 +1,7 @@
 <!---
-  Licensed to the Apache Software Foundation (ASF) under one
-  or more contributor license agreements.  See the NOTICE file
-  distributed with this work for additional information
-  regarding copyright ownership.  The ASF licenses this file
-  to you under the Apache License, Version 2.0 (the
-  "License"); you may not use this file except in compliance
-  with the License.  You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-  Unless required by applicable law or agreed to in writing,
-  software distributed under the License is distributed on an
-  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-  KIND, either express or implied.  See the License for the
-  specific language governing permissions and limitations
-  under the License.
+  SPDX-License-Identifier: Apache-2.0
+  SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+  SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
 # Apache Arrow Official Native Rust Implementation
@@ -62,6 +49,7 @@ The `arrow` crate provides the following features which may be enabled in your `
 - `prettyprint` - support for formatting record batches as textual columns
   implementations of some [compute](https://github.com/apache/arrow-rs/tree/main/arrow/src/compute/kernels)
 - `chrono-tz` - support of parsing timezone using [chrono-tz](https://docs.rs/chrono-tz/0.6.0/chrono_tz/)
+- `jiff` - ⚠️ Experimental. Use [jiff](https://docs.rs/jiff/latest/jiff/) for date and time support. It currently covers named timezones, and takes precedence over `chrono-tz`. What it covers and how it behaves may change, even between minor releases
 - `ffi` - bindings for the Arrow C [C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html)
 - `pyarrow` - bindings for pyo3 to call arrow-rs from python
 - `pyarrow-experimental-inspect` - record the pyarrow type of each conversion in PyO3's introspection data, so that stub generators emit e.g. `pyarrow.Array` rather than `_typeshed.Incomplete` (also enables `pyarrow`)
@@ -138,8 +126,8 @@ Examples can be run using the `cargo run --example` command. For example:
 
 ```bash
 cargo run --example builders
-cargo run --example dynamic_types
-cargo run --example read_csv
+cargo run --example dynamic_types --features prettyprint
+cargo run --example read_csv --features prettyprint
 ```
 
 [arrow]: https://arrow.apache.org/
@@ -179,3 +167,26 @@ For a full list of features and target CPUs use
 $ rustc --print target-cpus
 $ rustc --print target-features
 ```
+
+### Profile-Guided Optimization
+
+Profile-Guided Optimization (PGO) can also help. It builds your application twice. The first
+build is instrumented, and running it on a typical workload records which code paths are hot.
+The second build uses that profile, so the compiler optimizes for the paths your workload
+actually takes. PGO is set up in the build of your final binary, not in `arrow` itself.
+
+A [PGO benchmark report](https://github.com/apache/arrow-rs/discussions/6500) for this crate
+found that many `arrow` benchmarks got faster and some got slower, so measure it on your own
+workload before relying on it.
+
+[cargo-pgo](https://github.com/Kobzol/cargo-pgo) runs these steps for you:
+
+```shell
+$ rustup component add llvm-tools-preview
+$ cargo install cargo-pgo
+$ cargo pgo build      # instrumented build, then run the binary on your workload
+$ cargo pgo optimize   # rebuild with the recorded profile
+```
+
+The [rustc book](https://doc.rust-lang.org/rustc/profile-guided-optimization.html) shows how to
+do the same with the `-Cprofile-generate` and `-Cprofile-use` flags.

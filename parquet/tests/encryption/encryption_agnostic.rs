@@ -1,27 +1,20 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Common tests for encryption related functionality
 
 use arrow_array::cast::AsArray;
 use arrow_array::types;
 use arrow_schema::ArrowError;
+#[cfg(feature = "async")]
+use futures::{StreamExt, TryStreamExt};
+#[cfg(feature = "async")]
+use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+#[cfg(feature = "async")]
+use parquet::errors::ParquetError;
 use std::fs::File;
 
 pub fn read_plaintext_footer_file_without_decryption_properties() {
@@ -82,11 +75,6 @@ pub fn read_plaintext_footer_file_without_decryption_properties() {
 
 #[cfg(feature = "async")]
 pub async fn read_plaintext_footer_file_without_decryption_properties_async() {
-    use futures::StreamExt;
-    use futures::TryStreamExt;
-    use parquet::arrow::ParquetRecordBatchStreamBuilder;
-    use parquet::errors::ParquetError;
-
     let test_data = arrow::util::test_util::parquet_test_data();
     let path = format!("{test_data}/encrypt_columns_plaintext_footer.parquet.encrypted");
     let mut file = tokio::fs::File::open(&path).await.unwrap();

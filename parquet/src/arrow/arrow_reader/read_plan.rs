@@ -1,26 +1,13 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ReadPlan`] and [`ReadPlanBuilder`] for determining which rows to read
 //! from a Parquet file
 
 use crate::arrow::array_reader::ArrayReader;
 use crate::arrow::arrow_reader::selection::{
-    LoadedRowRanges, RowSelectionInner, RowSelectionPolicy, RowSelectionStrategy,
+    LoadedRowRanges, RowSelectionPolicy, RowSelectionStrategy,
 };
 use crate::arrow::arrow_reader::{
     ArrowPredicate, ParquetRecordBatchReader, RowSelection, RowSelectionCursor, RowSelector,
@@ -129,6 +116,11 @@ impl ReadPlanBuilder {
         self.selection.as_ref()
     }
 
+    /// Returns the number of rows per batch
+    pub(crate) fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
     /// Specifies the number of rows in the row group, before filtering is applied.
     ///
     /// Returns a [`LimitedReadPlanBuilder`] that can apply
@@ -157,17 +149,7 @@ impl ReadPlanBuilder {
     ///
     /// Guarantees to return either `Selectors` or `Mask`, never `Auto`.
     pub(crate) fn resolve_selection_strategy(&self) -> RowSelectionStrategy {
-        match self.row_selection_policy {
-            RowSelectionPolicy::Selectors => RowSelectionStrategy::Selectors,
-            RowSelectionPolicy::Mask => RowSelectionStrategy::Mask,
-            RowSelectionPolicy::Auto { threshold, .. } => {
-                let Some(selection) = self.selection.as_ref() else {
-                    return RowSelectionStrategy::Selectors;
-                };
-
-                selection.auto_selection_strategy(threshold)
-            }
-        }
+        self.row_selection_policy.resolve(self.selection.as_ref())
     }
 
     /// Evaluates an [`ArrowPredicate`], updating this plan's `selection`
@@ -306,34 +288,12 @@ impl ReadPlanBuilder {
         } = self;
 
         let row_selection_cursor = selection
-            .map(|s| build_cursor(s.trim(), selection_strategy, loaded_row_ranges))
+            .map(|s| selection_strategy.build_cursor(s.trim(), loaded_row_ranges))
             .unwrap_or_else(RowSelectionCursor::new_all);
 
         ReadPlan {
             batch_size,
             row_selection_cursor,
-        }
-    }
-}
-
-/// Lower a [`RowSelection`] to the cursor form requested by the resolved strategy.
-fn build_cursor(
-    selection: RowSelection,
-    strategy: RowSelectionStrategy,
-    loaded_row_ranges: Option<Arc<LoadedRowRanges>>,
-) -> RowSelectionCursor {
-    match (strategy, selection.into_inner()) {
-        (RowSelectionStrategy::Mask, RowSelectionInner::Mask(mask)) => {
-            RowSelectionCursor::new_mask_from_buffer((*mask).into_mask(), loaded_row_ranges)
-        }
-        (RowSelectionStrategy::Mask, RowSelectionInner::Selectors(selectors)) => {
-            RowSelectionCursor::new_mask_from_selectors(selectors, loaded_row_ranges)
-        }
-        (RowSelectionStrategy::Selectors, RowSelectionInner::Selectors(selectors)) => {
-            RowSelectionCursor::new_selectors(selectors)
-        }
-        (RowSelectionStrategy::Selectors, RowSelectionInner::Mask(mask)) => {
-            RowSelectionCursor::new_selectors((*mask).into_selectors())
         }
     }
 }
@@ -450,6 +410,12 @@ impl ReadPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::ProjectionMask;
+    use crate::arrow::array_reader::StructArrayReader;
+    use crate::arrow::array_reader::test_util::make_int32_page_reader;
+    use crate::arrow::arrow_reader::ArrowPredicateFn;
+    use arrow_schema::{DataType as ArrowType, Field, Fields};
+    use rand::{RngExt, rng};
 
     const DEFAULT_AUTO_THRESHOLD: usize = 32;
 
@@ -462,12 +428,6 @@ mod tests {
         batch_size: usize,
         limit: Option<usize>,
     ) -> ReadPlanBuilder {
-        use crate::arrow::ProjectionMask;
-        use crate::arrow::array_reader::StructArrayReader;
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::arrow::arrow_reader::ArrowPredicateFn;
-        use arrow_schema::{DataType as ArrowType, Field, Fields};
-
         let total_rows = pattern.len();
         let data: Vec<i32> = (0..total_rows as i32).collect();
         let levels = vec![0; total_rows];
@@ -618,8 +578,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // Takes too long
     fn preferred_selection_strategy_mask_matches_selector_backing() {
-        use rand::{RngExt, rng};
-
         let mut rand = rng();
         for _ in 0..200 {
             let len = rand.random_range(0..256);
@@ -736,12 +694,6 @@ mod tests {
 
     #[test]
     fn with_predicate_options_limit_pads_tail_when_no_prior_selection() {
-        use crate::arrow::ProjectionMask;
-        use crate::arrow::array_reader::StructArrayReader;
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::arrow::arrow_reader::ArrowPredicateFn;
-        use arrow_schema::{DataType as ArrowType, Field, Fields};
-
         // 100 rows, all match the predicate. Limit stops the loop after 10
         // matches — but the resulting RowSelection must still describe the
         // full 100-row row group (90 trailing rows as "not selected"), not
@@ -788,12 +740,6 @@ mod tests {
 
     #[test]
     fn with_predicate_options_preserves_mask_selection() {
-        use crate::arrow::ProjectionMask;
-        use crate::arrow::array_reader::StructArrayReader;
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::arrow::arrow_reader::ArrowPredicateFn;
-        use arrow_schema::{DataType as ArrowType, Field, Fields};
-
         let data: Vec<i32> = (0..6).collect();
         let levels = vec![0; data.len()];
         let leaf = make_int32_page_reader(&data, &levels, &levels, 0, 0, None);
@@ -832,12 +778,6 @@ mod tests {
 
     #[test]
     fn with_predicate_options_limit_handles_null_filters() {
-        use crate::arrow::ProjectionMask;
-        use crate::arrow::array_reader::StructArrayReader;
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::arrow::arrow_reader::ArrowPredicateFn;
-        use arrow_schema::{DataType as ArrowType, Field, Fields};
-
         const TOTAL_ROWS: usize = 100;
         const LIMIT: usize = 10;
 

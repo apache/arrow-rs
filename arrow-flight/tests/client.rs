@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Integration test for "mid level" Client
 
@@ -994,6 +981,23 @@ async fn test_cancel_flight_info() {
 }
 
 #[tokio::test]
+async fn test_cancel_flight_info_error_in_stream() {
+    do_test(|test_server, mut client| async move {
+        let result = CancelFlightInfoResult::new(CancelStatus::Cancelled);
+        let status = Status::data_loss("failed to finish cancellation");
+        test_server.set_do_action_response(vec![
+            Ok(arrow_flight::Result::new(result.encode_to_vec())),
+            Err(status.clone()),
+        ]);
+
+        let request = CancelFlightInfoRequest::new(FlightInfo::new());
+        let err = client.cancel_flight_info(request).await.unwrap_err();
+        expect_status(err, status);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_cancel_flight_info_error_no_response() {
     do_test(|test_server, mut client| async move {
         client.add_header("foo-header", "bar-header-value").unwrap();
@@ -1039,6 +1043,23 @@ async fn test_renew_flight_endpoint() {
         assert_eq!(actual_response, expected_response);
         assert_eq!(test_server.take_do_action_request(), Some(expected_request));
         ensure_metadata(&client, &test_server);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_renew_flight_endpoint_error_in_stream() {
+    do_test(|test_server, mut client| async move {
+        let endpoint = FlightEndpoint::new().with_ticket(Ticket::new("renewed"));
+        let status = Status::data_loss("failed to finish renewal");
+        test_server.set_do_action_response(vec![
+            Ok(arrow_flight::Result::new(endpoint.encode_to_vec())),
+            Err(status.clone()),
+        ]);
+
+        let request = RenewFlightEndpointRequest::new(FlightEndpoint::new());
+        let err = client.renew_flight_endpoint(request).await.unwrap_err();
+        expect_status(err, status);
     })
     .await;
 }

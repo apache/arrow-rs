@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::io::TestReader;
 use std::sync::{Arc, Mutex};
@@ -23,13 +10,22 @@ use arrow::{
     compute::{concat_batches, kernels::cmp::eq, or},
     datatypes::{Int32Type, TimestampNanosecondType},
 };
+use arrow_array::TimestampNanosecondArray;
+use arrow_array::{
+    Array, UInt32Array,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
 use arrow_array::{
     ArrayRef, BooleanArray, Int8Array, Int32Array, Int64Array, RecordBatch, Scalar, StringArray,
     StructArray,
 };
+use arrow_buffer::BooleanBuffer;
+use arrow_schema::Fields;
+use arrow_schema::TimeUnit;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures::TryStreamExt;
+use parquet::file::properties::WriterVersion;
 use parquet::{
     arrow::{
         ArrowWriter, ParquetRecordBatchStreamBuilder, ProjectionMask,
@@ -43,6 +39,7 @@ use parquet::{
         properties::WriterProperties,
     },
 };
+use rstest::rstest;
 
 fn make_two_column_i64_file(values: &[i64], rows_per_page: usize) -> Bytes {
     let schema = Arc::new(Schema::new(vec![
@@ -327,13 +324,6 @@ async fn test_mask_stops_after_trailing_skipped_pages() {
 
 #[tokio::test]
 async fn test_mask_nested_projection_with_different_page_boundaries() {
-    use arrow_array::{
-        Array, UInt32Array,
-        builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
-    };
-    use arrow_schema::Fields;
-    use parquet::file::properties::WriterVersion;
-
     let num_rows = 14usize;
     let long_prefix = "x".repeat(500);
     let struct_fields = Fields::from(vec![
@@ -724,9 +714,6 @@ async fn test_row_filter_nested() {
 /// Related issue: https://github.com/apache/arrow-rs/issues/9239
 #[tokio::test]
 async fn test_predicate_pushdown_with_skipped_pages() {
-    use arrow_array::TimestampNanosecondArray;
-    use arrow_schema::TimeUnit;
-
     // Time range constants
     const TIME_IN_RANGE_START: i64 = 1_704_092_400_000_000_000;
     const TIME_IN_RANGE_END: i64 = 1_704_110_400_000_000_000;
@@ -981,8 +968,6 @@ async fn test_multi_predicate_auto_mask_with_sparse_pages() {
 /// with an invalid sparse-page offset.
 #[tokio::test]
 async fn test_mask_from_boolean_buffer_slice_with_sparse_pages() {
-    use arrow_buffer::BooleanBuffer;
-
     let num_rows = 12;
     let values = (0..num_rows).collect::<Vec<i64>>();
     let data = make_two_column_i64_file(&values, 2);
@@ -1033,5 +1018,84 @@ async fn test_mask_from_boolean_buffer_slice_with_sparse_pages() {
             &[0, 11],
             "policy={policy:?}"
         );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mask_word_scan_across_unaligned_loaded_pages(
+    #[values(63, 65, 127)] page_rows: usize,
+    #[values(1, 3, 7, 63)] offset: usize,
+) {
+    // Each page boundary moves relative to the bitmap's 64-bit words. The
+    // selected pages also end with unset bits, which must be skipped rather
+    // than decoded when the next page has not been fetched.
+    let rows = page_rows * 9;
+    let values = (0..rows as i64).collect::<Vec<_>>();
+    let data = make_two_column_i64_file(&values, page_rows);
+    let expected: Vec<_> = (0..rows)
+        .filter(|row| (row / page_rows) % 3 != 1 && row % page_rows < page_rows - 3 && row % 5 != 1)
+        .map(|row| row as i64)
+        .collect();
+    let mask = BooleanBuffer::from_iter((0..offset + rows + 64).map(|row| {
+        if !(offset..offset + rows).contains(&row) {
+            return true;
+        }
+        let row = row - offset;
+        (row / page_rows) % 3 != 1 && row % page_rows < page_rows - 3 && row % 5 != 1
+    }))
+    .slice(offset, rows);
+    for batch_size in [63, 64, 65, 129, 1024] {
+        let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+            TestReader::new(data.clone()),
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .await
+        .unwrap();
+        let pages = builder
+            .metadata()
+            .page_index()
+            .unwrap()
+            .page_locations(0, 0)
+            .unwrap();
+        assert_eq!(
+            pages
+                .iter()
+                .map(|page| page.first_row_index)
+                .collect::<Vec<_>>(),
+            (0..rows)
+                .step_by(page_rows)
+                .map(|row| row as i64)
+                .collect::<Vec<_>>()
+        );
+        let stream = builder
+            .with_row_selection(RowSelection::from_boolean_buffer(mask.clone()))
+            .with_row_selection_policy(RowSelectionPolicy::Mask)
+            .with_batch_size(batch_size)
+            .build()
+            .unwrap();
+        let schema = stream.schema().clone();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        let sizes: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(
+            sizes,
+            expected
+                .chunks(batch_size)
+                .map(<[i64]>::len)
+                .collect::<Vec<_>>(),
+            "page_rows={page_rows}, offset={offset}, batch_size={batch_size}"
+        );
+        let batch = concat_batches(&schema, &batches).unwrap();
+        for column in batch.columns() {
+            assert_eq!(
+                column
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values(),
+                expected.as_slice(),
+                "page_rows={page_rows}, offset={offset}, batch_size={batch_size}"
+            );
+        }
     }
 }

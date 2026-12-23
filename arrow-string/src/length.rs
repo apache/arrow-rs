@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Defines kernel for length of string arrays and binary arrays
 
@@ -202,7 +189,9 @@ pub fn bit_length(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::RunArray;
     use arrow_array::builder::{Int32Builder, MapBuilder, StringBuilder};
+    use arrow_array::types::Int32Type;
     use arrow_buffer::{Buffer, ScalarBuffer};
     use arrow_data::ArrayData;
     use arrow_schema::Field;
@@ -912,9 +901,6 @@ mod tests {
     }
     #[test]
     fn length_test_ree_string_values() {
-        use arrow_array::RunArray;
-        use arrow_array::types::Int32Type;
-
         let string_values = StringArray::from(vec!["hello", "owl", "test", "arrow", "a"]);
         let run_ends = PrimitiveArray::<Int32Type>::from(vec![2i32, 5, 9, 11, 14]);
         let ree_array = RunArray::<Int32Type>::try_new(&run_ends, &string_values).unwrap();
@@ -936,9 +922,6 @@ mod tests {
     }
     #[test]
     fn length_test_ree_invalid_type_early_fail() {
-        use arrow_array::RunArray;
-        use arrow_array::types::Int32Type;
-
         let uint64_values = UInt64Array::from(vec![1u64, 2, 3]);
         let run_ends = PrimitiveArray::<Int32Type>::from(vec![1i32, 2, 3]);
         let ree_array = RunArray::<Int32Type>::try_new(&run_ends, &uint64_values).unwrap();
@@ -948,9 +931,6 @@ mod tests {
 
     #[test]
     fn bit_length_test_ree_utf8() {
-        use arrow_array::RunArray;
-        use arrow_array::types::Int32Type;
-
         let strings = StringArray::from(vec!["hello", "world", "test"]);
         let run_ends = PrimitiveArray::<Int32Type>::from(vec![1i32, 2, 3]);
         let ree_array = RunArray::<Int32Type>::try_new(&run_ends, &strings).unwrap();

@@ -1,23 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Generated row numbers and row-group indices, including ordering and filtering.
 
 use super::*;
+use crate::file::metadata::{ParquetMetaDataReader, RowGroupMetaData};
 use std::collections::HashMap;
 
 #[test]
@@ -214,8 +202,6 @@ fn test_read_row_numbers_row_group_order() -> Result<()> {
 /// carries an ordinal. See <https://github.com/apache/arrow-rs/issues/10381>.
 #[test]
 fn test_mixed_row_group_ordinals() -> Result<()> {
-    use crate::file::metadata::{ParquetMetaDataReader, RowGroupMetaData};
-
     // 100 rows split across 4 row groups of 25
     let array = Int64Array::from_iter_values(5000..5100);
     let batch = RecordBatch::try_from_iter([("col", Arc::new(array) as ArrayRef)])?;

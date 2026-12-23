@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A FlightSQL Client [`FlightSqlServiceClient`]
 
@@ -52,8 +39,9 @@ use crate::sql::{
 use crate::streams::FallibleRequestStream;
 use crate::trailers::extract_lazy_trailers;
 use crate::{
-    Action, FlightData, FlightDescriptor, FlightInfo, HandshakeRequest, HandshakeResponse,
-    IpcMessage, PutResult, Ticket,
+    Action, CancelFlightInfoRequest, CancelFlightInfoResult, FlightData, FlightDescriptor,
+    FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, IpcMessage, PutResult,
+    RenewFlightEndpointRequest, Ticket,
 };
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, Schema};
@@ -311,6 +299,24 @@ where
     ) -> Result<Streaming<crate::Result>> {
         let req = self.set_request_headers(request.into_request())?;
         Ok(self.flight_client.do_action(req).await?.into_inner())
+    }
+
+    /// Cancel a running flight and return its cancellation status.
+    pub async fn cancel_flight_info(
+        &mut self,
+        request: CancelFlightInfoRequest,
+    ) -> Result<CancelFlightInfoResult> {
+        let request = self.set_request_headers(request.into_request())?;
+        self.flight_client.cancel_flight_info(request).await
+    }
+
+    /// Renew a flight endpoint and return the updated endpoint.
+    pub async fn renew_flight_endpoint(
+        &mut self,
+        request: RenewFlightEndpointRequest,
+    ) -> Result<FlightEndpoint> {
+        let request = self.set_request_headers(request.into_request())?;
+        self.flight_client.renew_flight_endpoint(request).await
     }
 
     /// Request a list of tables.

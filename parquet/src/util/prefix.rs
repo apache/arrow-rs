@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Shared-prefix scanning for `DELTA_BYTE_ARRAY`.
 
@@ -65,6 +52,7 @@ pub(crate) fn common_prefix_length(a: &[u8], b: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
     /// The definition, kept deliberately naive, to check the fast path against.
     fn naive(a: &[u8], b: &[u8]) -> usize {
@@ -87,26 +75,26 @@ mod tests {
         assert_eq!(common_prefix_length(b"abcdef", b"abc"), 3);
     }
 
-    #[test]
+    #[rstest]
     #[cfg_attr(miri, ignore)] // Takes too long
-    fn test_common_prefix_length_around_block_boundaries() {
+    fn test_common_prefix_length_around_block_boundaries(
+        #[values(31, 32, 33, 63, 64, 65, 127, 128, 129, 1024)] len: usize,
+    ) {
         // Mismatches placed on, either side of, and well past the 32-byte
         // block boundary the scan steps in.
-        for len in [31, 32, 33, 63, 64, 65, 127, 128, 129, 1024] {
-            for mismatch in 0..=len {
-                let a = vec![b'x'; len];
-                let mut b = a.clone();
-                if mismatch < len {
-                    b[mismatch] = b'y';
-                }
-                let expected = if mismatch < len { mismatch } else { len };
-                assert_eq!(
-                    common_prefix_length(&a, &b),
-                    expected,
-                    "len={len} mismatch={mismatch}"
-                );
-                assert_eq!(common_prefix_length(&a, &b), naive(&a, &b));
+        for mismatch in 0..=len {
+            let a = vec![b'x'; len];
+            let mut b = a.clone();
+            if mismatch < len {
+                b[mismatch] = b'y';
             }
+            let expected = if mismatch < len { mismatch } else { len };
+            assert_eq!(
+                common_prefix_length(&a, &b),
+                expected,
+                "len={len} mismatch={mismatch}"
+            );
+            assert_eq!(common_prefix_length(&a, &b), naive(&a, &b));
         }
     }
 

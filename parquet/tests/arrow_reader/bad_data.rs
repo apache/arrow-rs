@@ -1,28 +1,19 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Tests that reading invalid parquet files returns an error
+//! Regression tests for malformed Parquet files.
+//! Historical FLBA compatibility is tested in `legacy_fixed_len_byte_array`.
 
 use arrow::compute::concat_batches;
 use arrow::util::test_util::parquet_test_data;
 use arrow_array::RecordBatchReader;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ArrowReaderBuilder;
+use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::errors::ParquetError;
+#[cfg(feature = "async")]
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::metadata::ParquetMetaDataReader;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -34,6 +25,7 @@ static KNOWN_FILES: &[&str] = &[
     "ARROW-GH-43605.parquet",
     "ARROW-RS-GH-6229-DICTHEADER.parquet",
     "ARROW-RS-GH-6229-LEVELS.parquet",
+    "ARROW-RS-GH-11261-FLBA-DICT.parquet",
     "ARROW-GH-45185.parquet",
     "ARROW-GH-47662.parquet",
     "README.md",
@@ -41,7 +33,7 @@ static KNOWN_FILES: &[&str] = &[
 ];
 
 /// Returns the path to 'parquet-testing/bad_data'
-fn bad_data_dir() -> PathBuf {
+pub(super) fn bad_data_dir() -> PathBuf {
     // points to parquet-testing/data
     let parquet_testing_data = parquet_test_data();
     PathBuf::from(parquet_testing_data)
@@ -143,7 +135,20 @@ fn test_arrow_gh_47662() {
     let err = read_file("ARROW-GH-47662.parquet").unwrap_err();
     assert_eq!(
         err.to_string(),
-        "External: Parquet argument error: Parquet error: insufficient values read from column - expected: 100, got: 91"
+        "External: Parquet argument error: Parquet error: Invalid FIXED_LEN_BYTE_ARRAY PLAIN data page payload length: expected 400 bytes (100 values of 4 bytes), got 364"
+    );
+}
+
+#[test]
+fn test_arrow_rs_gh_11136_byte_stream_split_truncated_page() {
+    // Checked-in malformed page: declared value count exceeds BYTE_STREAM_SPLIT payload.
+    let file = Bytes::from_static(include_bytes!("ARROW-RS-GH-11136-bss-truncated.parquet"));
+    let reader = ArrowReaderBuilder::try_new(file).unwrap().build().unwrap();
+    let err = reader.collect::<Result<Vec<_>, _>>().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("insufficient values read from column"),
+        "{err}"
     );
 }
 
@@ -168,7 +173,6 @@ fn read_file(name: &str) -> Result<usize, ParquetError> {
 #[test]
 fn non_standard_delta_blocks() {
     let file = Bytes::from_static(include_bytes!("bigdelta.parquet"));
-    use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 
     let selectors = vec![RowSelector::skip(1000), RowSelector::select(5)];
 
@@ -208,8 +212,6 @@ fn skip_unknown_types() {
 #[cfg(feature = "async")]
 #[tokio::test]
 async fn bad_metadata_err() {
-    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
-
     let metadata_buffer = Bytes::from_static(include_bytes!("bad_raw_metadata.bin"));
 
     let metadata_length = metadata_buffer.len() as u64;

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::marker::PhantomData;
 
@@ -33,8 +20,14 @@ pub struct ByteStreamSplitDecoder<T: DataType> {
     values_decoded: usize,
 }
 
+impl<T: DataType> Default for ByteStreamSplitDecoder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: DataType> ByteStreamSplitDecoder<T> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             _phantom: PhantomData,
             encoded_bytes: Bytes::new(),
@@ -79,10 +72,36 @@ fn join_streams_variable(
     }
 }
 
+/// Returns the number of values physically present in a BYTE_STREAM_SPLIT page.
+///
+/// `num_values` is an upper bound rather than an exact count: for a V1 data page it is
+/// the number of levels, which includes nulls (and repetition levels), while only
+/// non-null values are encoded. The byte streams therefore must not hold more values
+/// than `num_values`, but they may legitimately hold fewer. The stride between the
+/// streams, and so the number of values that can be decoded, comes from the encoded
+/// length. If the page declares more values than are present, the column reader reports
+/// that it could not read enough values instead of indexing past the end of the buffer.
+fn check_encoded_value_count(encoded_values: usize, num_values: usize) -> Result<usize> {
+    if encoded_values > num_values {
+        return Err(general_err!(
+            "Invalid BYTE_STREAM_SPLIT data: {encoded_values} encoded values exceeds the {num_values} values expected"
+        ));
+    }
+    Ok(encoded_values)
+}
+
 impl<T: DataType> Decoder<T> for ByteStreamSplitDecoder<T> {
     fn set_data(&mut self, data: Bytes, num_values: usize) -> Result<()> {
+        let type_size = T::get_type_size();
+        if !data.len().is_multiple_of(type_size) {
+            return Err(general_err!(
+                "Invalid BYTE_STREAM_SPLIT data length {} for values of size {type_size}",
+                data.len()
+            ));
+        }
+
+        self.total_num_values = check_encoded_value_count(data.len() / type_size, num_values)?;
         self.encoded_bytes = data;
-        self.total_num_values = num_values;
         self.values_decoded = 0;
 
         Ok(())
@@ -146,7 +165,7 @@ pub struct VariableWidthByteStreamSplitDecoder<T: DataType> {
 }
 
 impl<T: DataType> VariableWidthByteStreamSplitDecoder<T> {
-    pub(crate) fn new(type_length: i32) -> Self {
+    pub fn new(type_length: i32) -> Self {
         Self {
             _phantom: PhantomData,
             encoded_bytes: Bytes::new(),
@@ -169,8 +188,9 @@ impl<T: DataType> Decoder<T> for VariableWidthByteStreamSplitDecoder<T> {
 
         match T::get_physical_type() {
             Type::FIXED_LEN_BYTE_ARRAY => {
+                self.total_num_values =
+                    check_encoded_value_count(data.len() / self.type_width, num_values)?;
                 self.encoded_bytes = data;
-                self.total_num_values = num_values;
                 self.values_decoded = 0;
                 Ok(())
             }

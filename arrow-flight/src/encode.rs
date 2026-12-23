@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::{collections::VecDeque, fmt::Debug, pin::Pin, sync::Arc, task::Poll};
 
@@ -22,7 +9,7 @@ use crate::{FlightData, FlightDescriptor, SchemaAsIpc, error::Result};
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UnionArray};
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 
-use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, UnionMode};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields, Schema, SchemaRef, UnionMode};
 use bytes::Bytes;
 use futures::{Stream, StreamExt, ready, stream::BoxStream};
 
@@ -38,7 +25,11 @@ use futures::{Stream, StreamExt, ready, stream::BoxStream};
 /// several have already been successfully produced.
 ///
 /// # Caveats
-/// 1. When [`DictionaryHandling`] is [`DictionaryHandling::Hydrate`],
+///
+/// 1. All input record batches must have the same schema. The first batch sets the
+///    expected schema unless [`FlightDataEncoderBuilder::with_schema`] supplies it.
+///    A batch with a different schema produces an error and ends the stream.
+/// 2. When [`DictionaryHandling`] is [`DictionaryHandling::Hydrate`],
 ///    [`DictionaryArray`]s are converted to their underlying types prior to
 ///    transport.
 ///    When [`DictionaryHandling`] is [`DictionaryHandling::Resend`], Dictionary [`FlightData`] is sent with every
@@ -223,6 +214,7 @@ impl FlightDataEncoderBuilder {
     /// is not specified, an encoded Schema message will be sent when
     /// the first [`RecordBatch`], if any, is encoded. Some clients
     /// expect a Schema message even if there is no data sent.
+    /// Every input batch must match this schema.
     pub fn with_schema(mut self, schema: SchemaRef) -> Self {
         self.schema = Some(schema);
         self
@@ -269,6 +261,8 @@ impl FlightDataEncoderBuilder {
 pub struct FlightDataEncoder {
     /// Input stream
     inner: BoxStream<'static, Result<RecordBatch>>,
+    /// Schema of input batches before dictionary handling
+    input_schema: Option<SchemaRef>,
     /// schema, set after the first batch
     schema: Option<SchemaRef>,
     /// Target maximum size of flight data
@@ -301,6 +295,7 @@ impl FlightDataEncoder {
     ) -> Self {
         let mut encoder = Self {
             inner,
+            input_schema: schema.clone(),
             schema: None,
             max_flight_data_size,
             encoder: FlightIpcEncoder::new(
@@ -362,6 +357,17 @@ impl FlightDataEncoder {
 
     /// Encodes batch into one or more `FlightData` messages in self.queue
     fn encode_batch(&mut self, batch: RecordBatch) -> Result<()> {
+        match &self.input_schema {
+            Some(expected) if expected.as_ref() != batch.schema_ref().as_ref() => {
+                return Err(ArrowError::SchemaError(
+                    "Record batch schema does not match input schema".to_string(),
+                )
+                .into());
+            }
+            None => self.input_schema = Some(batch.schema()),
+            _ => {}
+        }
+
         let schema = match &self.schema {
             Some(schema) => schema.clone(),
             // encode the schema if this is the first time we have seen it
@@ -525,6 +531,8 @@ fn prepare_field_for_flight(
                 .unzip();
 
             Field::new_union(field.name(), type_ids, new_fields, *mode)
+                .with_nullable(field.is_nullable())
+                .with_metadata(field.metadata().clone())
         }
         DataType::Dictionary(_, value_type) => {
             if !send_dictionaries {
@@ -787,18 +795,20 @@ fn hydrate_dictionary(array: &ArrayRef, data_type: &DataType) -> Result<ArrayRef
 
 #[cfg(test)]
 mod tests {
-    use crate::decode::{DecodedPayload, FlightDataDecoder};
+    use crate::decode::{DecodedPayload, FlightDataDecoder, FlightRecordBatchStream};
     use arrow_array::builder::{
         FixedSizeListBuilder, GenericByteDictionaryBuilder, GenericListViewBuilder, Int32Builder,
         LargeListBuilder, ListBuilder, StringDictionaryBuilder, StructBuilder,
     };
     use arrow_array::*;
     use arrow_array::{cast::downcast_array, types::*};
-    use arrow_buffer::ScalarBuffer;
+    use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_cast::pretty::pretty_format_batches;
     use arrow_ipc::{CompressionType, MetadataVersion};
     use arrow_schema::{UnionFields, UnionMode};
     use builder::MapBuilder;
+    use futures::TryStreamExt;
+    use rstest::rstest;
     use std::collections::HashMap;
 
     use super::*;
@@ -917,8 +927,17 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::default_hydrate(FlightDataEncoderBuilder::default(), DataType::Utf8)]
+    #[case::resend(
+        FlightDataEncoderBuilder::default().with_dictionary_handling(DictionaryHandling::Resend),
+        DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8))
+    )]
     #[tokio::test]
-    async fn test_dictionary_hydration_known_schema() {
+    async fn test_dictionary_known_schema(
+        #[case] encoder_builder: FlightDataEncoderBuilder,
+        #[case] expected_type: DataType,
+    ) {
         let arr1: DictionaryArray<UInt16Type> = vec!["a", "a", "b"].into_iter().collect();
         let arr2: DictionaryArray<UInt16Type> = vec!["c", "c", "d"].into_iter().collect();
 
@@ -933,35 +952,9 @@ mod tests {
 
         let stream = futures::stream::iter(vec![Ok(batch1), Ok(batch2)]);
 
-        let encoder = FlightDataEncoderBuilder::default()
-            .with_schema(schema)
-            .build(stream);
-        let expected_schema =
-            Arc::new(Schema::new(vec![Field::new("dict", DataType::Utf8, false)]));
+        let encoder = encoder_builder.with_schema(schema).build(stream);
+        let expected_schema = Arc::new(Schema::new(vec![Field::new("dict", expected_type, false)]));
         assert_eq!(Some(expected_schema), encoder.known_schema())
-    }
-
-    #[tokio::test]
-    async fn test_dictionary_resend_known_schema() {
-        let arr1: DictionaryArray<UInt16Type> = vec!["a", "a", "b"].into_iter().collect();
-        let arr2: DictionaryArray<UInt16Type> = vec!["c", "c", "d"].into_iter().collect();
-
-        let schema = Arc::new(Schema::new(vec![Field::new_dictionary(
-            "dict",
-            DataType::UInt16,
-            DataType::Utf8,
-            false,
-        )]));
-        let batch1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(arr1)]).unwrap();
-        let batch2 = RecordBatch::try_new(schema.clone(), vec![Arc::new(arr2)]).unwrap();
-
-        let stream = futures::stream::iter(vec![Ok(batch1), Ok(batch2)]);
-
-        let encoder = FlightDataEncoderBuilder::default()
-            .with_dictionary_handling(DictionaryHandling::Resend)
-            .with_schema(schema.clone())
-            .build(stream);
-        assert_eq!(Some(schema), encoder.known_schema())
     }
 
     #[tokio::test]
@@ -1832,6 +1825,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_union_field_metadata_round_trip() {
+        verify_union_field_round_trip(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_nullable_union_field_round_trip() {
+        verify_union_field_round_trip(true).await;
+    }
+
+    async fn verify_union_field_round_trip(nullable: bool) {
+        for mode in [UnionMode::Sparse, UnionMode::Dense] {
+            let values: ArrayRef = Arc::new(
+                UnionArray::try_new(
+                    UnionFields::try_new([0], [Field::new("bool", DataType::Boolean, true)])
+                        .unwrap(),
+                    ScalarBuffer::from(vec![0_i8, 0]),
+                    (mode == UnionMode::Dense).then(|| ScalarBuffer::from(vec![0_i32, 1])),
+                    vec![Arc::new(BooleanArray::from(vec![
+                        Some(true),
+                        if nullable { None } else { Some(false) },
+                    ]))],
+                )
+                .unwrap(),
+            );
+            let field = Field::new("value", values.data_type().clone(), nullable)
+                .with_metadata(HashMap::from([("key".to_owned(), "value".to_owned())]));
+            let objects = Arc::new(StructArray::new(
+                vec![field.clone()].into(),
+                vec![Arc::clone(&values)],
+                None,
+            ));
+            let lists = Arc::new(ListArray::new(
+                Arc::new(field.clone().with_name("item")),
+                OffsetBuffer::new(vec![0_i32, 1, 2].into()),
+                Arc::clone(&values),
+                None,
+            ));
+            let schema = Arc::new(Schema::new(vec![
+                field,
+                Field::new("object", objects.data_type().clone(), false),
+                Field::new("list", lists.data_type().clone(), false),
+            ]));
+            let batch = RecordBatch::try_new(schema, vec![values, objects, lists]).unwrap();
+
+            for handling in [DictionaryHandling::Hydrate, DictionaryHandling::Resend] {
+                let encoder = FlightDataEncoderBuilder::new()
+                    .with_dictionary_handling(handling)
+                    .with_schema(batch.schema())
+                    .build(futures::stream::iter(vec![Ok(batch.clone())]));
+                let decoded = FlightRecordBatchStream::new_from_flight_data(encoder)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                assert_eq!(decoded.len(), 1);
+                assert_eq!(decoded[0].schema(), batch.schema());
+                assert_eq!(decoded[0], batch);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_list_schema_round_trip() {
         let list_item = Field::new("list_item", DataType::Int32, false).with_metadata(
             HashMap::from([("level".to_owned(), "list_item".to_owned())]),
@@ -2025,7 +2079,7 @@ mod tests {
         ])
         .unwrap();
 
-        verify_encoded_split(batch, 120).await;
+        verify_encoded_split(batch, 88).await;
     }
 
     #[tokio::test]
@@ -2036,7 +2090,7 @@ mod tests {
 
         // overage is much higher than ideal
         // https://github.com/apache/arrow-rs/issues/3478
-        verify_encoded_split(batch, 4312).await;
+        verify_encoded_split(batch, 4304).await;
     }
 
     #[tokio::test]
@@ -2072,7 +2126,7 @@ mod tests {
         // 5k over limit (which is 2x larger than limit of 5k)
         // overage is much higher than ideal
         // https://github.com/apache/arrow-rs/issues/3478
-        verify_encoded_split(batch, 5808).await;
+        verify_encoded_split(batch, 5784).await;
     }
 
     #[tokio::test]
@@ -2102,7 +2156,7 @@ mod tests {
 
         // overage is much higher than ideal
         // https://github.com/apache/arrow-rs/issues/3478
-        verify_encoded_split(batch, 3336).await;
+        verify_encoded_split(batch, 3328).await;
     }
 
     #[tokio::test]
@@ -2116,7 +2170,7 @@ mod tests {
 
         // overage is much higher than ideal
         // https://github.com/apache/arrow-rs/issues/3478
-        verify_encoded_split(batch, 5288).await;
+        verify_encoded_split(batch, 5280).await;
     }
 
     #[tokio::test]
@@ -2141,7 +2195,7 @@ mod tests {
 
         // overage is much higher than ideal
         // https://github.com/apache/arrow-rs/issues/3478
-        verify_encoded_split(batch, 4136).await;
+        verify_encoded_split(batch, 4112).await;
     }
 
     /// Return size, in memory of flight data

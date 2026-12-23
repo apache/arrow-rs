@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Contains reader which reads parquet data into arrow [`RecordBatch`]
 
@@ -33,20 +20,22 @@ use std::sync::Arc;
 pub use crate::arrow::array_reader::RowGroups;
 use crate::arrow::array_reader::{ArrayReader, ArrayReaderBuilder};
 use crate::arrow::schema::{
+    ArrowBinaryType, ArrowListType, ArrowSchemaOptions, ArrowStringType, ParquetFileSchema,
+    ParquetToArrowSchemaOptions, ReadProjection,
+    parquet_to_arrow_field_levels_with_virtual_with_options,
+};
+use crate::arrow::schema::{
     ParquetField, parquet_to_arrow_schema_and_fields, virtual_type::is_virtual_column,
 };
-use crate::arrow::{FieldLevels, ProjectionMask, parquet_to_arrow_field_levels_with_virtual};
-use crate::basic::{BloomFilterAlgorithm, BloomFilterCompression, BloomFilterHash};
-use crate::bloom_filter::{
-    SBBF_HEADER_SIZE_ESTIMATE, Sbbf, chunk_read_bloom_filter_header_and_offset,
-};
+use crate::arrow::{FieldLevels, ProjectionMask};
+use crate::bloom_filter::Sbbf;
 use crate::column::page::{PageIterator, PageReader};
 #[cfg(feature = "encryption")]
 use crate::encryption::decrypt::FileDecryptionProperties;
 use crate::errors::{ParquetError, Result};
 use crate::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataReader,
-    ParquetStatisticsPolicy, RowGroupMetaData,
+    ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
+    ParquetMetaDataReader, ParquetStatisticsPolicy, RowGroupMetaData,
 };
 use crate::file::reader::{ChunkReader, SerializedPageReader};
 use crate::schema::types::SchemaDescriptor;
@@ -593,8 +582,14 @@ pub struct ArrowReaderOptions {
     /// [ARROW_SCHEMA_META_KEY]: crate::arrow::ARROW_SCHEMA_META_KEY
     supplied_schema: Option<SchemaRef>,
 
-    pub(crate) column_index: PageIndexPolicy,
-    pub(crate) offset_index: PageIndexPolicy,
+    arrow_string_type: Option<ArrowStringType>,
+    arrow_binary_type: Option<ArrowBinaryType>,
+    arrow_list_type: Option<ArrowListType>,
+
+    column_index: PageIndexPolicy,
+    offset_index: PageIndexPolicy,
+    column_index_mask: ColumnChunkMask,
+    offset_index_mask: ColumnChunkMask,
 
     /// Options to control reading of Parquet metadata
     metadata_options: ParquetMetaDataOptions,
@@ -740,6 +735,39 @@ impl ArrowReaderOptions {
         }
     }
 
+    /// Specifies which Arrow string array variant to use when reading Parquet
+    /// columns that decode to Arrow string arrays.
+    ///
+    /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
+    ///
+    /// Takes precedence over any embedded Arrow schema in the metadata.
+    pub fn with_arrow_string_type(mut self, string_type: Option<ArrowStringType>) -> Self {
+        self.arrow_string_type = string_type;
+        self
+    }
+
+    /// Specifies which Arrow binary array variant to use when reading Parquet
+    /// columns that decode to Arrow binary arrays.
+    ///
+    /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
+    ///
+    /// Takes precedence over any embedded Arrow schema in the metadata.
+    pub fn with_arrow_binary_type(mut self, binary_type: Option<ArrowBinaryType>) -> Self {
+        self.arrow_binary_type = binary_type;
+        self
+    }
+
+    /// Specifies which Arrow list array variant to use when reading Parquet
+    /// columns that decode to Arrow list arrays.
+    ///
+    /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
+    ///
+    /// Takes precedence over any embedded Arrow schema in the metadata.
+    pub fn with_arrow_list_type(mut self, list_type: Option<ArrowListType>) -> Self {
+        self.arrow_list_type = list_type;
+        self
+    }
+
     /// Sets the [`PageIndexPolicy`] for both the column and offset indexes.
     ///
     /// The `PageIndex` can be used to push down predicates to the parquet scan,
@@ -771,6 +799,55 @@ impl ArrowReaderOptions {
     /// [OffsetIndex]: https://github.com/apache/parquet-format/blob/master/PageIndex.md
     pub fn with_offset_index_policy(mut self, policy: PageIndexPolicy) -> Self {
         self.offset_index = policy;
+        self
+    }
+
+    // TODO: deprecate the following as part of https://github.com/apache/arrow-rs/issues/11395
+
+    /// Sets the same [`ColumnChunkMask`] for both page-index structures.
+    pub fn with_page_index_mask(self, mask: ColumnChunkMask) -> Self {
+        self.with_column_index_mask(mask.clone())
+            .with_offset_index_mask(mask)
+    }
+
+    /// Sets the [`ColumnChunkMask`] for the Parquet [ColumnIndex] structure.
+    ///
+    /// The column index can be costly to decode and store, especially when it is needed
+    /// only for a subset of row groups or columns (such as when filtering by a predicate
+    /// on a single column). Providing a [`ColumnChunkMask`] can greatly decrease
+    /// the time needed to decode this metadata.
+    ///
+    /// The mask applies only if the column-index policy is not [`PageIndexPolicy::Skip`]
+    /// (the default), or an underlying reader is configured to preload the index. It is
+    /// honored by loading APIs such as [`ArrowReaderMetadata::load`];
+    /// [`ArrowReaderMetadata::try_new`] does not load or filter page indexes.
+    ///
+    /// See [`PageIndexProvider`] for more details on customizing page index loading.
+    ///
+    /// [`PageIndexProvider`]: crate::file::metadata::page_index::PageIndexProvider
+    /// [ColumnIndex]: https://github.com/apache/parquet-format/blob/master/PageIndex.md
+    pub fn with_column_index_mask(mut self, mask: ColumnChunkMask) -> Self {
+        self.column_index_mask = mask;
+        self
+    }
+
+    /// Sets the [`ColumnChunkMask`] for the Parquet [OffsetIndex] structure.
+    ///
+    /// The offset index can be costly to decode and store, especially when it is needed
+    /// only for a subset of row groups or columns (such as when projecting a small subset
+    /// of columns). Providing a [`ColumnChunkMask`] can greatly decrease
+    /// the time needed to decode this metadata.
+    ///
+    /// Page pruning also needs the offset index for predicate columns, so callers should
+    /// include those columns in addition to projected columns. The same loading and policy
+    /// qualifications as [`Self::with_column_index_mask`] apply.
+    ///
+    /// See [`PageIndexProvider`] for more details on customizing page index loading.
+    ///
+    /// [`PageIndexProvider`]: crate::file::metadata::page_index::PageIndexProvider
+    /// [OffsetIndex]: https://github.com/apache/parquet-format/blob/master/PageIndex.md
+    pub fn with_offset_index_mask(mut self, mask: ColumnChunkMask) -> Self {
+        self.offset_index_mask = mask;
         self
     }
 
@@ -924,6 +1001,22 @@ impl ArrowReaderOptions {
         self.column_index
     }
 
+    // TODO: deprecate the following as part of https://github.com/apache/arrow-rs/issues/11395
+
+    /// Retrieve the currently set [`ColumnChunkMask`] for the offset index.
+    ///
+    /// This can be set via [`with_offset_index_mask`][Self::with_offset_index_mask].
+    pub fn offset_index_mask(&self) -> &ColumnChunkMask {
+        &self.offset_index_mask
+    }
+
+    /// Retrieve the currently set [`ColumnChunkMask`] for the column index.
+    ///
+    /// This can be set via [`with_column_index_mask`][Self::with_column_index_mask].
+    pub fn column_index_mask(&self) -> &ColumnChunkMask {
+        &self.column_index_mask
+    }
+
     /// Retrieve the currently set metadata decoding options.
     pub fn metadata_options(&self) -> &ParquetMetaDataOptions {
         &self.metadata_options
@@ -973,6 +1066,18 @@ impl ParquetMetaDataReader {
                 .with_offset_index_policy(options.offset_index_policy());
         }
 
+        // Preload settings on the underlying reader may enable an index even when the
+        // corresponding options policy is `Skip`, so apply non-default masks independently.
+        //
+        // TODO: https://github.com/apache/arrow-rs/issues/11395 may deprecate this API. Decide
+        // at that time if masks should be added to ParquetObjectReader.
+        if !options.column_index_mask().is_all() {
+            self = self.with_column_index_mask(options.column_index_mask().clone());
+        }
+        if !options.offset_index_mask().is_all() {
+            self = self.with_offset_index_mask(options.offset_index_mask().clone());
+        }
+
         self
     }
 }
@@ -1019,6 +1124,8 @@ impl ArrowReaderMetadata {
         let metadata = ParquetMetaDataReader::new()
             .with_column_index_policy(options.column_index_policy())
             .with_offset_index_policy(options.offset_index_policy())
+            .with_column_index_mask(options.column_index_mask().clone())
+            .with_offset_index_mask(options.offset_index_mask().clone())
             .with_metadata_options(Some(options.metadata_options.clone()));
         #[cfg(feature = "encryption")]
         let metadata = metadata.with_decryption_properties(
@@ -1048,11 +1155,22 @@ impl ArrowReaderMetadata {
                     false => metadata.file_metadata().key_value_metadata(),
                 };
 
-                let (schema, fields) = parquet_to_arrow_schema_and_fields(
+                let parquet_file_schema = ParquetFileSchema::new_with_metadata(
                     metadata.file_metadata().schema_descr(),
-                    ProjectionMask::all(),
                     kv_metadata,
+                );
+                let read_projection = ReadProjection::new_with_virtual_columns(
+                    ProjectionMask::all(),
                     &options.virtual_columns,
+                );
+
+                let (schema, fields) = parquet_to_arrow_schema_and_fields(
+                    &parquet_file_schema,
+                    read_projection,
+                    &ArrowSchemaOptions::default()
+                        .with_string_override(options.arrow_string_type)
+                        .with_binary_override(options.arrow_binary_type)
+                        .with_list_override(options.arrow_list_type),
                 )?;
 
                 Ok(Self {
@@ -1070,11 +1188,12 @@ impl ArrowReaderMetadata {
         virtual_columns: &[FieldRef],
     ) -> Result<Self> {
         let parquet_schema = metadata.file_metadata().schema_descr();
-        let field_levels = parquet_to_arrow_field_levels_with_virtual(
+        let field_levels = parquet_to_arrow_field_levels_with_virtual_with_options(
             parquet_schema,
             ProjectionMask::all(),
-            Some(supplied_schema.fields()),
             virtual_columns,
+            &ParquetToArrowSchemaOptions::default()
+                .with_fields_hint(Some(supplied_schema.fields())),
         )?;
         let fields = field_levels.fields;
         let inferred_len = fields.len();
@@ -1278,56 +1397,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
         let metadata = self.metadata.row_group(row_group_idx);
         let column_metadata = metadata.column(column_idx);
 
-        let offset: u64 = if let Some(offset) = column_metadata.bloom_filter_offset() {
-            offset
-                .try_into()
-                .map_err(|_| ParquetError::General("Bloom filter offset is invalid".to_string()))?
-        } else {
-            return Ok(None);
-        };
-
-        let buffer = match column_metadata.bloom_filter_length() {
-            Some(length) => self.input.0.get_bytes(offset, length as usize),
-            None => self.input.0.get_bytes(offset, SBBF_HEADER_SIZE_ESTIMATE),
-        }?;
-
-        let (header, bitset_offset) =
-            chunk_read_bloom_filter_header_and_offset(offset, buffer.clone())?;
-
-        match header.algorithm {
-            BloomFilterAlgorithm::BLOCK => {
-                // this match exists to future proof the singleton algorithm enum
-            }
-        }
-        match header.compression {
-            BloomFilterCompression::UNCOMPRESSED => {
-                // this match exists to future proof the singleton compression enum
-            }
-        }
-        match header.hash {
-            BloomFilterHash::XXHASH => {
-                // this match exists to future proof the singleton hash enum
-            }
-        }
-
-        let bitset = match column_metadata.bloom_filter_length() {
-            Some(_) => {
-                let bitset_start = bitset_offset
-                    .checked_sub(offset)
-                    .and_then(|start| usize::try_from(start).ok())
-                    .ok_or_else(|| {
-                        ParquetError::General("Bloom filter offset is invalid".to_string())
-                    })?;
-                buffer.slice(bitset_start..)
-            }
-            None => {
-                let bitset_length: usize = header.num_bytes.try_into().map_err(|_| {
-                    ParquetError::General("Bloom filter length is invalid".to_string())
-                })?;
-                self.input.0.get_bytes(bitset_offset, bitset_length)?
-            }
-        };
-        Ok(Some(Sbbf::new(&bitset)))
+        Sbbf::read_from_column_chunk(column_metadata, &self.input.0)
     }
 
     /// Build a [`ParquetRecordBatchReader`]
@@ -1357,6 +1427,15 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
         let (row_groups, selection) = row_group_plan.into_global()?;
 
         let row_groups = row_groups.unwrap_or_else(|| (0..metadata.num_row_groups()).collect());
+        if let Some(idx) = row_groups
+            .iter()
+            .find(|idx| **idx >= metadata.num_row_groups())
+        {
+            return Err(general_err!(
+                "Row group index {idx} out of bounds for file with {} row groups",
+                metadata.num_row_groups()
+            ));
+        }
 
         let reader = ReaderRowGroups {
             reader: Arc::new(input.0),

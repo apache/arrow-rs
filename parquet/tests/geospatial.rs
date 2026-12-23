@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #[cfg(all(feature = "arrow", feature = "geospatial"))]
 mod test {
@@ -23,8 +10,12 @@ mod test {
     use std::{fs::File, iter::zip, sync::Arc};
 
     use arrow_array::{ArrayRef, BinaryArray, RecordBatch, create_array};
+    use arrow_array::{DictionaryArray, Int32Array};
     use arrow_schema::{DataType, Field, Schema, SchemaRef, extension::ExtensionType as _};
     use bytes::Bytes;
+    use parquet::arrow::parquet_to_arrow_schema;
+    use parquet::basic::Type as PhysicalType;
+    use parquet::schema::types::Type;
     use parquet::{
         arrow::{
             ArrowSchemaConverter, ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder,
@@ -43,7 +34,9 @@ mod test {
         schema::types::SchemaDescriptor,
     };
     use parquet_geospatial::{WkbEdges, WkbMetadata, WkbType, testing::wkb_point_xy};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
     use serde_json::Value;
+    use std::collections::HashMap;
 
     fn read_metadata(geospatial_test_file: &str) -> (Arc<ParquetMetaData>, SchemaRef) {
         let path = format!(
@@ -323,6 +316,46 @@ mod test {
     }
 
     #[test]
+    fn test_write_statistics_arrow_dictionary() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let values = wkb_array_xy((0..50).map(|i| (i % 7 != 3).then_some((i as f64, -i as f64))));
+        let keys: Int32Array = (0..2000)
+            .map(|_| rng.random_bool(0.9).then(|| rng.random_range(0..50)))
+            .collect();
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::new(keys, values));
+        let plain = arrow::compute::cast(&dictionary, &DataType::Binary).unwrap();
+
+        let write = |array: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "geom",
+                array.data_type().clone(),
+                true,
+            )]));
+            let props = WriterProperties::builder()
+                .set_write_batch_size(64)
+                .set_data_page_size_limit(1024)
+                .build();
+            let options = ArrowWriterOptions::new()
+                .with_parquet_schema(parquet_schema_geometry())
+                .with_properties(props)
+                .with_skip_arrow_metadata(true);
+            let mut buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new_with_options(&mut buf, schema.clone(), options).unwrap();
+            let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            buf
+        };
+
+        let file = write(dictionary);
+        assert_eq!(file, write(plain));
+        let statistics = read_geo_statistics(file.into(), 0);
+        assert!(statistics[0].as_ref().unwrap().bounding_box().is_some());
+    }
+
+    #[test]
     fn test_roundtrip_statistics_geospatial() {
         let path = format!(
             "{}/geospatial/geospatial.parquet",
@@ -425,10 +458,6 @@ mod test {
 
     #[test]
     fn test_logical_type_to_field_conversion() {
-        use parquet::arrow::parquet_to_arrow_schema;
-        use parquet::basic::Type as PhysicalType;
-        use parquet::schema::types::{SchemaDescriptor, Type};
-
         // Test cases: (LogicalType, expected metadata JSON)
         let test_cases = [
             // Geometry with default CRS (defaults to OGC:CRS84 per Parquet spec)
@@ -530,8 +559,6 @@ mod test {
 
     #[test]
     fn test_field_to_logical_type_conversion() {
-        use std::collections::HashMap;
-
         // Test cases: (extension metadata JSON, expected LogicalType)
         let test_cases = [
             // Geometry with no CRS should be GEOMETRY(srid:0)

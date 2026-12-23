@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Defines kernel to extract substrings based on a regular
 //! expression of a \[Large\]StringArray
@@ -31,6 +18,7 @@ use arrow_schema::{ArrowError, DataType, Field};
 use regex::Regex;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 /// Return BooleanArray indicating which strings in an array match an array of
@@ -84,58 +72,52 @@ where
 
     let nulls = NullBuffer::union(array.nulls(), regex_array.nulls());
 
-    let mut patterns: HashMap<String, Regex> = HashMap::new();
     let mut result = BooleanBufferBuilder::new(array.len());
 
-    let complete_pattern = match flags_array {
-        Some(flags) => Box::new(
-            regex_array
-                .iter()
-                .zip(flags.iter())
-                .map(|(pattern, flags)| {
-                    pattern.map(|pattern| match flags {
-                        Some(flag) => format!("(?{flag}){pattern}"),
-                        None => pattern.to_string(),
-                    })
-                }),
-        ) as Box<dyn Iterator<Item = Option<String>>>,
-        None => Box::new(
-            regex_array
-                .iter()
-                .map(|pattern| pattern.map(|pattern| pattern.to_string())),
-        ),
+    let compile = |pattern: &str| {
+        Regex::new(pattern).map_err(|e| {
+            ArrowError::ComputeError(format!("Regular expression did not compile: {e:?}"))
+        })
     };
 
-    array
-        .iter()
-        .zip(complete_pattern)
-        .map(|(value, pattern)| {
-            match (value, pattern) {
+    if let Some(flags) = flags_array {
+        let mut patterns = HashMap::new();
+        for ((value, pattern), flag) in array.iter().zip(regex_array.iter()).zip(flags.iter()) {
+            result.append(match (value, pattern, flag) {
                 // Required for Postgres compatibility:
-                // SELECT 'foobarbequebaz' ~ ''); = true
-                (Some(_), Some(pattern)) if pattern == *"" => {
-                    result.append(true);
-                }
-                (Some(value), Some(pattern)) => {
-                    let existing_pattern = patterns.get(&pattern);
-                    let re = match existing_pattern {
-                        Some(re) => re,
-                        None => {
-                            let re = Regex::new(pattern.as_str()).map_err(|e| {
-                                ArrowError::ComputeError(format!(
-                                    "Regular expression did not compile: {e:?}"
-                                ))
-                            })?;
-                            patterns.entry(pattern).or_insert(re)
-                        }
+                // SELECT 'foobarbequebaz' ~ ''; = true
+                (Some(_), Some(""), None) => true,
+                (Some(value), Some(pattern), flag) => {
+                    let re = match patterns.entry((pattern, flag)) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(match flag {
+                            Some(flag) => compile(&format!("(?{flag}){pattern}"))?,
+                            None => compile(pattern)?,
+                        }),
                     };
-                    result.append(re.is_match(value));
+                    re.is_match(value)
                 }
-                _ => result.append(false),
-            }
-            Ok(())
-        })
-        .collect::<Result<Vec<()>, ArrowError>>()?;
+                _ => false,
+            });
+        }
+    } else {
+        let mut patterns = HashMap::new();
+        for (value, pattern) in array.iter().zip(regex_array.iter()) {
+            result.append(match (value, pattern) {
+                // Required for Postgres compatibility:
+                // SELECT 'foobarbequebaz' ~ ''; = true
+                (Some(_), Some("")) => true,
+                (Some(value), Some(pattern)) => {
+                    let re = match patterns.entry(pattern) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(compile(pattern)?),
+                    };
+                    re.is_match(value)
+                }
+                _ => false,
+            });
+        }
+    }
 
     let data = unsafe {
         ArrayDataBuilder::new(DataType::Boolean)
@@ -332,6 +314,8 @@ fn get_scalar_pattern_flag_utf8view<'a>(
 
 macro_rules! process_regexp_match {
     ($array:expr, $regex:expr, $list_builder:expr) => {
+        // Reuse capture location storage across matches
+        let mut capture_locations = None;
         $array
             .iter()
             .map(|value| {
@@ -342,19 +326,25 @@ macro_rules! process_regexp_match {
                         $list_builder.values().append_value("");
                         $list_builder.append(true);
                     }
-                    Some(value) => match $regex.captures(value) {
-                        Some(caps) => {
-                            let mut iter = caps.iter();
-                            if caps.len() > 1 {
-                                iter.next();
+                    Some(value) => {
+                        let locations =
+                            capture_locations.get_or_insert_with(|| $regex.capture_locations());
+                        match $regex.captures_read(locations, value) {
+                            Some(_) => {
+                                let mut groups = 0..locations.len();
+                                if locations.len() > 1 {
+                                    // Skip group 0 (the whole match) when explicit capture groups exist.
+                                    groups.next();
+                                }
+                                let iter = groups.map(|group| locations.get(group));
+                                for (start, end) in iter.flatten() {
+                                    $list_builder.values().append_value(&value[start..end]);
+                                }
+                                $list_builder.append(true);
                             }
-                            for m in iter.flatten() {
-                                $list_builder.values().append_value(m.as_str());
-                            }
-                            $list_builder.append(true);
+                            None => $list_builder.append(false),
                         }
-                        None => $list_builder.append(false),
-                    },
+                    }
                     None => $list_builder.append(false),
                 }
                 Ok(())
@@ -518,6 +508,49 @@ pub fn regexp_match(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod repeated_patterns;
+
+    #[test]
+    fn match_scalar_pattern_capture_groups() {
+        macro_rules! check {
+            ($array_type:ty, $builder_type:ty) => {{
+                // "β" follows "aβ" to check that an optional group matched in
+                // one row is not reported for the next row.
+                let array = <$array_type>::from(vec![Some("aβ"), Some("β"), Some("none"), None]);
+                let cases: [(&str, [Option<&[&str]>; 4]); 4] = [
+                    // Optional groups that did not match are omitted.
+                    ("(a)?(β)", [Some(&["a", "β"]), Some(&["β"]), None, None]),
+                    // Without explicit groups, the whole match is returned.
+                    ("β", [Some(&["β"]), Some(&["β"]), None, None]),
+                    ("()", [Some(&[""]), Some(&[""]), Some(&[""]), None]),
+                    ("", [Some(&[""]), Some(&[""]), Some(&[""]), None]),
+                ];
+                for (pattern, rows) in cases {
+                    let mut expected = ListBuilder::new(<$builder_type>::new());
+                    for row in rows {
+                        match row {
+                            Some(values) => {
+                                for value in values {
+                                    expected.values().append_value(value);
+                                }
+                                expected.append(true);
+                            }
+                            None => expected.append(false),
+                        }
+                    }
+                    let expected = expected.finish();
+
+                    let pattern_scalar = Scalar::new(<$array_type>::from(vec![pattern]));
+                    let actual = regexp_match(&array, &pattern_scalar, None).unwrap();
+                    assert_eq!(actual.as_list::<i32>(), &expected, "{pattern}");
+                }
+            }};
+        }
+        check!(StringArray, GenericStringBuilder<i32>);
+        check!(LargeStringArray, GenericStringBuilder<i64>);
+        check!(StringViewArray, StringViewBuilder);
+    }
 
     macro_rules! test_match_single_group {
         ($test_name:ident, $values:expr, $patterns:expr, $arr_type:ty, $builder_type:ty, $expected:expr) => {

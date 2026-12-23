@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Avro writer implementation for the `arrow-avro` crate.
 //!
@@ -63,7 +50,7 @@
 //!
 //! By default, the writer converts your Arrow schema to Avro (including a top‑level record
 //! name). If you already have an Avro schema JSON you want to use verbatim, put it into the
-//! Arrow schema metadata under the [`SCHEMA_METADATA_KEY`](crate::schema::SCHEMA_METADATA_KEY)
+//! Arrow schema metadata under the [`SCHEMA_METADATA_KEY`]
 //! key before constructing the writer. The builder will use that schema instead of generating
 //! a new one.
 //!
@@ -147,12 +134,13 @@ use crate::codec::AvroFieldBuilder;
 use crate::compression::CompressionCodec;
 use crate::errors::AvroError;
 use crate::schema::{
-    AvroSchema, Fingerprint, FingerprintAlgorithm, FingerprintStrategy, SCHEMA_METADATA_KEY,
+    AvroSchema, AvroSchemaOptions, Fingerprint, FingerprintAlgorithm, FingerprintStrategy,
+    SCHEMA_METADATA_KEY,
 };
 use crate::writer::encoder::{RecordEncoder, RecordEncoderBuilder, write_long};
 use crate::writer::format::{AvroFormat, AvroOcfFormat, AvroSoeFormat};
 use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{ArrowError, Schema, SchemaRef};
 use bytes::{Bytes, BytesMut};
 use std::io::Write;
 use std::sync::Arc;
@@ -313,6 +301,23 @@ impl EncodedRows {
     }
 }
 
+/// Returns the Avro schema that the writer encodes with and that an OCF header declares.
+///
+/// The generated schema leaves out internal Arrow attributes (such as `arrowTimeUnit`),
+/// because the reader would return them as field metadata.
+fn writer_avro_schema(schema: &Schema) -> Result<AvroSchema, ArrowError> {
+    match schema.metadata.get(SCHEMA_METADATA_KEY) {
+        Some(json) => Ok(AvroSchema::new(json.clone())),
+        None => AvroSchema::from_arrow_with_options(
+            schema,
+            Some(AvroSchemaOptions {
+                null_order: None,
+                strip_metadata: true,
+            }),
+        ),
+    }
+}
+
 /// Builder to configure and create a `Writer`.
 #[derive(Debug, Clone)]
 pub struct WriterBuilder {
@@ -327,7 +332,7 @@ impl WriterBuilder {
     /// Create a new builder with default settings.
     ///
     /// The Avro schema used for writing is determined as follows:
-    /// 1) If the Arrow schema metadata contains `avro::schema` (see `SCHEMA_METADATA_KEY`),
+    /// 1) If the Arrow schema metadata contains `avro.schema` (see [`SCHEMA_METADATA_KEY`]),
     ///    that JSON is used verbatim.
     /// 2) Otherwise, the Arrow schema is converted to an Avro record schema.
     pub fn new(schema: Schema) -> Self {
@@ -371,10 +376,7 @@ impl WriterBuilder {
     }
 
     fn prepare_encoder<F: AvroFormat>(&self) -> Result<(Arc<Schema>, RecordEncoder), AvroError> {
-        let avro_schema = match self.schema.metadata.get(SCHEMA_METADATA_KEY) {
-            Some(json) => AvroSchema::new(json.clone()),
-            None => AvroSchema::try_from(&self.schema)?,
-        };
+        let avro_schema = writer_avro_schema(&self.schema)?;
         let maybe_fingerprint = if F::NEEDS_PREFIX {
             match &self.fingerprint_strategy {
                 Some(FingerprintStrategy::Id(id)) => Some(Fingerprint::Id(*id)),
@@ -782,6 +784,7 @@ mod tests {
     use crate::schema::AVRO_NAME_METADATA_KEY;
     use crate::schema::{AvroSchema, SchemaStore};
     use crate::test_util::arrow_test_data;
+    use crate::writer::format::AvroBinaryFormat;
     use arrow::datatypes::TimeUnit;
     use arrow::util::pretty::pretty_format_batches;
     #[cfg(not(feature = "avro_custom_types"))]
@@ -797,21 +800,23 @@ mod tests {
         TimestampMillisecondType, TimestampNanosecondType,
     };
     use arrow_array::{
-        Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Float16Array,
-        Int8Array, Int16Array, Int32Array, Int64Array, IntervalDayTimeArray,
-        IntervalMonthDayNanoArray, IntervalYearMonthArray, PrimitiveArray, RecordBatch,
-        StringArray, StructArray, Time32MillisecondArray, Time32SecondArray,
-        Time64MicrosecondArray, Time64NanosecondArray, TimestampMillisecondArray,
-        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
+        Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
+        Decimal128Array, Float16Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, PrimitiveArray,
+        RecordBatch, StringArray, StructArray, Time32MillisecondArray, Time32SecondArray,
+        Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+        UInt64Array, UnionArray,
     };
-    use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
+    use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer};
     #[cfg(not(feature = "avro_custom_types"))]
     use arrow_schema::{DataType, Field, Schema};
     #[cfg(feature = "avro_custom_types")]
     use arrow_schema::{DataType, Field, Schema};
-    use arrow_schema::{IntervalUnit, UnionMode};
+    use arrow_schema::{Fields, IntervalUnit, UnionFields, UnionMode};
     use bytes::BytesMut;
     use half::f16;
+    use rstest::rstest;
     use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -886,10 +891,6 @@ mod tests {
 
     #[test]
     fn test_nullable_struct_with_nonnullable_field_sliced_encoding() {
-        use arrow_array::{ArrayRef, Int32Array, StringArray, StructArray};
-        use arrow_buffer::NullBuffer;
-        use arrow_schema::{DataType, Field, Fields, Schema};
-        use std::sync::Arc;
         let inner_fields = Fields::from(vec![
             Field::new("id", DataType::Int32, false), // non-nullable
             Field::new("name", DataType::Utf8, true), // nullable
@@ -953,13 +954,6 @@ mod tests {
 
     #[test]
     fn test_nullable_struct_with_decimal_and_timestamp_sliced() {
-        use arrow_array::{
-            ArrayRef, Decimal128Array, Int32Array, StringArray, StructArray,
-            TimestampMicrosecondArray,
-        };
-        use arrow_buffer::NullBuffer;
-        use arrow_schema::{DataType, Field, Fields, Schema};
-        use std::sync::Arc;
         let row_fields = Fields::from(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("name", DataType::Utf8, true),
@@ -1030,11 +1024,6 @@ mod tests {
 
     #[test]
     fn non_nullable_child_in_nullable_struct_should_encode_per_row() {
-        use arrow_array::{
-            ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
-        };
-        use arrow_schema::{DataType, Field, Fields, Schema};
-        use std::sync::Arc;
         let row_fields = Fields::from(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("name", DataType::Utf8, true),
@@ -1072,9 +1061,6 @@ mod tests {
 
     #[test]
     fn test_union_nonzero_type_ids() -> Result<(), AvroError> {
-        use arrow_array::UnionArray;
-        use arrow_buffer::Buffer;
-        use arrow_schema::UnionFields;
         let union_fields = UnionFields::try_new(
             vec![2, 5],
             vec![
@@ -1115,52 +1101,35 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_stream_writer_with_id_fingerprint_rt() -> Result<(), AvroError> {
+    #[rstest]
+    #[case::id32(
+        FingerprintStrategy::Id(42),
+        FingerprintAlgorithm::Id,
+        Fingerprint::Id(42)
+    )]
+    #[case::id64(
+        FingerprintStrategy::Id64(42),
+        FingerprintAlgorithm::Id64,
+        Fingerprint::Id64(42)
+    )]
+    fn test_stream_writer_with_id_fingerprint_rt(
+        #[case] strategy: FingerprintStrategy,
+        #[case] algorithm: FingerprintAlgorithm,
+        #[case] fingerprint: Fingerprint,
+    ) -> Result<(), AvroError> {
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let batch = RecordBatch::try_new(
             Arc::new(schema.clone()),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef],
         )?;
-        let schema_id: u32 = 42;
         let mut writer = WriterBuilder::new(schema.clone())
-            .with_fingerprint_strategy(FingerprintStrategy::Id(schema_id))
+            .with_fingerprint_strategy(strategy)
             .build::<_, AvroSoeFormat>(Vec::new())?;
         writer.write(&batch)?;
         let encoded = writer.into_inner();
-        let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id);
+        let mut store = SchemaStore::new_with_type(algorithm);
         let avro_schema = AvroSchema::try_from(&schema)?;
-        let _ = store.set(Fingerprint::Id(schema_id), avro_schema)?;
-        let mut decoder = ReaderBuilder::new()
-            .with_writer_schema_store(store)
-            .build_decoder()?;
-        let _ = decoder.decode(&encoded)?;
-        let decoded = decoder
-            .flush()?
-            .expect("expected at least one batch from decoder");
-        assert_eq!(decoded.num_columns(), 1);
-        assert_eq!(decoded.num_rows(), 3);
-        let col = decoded.column(0).as_primitive::<Int32Type>();
-        assert_eq!(col, &Int32Array::from(vec![1, 2, 3]));
-        Ok(())
-    }
-
-    #[test]
-    fn test_stream_writer_with_id64_fingerprint_rt() -> Result<(), AvroError> {
-        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
-        let batch = RecordBatch::try_new(
-            Arc::new(schema.clone()),
-            vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef],
-        )?;
-        let schema_id: u64 = 42;
-        let mut writer = WriterBuilder::new(schema.clone())
-            .with_fingerprint_strategy(FingerprintStrategy::Id64(schema_id))
-            .build::<_, AvroSoeFormat>(Vec::new())?;
-        writer.write(&batch)?;
-        let encoded = writer.into_inner();
-        let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id64);
-        let avro_schema = AvroSchema::try_from(&schema)?;
-        let _ = store.set(Fingerprint::Id64(schema_id), avro_schema)?;
+        let _ = store.set(fingerprint, avro_schema)?;
         let mut decoder = ReaderBuilder::new()
             .with_writer_schema_store(store)
             .build_decoder()?;
@@ -1387,7 +1356,6 @@ mod tests {
     #[test]
     #[cfg(feature = "canonical_extension_types")]
     fn test_round_trip_duration_and_uuid_ocf() -> Result<(), AvroError> {
-        use arrow_schema::{DataType, IntervalUnit};
         let in_file =
             File::open("test/data/duration_uuid.avro").expect("open test/data/duration_uuid.avro");
         let reader = ReaderBuilder::new()
@@ -1435,9 +1403,6 @@ mod tests {
     #[test]
     #[cfg(not(feature = "canonical_extension_types"))]
     fn test_duration_and_uuid_ocf_without_extensions_round_trips_values() -> Result<(), AvroError> {
-        use arrow::datatypes::{DataType, IntervalUnit};
-        use std::io::BufReader;
-
         // Read input Avro (duration + uuid)
         let in_file =
             File::open("test/data/duration_uuid.avro").expect("open test/data/duration_uuid.avro");
@@ -2002,8 +1967,6 @@ mod tests {
 
     #[test]
     fn test_stream_writer_stores_capacity_direct_writes() -> Result<(), AvroError> {
-        use arrow_array::{ArrayRef, Int32Array};
-        use arrow_schema::{DataType, Field, Schema};
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let batch = RecordBatch::try_new(
             Arc::new(schema.clone()),
@@ -2315,7 +2278,6 @@ mod tests {
     #[cfg(not(feature = "avro_custom_types"))]
     #[test]
     fn test_run_end_encoded_roundtrip_writer_feature_off() -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Schema};
         let run_ends = arrow_array::Int32Array::from(vec![3, 5, 7, 8]);
         let run_values = arrow_array::Int32Array::from(vec![Some(1), Some(2), None, Some(3)]);
         let ree = arrow_array::RunArray::<arrow_array::types::Int32Type>::try_new(
@@ -2356,7 +2318,6 @@ mod tests {
     #[test]
     fn test_run_end_encoded_string_values_int16_run_ends_roundtrip_writer_feature_off()
     -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Schema};
         let run_ends = arrow_array::Int16Array::from(vec![2, 5, 7]);
         let run_values = arrow_array::StringArray::from(vec![Some("a"), None, Some("c")]);
         let ree = arrow_array::RunArray::<arrow_array::types::Int16Type>::try_new(
@@ -2400,7 +2361,6 @@ mod tests {
     #[test]
     fn test_run_end_encoded_int64_run_ends_numeric_values_roundtrip_writer_feature_off()
     -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Schema};
         let run_ends = arrow_array::Int64Array::from(vec![4_i64, 8_i64]);
         let run_values = Int32Array::from(vec![Some(999), Some(-5)]);
         let ree = arrow_array::RunArray::<arrow_array::types::Int64Type>::try_new(
@@ -2440,7 +2400,6 @@ mod tests {
     #[cfg(not(feature = "avro_custom_types"))]
     #[test]
     fn test_run_end_encoded_sliced_roundtrip_writer_feature_off() -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Schema};
         let run_ends = Int32Array::from(vec![2, 4, 6]);
         let run_values = Int32Array::from(vec![Some(1), Some(2), None]);
         let ree = arrow_array::RunArray::<arrow_array::types::Int32Type>::try_new(
@@ -2990,10 +2949,6 @@ mod tests {
     #[test]
     fn test_encoder_encode_batches_flush_and_encoded_rows_methods_with_avro_binary_format()
     -> Result<(), AvroError> {
-        use crate::writer::format::AvroBinaryFormat;
-        use arrow_array::{ArrayRef, Int32Array, RecordBatch};
-        use arrow_schema::{DataType, Field, Schema};
-        use std::sync::Arc;
         let schema = Schema::new(vec![
             Field::new("a", DataType::Int32, false),
             Field::new("b", DataType::Int32, false),
@@ -3071,8 +3026,6 @@ mod tests {
 
     #[test]
     fn test_writer_builder_build_rejects_avro_binary_format() {
-        use crate::writer::format::AvroBinaryFormat;
-        use arrow_schema::{DataType, Field, Schema};
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let err = WriterBuilder::new(schema)
             .build::<_, AvroBinaryFormat>(Vec::<u8>::new())
@@ -3088,7 +3041,6 @@ mod tests {
     #[test]
     fn test_row_encoder_avro_binary_format_roundtrip_decoder_with_soe_framing()
     -> Result<(), AvroError> {
-        use crate::writer::format::AvroBinaryFormat;
         let (schema, batch, avro_schema) = make_real_avro_schema_and_batch()?;
         let batches: Vec<RecordBatch> = vec![batch.clone(), batch.slice(1, 2)];
         let expected = arrow::compute::concat_batches(&batch.schema(), &batches)?;
@@ -3158,7 +3110,6 @@ mod tests {
     #[test]
     fn test_row_encoder_avro_binary_format_roundtrip_decoder_streaming_chunks()
     -> Result<(), AvroError> {
-        use crate::writer::format::AvroBinaryFormat;
         let (schema, batch, avro_schema) = make_real_avro_schema_and_batch()?;
         let mut encoder = WriterBuilder::new(schema).build_encoder::<AvroBinaryFormat>()?;
         encoder.encode(&batch)?;
@@ -3496,7 +3447,6 @@ mod tests {
     #[cfg(not(feature = "avro_custom_types"))]
     #[test]
     fn test_roundtrip_uint64_overflow_errors_without_custom() {
-        use arrow_array::UInt64Array;
         let schema = Schema::new(vec![Field::new("val", DataType::UInt64, false)]);
         let values: Vec<u64> = vec![u64::MAX];
         let array = UInt64Array::from(values);
@@ -4462,6 +4412,166 @@ mod tests {
             }
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ocf_writer_preserves_avro_schema_null_second_union_roundtrip() -> Result<(), AvroError>
+    {
+        let avro_json =
+            r#"{"type":"record","name":"r","fields":[{"name":"x","type":["long","null"]}]}"#;
+        let schema = Schema::new_with_metadata(
+            vec![Field::new("x", DataType::Int64, true)],
+            HashMap::from([(SCHEMA_METADATA_KEY.to_string(), avro_json.to_string())]),
+        );
+        let input = Int64Array::from(vec![Some(7), None, Some(9)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(input.clone()) as ArrayRef],
+        )?;
+
+        let mut writer = AvroWriter::new(Vec::<u8>::new(), schema)?;
+        writer.write(&batch)?;
+        writer.finish()?;
+        let bytes = writer.into_inner();
+
+        let reader = ReaderBuilder::new().build(Cursor::new(bytes))?;
+        let header_schema = std::str::from_utf8(
+            reader
+                .avro_header()
+                .get(SCHEMA_METADATA_KEY)
+                .expect("OCF header missing avro.schema"),
+        )
+        .expect("valid UTF-8 avro.schema");
+        assert_eq!(header_schema, avro_json);
+
+        let rt_schema = reader.schema();
+        let rt_batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>()?;
+        let roundtrip = arrow::compute::concat_batches(&rt_schema, &rt_batches)?;
+        assert_eq!(roundtrip.column(0).as_ref(), &input as &dyn Array);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ocf_writer_preserves_verbatim_avro_schema_attributes_and_key_order()
+    -> Result<(), AvroError> {
+        let avro_json = r#"{"fields":[{"field-id":100,"type":["long","null"],"name":"record_count","doc":"Row count"},{"field-id":101,"name":"meta","type":{"fields":[{"field-id":102,"type":["string","null"],"name":"tag"}],"name":"MetaRecord","namespace":"org.apache.iceberg","type":"record"}}],"namespace":"org.apache.iceberg","name":"DataFile","type":"record"}"#;
+
+        let meta_fields = Fields::from(vec![Field::new("tag", DataType::Utf8, true)]);
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("record_count", DataType::Int64, true),
+                Field::new("meta", DataType::Struct(meta_fields.clone()), false),
+            ],
+            HashMap::from([(SCHEMA_METADATA_KEY.to_string(), avro_json.to_string())]),
+        );
+
+        let record_count = Int64Array::from(vec![Some(42), None, Some(0)]);
+        let tags = StringArray::from(vec![Some("alpha"), None, Some("gamma")]);
+        let meta = StructArray::new(meta_fields, vec![Arc::new(tags) as ArrayRef], None);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(record_count.clone()) as ArrayRef,
+                Arc::new(meta.clone()) as ArrayRef,
+            ],
+        )?;
+
+        let mut writer = AvroWriter::new(Vec::<u8>::new(), schema)?;
+        writer.write(&batch)?;
+        writer.finish()?;
+        let bytes = writer.into_inner();
+
+        let reader = ReaderBuilder::new().build(Cursor::new(bytes))?;
+        let header_schema = std::str::from_utf8(
+            reader
+                .avro_header()
+                .get(SCHEMA_METADATA_KEY)
+                .expect("OCF header missing avro.schema"),
+        )
+        .expect("valid UTF-8 avro.schema");
+        assert_eq!(header_schema, avro_json);
+
+        let rt_schema = reader.schema();
+        let rt_batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>()?;
+        let roundtrip = arrow::compute::concat_batches(&rt_schema, &rt_batches)?;
+        assert_eq!(roundtrip.column(0).as_ref(), &record_count as &dyn Array);
+        let rt_meta = roundtrip.column(1).as_struct();
+        assert_eq!(rt_meta.column(0).as_ref(), meta.column(0).as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ocf_writer_without_avro_schema_metadata_matches_encoder_and_strips_extras()
+    -> Result<(), AvroError> {
+        let item_field = Arc::new(Field::new(
+            Field::LIST_FIELD_DEFAULT_NAME,
+            DataType::Int32,
+            false,
+        ));
+        let schema = Schema::new(vec![
+            Field::new(
+                "ts_ns",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+            Field::new("items", DataType::LargeList(item_field.clone()), false),
+            Field::new("bin", DataType::BinaryView, true),
+        ]);
+
+        let encoder = WriterBuilder::new(schema.clone()).build_encoder::<AvroBinaryFormat>()?;
+        let encoder_avro_schema = encoder
+            .schema()
+            .metadata()
+            .get(SCHEMA_METADATA_KEY)
+            .expect("encoder schema missing avro.schema")
+            .clone();
+
+        let ts_ns: PrimitiveArray<TimestampNanosecondType> = vec![1_i64, 2_i64].into();
+        let mut list_builder =
+            arrow_array::builder::LargeListBuilder::new(Int32Builder::new()).with_field(item_field);
+        list_builder.values().append_value(10);
+        list_builder.append(true);
+        list_builder.values().append_value(20);
+        list_builder.values().append_value(30);
+        list_builder.append(true);
+        let items = list_builder.finish();
+        let bin = BinaryViewArray::from(vec![Some(b"hi".as_slice()), None]);
+
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(ts_ns.clone()) as ArrayRef,
+                Arc::new(items) as ArrayRef,
+                Arc::new(bin) as ArrayRef,
+            ],
+        )?;
+
+        let mut writer = AvroWriter::new(Vec::<u8>::new(), schema)?;
+        writer.write(&batch)?;
+        writer.finish()?;
+        let bytes = writer.into_inner();
+
+        let reader = ReaderBuilder::new().build(Cursor::new(bytes))?;
+        let header_schema = std::str::from_utf8(
+            reader
+                .avro_header()
+                .get(SCHEMA_METADATA_KEY)
+                .expect("OCF header missing avro.schema"),
+        )
+        .expect("valid UTF-8 avro.schema")
+        .to_string();
+
+        assert_eq!(header_schema, encoder_avro_schema);
+        assert!(!header_schema.contains("arrowTimeUnit"));
+        assert!(!header_schema.contains("arrowLargeList"));
+        assert!(!header_schema.contains("arrowBinaryView"));
+
+        let rt_schema = reader.schema();
+        let rt_batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>()?;
+        let roundtrip = arrow::compute::concat_batches(&rt_schema, &rt_batches)?;
+        assert_eq!(roundtrip.column(0).as_ref(), &ts_ns as &dyn Array);
+        assert_eq!(roundtrip.num_rows(), 2);
         Ok(())
     }
 }
