@@ -118,11 +118,13 @@ mod tests {
     use chrono::SubsecRound;
     use std::{env, fs, io::Write, sync::Arc};
 
+    use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
     use parquet::{
         file::writer::SerializedFileWriter,
         record::{RecordReader, RecordWriter},
         schema::parser::parse_message_type,
     };
+    use parquet_derive::{ParquetRecordReader, ParquetRecordWriter};
 
     #[test]
     fn test_parquet_derive_hello() {
@@ -240,8 +242,6 @@ mod tests {
 
         let mut out: Vec<APartiallyCompleteRecord> = Vec::new();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
-
         let generated_schema = drs.as_slice().schema().unwrap();
 
         let props = Default::default();
@@ -298,7 +298,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<APartiallyCompleteRecord> = Vec::new();
 
@@ -339,7 +338,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<APrunedRecord> = Vec::new();
 
@@ -388,7 +386,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<ARecordWithRawIdentifiers> = Vec::new();
 
@@ -399,13 +396,38 @@ mod tests {
     }
 
     #[test]
+    fn test_parquet_derive_read_into_non_empty_vec() {
+        #[derive(PartialEq, ParquetRecordWriter, ParquetRecordReader, Debug)]
+        struct ARecord {
+            id: i32,
+        }
+
+        let file = get_temp_file("test_parquet_derive_read_into_non_empty_vec", &[]);
+        let drs = [ARecord { id: 1 }];
+
+        let schema = drs.as_slice().schema().unwrap();
+        let mut writer =
+            SerializedFileWriter::new(file.try_clone().unwrap(), schema, Default::default())
+                .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        drs.as_slice().write_to_row_group(&mut row_group).unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let reader = SerializedFileReader::new(file).unwrap();
+        let mut out = vec![ARecord { id: 7 }];
+        out.read_from_row_group(&mut *reader.get_row_group(0).unwrap(), 1)
+            .unwrap();
+
+        assert_eq!(out, [ARecord { id: 7 }, ARecord { id: 1 }]);
+    }
+
+    #[test]
     fn test_aliased_result() {
         // Issue 7547, Where aliasing the `Result` led to
         // a collision with the macro internals of derive ParquetRecordReader
 
         mod aliased_result {
-            use parquet_derive::{ParquetRecordReader, ParquetRecordWriter};
-
             // This is the normal pattern that raised this issue
             // pub type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -413,7 +435,9 @@ mod tests {
             // Used here only to make the harder.
             pub type Result = ();
 
-            #[derive(ParquetRecordReader, ParquetRecordWriter, Debug)]
+            #[derive(
+                parquet_derive::ParquetRecordReader, parquet_derive::ParquetRecordWriter, Debug,
+            )]
             pub struct ARecord {
                 pub bool: bool,
                 pub string: String,
@@ -427,8 +451,7 @@ mod tests {
             }
         }
 
-        use aliased_result::ARecord;
-        let foo = ARecord {
+        let foo = aliased_result::ARecord {
             bool: true,
             string: "test".to_string(),
         };

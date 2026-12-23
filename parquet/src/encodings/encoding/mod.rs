@@ -988,10 +988,12 @@ mod tests {
     use std::sync::Arc;
 
     use crate::encodings::decoding::{Decoder, DictDecoder, PlainDecoder, get_decoder};
-    use crate::file::properties::WriterProperties;
+    use crate::file::properties::{WriterProperties, WriterVersion};
+    use crate::file::writer::SerializedFileWriter;
     use crate::schema::types::{ColumnDescPtr, ColumnDescriptor, ColumnPath, Type as SchemaType};
     use crate::util::bit_util;
     use crate::util::test_common::rand_gen::{RandGen, random_bytes};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const TEST_SET_SIZE: usize = 1024;
 
@@ -1021,8 +1023,8 @@ mod tests {
         encoder.put(&input).unwrap();
         let encoded = encoder.flush_buffer().unwrap();
         let mut header = bit_util::BitReader::new(encoded.clone());
-        assert_eq!(header.get_vlq_int(), Some(256));
-        assert_eq!(header.get_vlq_int(), Some(4));
+        assert_eq!(header.get_vlq_int().unwrap(), Some(256));
+        assert_eq!(header.get_vlq_int().unwrap(), Some(4));
 
         let mut decoder = create_test_decoder::<Int32Type>(-1, Encoding::DELTA_BINARY_PACKED);
         decoder.set_data(encoded, input.len()).unwrap();
@@ -1050,8 +1052,8 @@ mod tests {
             encoder.put(&input).unwrap();
             let encoded = encoder.flush_buffer().unwrap();
             let mut header = bit_util::BitReader::new(encoded.clone());
-            assert_eq!(header.get_vlq_int(), Some(256));
-            assert_eq!(header.get_vlq_int(), Some(4));
+            assert_eq!(header.get_vlq_int().unwrap(), Some(256));
+            assert_eq!(header.get_vlq_int().unwrap(), Some(4));
 
             let mut decoder = create_test_decoder::<ByteArrayType>(-1, encoding);
             decoder.set_data(encoded, input.len()).unwrap();
@@ -1185,11 +1187,6 @@ mod tests {
 
     #[test]
     fn column_construction_validates_encoding_fallback_matrix() {
-        use crate::file::properties::{WriterProperties, WriterVersion};
-        use crate::file::writer::SerializedFileWriter;
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::sync::Arc;
-
         fn check_encoder<T: DataType>(encoding: Encoding, supported: bool) {
             let error = if supported {
                 None
