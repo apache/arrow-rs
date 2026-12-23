@@ -91,12 +91,10 @@ fn variant_from_number<'m, 'v>(n: &Number) -> Result<Variant<'m, 'v>, ArrowError
 
 pub fn append_json(json: &Value, builder: &mut impl VariantBuilderExt) -> Result<(), ArrowError> {
     match json {
-        Value::Null => builder.append_value(Variant::Null),
-        Value::Bool(b) => builder.append_value(*b),
-        Value::Number(n) => {
-            builder.append_value(variant_from_number(n)?);
-        }
-        Value::String(s) => builder.append_value(s.as_str()),
+        Value::Null => builder.try_append_value(Variant::Null)?,
+        Value::Bool(b) => builder.try_append_value(*b)?,
+        Value::Number(n) => builder.try_append_value(variant_from_number(n)?)?,
+        Value::String(s) => builder.try_append_value(s.as_str())?,
         Value::Array(arr) => {
             let mut list_builder = builder.try_new_list()?;
             for val in arr {
@@ -122,7 +120,8 @@ mod test {
     use crate::VariantToJson;
     use arrow_schema::ArrowError;
     use parquet_variant::{
-        ShortString, Variant, VariantBuilder, VariantDecimal4, VariantDecimal8, VariantDecimal16,
+        EMPTY_VARIANT_METADATA, ListBuilder, ParentState, ReadOnlyMetadataBuilder, ShortString,
+        ValueBuilder, Variant, VariantBuilder, VariantDecimal4, VariantDecimal8, VariantDecimal16,
     };
 
     struct JsonToVariantTest<'a> {
@@ -653,5 +652,29 @@ mod test {
             expected: variant,
         }
         .run()
+    }
+
+    /// An object field whose name the metadata builder rejects must return an error, not panic.
+    #[test]
+    fn test_append_json_unknown_field_with_read_only_metadata() {
+        for json in [
+            r#"{"unknown": null}"#,
+            r#"{"unknown": true}"#,
+            r#"{"unknown": 1}"#,
+            r#"{"unknown": "a"}"#,
+            r#"{"unknown": []}"#,
+            r#"{"unknown": {}}"#,
+        ] {
+            let json: Value = serde_json::from_str(json).unwrap();
+            let mut read_only = ReadOnlyMetadataBuilder::new(&EMPTY_VARIANT_METADATA);
+            let mut value_builder = ValueBuilder::new();
+            let state = ParentState::variant(&mut value_builder, &mut read_only);
+            let mut list = ListBuilder::new(state, false);
+            let err = append_json(&json, &mut list).unwrap_err();
+            assert!(
+                err.to_string().contains("unknown"),
+                "unexpected error for {json}: {err}"
+            );
+        }
     }
 }

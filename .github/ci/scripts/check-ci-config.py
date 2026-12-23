@@ -35,6 +35,11 @@ load_yaml = changes.load_yaml
 # Only these jobs and shell steps should run when warming main's caches.
 CACHE_REFRESH_STEPS = {
     "integration": {
+        "integration": {
+            "Monitor disk usage - Initial", "Remove unnecessary preinstalled software",
+            "Export conda path", "Export cargo path",
+            "Monitor disk usage - After checkouts",
+        },
         "pyarrow-integration-test": {
             "Setup Rust toolchain", "Upgrade pip and setuptools",
             "Create virtualenv and install dependencies", "Build Python extension",
@@ -43,6 +48,7 @@ CACHE_REFRESH_STEPS = {
     "parquet": {"pyspark-integration-test": {"Install Python dependencies"}},
 }
 FULL_RUN = "${{ !inputs.cache-refresh-only }}"
+FULL_RUN_ALWAYS = "${{ always() && !inputs.cache-refresh-only }}"
 CI_EVENT = "github.event_name != 'push' || github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main'"
 LINT_ONLY = "${{ needs.changes.outputs.fork-pr == 'true' }}"
 CACHE_SAVE = "(github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && "
@@ -91,7 +97,7 @@ def validate_cache_refresh(ci, suite, workflow):
             elif "run" not in step or step["name"] in cache_jobs[name]:
                 assert "if" not in step, f"{suite}/{name}: cache setup must run in both modes"
             else:
-                assert step.get("if") == FULL_RUN, f"{suite}/{name}/{step['name']}: runs during cache refresh"
+                assert step.get("if") in {FULL_RUN, FULL_RUN_ALWAYS}, f"{suite}/{name}/{step['name']}: runs during cache refresh"
 
 
 def validate_package_paths(root, suite, workflow, filters):
@@ -128,6 +134,10 @@ def validate_config(root=ROOT):
     assert events["merge_group"] == {"types": ["checks_requested"]}, "Missing queue trigger"
     assert events["push"] == {"branches-ignore": ["asf-site", "gh-readonly-queue/**", "dependabot/**"]}, "Fork branches must trigger CI without queue-branch or Dependabot push runs"
     validate_fork_ci(workflows, ci)
+    builder = load_yaml(root / ".github/actions/setup-builder/action.yaml")
+    for step in builder["runs"]["steps"]:
+        if step.get("uses", "").startswith("actions/cache/save@"):
+            assert step.get("if", "").startswith(CACHE_SAVE), f"setup-builder/{step['name']}: only main and forks save caches"
 
     gate = jobs["required-checks"]
     assert set(gate["needs"]) == set(jobs) - {"required-checks"}, "Required Checks omits a job"
@@ -316,7 +326,7 @@ class ConfigurationTests(unittest.TestCase):
             (".github/workflows/ci.yml", "      cache-refresh-only: ${{ steps.select.outputs.cache-refresh-only }}\n", ""),
             (".github/workflows/ci.yml", "    with:\n      cache-refresh-only: ${{ needs.changes.outputs.cache-refresh-only == 'true' }}\n", ""),
             (".github/workflows/parquet.yml", "\n    if: ${{ !inputs.cache-refresh-only }}\n", "\n"),
-            (".github/workflows/integration.yml", "\n    if: ${{ !inputs.cache-refresh-only }}\n", "\n"),
+            (".github/workflows/integration.yml", "  integration:\n", "  integration:\n    if: ${{ !inputs.cache-refresh-only }}\n"),
             (".github/workflows/parquet.yml", "        if: ${{ !inputs.cache-refresh-only }}\n", ""),
             (".github/workflows/integration.yml", "        if: ${{ !inputs.cache-refresh-only }}\n", ""),
             (".github/workflows/integration.yml", "      - name: Build Python extension\n", "      - name: Build Python extension\n        if: ${{ !inputs.cache-refresh-only }}\n"),
