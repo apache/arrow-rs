@@ -385,17 +385,37 @@ where
     O::Native: DecimalCast,
 {
     match variant {
-        // `rescale_decimal` skips overflow checks based on the input precision, and an i32 or i64
-        // can have more digits than Decimal4 or Decimal8 allow.
-        Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) => {
-            rescale_decimal::<Decimal128Type, O>(
-                variant.as_int64()?.into(),
-                VariantDecimal16::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            )
-        }
+        Variant::Int8(i) => rescale_decimal::<Decimal32Type, O>(
+            *i as i32,
+            VariantDecimal4::MAX_PRECISION,
+            0,
+            precision,
+            scale,
+        ),
+        Variant::Int16(i) => rescale_decimal::<Decimal32Type, O>(
+            *i as i32,
+            VariantDecimal4::MAX_PRECISION,
+            0,
+            precision,
+            scale,
+        ),
+        // An i32 can have 10 digits and an i64 19, one more than Decimal4 and Decimal8 allow.
+        // `rescale_decimal` skips overflow checks based on the input precision, so use the next
+        // wider type.
+        Variant::Int32(i) => rescale_decimal::<Decimal64Type, O>(
+            *i as i64,
+            VariantDecimal8::MAX_PRECISION,
+            0,
+            precision,
+            scale,
+        ),
+        Variant::Int64(i) => rescale_decimal::<Decimal128Type, O>(
+            *i as i128,
+            VariantDecimal16::MAX_PRECISION,
+            0,
+            precision,
+            scale,
+        ),
         Variant::Float(f) => {
             float_to_decimal_opt::<O>(<f64 as From<f32>>::from(*f), precision, scale)
         }
@@ -442,15 +462,35 @@ where
     O::Native: DecimalCast,
 {
     match variant {
-        Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) => {
-            convert_to_unscaled_decimal::<Decimal128Type, O>(
-                variant.as_int64()?.into(),
-                VariantDecimal16::MAX_PRECISION,
-                0,
-                precision,
-                scale,
-            )
-        }
+        Variant::Int8(i) => convert_to_unscaled_decimal::<Decimal32Type, O>(
+            *i as i32,
+            VariantDecimal4::MAX_PRECISION,
+            0,
+            precision,
+            scale,
+        ),
+        Variant::Int16(i) => convert_to_unscaled_decimal::<Decimal32Type, O>(
+            *i as i32,
+            VariantDecimal4::MAX_PRECISION,
+            0,
+            precision,
+            scale,
+        ),
+        // Same input types as in `variant_to_unscaled_decimal`.
+        Variant::Int32(i) => convert_to_unscaled_decimal::<Decimal64Type, O>(
+            *i as i64,
+            VariantDecimal8::MAX_PRECISION,
+            0,
+            precision,
+            scale,
+        ),
+        Variant::Int64(i) => convert_to_unscaled_decimal::<Decimal128Type, O>(
+            *i as i128,
+            VariantDecimal16::MAX_PRECISION,
+            0,
+            precision,
+            scale,
+        ),
         Variant::Decimal4(d) => convert_to_unscaled_decimal::<Decimal32Type, O>(
             d.integer(),
             VariantDecimal4::MAX_PRECISION,
