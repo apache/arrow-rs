@@ -25,9 +25,13 @@ use arrow::array::{
     StringBuilder, UInt32Array,
 };
 use arrow::compute::kernels::{cmp, numeric, substring};
-use arrow::compute::{SortOptions, cast, concat, filter, like, sort, sort_to_indices, take};
+use arrow::compute::{
+    BatchCoalescer, SortColumn, SortOptions, cast, concat, filter, interleave, lexsort_to_indices,
+    like, sort, sort_to_indices, take,
+};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use arrow::row::{RowConverter, Rows, SortField};
 use arrow_buffer::{MemoryPool, TrackingMemoryPool};
 
 thread_local! {
@@ -104,16 +108,18 @@ struct Measurement {
     retained: usize,
     /// Highest heap above the starting point while the case ran.
     peak: usize,
-    /// `get_array_memory_size` of the output.
+    /// `get_array_memory_size` of the output, or `Rows::size` for rows.
     reported: usize,
     /// Bytes charged to a `TrackingMemoryPool` by `claim` on the output.
-    claimed: usize,
+    /// `None` for rows, which can't be claimed.
+    claimed: Option<usize>,
 }
 
 /// The output of a case: what `get_array_memory_size` and `claim` are asked about.
 enum Output {
     Array(ArrayRef),
     Batches(Vec<RecordBatch>),
+    Rows(Rows),
 }
 
 impl Output {
@@ -121,14 +127,18 @@ impl Output {
         match self {
             Output::Array(a) => a.get_array_memory_size(),
             Output::Batches(b) => b.iter().map(RecordBatch::get_array_memory_size).sum(),
+            Output::Rows(r) => r.size(),
         }
     }
 
-    fn claim(&self, pool: &dyn MemoryPool) {
+    fn claimed(&self) -> Option<usize> {
+        let pool = TrackingMemoryPool::default();
         match self {
-            Output::Array(a) => a.claim(pool),
-            Output::Batches(b) => b.iter().for_each(|b| b.claim(pool)),
+            Output::Array(a) => a.claim(&pool),
+            Output::Batches(b) => b.iter().for_each(|b| b.claim(&pool)),
+            Output::Rows(_) => return None,
         }
+        Some(pool.used())
     }
 }
 
@@ -141,9 +151,7 @@ fn measure(case: impl FnOnce() -> Output) -> Measurement {
     let retained = live().saturating_sub(start);
     let peak = PEAK.with(Cell::get).saturating_sub(start);
     let reported = output.reported();
-    let pool = TrackingMemoryPool::default();
-    output.claim(&pool);
-    let claimed = pool.used();
+    let claimed = output.claimed();
     drop(output);
     Measurement {
         retained,
@@ -174,6 +182,7 @@ struct Inputs {
     strings: ArrayRef,
     mask: BooleanArray,
     indices: UInt32Array,
+    interleave_indices: Vec<(usize, usize)>,
     int_strings: ArrayRef,
     batch: RecordBatch,
     csv: Vec<u8>,
@@ -202,6 +211,12 @@ impl Inputs {
             .collect();
         let indices: UInt32Array = (0..rows)
             .map(|_| Some((rng.next() % rows as u64) as u32))
+            .collect();
+        let interleave_indices = indices
+            .values()
+            .iter()
+            .enumerate()
+            .map(|(n, i)| (n % 2, *i as usize))
             .collect();
         let int_strings: StringArray = ints2.iter().map(|v| v.map(|v| v.to_string())).collect();
 
@@ -237,6 +252,7 @@ impl Inputs {
             strings,
             mask,
             indices,
+            interleave_indices,
             int_strings: Arc::new(int_strings),
             batch,
             csv,
@@ -277,6 +293,51 @@ fn cases() -> Vec<Case> {
         ("sort utf8", |i| {
             let options = SortOptions::default();
             Output::Array(sort(&i.strings, Some(options)).unwrap())
+        }),
+        ("lexsort_to_indices", |i| {
+            let columns = [
+                SortColumn {
+                    values: Arc::clone(&i.ints2),
+                    options: None,
+                },
+                SortColumn {
+                    values: Arc::clone(&i.strings),
+                    options: None,
+                },
+            ];
+            Output::Array(Arc::new(lexsort_to_indices(&columns, None).unwrap()))
+        }),
+        ("RowConverter i64, utf8", |i| {
+            let converter = RowConverter::new(vec![
+                SortField::new(DataType::Int64),
+                SortField::new(DataType::Utf8),
+            ])
+            .unwrap();
+            let columns = [Arc::clone(&i.ints), Arc::clone(&i.strings)];
+            Output::Rows(converter.convert_columns(&columns).unwrap())
+        }),
+        ("interleave utf8", |i| {
+            let values = [i.strings.as_ref(), i.strings.as_ref()];
+            Output::Array(interleave(&values, &i.interleave_indices).unwrap())
+        }),
+        ("BatchCoalescer filter", |i| {
+            let mut coalescer = BatchCoalescer::new(i.batch.schema(), 8192);
+            let mut batches = Vec::new();
+            for offset in (0..i.rows).step_by(1024) {
+                let len = 1024.min(i.rows - offset);
+                let mask = i.mask.slice(offset, len);
+                coalescer
+                    .push_batch_with_filter(i.batch.slice(offset, len), &mask)
+                    .unwrap();
+                while let Some(batch) = coalescer.next_completed_batch() {
+                    batches.push(batch);
+                }
+            }
+            coalescer.finish_buffered_batch().unwrap();
+            while let Some(batch) = coalescer.next_completed_batch() {
+                batches.push(batch);
+            }
+            Output::Batches(batches)
         }),
         ("cast i64 to utf8", |i| {
             Output::Array(cast(&i.ints, &DataType::Utf8).unwrap())
@@ -365,7 +426,7 @@ fn main() {
             name,
             mib(l.retained),
             mib(l.reported),
-            mib(l.claimed),
+            l.claimed.map_or_else(|| "-".to_string(), mib),
             mib(l.peak),
             mib(l.peak.saturating_sub(l.retained)),
             mib(s.peak.saturating_sub(s.retained)),
