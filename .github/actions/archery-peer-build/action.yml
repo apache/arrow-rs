@@ -52,9 +52,9 @@ runs:
         echo "key=archery-$LANGUAGE-v1-$(sha256sum "$RUNNER_TEMP/archery-$LANGUAGE-inputs" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
         BASH
 
-    - name: Cache build
+    - name: Restore cached build
       id: cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ${{ runner.temp }}/archery-${{ inputs.language }}.tar
         # Exact matches only: never accept an older source or build environment.
@@ -85,3 +85,11 @@ runs:
         export "ARCHERY_INTEGRATION_WITH_$LANGUAGE=1"
         conda run --no-capture-output ci/scripts/integration_arrow_build.sh "$PWD" /build
         tar --exclude=.git -cPf "$RUNNER_TEMP/archery-$LANGUAGE.tar" $OUTPUT_PATHS
+
+    # Only save on main, since PRs can't reuse caches from other PRs.
+    - name: Save build
+      if: (github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ runner.temp }}/archery-${{ inputs.language }}.tar
+        key: ${{ steps.cache.outputs.cache-primary-key }}
