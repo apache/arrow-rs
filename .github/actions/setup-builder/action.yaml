@@ -8,7 +8,8 @@ runs:
   using: "composite"
   steps:
     - name: Cache Cargo
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
+      id: cargo-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         # these represent dependencies downloaded by cargo
         # and thus do not depend on the OS, arch nor rust version.
@@ -28,6 +29,20 @@ runs:
     - name: Generate lockfile
       shell: bash
       run: cargo fetch
+    # A composite action cannot add a step at the end of the job, so save
+    # right after the fetch.
+    # PR and merge queue caches cannot be restored by later runs, so only
+    # main (and forks) save; PRs restore main's cache via restore-keys.
+    - name: Save Cargo cache
+      if: (github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && steps.cargo-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: |
+          /usr/local/cargo/bin/
+          /usr/local/cargo/registry/index/
+          /usr/local/cargo/registry/cache/
+          /usr/local/cargo/git/db/
+        key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
     - name: Install Build Dependencies
       shell: bash
       run: |
