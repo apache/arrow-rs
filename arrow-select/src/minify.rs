@@ -28,6 +28,7 @@ use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_data::{ArrayData, ByteView, MAX_INLINE_VIEW_LEN};
 use arrow_schema::{ArrowError, DataType, FieldRef, UnionFields, UnionMode};
 
+use crate::dictionary::garbage_collect_dictionary;
 use crate::take::take;
 
 /// Returns an array that is logically equal to `array` and whose buffers hold
@@ -373,7 +374,10 @@ fn push_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
 /// See [`gathers_parts`] for the types that `gather_ranges` gathers without
 /// `MutableArrayData`. It selects their rows without a copy of the children,
 /// and `minify` then keeps shared child rows shared.
-fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef, ArrowError> {
+pub(crate) fn gather_ranges(
+    values: &dyn Array,
+    ranges: &[Range<usize>],
+) -> Result<ArrayRef, ArrowError> {
     let len = ranges.iter().map(|r| r.len()).sum();
     if !gathers_parts(values.data_type()) {
         return minify_inner(gather_ranges_copy(values, ranges, len)?.as_ref());
@@ -1236,61 +1240,10 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
 fn minify_dictionary<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
 ) -> Result<ArrayRef, ArrowError> {
-    let array = garbage_collect_values(array)?;
+    let array = garbage_collect_dictionary(array)?;
     let keys = minify_primitive(array.keys());
     let values = minify_inner(array.values().as_ref())?;
     Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
-}
-
-/// Like [`garbage_collect_dictionary`], but copies the values with
-/// [`gather_ranges`] and not with `filter`. `filter` copies a child row that
-/// several values share once per value, and splits a run that two kept
-/// values share. `gather_ranges` does neither.
-///
-/// [`garbage_collect_dictionary`]: crate::dictionary::garbage_collect_dictionary
-fn garbage_collect_values<K: ArrowDictionaryKeyType>(
-    array: &DictionaryArray<K>,
-) -> Result<DictionaryArray<K>, ArrowError> {
-    let (min, mask) = used_values(array.keys());
-    if min == 0 && mask.len() == array.values().len() && mask.count_set_bits() == mask.len() {
-        return Ok(array.clone());
-    }
-    // The span of used keys bounds the cost, not the length of the values
-    let mut new_keys = vec![K::Native::ZERO; mask.len()];
-    for (new_key, old_key) in mask.set_indices().enumerate() {
-        new_keys[old_key] =
-            K::Native::from_usize(new_key).ok_or(ArrowError::DictionaryKeyOverflowError)?;
-    }
-    // Null keys can hold any value
-    let keys = array.keys().unary(|k| {
-        new_keys
-            .get(k.as_usize().wrapping_sub(min))
-            .copied()
-            .unwrap_or(K::Native::ZERO)
-    });
-    let ranges: Vec<_> = mask.set_slices().map(|(s, e)| s + min..e + min).collect();
-    let values = gather_ranges(array.values().as_ref(), &ranges)?;
-    DictionaryArray::try_new(keys, values)
-}
-
-/// Returns the smallest valid key, and a mask over the keys from the
-/// smallest to the largest valid key with a bit for each used key.
-fn used_values<K: ArrowDictionaryKeyType>(keys: &PrimitiveArray<K>) -> (usize, BooleanBuffer) {
-    let valid = || {
-        keys.values()
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| keys.is_valid(*i))
-            .map(|(_, k)| k.as_usize())
-    };
-    let Some(min) = valid().min() else {
-        return (0, BooleanBuffer::new_unset(0));
-    };
-    let max = valid().max().expect("a valid key");
-    let mut used = BooleanBufferBuilder::new(max - min + 1);
-    used.append_n(max - min + 1, false);
-    valid().for_each(|k| used.set_bit(k - min, true));
-    (min, used.finish())
 }
 
 fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, ArrowError> {
