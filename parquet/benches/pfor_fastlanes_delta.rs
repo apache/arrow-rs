@@ -41,7 +41,9 @@ use parquet::compression::{Codec, CodecOptionsBuilder, create_codec};
 use parquet::data_type::Int32Type;
 use parquet::decoding::{Decoder, get_decoder};
 use parquet::encoding::get_encoder;
-use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
+use parquet::file::properties::{
+    PforDeltaMode, PforEncoderOptions, WriterProperties, WriterPropertiesBuilder,
+};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::schema::types::ColumnDescPtr;
 
@@ -103,10 +105,15 @@ fn ascending(bit_width: u32) -> Vec<i32> {
 
 /// `values` written as one PFOR column of a Parquet file, with FastLanes delta or without.
 fn write_file(values: &[i32], fastlanes_delta: bool) -> Bytes {
+    let mode = if fastlanes_delta {
+        PforDeltaMode::FastLanes
+    } else {
+        PforDeltaMode::Sequential
+    };
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
         .set_encoding(Encoding::PFOR)
-        .set_pfor_fastlanes_delta_enabled(fastlanes_delta);
+        .set_pfor_encoder_options(PforEncoderOptions::new().with_delta_mode(mode));
     write_file_with(values, props)
 }
 
@@ -256,13 +263,17 @@ fn bench_compare(c: &mut Criterion) {
 
         let (fastlanes_descr, fastlanes) = pfor_page(
             &values,
-            WriterProperties::builder().set_pfor_fastlanes_delta_enabled(true),
+            WriterProperties::builder().set_pfor_encoder_options(
+                PforEncoderOptions::new().with_delta_mode(PforDeltaMode::FastLanes),
+            ),
         );
         assert_eq!(fastlanes[0], 1);
         assert!(delta_vectors(&fastlanes).all(|delta| delta));
         let (descr, frame) = pfor_page(
             &values,
-            WriterProperties::builder().set_pfor_delta_enabled(false),
+            WriterProperties::builder().set_pfor_encoder_options(
+                PforEncoderOptions::new().with_delta_mode(PforDeltaMode::Disabled),
+            ),
         );
         assert_eq!(frame[0], 0);
         assert!(delta_vectors(&frame).all(|delta| !delta));

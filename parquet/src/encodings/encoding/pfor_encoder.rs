@@ -165,17 +165,6 @@ where
         Ok(self)
     }
 
-    /// Asks for FastLanes delta: delta vectors in FL_ORDER, as described in the `pfor`
-    /// module documentation. Where it does not apply, the page is written
-    /// sequentially and says so in its header. The setting cannot change once values have been
-    /// put, so that every vector of a page agrees with its header.
-    pub(crate) fn with_fastlanes_delta_enabled(mut self, enabled: bool) -> Result<Self> {
-        self.check_nothing_buffered("FastLanes delta setting")?;
-        self.fastlanes_delta_enabled = enabled;
-        self.packing_mode = self.requested_packing_mode();
-        Ok(self)
-    }
-
     /// Sets whether every vector is differenced even where the non-delta form is cheaper.
     ///
     /// Off by default. It lets a test write the differenced payload of an input the planner would
@@ -849,7 +838,11 @@ mod tests {
         };
         assert!(buffered().with_vector_size(16).is_err());
         assert!(buffered().with_delta_mode(PforDeltaMode::Disabled).is_err());
-        assert!(buffered().with_fastlanes_delta_enabled(true).is_err());
+        assert!(
+            buffered()
+                .with_delta_mode(PforDeltaMode::FastLanes)
+                .is_err()
+        );
     }
 
     #[test]
@@ -948,9 +941,14 @@ mod tests {
     }
 
     fn forced_delta_page(values: &[i32], fastlanes_delta: bool) -> Bytes {
+        let mode = if fastlanes_delta {
+            PforDeltaMode::FastLanes
+        } else {
+            PforDeltaMode::Sequential
+        };
         let mut encoder = PforEncoder::<Int32Type>::new()
             .with_force_delta(true)
-            .with_fastlanes_delta_enabled(fastlanes_delta)
+            .with_delta_mode(mode)
             .unwrap();
         encoder.put(values).unwrap();
         encoder.flush_buffer().unwrap()
@@ -1095,46 +1093,45 @@ mod tests {
     }
 
     /// Asking for FastLanes delta leaves every vector sequential here, since random values are not
-    /// differenced. With differencing disabled no vector can be stored in FL_ORDER, so the page is
-    /// the sequential page byte for byte, header included. With differencing enabled the page
-    /// declares FastLanes delta and only the packing mode byte differs.
-    fn check_fastlanes_request_on_undifferenced_vectors(delta_enabled: bool) {
+    /// differenced, while the page still declares FastLanes delta (packing mode 1) and only the
+    /// packing mode byte differs from a sequential page. With differencing disabled the page stays
+    /// in packing mode 0.
+    #[test]
+    fn test_fastlanes_with_delta_off_the_page_is_sequential() {
         let values: Vec<i32> = (0..2100u32)
             .map(|i| (i.wrapping_mul(2_654_435_761) & 0x1FF) as i32)
             .collect();
-        let mut sequential = PforEncoder::<Int32Type>::new()
-            .with_delta_enabled(delta_enabled)
+        let mut disabled = PforEncoder::<Int32Type>::new()
+            .with_delta_mode(PforDeltaMode::Disabled)
             .unwrap();
-        sequential.put(&values).unwrap();
-        let sequential = sequential.flush_buffer().unwrap();
-        let mut fastlanes = PforEncoder::<Int32Type>::new()
-            .with_delta_enabled(delta_enabled)
-            .unwrap()
-            .with_fastlanes_delta_enabled(true)
-            .unwrap();
-        fastlanes.put(&values).unwrap();
-        let fastlanes = fastlanes.flush_buffer().unwrap();
-        if delta_enabled {
-            assert_eq!(fastlanes[0], PACKING_MODE_FASTLANES_DELTA);
-            assert_eq!(fastlanes[1..], sequential[1..]);
-        } else {
-            assert_eq!(fastlanes[0], PACKING_MODE_FOR_BIT_PACK);
-            assert_eq!(fastlanes, sequential);
-        }
+        disabled.put(&values).unwrap();
+        let page = disabled.flush_buffer().unwrap();
+        assert_eq!(page[0], PACKING_MODE_FOR_BIT_PACK);
         assert_eq!(
-            decode_page::<Int32Type>(&fastlanes, values.len()).unwrap(),
+            decode_page::<Int32Type>(&page, values.len()).unwrap(),
             values
         );
     }
 
     #[test]
-    fn test_fastlanes_with_delta_off_the_page_is_sequential() {
-        check_fastlanes_request_on_undifferenced_vectors(false);
-    }
-
-    #[test]
     fn test_fastlanes_with_delta_on_the_page_declares_the_mode() {
-        check_fastlanes_request_on_undifferenced_vectors(true);
+        let values: Vec<i32> = (0..2100u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) & 0x1FF) as i32)
+            .collect();
+        let mut sequential = PforEncoder::<Int32Type>::new();
+        sequential.put(&values).unwrap();
+        let sequential = sequential.flush_buffer().unwrap();
+        let mut fastlanes = PforEncoder::<Int32Type>::new()
+            .with_delta_mode(PforDeltaMode::FastLanes)
+            .unwrap();
+        fastlanes.put(&values).unwrap();
+        let fastlanes = fastlanes.flush_buffer().unwrap();
+        assert_eq!(fastlanes[0], PACKING_MODE_FASTLANES_DELTA);
+        assert_eq!(fastlanes[1..], sequential[1..]);
+        assert_eq!(
+            decode_page::<Int32Type>(&fastlanes, values.len()).unwrap(),
+            values
+        );
     }
 
     #[test]
@@ -1146,7 +1143,7 @@ mod tests {
             let mut encoder = PforEncoder::<T>::new()
                 .with_vector_size(vector_size)
                 .unwrap()
-                .with_fastlanes_delta_enabled(true)
+                .with_delta_mode(PforDeltaMode::FastLanes)
                 .unwrap();
             encoder.put(&values).unwrap();
             let page = encoder.flush_buffer().unwrap();
@@ -1168,8 +1165,13 @@ mod tests {
         values.extend((0..BLOCK_SIZE).map(|_| (rng.next() % 1_000_000) as i32));
         values.extend(smooth(300, 9));
         let encode = |fastlanes_delta: bool| {
+            let mode = if fastlanes_delta {
+                PforDeltaMode::FastLanes
+            } else {
+                PforDeltaMode::Sequential
+            };
             let mut encoder = PforEncoder::<Int32Type>::new()
-                .with_fastlanes_delta_enabled(fastlanes_delta)
+                .with_delta_mode(mode)
                 .unwrap();
             encoder.put(&values).unwrap();
             encoder.flush_buffer().unwrap()
@@ -1225,9 +1227,14 @@ mod tests {
                 0
             };
             let plan = choose_vector_plan(&values, &mut Vec::new(), true, force_delta, lane_bits);
+            let mode = if fastlanes {
+                PforDeltaMode::FastLanes
+            } else {
+                PforDeltaMode::Sequential
+            };
             let mut encoder = PforEncoder::<Int32Type>::new()
                 .with_force_delta(force_delta)
-                .with_fastlanes_delta_enabled(fastlanes)
+                .with_delta_mode(mode)
                 .unwrap();
             encoder.put(&values).unwrap();
             let page = encoder.flush_buffer().unwrap();
@@ -1333,7 +1340,7 @@ mod tests {
             Some(|| {
                 PforEncoder::new()
                     .with_force_delta(true)
-                    .with_fastlanes_delta_enabled(true)
+                    .with_delta_mode(PforDeltaMode::FastLanes)
                     .unwrap()
             }),
         );
@@ -1341,7 +1348,7 @@ mod tests {
             ".flauto.page",
             Some(|| {
                 PforEncoder::new()
-                    .with_fastlanes_delta_enabled(true)
+                    .with_delta_mode(PforDeltaMode::FastLanes)
                     .unwrap()
             }),
         );
