@@ -16,9 +16,8 @@ use parquet_variant_json::JsonToVariant;
 /// [`CastOptions::safe`] selects what happens to a row that fails to parse: `true` appends
 /// SQL NULL for that row, `false` returns the error.
 ///
-/// Appending NULL after a failure is sound because [`JsonToVariant::append_json`] parses the
-/// whole string with `serde_json` before it appends anything, so a failed row leaves no
-/// partial value behind in the builder.
+/// Appending NULL after a failure is safe because the builder rolls back a failed
+/// [`JsonToVariant::append_json`], so no partial value is left behind.
 fn append_json_rows<'a>(
     array: impl StringArrayType<'a>,
     builder: &mut VariantArrayBuilder,
