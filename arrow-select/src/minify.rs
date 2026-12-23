@@ -1324,9 +1324,7 @@ fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, Arrow
 /// small arrays with many buffers the IPC body can be many times larger.
 ///
 /// `compacted_size` makes the same decisions as `minify` about which rows,
-/// child rows and buffers to keep, so the result is exact. The exception is
-/// an array that references the same buffer more than once: `minify` can then
-/// return the array unchanged (see the [module documentation](self)).
+/// child rows and buffers to keep, so the result is exact.
 ///
 /// # Example
 ///
