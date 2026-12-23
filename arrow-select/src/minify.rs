@@ -769,7 +769,8 @@ fn view_data<T: ByteViewType + ?Sized>(
     array: &GenericByteViewArray<T>,
     nulls: Option<&NullBuffer>,
 ) -> ViewData {
-    let mut ranges = vec![];
+    let mut merged: Vec<ViewRange> = vec![];
+    let mut needs_sort = false;
     // This pass visits only the null rows. The loop below then reads the null
     // bit only for an out-of-line view.
     let mut null_views =
@@ -786,24 +787,44 @@ fn view_data<T: ByteViewType + ?Sized>(
         let view = ByteView::from(*v);
         // A data buffer can be longer than `u32::MAX`, so the end can overflow `u32`
         let start = view.offset as usize;
-        ranges.push(ViewRange {
+        let range = ViewRange {
             buffer: view.buffer_index,
             start,
             end: start + len as usize,
-        });
-    }
-    // Builders and `gc` write views in order, so the sort is often not needed
-    if !ranges.is_sorted() {
-        ranges.sort_unstable();
-    }
-    let mut merged: Vec<ViewRange> = vec![];
-    for range in ranges {
+        };
+        // Builders and `gc` write views in order, so merging on the fly avoids
+        // allocating a per-row vector and sorting on the common path.
         match merged.last_mut() {
-            Some(last) if last.buffer == range.buffer && range.start <= last.end => {
-                last.end = last.end.max(range.end);
+            Some(last) if last.buffer == range.buffer && range.start >= last.start => {
+                if range.start <= last.end {
+                    last.end = last.end.max(range.end);
+                } else {
+                    merged.push(range);
+                }
             }
-            _ => merged.push(range),
+            Some(last) => {
+                if range.buffer <= last.buffer {
+                    needs_sort = true;
+                }
+                merged.push(range);
+            }
+            None => merged.push(range),
         }
+    }
+    if needs_sort {
+        merged.sort_unstable();
+        let mut write = 0;
+        for read in 1..merged.len() {
+            let range = merged[read];
+            let last = &mut merged[write];
+            if last.buffer == range.buffer && range.start <= last.end {
+                last.end = last.end.max(range.end);
+            } else {
+                write += 1;
+                merged[write] = range;
+            }
+        }
+        merged.truncate(write + 1);
     }
     let mut referenced = vec![0; array.data_buffers().len()];
     for r in &merged {
@@ -995,25 +1016,63 @@ fn list_views<O: OffsetSizeTrait>(
 
 /// Merges the child ranges of the views of `array`.
 fn list_view_child<O: OffsetSizeTrait>(array: &GenericListViewArray<O>) -> ListViewChild {
-    let mut ranges = vec![];
+    let mut merged: Vec<Range<usize>> = vec![];
+    let mut needs_sort = false;
     let mut null_views = false;
     let mut empty_end = 0;
-    for (valid, offset, size) in list_views(array) {
-        if !valid {
-            null_views |= offset != 0 || size != 0;
-        } else if size == 0 {
+    let mut push = |offset: usize, size: usize| {
+        if size == 0 {
             empty_end = empty_end.max(offset);
-        } else {
-            ranges.push(offset..offset + size);
+            return;
+        }
+        let range = offset..offset + size;
+        match merged.last_mut() {
+            Some(last) if range.start >= last.start => {
+                if range.start <= last.end {
+                    last.end = last.end.max(range.end);
+                } else {
+                    merged.push(range);
+                }
+            }
+            Some(_) => {
+                needs_sort = true;
+                merged.push(range);
+            }
+            None => merged.push(range),
+        }
+    };
+    let offsets = array.offsets().iter().zip(array.sizes());
+    match array.nulls().filter(|n| n.null_count() > 0) {
+        None => {
+            for (o, s) in offsets {
+                push(o.as_usize(), s.as_usize());
+            }
+        }
+        Some(nulls) => {
+            for (i, (o, s)) in offsets.enumerate() {
+                let (offset, size) = (o.as_usize(), s.as_usize());
+                if nulls.is_null(i) {
+                    null_views |= offset != 0 || size != 0;
+                } else {
+                    push(offset, size);
+                }
+            }
         }
     }
-    ranges.sort_unstable_by_key(|r| r.start);
-    let mut merged: Vec<Range<usize>> = vec![];
-    for r in ranges {
-        match merged.last_mut() {
-            Some(m) if r.start <= m.end => m.end = m.end.max(r.end),
-            _ => merged.push(r),
+    if needs_sort {
+        merged.sort_unstable_by_key(|r| r.start);
+        let mut write = 0;
+        for read in 1..merged.len() {
+            let range = merged[read].clone();
+            let last = &mut merged[write];
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+            } else {
+                write += 1;
+                merged[write] = range;
+            }
         }
+        merged.truncate(write + 1);
     }
     ListViewChild {
         merged,
