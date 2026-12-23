@@ -5,6 +5,7 @@
 use arrow_array::{Array, ArrayRef};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::DataType;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
 use std::ops::Range;
@@ -93,6 +94,17 @@ fn held_size(held: &BooleanBuffer) -> usize {
     held.inner().capacity() + size_of::<BooleanBuffer>()
 }
 
+/// A `held` bitmap that the entries of several columns can share
+#[derive(Debug)]
+struct SharedHeld {
+    held: Arc<BooleanBuffer>,
+    /// Number of entries in the cache that use `held`
+    ///
+    /// The strong count of `held` is not this number, because a reader can
+    /// still use an entry that the cache removed.
+    entries: usize,
+}
+
 /// Position of a row relative to the cache entries of a column
 #[derive(Debug, Clone)]
 pub(crate) enum Lookup {
@@ -120,13 +132,16 @@ pub struct RowGroupCache {
     cache: HashMap<usize, BTreeMap<usize, Arc<CacheEntry>>>,
     /// The `held` bitmap that entries of different columns share, keyed by
     /// span start. The cache counts the size of each one once.
-    shared_held: BTreeMap<usize, Arc<BooleanBuffer>>,
+    shared_held: HashMap<usize, SharedHeld>,
     /// Columns that already have a producer
     producers: HashSet<usize>,
     /// Maximum cache size in bytes
     max_cache_bytes: usize,
     /// Current cache size in bytes
     current_cache_size: usize,
+    /// Number of `shared_held` lookups by [`Self::remove_before`]
+    #[cfg(test)]
+    held_visits: usize,
 }
 
 impl RowGroupCache {
@@ -134,10 +149,12 @@ impl RowGroupCache {
     pub fn new(max_cache_bytes: usize) -> Self {
         Self {
             cache: HashMap::new(),
-            shared_held: BTreeMap::new(),
+            shared_held: HashMap::new(),
             producers: HashSet::new(),
             max_cache_bytes,
             current_cache_size: 0,
+            #[cfg(test)]
+            held_visits: 0,
         }
     }
 
@@ -157,25 +174,32 @@ impl RowGroupCache {
     /// Returns true if the entry was inserted, false if it would exceed the
     /// cache size limit.
     pub(crate) fn insert(&mut self, column_idx: usize, mut entry: CacheEntry) -> bool {
-        let shared = self.shared_held.get(&entry.span_start);
-        let share = shared
-            .filter(|shared| shared.as_ref() == entry.held.as_ref())
-            .cloned();
-        if let Some(shared) = &share {
-            entry.size -= held_size(shared);
+        let shared = self.shared_held.get_mut(&entry.span_start);
+        let has_shared = shared.is_some();
+        let share = shared.filter(|shared| shared.held == entry.held);
+        if share.is_some() {
+            entry.size -= held_size(&entry.held);
         }
         if self.current_cache_size + entry.size > self.max_cache_bytes {
             return false;
         }
         match share {
-            Some(shared) => entry.held = shared,
-            None if shared.is_none() => {
+            Some(shared) => {
+                entry.held = Arc::clone(&shared.held);
+                shared.entries += 1;
+            }
+            None if !has_shared => {
                 // The shared map owns the bitmap and its size from now on
-                let held = Arc::clone(&entry.held);
-                let size = held_size(&held);
+                let size = held_size(&entry.held);
                 entry.size -= size;
                 self.current_cache_size += size;
-                self.shared_held.insert(entry.span_start, held);
+                self.shared_held.insert(
+                    entry.span_start,
+                    SharedHeld {
+                        held: Arc::clone(&entry.held),
+                        entries: 1,
+                    },
+                );
             }
             // Another column decoded other rows of the same span
             None => {}
@@ -209,7 +233,9 @@ impl RowGroupCache {
     }
 
     /// Removes the entries of `column_idx` that end at or before `row`, and
-    /// the shared bitmaps that no entry uses
+    /// the shared bitmaps that no other entry uses
+    ///
+    /// The cost depends only on the number of entries that this call removes.
     pub(crate) fn remove_before(&mut self, column_idx: usize, row: usize) {
         let Some(entries) = self.cache.get_mut(&column_idx) else {
             return;
@@ -218,18 +244,22 @@ impl RowGroupCache {
             if entry.get().end() > row {
                 break;
             }
-            self.current_cache_size -= entry.remove().size;
-        }
-        // A reader can still hold an entry that the cache removed, so a
-        // bitmap can outlive its entries until a later call
-        let current_cache_size = &mut self.current_cache_size;
-        self.shared_held.retain(|_, held| {
-            let used = Arc::strong_count(held) > 1;
-            if !used {
-                *current_cache_size -= held_size(held);
+            let entry = entry.remove();
+            self.current_cache_size -= entry.size;
+
+            #[cfg(test)]
+            {
+                self.held_visits += 1;
             }
-            used
-        });
+            if let Entry::Occupied(mut shared) = self.shared_held.entry(entry.span_start)
+                && Arc::ptr_eq(&shared.get().held, &entry.held)
+            {
+                shared.get_mut().entries -= 1;
+                if shared.get().entries == 0 {
+                    self.current_cache_size -= held_size(&shared.remove().held);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -358,6 +388,84 @@ mod tests {
         cache.remove_before(0, 6);
         cache.remove_before(1, 3);
         assert_eq!(cache.current_cache_size, 0);
+    }
+
+    /// Span starts of the shared bitmaps, in order
+    fn shared_spans(cache: &RowGroupCache) -> Vec<usize> {
+        let mut spans = cache.shared_held.keys().copied().collect::<Vec<_>>();
+        spans.sort_unstable();
+        spans
+    }
+
+    /// Each removed entry costs one bitmap lookup, however many bitmaps the
+    /// cache still holds
+    #[test]
+    fn test_remove_before_does_not_scan_shared_bitmaps() {
+        const SPANS: usize = 1000;
+        let mut cache = RowGroupCache::new(usize::MAX);
+        for span in 0..SPANS {
+            let start = span * 3;
+            assert!(cache.insert(0, entry(start, vec![start..start + 3])));
+        }
+        for span in 0..SPANS {
+            let end = (span + 1) * 3;
+            // No entry ends in the middle of a span
+            cache.remove_before(0, end - 1);
+            assert_eq!(cache.held_visits, span);
+            cache.remove_before(0, end);
+            assert_eq!(cache.held_visits, span + 1);
+            assert_eq!(cache.shared_held.len(), SPANS - span - 1);
+        }
+        assert_eq!(cache.current_cache_size, 0);
+    }
+
+    /// Readers of different columns remove a shared bitmap when the slowest
+    /// one passes it. A slow reader does not keep the bitmaps that it does not
+    /// use.
+    #[test]
+    fn test_remove_before_with_readers_at_different_positions() {
+        let mut cache = RowGroupCache::new(usize::MAX);
+        for start in [0, 3, 6, 9] {
+            assert!(cache.insert(0, entry(start, vec![start..start + 3])));
+        }
+        // Column 1 has no entry at 6, as after an insert over the size limit
+        for start in [0, 3, 9] {
+            assert!(cache.insert(1, entry(start, vec![start..start + 3])));
+        }
+        let bitmap_size = held_size(&held(0, &[0..3]));
+        let array_size = entry(0, vec![0..3]).size - bitmap_size;
+        assert_eq!(cache.current_cache_size, 7 * array_size + 4 * bitmap_size);
+
+        // Column 0 is ahead. Only column 1 still uses the bitmaps at 0 and 3.
+        cache.remove_before(0, 9);
+        assert_eq!(shared_spans(&cache), [0, 3, 9]);
+        assert_eq!(cache.current_cache_size, 4 * array_size + 3 * bitmap_size);
+
+        cache.remove_before(1, 3);
+        assert_eq!(shared_spans(&cache), [3, 9]);
+
+        // Column 1 overtakes column 0
+        cache.remove_before(1, 12);
+        assert_eq!(shared_spans(&cache), [9]);
+        assert_eq!(cache.current_cache_size, array_size + bitmap_size);
+
+        cache.remove_before(0, 12);
+        assert_eq!(shared_spans(&cache), [0usize; 0]);
+        assert_eq!(cache.current_cache_size, 0);
+    }
+
+    /// A reader that still uses a removed entry does not delay the removal of
+    /// the bitmap from the cache
+    #[test]
+    fn test_remove_before_while_reader_uses_entry() {
+        let mut cache = RowGroupCache::new(usize::MAX);
+        assert!(cache.insert(0, entry(0, vec![0..3])));
+        let in_use = cache.entries(0).pop().unwrap();
+
+        cache.remove_before(0, 3);
+        assert_eq!(cache.current_cache_size, 0);
+        assert!(cache.shared_held.is_empty());
+        assert_eq!(in_use.runs(), vec![0..3]);
     }
 
     #[test]
