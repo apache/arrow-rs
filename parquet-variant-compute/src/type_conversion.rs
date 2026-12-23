@@ -9,7 +9,7 @@ use arrow::compute::kernels::cast_utils::parse_decimal;
 use arrow::compute::{
     CastOptions, DecimalCast, cast_num_to_bool, cast_single_string_to_boolean_default,
     float_to_decimal_opt, num_cast, rescale_decimal, single_bool_to_numeric,
-    single_decimal_to_float_lossy,
+    single_decimal_to_f32_lossy, single_decimal_to_float_lossy,
 };
 use arrow::datatypes::{
     self, ArrowPrimitiveType, ArrowTimestampType, Decimal32Type, Decimal64Type, Decimal128Type,
@@ -175,6 +175,27 @@ where
     }
 }
 
+fn as_f32(variant: &Variant) -> Option<f32> {
+    match *variant {
+        Variant::Decimal4(d) => Some(single_decimal_to_f32_lossy::<Decimal32Type, _>(
+            &|x| x as f64,
+            d.integer(),
+            d.scale().into(),
+        )),
+        Variant::Decimal8(d) => Some(single_decimal_to_f32_lossy::<Decimal64Type, _>(
+            &|x| x as f64,
+            d.integer(),
+            d.scale().into(),
+        )),
+        Variant::Decimal16(d) => Some(single_decimal_to_f32_lossy::<Decimal128Type, _>(
+            &|x| x as f64,
+            d.integer(),
+            d.scale().into(),
+        )),
+        _ => as_num(variant),
+    }
+}
+
 fn cast_decimal_to_num<D, T, F>(raw: D::Native, scale: u8, as_float: F) -> Option<T>
 where
     D: DecimalType,
@@ -220,7 +241,7 @@ impl_primitive_from_variant!(datatypes::UInt16Type, always_none, as_num);
 impl_primitive_from_variant!(datatypes::UInt32Type, always_none, as_num);
 impl_primitive_from_variant!(datatypes::UInt64Type, always_none, as_num);
 impl_primitive_from_variant!(datatypes::Float16Type, always_none, as_num);
-impl_primitive_from_variant!(datatypes::Float32Type, Variant::as_f32, as_num);
+impl_primitive_from_variant!(datatypes::Float32Type, Variant::as_f32, as_f32);
 impl_primitive_from_variant!(datatypes::Float64Type, Variant::as_f64, as_num);
 impl_primitive_from_variant!(
     datatypes::Date32Type,

@@ -3136,6 +3136,50 @@ mod test {
     }
 
     #[test]
+    fn get_float32_rounds_once() {
+        let inputs: [ArrayRef; 3] = [
+            Arc::new(
+                Decimal32Array::from(vec![16_777_217, 16_777_219, -16_777_219])
+                    .with_precision_and_scale(9, 0)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal64Array::from(vec![
+                    100_000_005_960_464_477,
+                    100_000_005_960_464_478,
+                    -100_000_005_960_464_478,
+                ])
+                .with_precision_and_scale(18, 17)
+                .unwrap(),
+            ),
+            Arc::new(
+                // Just below, at, and above the midpoint between 1.0 and the next f32.
+                Decimal128Array::from(vec![
+                    1_000_000_059_604_644_775_390_624_999_999,
+                    1_000_000_059_604_644_775_390_625_000_000,
+                    1_000_000_059_604_644_775_390_625_000_001,
+                    -1_000_000_059_604_644_775_390_625_000_001,
+                ])
+                .with_precision_and_scale(31, 30)
+                .unwrap(),
+            ),
+        ];
+
+        for input in inputs {
+            let variant: ArrayRef = cast_to_variant(&input).unwrap().into();
+            let options = GetOptions::new().with_as_type(Some(Arc::new(Field::new(
+                "a",
+                DataType::Float32,
+                true,
+            ))));
+
+            let actual = variant_get(&variant, options).unwrap();
+            let expected = cast(&input, &DataType::Float32).unwrap();
+            assert_eq!(&actual, &expected);
+        }
+    }
+
+    #[test]
     fn test_strict_cast_options_index_on_non_list_returns_null() {
         // Use existing test data that has Int32 typed_value at the top level.
         let variant_array = perfectly_shredded_int32_variant_array();
