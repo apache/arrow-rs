@@ -4,10 +4,10 @@
 
 use super::{InProgressArray, should_shrink};
 use crate::filter::FilterPredicate;
+use crate::minify::minify;
 use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray};
-use arrow_buffer::Buffer;
+use arrow_array::{Array, ArrayRef};
 use arrow_schema::ArrowError;
 use std::sync::Arc;
 
@@ -76,16 +76,7 @@ impl InProgressArray for InProgressFixedSizeBinaryArray {
         if !should_shrink(array.len(), self.batch_size) {
             return Ok(Arc::new(array));
         }
-        // `value_length == 0` leaves the values buffer empty, so the length
-        // cannot be derived from the data and has to be passed explicitly.
-        let values = Buffer::from_slice_ref(array.value_data());
-        let compacted = FixedSizeBinaryArray::try_new_with_len(
-            self.value_length,
-            values,
-            array.nulls().cloned(),
-            array.len(),
-        )?;
-        Ok(Arc::new(compacted))
+        minify(&array)
     }
 
     fn size(&self) -> usize {
@@ -101,7 +92,7 @@ impl InProgressArray for InProgressFixedSizeBinaryArray {
 mod tests {
     use super::*;
     use crate::filter::FilterBuilder;
-    use arrow_array::BooleanArray;
+    use arrow_array::{BooleanArray, FixedSizeBinaryArray};
 
     fn make_fsb(value_length: i32, data: &[Option<&[u8]>]) -> FixedSizeBinaryArray {
         let mut b = FixedSizeBinaryBuilder::with_capacity(data.len(), value_length);

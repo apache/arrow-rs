@@ -119,7 +119,7 @@ fn should_use_byte_view_indexed_copy(input_rows: usize, selected_rows: usize) ->
 // Compacting a buffer reallocates and copies its values, so a finished batch
 // keeps its `target_batch_size` preallocation unless it is less than half full.
 fn should_shrink(len: usize, capacity: usize) -> bool {
-    len < capacity / 2
+    len < capacity.div_ceil(2)
 }
 
 /// Concatenate multiple [`RecordBatch`]es
@@ -3663,7 +3663,7 @@ mod tests {
     ///
     /// The `FixedSizeBinary` values are copied into a new buffer, whose size is
     /// rounded up to a multiple of 64 bytes.
-    fn coalesced_buffer_capacities(rows: usize) -> [usize; 3] {
+    fn buffer_capacities(rows: usize, target: usize) -> [usize; 3] {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::FixedSizeBinary(16), false),
             Field::new("v", DataType::Int64, false),
@@ -3675,7 +3675,7 @@ mod tests {
         let sv: ArrayRef = Arc::new(StringViewArray::from(vec!["hello"; rows]));
         let input = RecordBatch::try_new(Arc::clone(&schema), vec![id, v, sv]).unwrap();
 
-        let mut coalescer = BatchCoalescer::new(schema, 8192);
+        let mut coalescer = BatchCoalescer::new(schema, target);
         coalescer.push_batch(input.clone()).unwrap();
         coalescer.finish_buffered_batch().unwrap();
         let out = coalescer.next_completed_batch().unwrap();
@@ -3694,14 +3694,15 @@ mod tests {
 
     #[test]
     fn test_short_output_batch_shrinks_capacity() {
-        assert_eq!(coalesced_buffer_capacities(1), [64, 8, 16]);
+        assert_eq!(buffer_capacities(1, 8192), [64, 8, 16]);
+        assert_eq!(buffer_capacities(2, 5), [64, 16, 32]);
     }
 
     #[test]
     fn test_output_batch_keeps_capacity_from_half_target_batch_size() {
-        assert_eq!(coalesced_buffer_capacities(4095), [65536, 32760, 65520]);
+        assert_eq!(buffer_capacities(4095, 8192), [65536, 32760, 65520]);
         // Half full: the buffers sized for 8192 rows are kept
-        assert_eq!(coalesced_buffer_capacities(4096), [131072, 65536, 131072]);
+        assert_eq!(buffer_capacities(4096, 8192), [131072, 65536, 131072]);
     }
 
     #[test]
@@ -3727,6 +3728,7 @@ mod tests {
 
         assert_eq!(out, input);
         assert_eq!(out.column(0).as_fixed_size_binary().values().capacity(), 64);
+        assert_eq!(out.column(0).nulls().unwrap().buffer().capacity(), 64);
         assert_eq!(
             out.column(1)
                 .as_primitive::<Int64Type>()
