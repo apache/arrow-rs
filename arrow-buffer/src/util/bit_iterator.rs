@@ -295,6 +295,77 @@ impl<'a> BitIndexIterator<'a> {
     }
 }
 
+/// Returns the bit position (`0..64`) of the `k`-th (0-indexed) set bit in `x`.
+///
+/// Uses a branchless SWAR popcount tree followed by a 6-step binary search.
+///
+/// Caller must ensure `k < x.count_ones()`.
+#[inline(always)]
+const fn select64(x: u64, mut k: u32) -> u32 {
+    debug_assert!(k < x.count_ones());
+
+    let s2 = x - ((x >> 1) & 0x5555_5555_5555_5555);
+    let s4 = (s2 & 0x3333_3333_3333_3333) + ((s2 >> 2) & 0x3333_3333_3333_3333);
+    let s8 = (s4 + (s4 >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+    let s16 = (s8 + (s8 >> 8)) & 0x00FF_00FF_00FF_00FF;
+    let s32 = (s16 + (s16 >> 16)) & 0x0000_FFFF_0000_FFFF;
+
+    let mut pos = 0u32;
+
+    let c32 = (s32 & 0xFFFF) as u32;
+    let g32 = k >= c32;
+    k = k.wrapping_sub(if g32 { c32 } else { 0 });
+    pos += if g32 { 32 } else { 0 };
+
+    let c16 = ((s16 >> pos) & 0xFF) as u32;
+    let g16 = k >= c16;
+    k = k.wrapping_sub(if g16 { c16 } else { 0 });
+    pos += if g16 { 16 } else { 0 };
+
+    let c8 = ((s8 >> pos) & 0x0F) as u32;
+    let g8 = k >= c8;
+    k = k.wrapping_sub(if g8 { c8 } else { 0 });
+    pos += if g8 { 8 } else { 0 };
+
+    let c4 = ((s4 >> pos) & 0x0F) as u32;
+    let g4 = k >= c4;
+    k = k.wrapping_sub(if g4 { c4 } else { 0 });
+    pos += if g4 { 4 } else { 0 };
+
+    let c2 = ((s2 >> pos) & 0x03) as u32;
+    let g2 = k >= c2;
+    k = k.wrapping_sub(if g2 { c2 } else { 0 });
+    pos += if g2 { 2 } else { 0 };
+
+    let c1 = ((x >> pos) & 0x01) as u32;
+    pos + (k >= c1) as u32
+}
+
+impl BitIndexIterator<'_> {
+    #[inline]
+    fn nth_skip(&mut self, mut n: usize) -> Option<usize> {
+        loop {
+            let ones = self.current_chunk.count_ones() as usize;
+            if n < ones {
+                let bit_pos = select64(self.current_chunk, n as u32);
+                self.current_chunk &= 0xFFFF_FFFF_FFFF_FFFEu64 << bit_pos;
+                return Some((self.chunk_offset + bit_pos as i64) as usize);
+            }
+            n -= ones;
+            match self.iter.next() {
+                Some(chunk) => {
+                    self.current_chunk = chunk;
+                    self.chunk_offset += 64;
+                }
+                None => {
+                    self.current_chunk = 0;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 impl Iterator for BitIndexIterator<'_> {
     type Item = usize;
 
@@ -310,6 +381,24 @@ impl Iterator for BitIndexIterator<'_> {
             self.current_chunk = self.iter.next()?;
             self.chunk_offset += 64;
         }
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if n == 0 {
+            self.next()
+        } else {
+            self.nth_skip(n)
+        }
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.current_chunk.count_ones() as usize
+            + self
+                .iter
+                .map(|chunk| chunk.count_ones() as usize)
+                .sum::<usize>()
     }
 }
 
@@ -343,6 +432,31 @@ impl<'a> BitIndexU32Iterator<'a> {
     }
 }
 
+impl BitIndexU32Iterator<'_> {
+    #[inline]
+    fn nth_skip(&mut self, mut n: usize) -> Option<u32> {
+        loop {
+            let ones = self.curr.count_ones() as usize;
+            if n < ones {
+                let bit_pos = select64(self.curr, n as u32);
+                self.curr &= 0xFFFF_FFFF_FFFF_FFFEu64 << bit_pos;
+                return Some((self.chunk_offset + bit_pos as i64) as u32);
+            }
+            n -= ones;
+            match self.iter.next() {
+                Some(chunk) => {
+                    self.curr = chunk;
+                    self.chunk_offset += 64;
+                }
+                None => {
+                    self.curr = 0;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 impl Iterator for BitIndexU32Iterator<'_> {
     type Item = u32;
 
@@ -363,6 +477,24 @@ impl Iterator for BitIndexU32Iterator<'_> {
             self.chunk_offset += 64;
             self.curr = next_chunk;
         }
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<u32> {
+        if n == 0 {
+            self.next()
+        } else {
+            self.nth_skip(n)
+        }
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.curr.count_ones() as usize
+            + self
+                .iter
+                .map(|chunk| chunk.count_ones() as usize)
+                .sum::<usize>()
     }
 }
 
@@ -747,6 +879,173 @@ mod tests {
             .map(|i| i as u32)
             .collect();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_select64() {
+        let check_word = |word: u64| {
+            let mut set_bits = Vec::new();
+            for bit in 0..64u32 {
+                if (word >> bit) & 1 != 0 {
+                    set_bits.push(bit);
+                }
+            }
+            for (k, &expected) in set_bits.iter().enumerate() {
+                assert_eq!(
+                    select64(word, k as u32),
+                    expected,
+                    "word={word:#018x}, k={k}"
+                );
+            }
+        };
+
+        let edge_words = [
+            1u64,
+            1u64 << 63,
+            (1u64 << 63) | 1,
+            u64::MAX,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x0F0F_0F0F_0F0F_0F0F,
+            0xF0F0_F0F0_F0F0_F0F0,
+            0x0000_0000_FFFF_FFFF,
+            0xFFFF_FFFF_0000_0000,
+            0x0000_FFFF_FFFF_0000,
+            0x8000_0000_8000_0000,
+        ];
+        for word in edge_words {
+            check_word(word);
+        }
+        for bit in 0..64 {
+            check_word(1u64 << bit);
+            check_word(!(1u64 << bit));
+        }
+
+        let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF);
+        for _ in 0..1024 {
+            let word: u64 = rng.random();
+            if word != 0 {
+                check_word(word);
+            }
+        }
+    }
+
+    #[test]
+    #[expect(clippy::iter_nth_zero)]
+    fn test_bit_index_iterator_nth_and_count() {
+        let mut rng = StdRng::seed_from_u64(12345);
+        let mut buf = vec![0u8; 48];
+        for byte in &mut buf {
+            *byte = rng.random();
+        }
+
+        let offsets = [0, 1, 7, 8, 15, 31, 32, 63, 64, 65];
+        let lengths = [0, 1, 2, 7, 8, 63, 64, 65, 127, 128, 129, 256, 257];
+
+        for &offset in &offsets {
+            for &len in &lengths {
+                let expected: Vec<usize> = BitIndexIterator::new(&buf, offset, len).collect();
+
+                // Full count matches collected length
+                assert_eq!(
+                    BitIndexIterator::new(&buf, offset, len).count(),
+                    expected.len()
+                );
+                assert_eq!(
+                    BitIndexU32Iterator::new(&buf, offset, len).count(),
+                    expected.len()
+                );
+
+                // Single nth(k) for every valid index and past-the-end
+                for k in 0..=expected.len() + 2 {
+                    let mut it = BitIndexIterator::new(&buf, offset, len);
+                    let mut it32 = BitIndexU32Iterator::new(&buf, offset, len);
+                    let got = it.nth(k);
+                    let got32 = it32.nth(k);
+                    assert_eq!(got, expected.get(k).copied());
+                    assert_eq!(got32, expected.get(k).map(|&v| v as u32));
+
+                    if k >= expected.len() {
+                        // Once exhausted, subsequent next(), nth(), and count() stay exhausted
+                        assert_eq!(it.next(), None);
+                        assert_eq!(it.nth(0), None);
+                        assert_eq!(it.nth(1), None);
+                        assert_eq!(it.count(), 0);
+
+                        assert_eq!(it32.next(), None);
+                        assert_eq!(it32.nth(0), None);
+                        assert_eq!(it32.nth(1), None);
+                        assert_eq!(it32.count(), 0);
+                    } else {
+                        // Remaining elements after nth(k) match tail
+                        assert_eq!(it.next(), expected.get(k + 1).copied());
+                        assert_eq!(it.count(), expected.len().saturating_sub(k + 2));
+                        assert_eq!(it32.next(), expected.get(k + 1).map(|&v| v as u32));
+                        assert_eq!(it32.count(), expected.len().saturating_sub(k + 2));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[expect(clippy::iter_nth_zero)]
+    fn test_bit_index_iterator_nth_interleaved_and_bit63() {
+        // Explicit bit-63 boundary test: bits 0, 62, 63, 64, 127 set
+        let mut buf = vec![0u8; 16];
+        for bit in [0usize, 62, 63, 64, 127] {
+            buf[bit / 8] |= 1 << (bit % 8);
+        }
+
+        // BitIndexIterator hitting bit 63 directly and continuing
+        let mut it = BitIndexIterator::new(&buf, 0, 128);
+        assert_eq!(it.nth(2), Some(63));
+        assert_eq!(it.next(), Some(64));
+        assert_eq!(it.nth(0), Some(127));
+        assert_eq!(it.next(), None);
+
+        // Large n (usize::MAX) exhausts cleanly without overflow
+        let mut it_max = BitIndexIterator::new(&buf, 0, 128);
+        assert_eq!(it_max.nth(usize::MAX), None);
+        assert_eq!(it_max.next(), None);
+
+        // BitIndexU32Iterator hitting bit 63 directly and continuing
+        let mut it32 = BitIndexU32Iterator::new(&buf, 0, 128);
+        assert_eq!(it32.nth(2), Some(63));
+        assert_eq!(it32.next(), Some(64));
+        assert_eq!(it32.nth(0), Some(127));
+        assert_eq!(it32.next(), None);
+
+        let mut it32_max = BitIndexU32Iterator::new(&buf, 0, 128);
+        assert_eq!(it32_max.nth(usize::MAX), None);
+        assert_eq!(it32_max.next(), None);
+
+        // Consecutive nth calls with varying strides interleaved with next()
+        let mut rng = StdRng::seed_from_u64(999);
+        let bytes: Vec<u8> = (0..64).map(|_| rng.random()).collect();
+        for offset in [0, 3, 63, 64] {
+            let len = 400;
+            let expected: Vec<usize> = BitIndexIterator::new(&bytes, offset, len).collect();
+
+            let mut it = BitIndexIterator::new(&bytes, offset, len);
+            let mut it32 = BitIndexU32Iterator::new(&bytes, offset, len);
+            let mut idx = 0usize;
+            for step in [0, 1, 0, 3, 17, 0, 64, 2, 100] {
+                let target = idx + step;
+                assert_eq!(it.nth(step), expected.get(target).copied());
+                assert_eq!(it32.nth(step), expected.get(target).map(|&v| v as u32));
+                if target < expected.len() {
+                    idx = target + 1;
+                    assert_eq!(it.next(), expected.get(idx).copied());
+                    assert_eq!(it32.next(), expected.get(idx).map(|&v| v as u32));
+                    idx += 1;
+                } else {
+                    assert_eq!(it.next(), None);
+                    assert_eq!(it32.next(), None);
+                    break;
+                }
+            }
+        }
     }
 
     trait SharedBetweenBitIteratorAndSliceIter:
