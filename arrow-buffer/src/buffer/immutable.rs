@@ -101,7 +101,72 @@ impl Eq for Buffer {}
 unsafe impl Send for Buffer where Bytes: Send {}
 unsafe impl Sync for Buffer where Bytes: Sync {}
 
+struct StoredOwner<O>(O);
+
 impl Buffer {
+    /// Creates a buffer retaining an owner for a borrowed typed view.
+    ///
+    /// The view and capacity are measured in elements of `T`. The buffer covers
+    /// the complete view returned by `view`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the capacity overflows in bytes, exceeds `isize::MAX`, or is
+    /// smaller than the view.
+    pub fn from_owner<T, O, F>(owner: O, view: F) -> Self
+    where
+        T: ArrowNativeType,
+        O: Allocation + 'static,
+        F: for<'a> FnOnce(&'a O) -> (&'a [T], usize),
+    {
+        let owner = Arc::new(StoredOwner(owner));
+        let (ptr, len, capacity) = {
+            let (slice, capacity) = view(&owner.0);
+            let len = std::mem::size_of_val(slice);
+            let capacity = capacity
+                .checked_mul(std::mem::size_of::<T>())
+                .expect("capacity overflow");
+            assert!(
+                isize::try_from(capacity).is_ok(),
+                "capacity exceeds isize::MAX bytes"
+            );
+            assert!(capacity >= len, "capacity is smaller than view");
+            let ptr = if len == 0 {
+                NonNull::<T>::dangling().cast::<u8>()
+            } else {
+                NonNull::from(slice).cast::<u8>()
+            };
+            (ptr, len, capacity)
+        };
+        let owner: Arc<dyn Allocation> = owner;
+        // SAFETY: The stored owner is fixed, the view is read-only, and its length is valid.
+        unsafe { Self::build_with_arguments(ptr, len, Deallocation::Custom(owner, capacity)) }
+    }
+
+    /// Recovers the owner when this buffer uniquely owns its complete view.
+    pub fn try_into_owner<O: Allocation + 'static>(mut self) -> Result<O, Self> {
+        if self.ptr != self.data.ptr().as_ptr() || self.length != self.data.len() {
+            return Err(self);
+        }
+        if Arc::get_mut(&mut self.data).is_none() {
+            return Err(self);
+        }
+        let typed = match self.data.deallocation() {
+            Deallocation::Custom(owner, _) => Arc::clone(owner)
+                .into_any_allocation()
+                .and_then(|owner| owner.downcast::<StoredOwner<O>>().ok()),
+            Deallocation::Standard(_) => None,
+        };
+        let Some(typed) = typed else {
+            return Err(self);
+        };
+        drop(self);
+        Ok(Arc::try_unwrap(typed)
+            .ok()
+            .expect("private StoredOwner has no other strong references")
+            .0)
+    }
+
     /// Returns the offset, in bytes, of `Self::ptr` to `Self::data`
     ///
     /// self.ptr and self.data can be different after slicing or advancing the buffer.
