@@ -45,9 +45,9 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.16"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "arrow"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-arith"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-array"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-avro"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "apache-avro",
  "arrow",
@@ -313,14 +313,14 @@ dependencies = [
 
 [[package]]
 name = "arrow-bit-utils"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "rand",
 ]
 
 [[package]]
 name = "arrow-buffer"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-bit-utils",
  "bytes",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-cast"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-cmp"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-csv"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-data"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-flight"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "anyhow",
  "arrow-arith",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-integration-test"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-integration-testing"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-ipc"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-json"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arbitrary",
  "arrow-array",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-ord"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-pyarrow"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-data",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-row"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-schema"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "bitflags",
  "criterion",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-select"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "arrow-string"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -816,9 +816,9 @@ dependencies = [
 
 [[package]]
 name = "brotli"
-version = "9.1.5"
+version = "9.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -916,9 +916,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
@@ -1390,9 +1390,9 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "flatbuffers"
-version = "25.12.19"
+version = "26.12.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
+checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
 dependencies = [
  "bitflags",
  "rustc_version",
@@ -1722,9 +1722,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1772,9 +1772,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1789,6 +1789,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "sync_wrapper",
  "tokio",
  "tower-service",
  "tracing",
@@ -1930,9 +1931,9 @@ dependencies = [
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
@@ -2637,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "parquet"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "aes-gcm",
  "ahash",
@@ -2677,6 +2678,7 @@ dependencies = [
  "proptest",
  "rand",
  "ring",
+ "rstest",
  "seq-macro",
  "serde",
  "serde_json",
@@ -2691,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "parquet-geospatial"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-schema",
  "geo-traits",
@@ -2703,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "parquet-variant"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-schema",
  "chrono",
@@ -2718,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "parquet-variant-compute"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2737,7 +2739,7 @@ dependencies = [
 
 [[package]]
 name = "parquet-variant-json"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "arrow-schema",
  "base64 0.23.1",
@@ -2750,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "parquet_derive"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "parquet",
  "proc-macro2",
@@ -2760,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "parquet_derive_test"
-version = "60.2.0"
+version = "60.3.0"
 dependencies = [
  "chrono",
  "parquet",
@@ -3029,9 +3031,9 @@ dependencies = [
 
 [[package]]
 name = "pyo3"
-version = "0.29.3"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "700d18fa267b73b9b521fd7e13580e2f446916f176cacee1ab63fcc8191f1655"
+checksum = "229ca13b8a15bb0d1487b81ab975bfcd97513416499a8312011b6036e42e0de4"
 dependencies = [
  "libc",
  "once_cell",
@@ -3043,18 +3045,18 @@ dependencies = [
 
 [[package]]
 name = "pyo3-build-config"
-version = "0.29.3"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b3fc0c4d08f6bb10e71fe39dfb9e2f59c6eb6854e22ec8092f50c69a4499adb"
+checksum = "70130e2b6dd1ee589a8788026a429561ca5c40fa7a2fa7914c2282eddae24700"
 dependencies = [
  "target-lexicon",
 ]
 
 [[package]]
 name = "pyo3-ffi"
-version = "0.29.3"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfc0b8e19df29aad7086cf977bb0c2a2f143e30567eb113e9cf72b62ca698330"
+checksum = "5e7ff73c555c286d212d4ce7e5fbda845a973c4f61bd5f160f5f2c3c2a04d1c4"
 dependencies = [
  "libc",
  "pyo3-build-config",
@@ -3062,26 +3064,26 @@ dependencies = [
 
 [[package]]
 name = "pyo3-macros"
-version = "0.29.3"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6100e8a4b5eba53afaa5ed078364851a0b2499c553a44c31026b929049b49dc6"
+checksum = "c46d2e5862c7bb8207e3b639f713dda3c499933444784154c11d013c5a691b60"
 dependencies = [
  "proc-macro2",
  "pyo3-macros-backend",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "pyo3-macros-backend"
-version = "0.29.3"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6143877a16e82b5a727b7127ff4cd86858a24a28d745d72f43e6f227c7b1bdb3"
+checksum = "38b89f066f2ae72a2aef52d1537ca2fcd104440ebfadee06e97aa90738a25b9b"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3184,9 +3186,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -3897,9 +3899,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
@@ -3988,9 +3990,9 @@ dependencies = [
 
 [[package]]
 name = "tonic"
-version = "0.14.9"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+checksum = "1dfb7aff91a5e87d127cd57d64b28c318ecce73f8c494cdfa3dede165eaa5064"
 dependencies = [
  "async-trait",
  "axum",
@@ -4023,9 +4025,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-build"
-version = "0.14.9"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac6d916d206ed7bdda1778ddff9bda43303789c258877e7bc22fb44ee5c984b4"
+checksum = "9f4e7394dec76dde7ff659c98b3811284b3c5b9d07e93f1fc8b11e5bb8f85bd2"
 dependencies = [
  "prettyplease 0.2.37",
  "proc-macro2",
@@ -4035,9 +4037,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+checksum = "8b9b1c05c69c6c411668895468406dc13fe15785ca349e50d3817ccc24b21dbc"
 dependencies = [
  "bytes",
  "prost",
@@ -4046,9 +4048,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost-build"
-version = "0.14.9"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ea216ddc448e08e7839ab09e20e60b06b6a1c32745ccb212c0ebd161c199f1b"
+checksum = "2ce20d800dbf14ee4f5df0483bc9021f538a38381bb4a19f64601f5bb2201fde"
 dependencies = [
  "prettyplease 0.2.37",
  "proc-macro2",
@@ -4062,9 +4064,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-reflection"
-version = "0.14.9"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7eb4700e220803efd45baf3babaa1958c79adc9e0fe6fbd4422f9188d1e57d26"
+checksum = "c7b13c34193bfe6b8dd545925430bf94fe489b41b0bc59a46f0f75ddbbc53839"
 dependencies = [
  "prost",
  "prost-types",
@@ -4168,9 +4170,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",

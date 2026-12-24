@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::fmt::Formatter;
+use std::ops::{BitXor, Shr};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -1415,6 +1416,69 @@ where
     let divisor = r.value(0).checked_mul(&r_mul)?;
     let minus_one = T::Native::ONE.neg_wrapping();
     (!divisor.is_zero() && !divisor.is_eq(minus_one)).then_some(divisor)
+}
+
+/// The bit operations that [`round_half_away`] needs, which every decimal native type has
+pub(crate) trait SignBits:
+    ArrowNativeTypeOp + Shr<u8, Output = Self> + BitXor<Output = Self>
+{
+}
+
+impl<T> SignBits for T where T: ArrowNativeTypeOp + Shr<u8, Output = T> + BitXor<Output = T> {}
+
+/// -1 if `v` is negative, otherwise 0, by an arithmetic shift of the sign bit across `v`. This is
+/// `XSIGN` in table 3.1 of
+/// [Granlund and Montgomery, "Division by Invariant Integers using Multiplication" (1994)](https://gmplib.org/~tege/divcnst-pldi94.pdf),
+/// and the shift that sections 2-4 and 2-10 of Warren, "Hacker's Delight", 2nd edition, start from
+#[inline]
+fn sign_mask<T: SignBits>(v: T) -> T {
+    // Below 256, so it fits the `u8` that `i256` shifts by
+    v >> (size_of::<T>() * 8 - 1) as u8
+}
+
+/// `-|v|`, which unlike `|v|` is defined for every `v`, including `MIN`. With `s = sign_mask(v)`,
+/// `v ^ s` is `v` when `v >= 0` and `-v - 1` when `v < 0`, so `s - (v ^ s)` is `-v` or `v`. This is
+/// `nabs` in section 2-4 of Warren, "Hacker's Delight", 2nd edition
+#[inline]
+pub(crate) fn neg_abs<T: SignBits>(v: T) -> T {
+    let s = sign_mask(v);
+    s.sub_wrapping(v ^ s)
+}
+
+/// Rounds `q`, the quotient of a division by `d` truncated toward zero, half away from zero,
+/// given the remainder `r` and `neg_abs_d`, which is `neg_abs(d)`.
+///
+/// Whether a value rounds depends on the data, so this uses only arithmetic and bit operations,
+/// leaving nothing that LLVM lowers to a branch:
+///
+/// - `excess` is `2|r| - |d|`, computed as `(-|d| + |r|) + |r|`. This is the test
+///   `|r| >= |d| - |r|` from
+///   [apache/arrow-rs#12426](https://github.com/apache/arrow-rs/issues/12426#issuecomment-7119576580),
+///   in negative magnitudes so that it holds for `d = MIN`. `|r| < |d|`, so both sums stay
+///   between `-|d|` and `|d|`, where `2 * |r|` would overflow for `|d|` above `MAX / 2`. When `r`
+///   is 0, `excess` is `-|d|`, which is negative.
+/// - `b` is 1 when `excess >= 0`, that is when `|r|` is at least half of `|d|`, and 0 otherwise,
+///   because `sign_mask(excess)` is 0 or -1.
+/// - `r` has the sign of the dividend whenever it isn't 0, so `s = sign_mask(r ^ d)` is -1 when
+///   the exact quotient is negative and 0 otherwise. `(b ^ s) - s` is then `b` or `-b`, the step
+///   away from zero. Because `b >= 0`, this is `ISIGN(b, r ^ d)`, computed as `(abs(x) ^ t) - t`
+///   with `t = y >> 31`, the transfer of sign function in section 2-10 of Warren, "Hacker's
+///   Delight", 2nd edition, which gives `b` the sign of `r ^ d`.
+///
+/// Simpler forms of the last step compiled to a branch on each value for `i128` on x86_64: an
+/// `if`, an AND of the step with a mask from the sign of `excess`, which LLVM turns into a
+/// select, and [`std::hint::select_unpredictable`], whose 128-bit select the backend lowers to
+/// a branch. The `if` also branched on aarch64.
+///
+/// Adding the step can't overflow: `b` is 1 only when `|d| >= 2`, and then `|q|` is at most
+/// `MAX / 2`
+#[inline]
+pub(crate) fn round_half_away<T: SignBits>(q: T, r: T, d: T, neg_abs_d: T) -> T {
+    let neg_abs_r = neg_abs(r);
+    let excess = neg_abs_d.sub_wrapping(neg_abs_r).sub_wrapping(neg_abs_r);
+    let b = sign_mask(excess).add_wrapping(T::ONE);
+    let s = sign_mask(r ^ d);
+    q.add_wrapping((b ^ s).sub_wrapping(s))
 }
 
 /// Divides the scaled values of a decimal array by a scalar with a precomputed divisor
@@ -4501,6 +4565,68 @@ mod tests {
             assert_eq!(
                 sub(dates, &month_day_nano).unwrap_err().to_string(),
                 "Compute error: Date arithmetic overflow: 0 - IntervalMonthDayNano { months: -2147483648, days: 0, nanoseconds: 0 }"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round_half_away() {
+        // Against `i64` arithmetic, for divisors at the edges, including `i32::MIN`, which
+        // `neg_abs` must map to itself and for which `2 * |r|` would overflow
+        let divisors = [
+            i32::MIN,
+            i32::MIN + 1,
+            -7,
+            -2,
+            2,
+            3,
+            7,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let edges = [
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MIN / 2,
+            i32::MAX / 2,
+            i32::MAX / 2 + 1,
+        ];
+        let dividends: Vec<i32> = (-1000..=1000)
+            .chain(edges.iter().flat_map(|&v| [v, v.wrapping_neg()]))
+            .chain([i32::MAX])
+            .collect();
+        for d in divisors {
+            for &n in &dividends {
+                let (q, r) = (n / d, n % d);
+                let (n64, d64) = (i64::from(n), i64::from(d));
+                let (q64, r64) = (n64 / d64, n64 % d64);
+                let expected = match 2 * r64.abs() >= d64.abs() {
+                    true if (n < 0) != (d < 0) => q64 - 1,
+                    true => q64 + 1,
+                    false => q64,
+                };
+                assert_eq!(
+                    i64::from(round_half_away(q, r, d, neg_abs(d))),
+                    expected,
+                    "{n} / {d}"
+                );
+            }
+        }
+
+        // `i256` shifts by 255. 2^254 divided by `i256::MIN` is exactly -1/2
+        assert_eq!(neg_abs(i256::MIN), i256::MIN);
+        let half = i256::MIN.wrapping_div(i256::from_i128(-2));
+        let one = i256::ONE;
+        for (n, expected) in [
+            (half, i256::MINUS_ONE),
+            (half.wrapping_neg(), one),
+            (half.wrapping_sub(one), i256::ZERO),
+        ] {
+            let (q, r) = (n.wrapping_div(i256::MIN), n.wrapping_rem(i256::MIN));
+            assert_eq!(
+                round_half_away(q, r, i256::MIN, neg_abs(i256::MIN)),
+                expected,
+                "{n}"
             );
         }
     }
