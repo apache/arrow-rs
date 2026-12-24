@@ -888,7 +888,14 @@ impl Decoder {
     /// If a schema change was detected while decoding rows for the current batch, the
     /// schema switch is applied **after** flushing this batch, so the **next** batch
     /// (if any) may have a different schema.
+    ///
+    /// At EOF, call `flush()` repeatedly until it returns `Ok(None)` to retrieve
+    /// all complete records, including zero-width records after a schema change.
+    /// No additional `decode(&[])` call is needed.
     pub fn flush(&mut self) -> Result<Option<RecordBatch>, AvroError> {
+        if self.awaiting_body && self.active_decoder.is_zero_width() {
+            self.decode_framed(&[])?;
+        }
         // We must flush the active decoder before switching to the pending one.
         let batch = self.flush_and_reset();
         self.apply_pending_schema();
@@ -2834,9 +2841,34 @@ mod test {
         assert_eq!(decoder.decode(&input)?, input.len());
         let batch = decoder.flush()?.unwrap();
         assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 42);
-        assert_eq!(decoder.decode(&[])?, 0);
         let batch = decoder.flush()?.unwrap();
         assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 9);
+        assert!(decoder.flush()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_width_schema_switch_at_eof() -> Result<(), AvroError> {
+        let mut store = SchemaStore::new();
+        let first = store.register(make_value_schema(PrimitiveType::Int))?;
+        let second = store.register(AvroSchema::new(
+            r#"{"type":"record","name":"Empty","fields":[]}"#.to_string(),
+        ))?;
+        let mut decoder = ReaderBuilder::new()
+            .with_writer_schema_store(store)
+            .with_active_fingerprint(first)
+            .build_decoder()?;
+        let capacity = decoder.capacity();
+        let input = [make_message(first, 42), make_prefix(second)].concat();
+        assert_eq!(decoder.decode(&input)?, input.len());
+        let batch = decoder.flush()?.unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 42);
+        let batch = decoder.flush()?.unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.num_columns(), 0);
+        assert!(decoder.flush()?.is_none());
+        assert_eq!(decoder.capacity(), capacity);
         Ok(())
     }
 
