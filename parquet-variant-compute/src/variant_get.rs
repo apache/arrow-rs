@@ -231,16 +231,11 @@ fn get_path_from_bytes(
             }
             continue;
         };
-        let found = row_value(metadata.value(i), value)
-            .and_then(|row| row.get_path(path))
-            .and_then(|found| found.map(|found| found.try_to_variant()).transpose());
-        match found {
-            Ok(Some(found)) => {
-                builder.append_value(found)?;
+        match row_value(metadata.value(i), value)?.get_path(path)? {
+            Some(found) => {
+                builder.append_value(found.try_to_variant()?)?;
             }
-            Ok(None) => builder.append_null()?,
-            Err(_) if cast_options.safe => builder.append_null()?,
-            Err(e) => return Err(e),
+            None => builder.append_null()?,
         }
     }
     builder.finish()
@@ -315,17 +310,9 @@ fn shredded_get_path(
             for i in 0..target.len() {
                 if target.is_null(i) {
                     builder.append_null()?;
-                } else if !cast_options.safe {
+                } else {
                     let value = target.try_value(i)?;
                     builder.append_value(value)?;
-                } else {
-                    let _ = match target.try_value(i) {
-                        Ok(v) => builder.append_value(v)?,
-                        Err(_) => {
-                            builder.append_null()?;
-                            false // add this to make match arms have the same return type
-                        }
-                    };
                 }
             }
             builder.finish()
@@ -545,6 +532,9 @@ pub struct GetOptions<'a> {
     /// if `as_type` is `Some(type)` the field is returned as the specified type.
     pub as_type: Option<FieldRef>,
     /// Controls the casting behavior (e.g. error vs substituting null on cast error).
+    ///
+    /// `safe` only covers valid values that cannot be cast to the requested type. If `variant_get`
+    /// reads invalid Variant data, it returns an error even when `safe` is true.
     pub cast_options: CastOptions<'a>,
 }
 
@@ -4815,6 +4805,56 @@ mod test {
 
         for i in 0..3 {
             assert!(result.is_null(i));
+        }
+    }
+
+    #[test]
+    fn test_invalid_variant_data_errors_in_safe_and_strict_mode() {
+        let int8: &[u8] = &[0x0c, 1];
+        let bad_type: &[u8] = &[0xfc];
+        let bad_offset: &[u8] = &[0x02, 1, 0, 200, 2, 0x0c, 1]; // {"a": <out of bounds>}
+
+        // No field is shredded, so `a` is read from the `value` column.
+        let object: ArrayRef = Arc::new(StructArray::new_empty_fields(1, None));
+        let int64: ArrayRef = Arc::new(Int64Array::from(vec![2]));
+        let time: ArrayRef = Arc::new(Time64MicrosecondArray::from(vec![86_401_000_000]));
+
+        let root = VariantPath::default();
+        let a = VariantPath::from_iter(["a".into()]);
+        let a_struct = "Struct(\"a\": Utf8)";
+        for (value, typed_value, path, as_type, expected) in [
+            (Some(bad_type), None, &root, "Utf8", "unknown primitive"),
+            (Some(&[]), None, &root, "Utf8", "empty bytes"),
+            (Some(bad_offset), None, &a, "Utf8", "7-byte buffer"),
+            (Some(bad_offset), Some(&object), &a, "Utf8", "7-byte buffer"),
+            (
+                Some(bad_offset),
+                Some(&object),
+                &root,
+                a_struct,
+                "7-byte buffer",
+            ),
+            (Some(int8), Some(&int64), &root, "Utf8", "conflicting"),
+            (None, Some(&time), &root, "Utf8", "Invalid microsecond"),
+        ] {
+            let metadata: &[u8] = &[0x11, 1, 0, 1, b'a'];
+            let array = ArrayRef::from(VariantArray::from_parts(
+                Arc::new(BinaryViewArray::from_iter_values([metadata])),
+                Arc::new(BinaryViewArray::from_iter([value])),
+                typed_value.cloned(),
+                None,
+            ));
+            let field = FieldRef::from(Field::new("result", as_type.parse().unwrap(), true));
+            for safe in [true, false] {
+                let options = GetOptions::new_with_path(path.clone())
+                    .with_as_type(Some(field.clone()))
+                    .with_cast_options(CastOptions {
+                        safe,
+                        ..Default::default()
+                    });
+                let err = variant_get(&array, options).unwrap_err();
+                assert!(err.to_string().contains(expected), "safe={safe}: {err}");
+            }
         }
     }
 
