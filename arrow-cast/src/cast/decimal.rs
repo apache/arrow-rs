@@ -1180,6 +1180,19 @@ where
         .all(|chunk| chunk.iter().fold(true, |ok, &v| ok & (v >= lo) & (v <= hi)))
 }
 
+fn div_round<N: ArrowNativeTypeOp>(value: N, divisor: N, half: Option<N>) -> N {
+    let quotient = value.div_wrapping(divisor);
+    let remainder = value.mod_wrapping(divisor);
+    match half {
+        // Round half away from zero, as casts from other types do
+        Some(half) if remainder.is_ge(half) => quotient.add_wrapping(N::ONE),
+        Some(half) if value.is_lt(N::ZERO) && remainder.is_le(half.neg_wrapping()) => {
+            quotient.sub_wrapping(N::ONE)
+        }
+        _ => quotient,
+    }
+}
+
 fn cast_integer_to_decimal<
     T: ArrowPrimitiveType,
     D: DecimalType + ArrowPrimitiveType<Native = M>,
@@ -1215,39 +1228,48 @@ where
     // nonnegative scale appends that many trailing zeros, and a negative scale
     // removes digits first. Validation guarantees the difference is not
     // negative.
+    // With a negative scale, rounding can carry into one more digit.
     let digits = (precision as i32 - scale as i32) as u32;
-    let all_fit = integers_fit_digits(array, digits);
+    let all_fit = integers_fit_digits(array, digits - (scale < 0) as u32);
 
     let array = if scale < 0 {
         // Compute the scale factor once in the source type. Scaling before the
         // checked conversion permits values that only fit the decimal native
         // type after scaling.
         //
-        // scale_factor is always > 0, so div_wrapping(scale_factor) can never
-        // overflow/panic
-        let scale_factor = T::Native::usize_as(10)
-            .pow_checked(scale.unsigned_abs() as u32)
+        // scale_factor is always > 0, so dividing by it can never overflow/panic
+        let exponent = scale.unsigned_abs() as u32;
+        let ten = T::Native::usize_as(10);
+        let scale_factor = ten.pow_checked(exponent).ok();
+        // Half of the scale factor, which may fit even when the factor does not
+        let half = ten
+            .pow_checked(exponent - 1)
+            .and_then(|v| v.mul_checked(T::Native::usize_as(5)))
             .ok();
 
         match (scale_factor, cast_options.safe) {
             (Some(scale_factor), _) if all_fit => array.unary::<_, D>(|v| {
-                integer_to_decimal_native::<_, M>(v.div_wrapping(scale_factor))
+                integer_to_decimal_native::<_, M>(div_round(v, scale_factor, half))
                     .expect("value fits the decimal")
             }),
             (Some(scale_factor), true) => array.unary_opt::<_, D>(|v| {
-                let v = integer_to_decimal_native::<_, M>(v.div_wrapping(scale_factor))?;
+                let v = integer_to_decimal_native::<_, M>(div_round(v, scale_factor, half))?;
                 (D::is_valid_decimal_precision(v, precision)).then_some(v)
             }),
             (Some(scale_factor), false) => array.try_unary::<_, D, _>(|v| {
-                let v = integer_to_decimal_native::<_, M>(v.div_wrapping(scale_factor))
+                let v = integer_to_decimal_native::<_, M>(div_round(v, scale_factor, half))
                     .ok_or_else(|| overflow(v))?;
                 D::validate_decimal_precision(v, precision, scale).map(|()| v)
             })?,
             // A scale factor that overflows the source type is larger than all
-            // source values, so integer division produces zero.
-            //
-            // For a well formed decimal scale, this path should never be reachable.
-            (None, _) => array.unary::<_, D>(|_| M::ZERO),
+            // source values, but a value of at least half of it rounds to one
+            (None, _) => array.unary::<_, D>(|v| match half {
+                Some(half) if v.is_ge(half) => M::ONE,
+                Some(half) if v.is_lt(T::Native::ZERO) && v.is_le(half.neg_wrapping()) => {
+                    M::ZERO.sub_wrapping(M::ONE)
+                }
+                _ => M::ZERO,
+            }),
         }
     } else {
         let scale_factor = M::usize_as(10)
@@ -1843,5 +1865,32 @@ mod tests {
             ],
             |v| v.to_i128().is_some(),
         );
+    }
+
+    #[test]
+    fn test_cast_integer_to_negative_scale_rounds_half_away_from_zero() {
+        let cast = |array: &dyn Array, precision, scale| {
+            let result = crate::cast::cast(array, &DataType::Decimal128(precision, scale)).unwrap();
+            result
+                .as_primitive::<Decimal128Type>()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+
+        let array = Int32Array::from(vec![199, -199, 195, -195, 194, -194]);
+        let expected = [20, -20, 20, -20, 19, -19].map(Some);
+        assert_eq!(cast(&array, 5, -1), expected);
+
+        // Rounding carries into a digit the target can't hold
+        let array = Int32Array::from(vec![9999949, 9999999, -9999999]);
+        assert_eq!(cast(&array, 5, -2), [Some(99999), None, None]);
+
+        // The scale factor overflows the source type but half of it does not
+        let array = UInt16Array::from(vec![49999, 50000]);
+        assert_eq!(cast(&array, 5, -5), [Some(0), Some(1)]);
+        let array = Int16Array::from(vec![-32768]);
+        assert_eq!(cast(&array, 5, -5), [Some(0)]);
+        let array = UInt8Array::from(vec![255]);
+        assert_eq!(cast(&array, 5, -3), [Some(0)]);
     }
 }
