@@ -196,7 +196,7 @@ pub enum DataType {
     ///
     /// Timezone string parsing
     /// -----------------------
-    /// When neither feature `chrono-tz` nor `jiff` is enabled, allowed timezone strings are fixed offsets of the form "+09:00", "-09" or "+0930".
+    /// When neither feature `chrono-tz` nor `jiff` is enabled, allowed timezone strings are fixed offsets of the form "+09:00", "-09", "+0930", "-07:52:58" or "-075258".
     ///
     /// When feature `chrono-tz` is enabled, additional strings supported by [chrono_tz](https://docs.rs/chrono-tz/latest/chrono_tz/)
     /// are also allowed, which include [IANA database](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones)
@@ -904,6 +904,8 @@ pub const DECIMAL_DEFAULT_SCALE: i8 = 10;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "serde")]
+    use std::collections::HashMap;
 
     #[test]
     fn test_union_contains_subset() {
@@ -969,8 +971,6 @@ mod tests {
     #[test]
     #[cfg(feature = "serde")]
     fn serde_struct_type() {
-        use std::collections::HashMap;
-
         let kv_array = [("k".to_string(), "v".to_string())];
         let field_metadata: HashMap<String, String> = kv_array.iter().cloned().collect();
 

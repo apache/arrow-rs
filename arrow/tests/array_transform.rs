@@ -4,13 +4,14 @@
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
-    FixedSizeListBuilder, Int16Array, Int32Array, Int64Array, Int64Builder, ListArray, ListBuilder,
-    MapBuilder, NullArray, StringArray, StringBuilder, StringDictionaryBuilder, StructArray,
-    UInt8Array, UInt16Array, UInt16Builder, UnionArray,
+    FixedSizeListArray, FixedSizeListBuilder, Int8Array, Int16Array, Int32Array, Int64Array,
+    Int64Builder, ListArray, ListBuilder, MapBuilder, NullArray, RunArray, StringArray,
+    StringBuilder, StringDictionaryBuilder, StructArray, UInt8Array, UInt16Array, UInt16Builder,
+    UnionArray, make_array,
 };
-use arrow::datatypes::{Int16Type, IntervalMonthDayNanoType};
+use arrow::datatypes::{Int8Type, Int16Type, IntervalMonthDayNanoType};
 use arrow_array::StringViewArray;
-use arrow_buffer::{Buffer, ScalarBuffer};
+use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
 use arrow_data::ArrayData;
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{DataType, Field, Fields, UnionFields};
@@ -310,6 +311,20 @@ fn test_dictionary() {
 
     let expected = Int16Array::from(vec![Some(1), None]);
     assert_eq!(result.keys(), &expected);
+}
+
+#[test]
+fn test_copy_dictionary_with_more_values_than_keys_can_index() {
+    let values = Int32Array::from_iter_values(0..129);
+    let keys = Int8Array::from(vec![0, 127, 1]);
+    let array = DictionaryArray::<Int8Type>::new(keys, Arc::new(values)).into_data();
+    for arrays in [vec![&array], vec![&array, &array]] {
+        let last = arrays.len() - 1;
+        let mut mutable = MutableArrayData::try_new(arrays, false, 0).unwrap();
+        mutable.try_extend(last, 0, 2).unwrap();
+        let result = DictionaryArray::<Int8Type>::from(mutable.freeze());
+        assert_eq!(result.keys(), &Int8Array::from(vec![0, 127]));
+    }
 }
 
 #[test]
@@ -1168,6 +1183,84 @@ fn test_fixed_size_list_append() {
     )
     .unwrap();
     assert_eq!(finished, expected_fixed_size_list_data);
+}
+
+fn struct_of(child: ArrayRef, nullable: bool, nulls: Option<NullBuffer>) -> ArrayRef {
+    let field = Field::new("c", child.data_type().clone(), nullable);
+    Arc::new(StructArray::new(vec![field].into(), vec![child], nulls))
+}
+
+fn fixed_size_list_of(child: ArrayRef, nullable: bool, nulls: Option<NullBuffer>) -> ArrayRef {
+    let field = Arc::new(Field::new("item", child.data_type().clone(), nullable));
+    Arc::new(FixedSizeListArray::new(field, 1, child, nulls))
+}
+
+/// Children that can only cover a null parent row with a null of their own.
+fn children_without_placeholders() -> Vec<ArrayRef> {
+    let ints = || Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+    let union = |offsets| {
+        let fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+        let type_ids = ScalarBuffer::from(vec![0i8, 0]);
+        UnionArray::try_new(fields, type_ids, offsets, vec![ints(), ints()]).unwrap()
+    };
+    let dictionary: DictionaryArray<Int8Type> = vec!["x", "y"].into_iter().collect();
+    let runs = RunArray::try_new(
+        &Int32Array::from(vec![1, 2]),
+        &StringArray::from(vec!["x", "y"]),
+    )
+    .unwrap();
+    vec![
+        Arc::new(dictionary),
+        Arc::new(runs),
+        Arc::new(union(None)),
+        Arc::new(union(Some(ScalarBuffer::from(vec![0, 1])))),
+    ]
+}
+
+/// `StructArray::try_new` and `FixedSizeListArray::try_new` check a child only against its
+/// immediate parent, so every parent of a null has to be null, not only the outermost one.
+#[test]
+fn test_extend_nulls_marks_nested_parents_null() {
+    type Wrap = fn(ArrayRef, bool, Option<NullBuffer>) -> ArrayRef;
+    let wrappers: [Wrap; 2] = [struct_of, fixed_size_list_of];
+
+    for leaf in children_without_placeholders() {
+        for (inner_wrap, outer_wrap) in wrappers
+            .iter()
+            .flat_map(|inner| wrappers.iter().map(move |outer| (inner, outer)))
+        {
+            for inner_nullable in [false, true] {
+                let inner_nulls = inner_nullable.then(|| NullBuffer::from(vec![true, false]));
+                let inner = inner_wrap(leaf.clone(), false, inner_nulls);
+                let middle = outer_wrap(inner, inner_nullable, None);
+                let outer = struct_of(middle, false, None);
+
+                let data = outer.to_data();
+                let mut mutable = MutableArrayData::new(vec![&data], true, 4);
+                mutable.try_extend_nulls(1).unwrap();
+                mutable.try_extend(0, 0, 1).unwrap();
+                mutable.try_extend_nulls(2).unwrap();
+                let result = mutable.freeze();
+                result.validate_full().unwrap();
+
+                let expected = NullBuffer::from(vec![false, true, false, false]);
+                let middle = &result.child_data()[0];
+                let inner = &middle.child_data()[0];
+                for level in [&result, middle, inner] {
+                    assert_eq!(level.nulls(), Some(&expected), "{}", level.data_type());
+                }
+                let result = make_array(result);
+                assert_eq!(&result.slice(1, 1), &outer.slice(0, 1));
+            }
+        }
+    }
 }
 
 #[test]

@@ -746,6 +746,7 @@ impl<T: ParquetValueType> fmt::Debug for ValueStatistics<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::metadata::ColumnIndexBuilder;
 
     #[test]
     fn test_statistics_min_max_bytes() {
@@ -1324,7 +1325,6 @@ mod tests {
     #[test]
     fn test_nan_counts_in_column_index() {
         // Test that nan_counts are properly collected in page index
-        use crate::file::metadata::ColumnIndexBuilder;
 
         // Test for floating-point column - all pages must have Some(n)
         let mut float_builder = ColumnIndexBuilder::new(Type::FLOAT);
