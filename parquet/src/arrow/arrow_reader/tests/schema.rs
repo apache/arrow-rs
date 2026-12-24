@@ -11,6 +11,7 @@ use crate::basic::EncodingMask;
 use crate::schema::types::SchemaDescriptor;
 use arrow_array::types::Int32Type as ArrowInt32Type;
 use arrow_array::{BinaryArray, LargeListArray, LargeStringArray};
+use half::f16;
 
 #[test]
 fn test_arrow_reader_all_columns() {
@@ -832,6 +833,96 @@ fn test_dictionary_value_cache_across_row_groups() {
         dictionary_values[2].as_string::<i32>(),
         &StringArray::from(vec!["three", "four"])
     );
+}
+
+/// Writes `[-1, 5, -1]` as a `DECIMAL(9, 2)` column of `byte_length` byte values
+fn write_fixed_len_decimal(byte_length: usize) -> Bytes {
+    let values = [-1_i64, 5, -1].map(|v| v.to_be_bytes()[8 - byte_length..].to_vec());
+    let array = FixedSizeBinaryArray::try_from_iter(values.into_iter()).unwrap();
+    let batch = RecordBatch::try_from_iter([("decimal", Arc::new(array) as ArrayRef)]).unwrap();
+    let schema = parse_message_type(&format!(
+        "message schema {{ REQUIRED FIXED_LEN_BYTE_ARRAY ({byte_length}) decimal (DECIMAL(9, 2)); }}"
+    ))
+    .unwrap();
+    let options =
+        ArrowWriterOptions::new().with_parquet_schema(SchemaDescriptor::new(Arc::new(schema)));
+
+    let mut parquet_data = vec![];
+    let mut writer =
+        ArrowWriter::try_new_with_options(&mut parquet_data, batch.schema(), options).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    parquet_data.into()
+}
+
+fn read_fixed_len_decimal(
+    byte_length: usize,
+    value_type: ArrowDataType,
+) -> Result<ParquetRecordBatchReader> {
+    let schema = Schema::new(vec![Field::new(
+        "decimal",
+        dictionary_type(value_type),
+        false,
+    )]);
+    let options = ArrowReaderOptions::new().with_schema(Arc::new(schema));
+    ParquetRecordBatchReaderBuilder::try_new_with_options(
+        write_fixed_len_decimal(byte_length),
+        options,
+    )?
+    .build()
+}
+
+#[test]
+fn test_fixed_len_decimal_as_dictionary() {
+    let decimal32 = Decimal32Array::from(vec![-1, 5])
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let decimal64 = Decimal64Array::from(vec![-1, 5])
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let cases: [(usize, ArrayRef); 2] = [(4, Arc::new(decimal32)), (8, Arc::new(decimal64))];
+
+    for (byte_length, expected) in cases {
+        let mut reader = read_fixed_len_decimal(byte_length, expected.data_type().clone()).unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let dictionary = batch.column(0).as_dictionary::<ArrowInt32Type>();
+        assert_eq!(dictionary.keys().values().as_ref(), &[0, 1, 0]);
+        assert_eq!(dictionary.values(), &expected);
+    }
+}
+
+#[test]
+fn test_fixed_len_decimal_too_large_for_dictionary() {
+    let error = read_fixed_len_decimal(8, ArrowDataType::Decimal32(9, 2)).unwrap_err();
+    assert!(
+        error.to_string().contains("decimal 32 type too large"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_fixed_len_dictionary_value_cache() {
+    let values = Float16Array::from(vec![f16::from_f32(1.5), f16::from_f32(-2.0)]);
+    let keys = Int32Array::from(vec![0, 1, 1, 0]);
+    let array = Arc::new(DictionaryArray::new(keys, Arc::new(values))) as ArrayRef;
+    let file = write_parquet_from_iter([("float16", array)]);
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .with_batch_size(2)
+        .build()
+        .unwrap();
+    let batches = reader.collect::<std::result::Result<Vec<_>, _>>().unwrap();
+    assert_eq!(batches.len(), 2);
+
+    // Both batches use the same dictionary page, so its values are converted once
+    let [first, second] = [0, 1].map(|i| {
+        batches[i]
+            .column(0)
+            .as_dictionary::<ArrowInt32Type>()
+            .values()
+    });
+    assert!(Arc::ptr_eq(first, second));
 }
 
 #[test]
