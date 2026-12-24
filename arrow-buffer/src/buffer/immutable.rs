@@ -104,43 +104,45 @@ unsafe impl Sync for Buffer where Bytes: Sync {}
 struct StoredOwner<O>(O);
 
 impl Buffer {
-    /// Creates a buffer retaining an owner for a borrowed typed view.
+    /// Creates a buffer retaining an owner for its owned typed view.
     ///
-    /// The view and capacity are measured in elements of `T`. The buffer covers
-    /// the complete view returned by `view`.
+    /// The buffer covers the complete slice returned by `AsRef::as_ref` on `owner`,
+    /// which is called exactly once. The reported [`Self::capacity`] is the byte
+    /// length of that view, not the capacity of `owner`'s allocation, which is left
+    /// unchanged.
     ///
-    /// # Panics
+    /// The buffer is not claimed in any memory pool; use `Buffer::claim` to account
+    /// for it.
     ///
-    /// Panics if the capacity overflows in bytes, exceeds `isize::MAX`, or is
-    /// smaller than the view.
-    pub fn from_owner<T, O, F>(owner: O, view: F) -> Self
+    /// # Example
+    /// ```
+    /// # use arrow_buffer::Buffer;
+    /// let mut values = Vec::with_capacity(8);
+    /// values.extend([1_u32, 2, 3]);
+    /// let buffer = Buffer::from_owner(values);
+    /// assert_eq!(buffer.len(), 12);
+    /// // The view length, not the capacity of the `Vec`
+    /// assert_eq!(buffer.capacity(), 12);
+    /// ```
+    pub fn from_owner<T, O>(owner: O) -> Self
     where
         T: ArrowNativeType,
-        O: Allocation + 'static,
-        F: for<'a> FnOnce(&'a O) -> (&'a [T], usize),
+        O: AsRef<[T]> + Allocation + 'static,
     {
         let owner = Arc::new(StoredOwner(owner));
-        let (ptr, len, capacity) = {
-            let (slice, capacity) = view(&owner.0);
+        let (ptr, len) = {
+            let slice = owner.0.as_ref();
             let len = std::mem::size_of_val(slice);
-            let capacity = capacity
-                .checked_mul(std::mem::size_of::<T>())
-                .expect("capacity overflow");
-            assert!(
-                isize::try_from(capacity).is_ok(),
-                "capacity exceeds isize::MAX bytes"
-            );
-            assert!(capacity >= len, "capacity is smaller than view");
             let ptr = if len == 0 {
                 NonNull::<T>::dangling().cast::<u8>()
             } else {
                 NonNull::from(slice).cast::<u8>()
             };
-            (ptr, len, capacity)
+            (ptr, len)
         };
         let owner: Arc<dyn Allocation> = owner;
         // SAFETY: The stored owner is fixed, the view is read-only, and its length is valid.
-        unsafe { Self::build_with_arguments(ptr, len, Deallocation::Custom(owner, capacity)) }
+        unsafe { Self::build_with_arguments(ptr, len, Deallocation::Custom(owner, len)) }
     }
 
     /// Recovers the owner when this buffer uniquely owns its complete view.
@@ -258,8 +260,17 @@ impl Buffer {
         self.length
     }
 
-    /// Returns the capacity of this buffer.
-    /// For externally owned buffers, this returns zero
+    /// Returns the capacity of this buffer, in bytes.
+    ///
+    /// For buffers allocated with the standard allocator this is the size of the
+    /// underlying allocation, which may be larger than [`Self::len`].
+    ///
+    /// For buffers backed by an external owner, such as those created with
+    /// [`Self::from_owner`] or [`Self::from_custom_allocation`], this is the byte
+    /// length recorded at creation. For [`Self::from_owner`] that is the length of
+    /// the initial view, so it excludes any spare capacity of the owner's
+    /// allocation. The owner's own capacity is unaffected, and memory claimed in a
+    /// memory pool with `Buffer::claim` reserves this reported value.
     #[inline]
     pub fn capacity(&self) -> usize {
         self.data.capacity()
@@ -1183,6 +1194,35 @@ mod tests {
     fn test_from_iter_overflow() {
         let iter_len = usize::MAX / std::mem::size_of::<u64>() + 1;
         let _ = Buffer::from_iter(std::iter::repeat_n(0_u64, iter_len));
+    }
+
+    #[test]
+    fn from_owner_calls_as_ref_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct Owner(Vec<u32>);
+
+        impl AsRef<[u32]> for Owner {
+            fn as_ref(&self) -> &[u32] {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                &self.0
+            }
+        }
+
+        let mut values = Vec::with_capacity(8);
+        values.extend([1_u32, 2, 3]);
+        let vec_capacity = values.capacity();
+
+        let buffer = Buffer::from_owner(Owner(values));
+        assert_eq!(buffer.typed_data::<u32>(), &[1, 2, 3]);
+        assert_eq!(buffer.capacity(), 12);
+
+        let owner = buffer.try_into_owner::<Owner>().unwrap();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(owner.0, vec![1, 2, 3]);
+        assert_eq!(owner.0.capacity(), vec_capacity);
     }
 
     #[test]
