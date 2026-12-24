@@ -217,7 +217,7 @@ fn map_distinct_columns(
     columns: &[ArrayRef],
     mut f: impl FnMut(&dyn Array) -> Result<ArrayRef, ArrowError>,
 ) -> Result<Vec<ArrayRef>, ArrowError> {
-    let mut done: Vec<(ArrayData, ArrayRef)> = vec![];
+    let mut done: Vec<(ArrayData, ArrayRef)> = Vec::with_capacity(columns.len());
     columns
         .iter()
         .map(|c| {
@@ -379,11 +379,9 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
         return minify_inner(gather_ranges_copy(values, ranges, len)?.as_ref());
     }
     let gathered: ArrayRef = match values.data_type() {
-        DataType::Union(fields, UnionMode::Dense) => Arc::new(select_dense_union(
-            values.as_union(),
-            fields,
-            ranges.iter().flat_map(|r| r.clone()),
-        )?),
+        DataType::Union(fields, UnionMode::Dense) => {
+            Arc::new(select_dense_union(values.as_union(), fields, ranges, len)?)
+        }
         // `take` keeps the child of a list view
         DataType::ListView(_) | DataType::LargeListView(_) => {
             let indices = ranges.iter().flat_map(|r| r.start as u64..r.end as u64);
@@ -659,21 +657,32 @@ fn gather_nulls(
     (nulls.null_count() > 0).then_some(nulls)
 }
 
-/// Returns the dense union of `rows` of `array`. The result shares the
+/// Returns the dense union of `ranges` of `array`. The result shares the
 /// children of `array`.
 fn select_dense_union(
     array: &UnionArray,
     fields: &UnionFields,
-    rows: impl Iterator<Item = usize> + Clone,
+    ranges: &[Range<usize>],
+    len: usize,
 ) -> Result<UnionArray, ArrowError> {
-    let offsets = array.offsets().expect("dense union has offsets");
-    let type_ids = rows.clone().map(|i| array.type_ids()[i]).collect();
-    let offsets = rows.map(|i| offsets[i]).collect();
+    let old_type_ids = array.type_ids();
+    let old_offsets = array.offsets().expect("dense union has offsets");
+    let mut type_ids = Vec::with_capacity(len);
+    let mut offsets = Vec::with_capacity(len);
+    for r in ranges {
+        type_ids.extend_from_slice(&old_type_ids[r.clone()]);
+        offsets.extend_from_slice(&old_offsets[r.clone()]);
+    }
     let children = fields
         .iter()
         .map(|(type_id, _)| Arc::clone(array.child(type_id)))
         .collect();
-    UnionArray::try_new(fields.clone(), type_ids, Some(offsets), children)
+    UnionArray::try_new(
+        fields.clone(),
+        type_ids.into(),
+        Some(offsets.into()),
+        children,
+    )
 }
 
 /// Returns minified offsets and child for a list or map array.
@@ -900,17 +909,18 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
         return unsafe { GenericByteViewArray::new_unchecked(views, old_buffers.clone(), nulls) };
     }
 
-    // The new index of each kept buffer
-    let mut new_index = vec![0u32; old_buffers.len()];
-    let mut buffers = vec![];
-    for (i, b) in old_buffers.iter().enumerate().filter(|(i, _)| kept[*i]) {
-        new_index[i] = buffers.len() as u32;
-        buffers.push(b.clone());
-    }
     // The new buffer index and offset of each copied range in `merged`
     let copied: Vec<usize> = (0..merged.len())
         .filter(|i| !kept[merged[*i].buffer as usize])
         .collect();
+    let kept_count = kept.iter().filter(|k| **k).count();
+    // The new index of each kept buffer
+    let mut new_index = vec![0u32; old_buffers.len()];
+    let mut buffers = Vec::with_capacity(kept_count + usize::from(!copied.is_empty()));
+    for (i, b) in old_buffers.iter().enumerate().filter(|(i, _)| kept[*i]) {
+        new_index[i] = buffers.len() as u32;
+        buffers.push(b.clone());
+    }
     let mut moved = vec![
         MovedRange {
             buffer: 0,
@@ -1178,6 +1188,35 @@ fn minify_union(
         }
         UnionMode::Dense => {
             let old_offsets = array.offsets().expect("dense union has offsets");
+            let mut next = [0i32; 128];
+            let monotonic =
+                array
+                    .type_ids()
+                    .iter()
+                    .zip(old_offsets.iter())
+                    .all(|(&id, &offset)| {
+                        let expected = &mut next[id as usize];
+                        let ok = offset == *expected;
+                        *expected += 1;
+                        ok
+                    });
+            if monotonic
+                && fields
+                    .iter()
+                    .all(|(id, _)| next[id as usize] as usize == array.child(id).len())
+            {
+                let children = fields
+                    .iter()
+                    .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let offsets = Some(minify_scalar_buffer(old_offsets));
+                return Ok(Arc::new(UnionArray::try_new(
+                    fields.clone(),
+                    type_ids,
+                    offsets,
+                    children,
+                )?));
+            }
             let DenseUnionRows {
                 offsets,
                 mut indices,
@@ -1230,7 +1269,7 @@ struct DenseUnionRows {
     /// The new offset of each row
     offsets: Vec<i32>,
     /// The referenced child rows of each type id, in ascending order
-    indices: Vec<Vec<u32>>,
+    indices: [Vec<u32>; 128],
     /// `true` if every new offset equals the old offset
     in_order: bool,
 }
@@ -1241,12 +1280,12 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
     let rows = 0..array.len();
     let type_ids = array.type_ids();
     let old_offsets = array.offsets().expect("dense union has offsets");
-    // Type ids are in `0..128`, so a `Vec` can index them
-    let mut indices: Vec<Vec<u32>> = vec![Vec::new(); 128];
+    // Type ids are in `0..128`, so fixed-size stack arrays can index them
+    let mut indices: [Vec<u32>; 128] = [const { Vec::new() }; 128];
     // The smallest and largest offset per type id. The lookup tables span
     // only these offsets, so the cost depends on the rows and not on the
     // child length.
-    let mut bounds = vec![(i32::MAX, -1); 128];
+    let mut bounds = [(i32::MAX, -1); 128];
     for i in rows.clone() {
         let (min, max) = &mut bounds[type_ids[i] as usize];
         *min = (*min).min(old_offsets[i]);
@@ -1254,21 +1293,30 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
     }
     // Maps each child row in the bounds to its new offset, or -1 if no row
     // uses it yet
-    let mut new_offsets: Vec<Vec<i32>> = vec![Vec::new(); 128];
+    let mut new_offsets: [Vec<i32>; 128] = [const { Vec::new() }; 128];
     for (type_id, _) in fields.iter() {
         let (min, max) = bounds[type_id as usize];
         if max >= min {
             new_offsets[type_id as usize] = vec![-1; (max - min) as usize + 1];
         }
     }
+    let mut used = [0usize; 128];
     for i in rows.clone() {
         let (type_id, offset) = (type_ids[i] as usize, old_offsets[i]);
-        new_offsets[type_id][(offset - bounds[type_id].0) as usize] = 0;
+        let slot = &mut new_offsets[type_id][(offset - bounds[type_id].0) as usize];
+        if *slot == -1 {
+            *slot = 0;
+            used[type_id] += 1;
+        }
     }
     // Numbers the used child rows in ascending order. Gathered ranges then
     // never go back, so a run-end encoded child copies each run value once.
     for (type_id, _) in fields.iter() {
         let (t, min) = (type_id as usize, bounds[type_id as usize].0);
+        if used[t] == 0 {
+            continue;
+        }
+        indices[t] = Vec::with_capacity(used[t]);
         for (j, new_offset) in new_offsets[t].iter_mut().enumerate() {
             if *new_offset == 0 {
                 *new_offset = indices[t].len() as i32;
@@ -2856,5 +2904,147 @@ mod tests {
         let values = gathered.as_string::<i32>().values();
         assert_eq!(values.len(), 129);
         assert!(!is_oversized(values));
+    }
+
+    #[test]
+    fn test_view_data_out_of_order_and_overlapping_buffers() {
+        let buf0 = Buffer::from_vec(vec![b'a'; 64]);
+        let buf1 = Buffer::from_vec(vec![b'b'; 64]);
+        // Buffer 1 precedes buffer 0, and buffer 0 has out-of-order overlapping ranges
+        let views = vec![
+            ByteView::new(20, b"bbbb")
+                .with_buffer_index(1)
+                .with_offset(10)
+                .as_u128(),
+            ByteView::new(20, b"aaaa")
+                .with_buffer_index(0)
+                .with_offset(20)
+                .as_u128(),
+            ByteView::new(20, b"aaaa")
+                .with_buffer_index(0)
+                .with_offset(10)
+                .as_u128(),
+            ByteView::new(20, b"bbbb")
+                .with_buffer_index(1)
+                .with_offset(0)
+                .as_u128(),
+        ];
+        let array = BinaryViewArray::try_new(views.into(), vec![buf0, buf1], None).unwrap();
+        let data = view_data(&array, None);
+        assert_eq!(
+            data.merged,
+            [
+                ViewRange {
+                    buffer: 0,
+                    start: 10,
+                    end: 40,
+                },
+                ViewRange {
+                    buffer: 1,
+                    start: 0,
+                    end: 30,
+                },
+            ]
+        );
+        assert_eq!(data.referenced, [30, 30]);
+        let minified = minify(&array).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+    }
+
+    #[test]
+    fn test_list_view_child_out_of_order_sort_fallback() {
+        let values = Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        // Out-of-order overlapping ranges with and without nulls
+        let array = ListViewArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            vec![5, 3, 0, 8].into(),
+            vec![3, 3, 2, 2].into(),
+            Arc::clone(&values) as ArrayRef,
+            None,
+        );
+        let child = list_view_child(&array);
+        assert_eq!(child.merged, [0..2, 3..10]);
+        assert!(!child.null_views);
+        let minified = minify(&array).unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+
+        let with_nulls = ListViewArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            vec![5, 3, 0, 8].into(),
+            vec![3, 3, 2, 2].into(),
+            values,
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let child = list_view_child(&with_nulls);
+        assert_eq!(child.merged, [0..2, 5..10]);
+        assert!(child.null_views);
+        let minified = minify(&with_nulls).unwrap();
+        assert_eq!(minified.to_data(), with_nulls.to_data());
+    }
+
+    #[test]
+    fn test_dense_union_monotonic_and_fallback() {
+        let fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+
+        // Strictly monotonic, all child rows used -> takes fast path without copying offsets
+        let mono = UnionArray::try_new(
+            fields.clone(),
+            vec![0_i8, 1, 0, 1].into(),
+            Some(vec![0, 0, 1, 1].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(Int32Array::from(vec![30, 40])),
+            ],
+        )
+        .unwrap();
+        let minified = minify(&mono).unwrap();
+        assert_eq!(minified.to_data(), mono.to_data());
+        assert_eq!(
+            minified.as_union().offsets().unwrap().inner().as_ptr(),
+            mono.offsets().unwrap().inner().as_ptr()
+        );
+
+        // Monotonic prefix, but trailing unused child row -> must prune child
+        let trailing_unused = UnionArray::try_new(
+            fields.clone(),
+            vec![0_i8, 1].into(),
+            Some(vec![0, 0].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(Int32Array::from(vec![30])),
+            ],
+        )
+        .unwrap();
+        let minified = minify(&trailing_unused).unwrap();
+        assert_eq!(minified.to_data(), trailing_unused.to_data());
+        assert_eq!(minified.as_union().child(0).len(), 1);
+        assert_eq!(minified.as_union().child(1).len(), 1);
+
+        // Non-monotonic with shared child row -> preserves sharing and prunes unused rows
+        let shared = UnionArray::try_new(
+            fields,
+            vec![0_i8, 1, 0, 0].into(),
+            Some(vec![2, 0, 0, 2].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![40, 50])),
+            ],
+        )
+        .unwrap();
+        let minified = minify(&shared).unwrap();
+        assert_eq!(minified.to_data(), shared.to_data());
+        assert_eq!(minified.as_union().child(0).len(), 2);
+        assert_eq!(minified.as_union().child(1).len(), 1);
+        assert_eq!(
+            minified.as_union().offsets().unwrap().as_ref(),
+            &[1, 0, 0, 1]
+        );
     }
 }
