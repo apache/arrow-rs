@@ -76,6 +76,8 @@ enum Mode {
     Plain(PlainBits),
     Rle(RleBits),
     Fallback,
+    /// No page, or the current page failed to decode
+    Unset,
 }
 
 struct PlainBits {
@@ -121,7 +123,7 @@ impl ColumnValueDecoder for BooleanValueDecoder {
 
     fn new(col: &ColumnDescPtr) -> Self {
         Self {
-            mode: Mode::Fallback,
+            mode: Mode::Unset,
             fallback: ColumnValueDecoderImpl::new(col),
             scratch: Vec::new(),
         }
@@ -145,6 +147,8 @@ impl ColumnValueDecoder for BooleanValueDecoder {
         num_values: Option<usize>,
     ) -> Result<()> {
         let values = num_values.unwrap_or(num_levels);
+        // A failed set_data must not leave the previous page readable
+        self.mode = Mode::Unset;
         self.mode = match encoding {
             Encoding::PLAIN => Mode::Plain(PlainBits {
                 data,
@@ -183,6 +187,7 @@ impl ColumnValueDecoder for BooleanValueDecoder {
                 out.append_slice(&self.scratch);
                 Ok(read)
             }
+            Mode::Unset => Err(general_err!("the current data page failed to decode")),
         }
     }
 
@@ -191,6 +196,7 @@ impl ColumnValueDecoder for BooleanValueDecoder {
             Mode::Plain(plain) => Ok(plain.take(num_values).len()),
             Mode::Rle(rle) => rle.skip(num_values),
             Mode::Fallback => self.fallback.skip_values(num_values),
+            Mode::Unset => Err(general_err!("the current data page failed to decode")),
         }
     }
 }
@@ -198,6 +204,9 @@ impl ColumnValueDecoder for BooleanValueDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::parser::parse_message_type;
+    use crate::schema::types::SchemaDescriptor;
+    use std::sync::Arc;
 
     /// Pads `levels` levels after `read_offset` slots that were padded by
     /// earlier reads, and checks every valid slot.
@@ -272,5 +281,43 @@ mod tests {
             .pad_nulls(0, 4, 4, valid_mask.as_slice())
             .unwrap_err();
         assert!(err.to_string().contains("corrupt level data"), "{err}");
+    }
+
+    #[test]
+    fn test_failed_page_does_not_read_previous_page() {
+        let schema = parse_message_type("message m { REQUIRED BOOLEAN leaf; }").unwrap();
+        let column_desc = SchemaDescriptor::new(Arc::new(schema)).column(0);
+
+        // The dictionary page is held by the fallback decoder
+        let previous_pages: [(Encoding, &[u8]); 2] = [
+            (Encoding::PLAIN, &[0b1111]),
+            (Encoding::RLE_DICTIONARY, &[1, 4 << 1, 0]),
+        ];
+        for (encoding, data) in previous_pages {
+            let mut decoder = BooleanValueDecoder::new(&column_desc);
+            let dict = Bytes::from_static(&[1]);
+            decoder.set_dict(dict, 1, Encoding::PLAIN, false).unwrap();
+            decoder
+                .set_data(encoding, Bytes::from_static(data), 4, Some(4))
+                .unwrap();
+            let mut out = BooleanBufferBuilder::new(0);
+            assert_eq!(decoder.read(&mut out, 1).unwrap(), 1);
+
+            // Too short for the RLE length prefix
+            decoder
+                .set_data(Encoding::RLE, Bytes::from_static(&[0; 2]), 4, Some(4))
+                .unwrap_err();
+
+            for err in [
+                decoder.read(&mut out, 1).unwrap_err(),
+                decoder.skip_values(1).unwrap_err(),
+            ] {
+                assert!(
+                    err.to_string()
+                        .contains("the current data page failed to decode"),
+                    "{encoding}: {err}"
+                );
+            }
+        }
     }
 }
