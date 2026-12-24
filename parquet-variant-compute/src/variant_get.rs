@@ -5552,36 +5552,100 @@ mod test {
 
     #[test]
     fn get_variant_as_union_prefers_most_exact_field() {
-        // Int8 picks the later-declared Int32 over Int64: exactness wins over declaration order
-        let fields = UnionFields::try_new(
-            vec![0, 1],
-            vec![
-                Field::new("big", DataType::Int64, true),
-                Field::new("small", DataType::Int32, true),
-            ],
-        )
-        .unwrap();
-        let mut builder = VariantArrayBuilder::new(3);
-        builder.append_variant(Variant::Int8(1));
-        builder.append_variant(Variant::Int32(2));
-        builder.append_variant(Variant::Int64(3));
-        let array = ArrayRef::from(builder.build());
+        let fields = UnionFields::from_fields([
+            Field::new("big", Int64, true),
+            Field::new("medium", Int32, true),
+            Field::new("small", Int8, true),
+        ]);
+        let array = ArrayRef::from(VariantArray::from_iter([
+            Variant::Int8(1),
+            Variant::Int16(1),
+            Variant::Int64(1),
+            Variant::Decimal4(VariantDecimal4::try_new(1, 0).unwrap()),
+            Variant::Int64(128),
+            Variant::Int64(5_000_000_000),
+        ]));
 
         let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
-
-        let expected: ArrayRef = Arc::new(
-            UnionArray::try_new(
-                fields,
-                ScalarBuffer::from(vec![1i8, 1, 0]),
-                Some(ScalarBuffer::from(vec![0i32, 1, 0])),
-                vec![
-                    Arc::new(Int64Array::from(vec![3])),
-                    Arc::new(Int32Array::from(vec![1, 2])),
-                ],
-            )
-            .unwrap(),
+        let union = result.as_union();
+        assert_eq!(union.type_ids(), &[2, 2, 2, 2, 1, 0]);
+        assert_eq!(union.child(2).as_ref(), &Int8Array::from(vec![1, 1, 1, 1]));
+        assert_eq!(union.child(1).as_ref(), &Int32Array::from(vec![128]));
+        assert_eq!(
+            union.child(0).as_ref(),
+            &Int64Array::from(vec![5_000_000_000])
         );
-        assert_eq!(&result, &expected);
+    }
+
+    #[test]
+    fn get_variant_as_union_with_equivalent_timestamps() {
+        let fields = UnionFields::from_fields([Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        )]);
+        let array = ArrayRef::from(VariantArray::from_iter([
+            Variant::TimestampMicros(DateTime::from_timestamp_micros(1).unwrap()),
+            Variant::TimestampNanos(DateTime::from_timestamp_nanos(1_000)),
+            Variant::TimestampNanos(DateTime::from_timestamp_nanos(1_001)),
+        ]));
+
+        let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
+        let union = result.as_union();
+        let expected = arrow::array::TimestampMicrosecondArray::from(vec![Some(1), Some(1), None])
+            .with_timezone("UTC");
+        assert_eq!(union.child(0).as_ref(), &expected);
+    }
+
+    #[test]
+    fn get_variant_as_union_with_exact_decimal_children() {
+        let fields = UnionFields::from_fields([
+            Field::new("integer", DataType::Decimal32(9, 0), true),
+            Field::new("fraction", DataType::Decimal64(18, 2), true),
+        ]);
+        let array = ArrayRef::from(VariantArray::from_iter([
+            Variant::Int64(1),
+            Variant::Decimal8(VariantDecimal8::try_new(125, 2).unwrap()),
+            Variant::Int32(1_000_000_000),
+            Variant::Int64(1_000_000_000_000_000_000),
+        ]));
+
+        let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
+        let union = result.as_union();
+        assert_eq!(union.type_ids(), &[0, 1, 1, 0]);
+        let integers = Decimal32Array::from(vec![Some(1), None])
+            .with_precision_and_scale(9, 0)
+            .unwrap();
+        let fractions = Decimal64Array::from(vec![125, 100_000_000_000])
+            .with_precision_and_scale(18, 2)
+            .unwrap();
+        assert_eq!(union.child(0).as_ref(), &integers);
+        assert_eq!(union.child(1).as_ref(), &fractions);
+    }
+
+    #[test]
+    fn get_variant_as_union_with_negative_decimal_scale() {
+        let array = ArrayRef::from(VariantArray::from_iter([
+            Variant::Int16(-120),
+            Variant::Int16(-121),
+            Variant::Int8(0),
+        ]));
+        for (scale, expected) in [
+            (-1, vec![Some(-12), None, Some(0)]),
+            (i8::MIN, vec![None, None, Some(0)]),
+        ] {
+            let fields = UnionFields::from_fields([Field::new(
+                "decimal",
+                DataType::Decimal32(2, scale),
+                true,
+            )]);
+            let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
+            let union = result.as_union();
+            let expected = Decimal32Array::from(expected)
+                .with_precision_and_scale(2, scale)
+                .unwrap();
+            assert_eq!(union.child(0).as_ref(), &expected);
+        }
     }
 
     #[test]
