@@ -2765,6 +2765,7 @@ name = "parquet_derive_test"
 version = "60.3.0"
 dependencies = [
  "chrono",
+ "jiff",
  "parquet",
  "parquet_derive",
  "uuid",
