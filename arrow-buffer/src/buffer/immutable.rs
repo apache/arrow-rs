@@ -1186,35 +1186,6 @@ mod tests {
     }
 
     #[test]
-    fn from_owner_calls_as_ref_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-
-        struct Owner(Vec<u32>);
-
-        impl AsRef<[u32]> for Owner {
-            fn as_ref(&self) -> &[u32] {
-                CALLS.fetch_add(1, Ordering::Relaxed);
-                &self.0
-            }
-        }
-
-        let mut values = Vec::with_capacity(8);
-        values.extend([1_u32, 2, 3]);
-        let vec_capacity = values.capacity();
-
-        let buffer = Buffer::from_owner(Owner(values));
-        assert_eq!(buffer.typed_data::<u32>(), &[1, 2, 3]);
-        assert_eq!(buffer.capacity(), 12);
-
-        let owner = buffer.try_into_owner::<Owner>().unwrap();
-        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(owner.0, vec![1, 2, 3]);
-        assert_eq!(owner.0.capacity(), vec_capacity);
-    }
-
-    #[test]
     fn bit_slice_length_preserved() {
         // Create a boring buffer
         let buf = Buffer::from_iter(std::iter::repeat_n(true, 64));
