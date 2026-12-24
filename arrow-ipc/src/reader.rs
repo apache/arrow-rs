@@ -520,9 +520,9 @@ impl<'a> RecordBatchDecoder<'a> {
         })
     }
 
-    /// Use the dictionary ids from `ipc_schema` instead of `Field::dict_id`.
+    /// Use `dict_ids` instead of `Field::dict_id`.
     ///
-    /// `ipc_schema` must describe the same schema the decoder was created with.
+    /// `dict_ids` must have one tree per field of the decoder's schema, in the same order.
     pub(crate) fn with_dict_ids(mut self, dict_ids: Arc<[DictIdNode]>) -> Self {
         self.dict_ids = Some(dict_ids);
         self
