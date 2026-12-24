@@ -37,6 +37,11 @@ pub fn flight_data_to_batches(flight_data: &[FlightData]) -> Result<Vec<RecordBa
 }
 
 /// Convert `FlightData` (with supplied schema and dictionaries) to an arrow `RecordBatch`.
+#[deprecated(
+    since = "61.0.0",
+    note = "Use `flight_data_to_arrow_batch_with_ipc_schema` instead"
+)]
+#[expect(deprecated)]
 pub fn flight_data_to_arrow_batch(
     data: &FlightData,
     schema: SchemaRef,

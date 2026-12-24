@@ -7,7 +7,6 @@
 use arrow_buffer::Buffer;
 use arrow_ipc::MessageHeader;
 use arrow_ipc::convert::try_fb_to_schema;
-use arrow_ipc::reader::read_record_batch;
 use arrow_ipc::root_as_message;
 use arrow_schema::SchemaRef;
 use base64::Engine;
@@ -652,7 +651,8 @@ pub fn arrow_data_from_flight_data(
             })?;
 
             let dictionaries_by_field = HashMap::new();
-            let record_batch = read_record_batch(
+            #[expect(deprecated)]
+            let record_batch = arrow_ipc::reader::read_record_batch(
                 &Buffer::from(flight_data.data_body),
                 ipc_record_batch,
                 arrow_schema_ref.clone(),

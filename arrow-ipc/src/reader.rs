@@ -833,6 +833,10 @@ impl RecordBatchDecoder<'_> {
 /// and copy over the data if any array data in the input `buf` is not properly aligned.
 /// (Properly aligned array data will remain zero-copy.)
 /// Under the hood it will use [`arrow_data::ArrayDataBuilder::align_buffers`] to construct [`arrow_data::ArrayData`].
+#[deprecated(
+    since = "61.0.0",
+    note = "Use `read_record_batch_with_ipc_schema` instead"
+)]
 pub fn read_record_batch(
     buf: &Buffer,
     batch: crate::RecordBatch,
@@ -874,6 +878,10 @@ pub fn read_record_batch_with_ipc_schema(
 
 /// Read the dictionary from the buffer and provided metadata,
 /// updating the `dictionaries_by_id` with the resulting dictionary
+#[deprecated(
+    since = "61.0.0",
+    note = "Use `read_dictionary_with_ipc_schema` instead"
+)]
 pub fn read_dictionary(
     buf: &Buffer,
     batch: crate::DictionaryBatch,
@@ -1128,7 +1136,7 @@ pub fn read_footer_length(buf: [u8; 10]) -> Result<usize, ArrowError> {
 /// # use arrow_array::*;
 /// # use arrow_array::types::Int32Type;
 /// # use arrow_buffer::Buffer;
-/// # use arrow_ipc::convert::try_fb_to_schema;
+/// # use arrow_ipc::IpcSchema;
 /// # use arrow_ipc::reader::{FileDecoder, read_footer_length};
 /// # use arrow_ipc::root_as_footer;
 /// # use arrow_ipc::writer::FileWriter;
@@ -1156,10 +1164,10 @@ pub fn read_footer_length(buf: [u8; 10]) -> Result<usize, ArrowError> {
 /// let footer_len = read_footer_length(buffer[trailer_start..].try_into().unwrap()).unwrap();
 /// let footer = root_as_footer(&buffer[trailer_start - footer_len..trailer_start]).unwrap();
 ///
-/// let back = try_fb_to_schema(footer.schema().unwrap()).unwrap();
-/// assert_eq!(&back, schema.as_ref());
+/// let ipc_schema = IpcSchema::try_from_fb(footer.schema().unwrap()).unwrap();
+/// assert_eq!(ipc_schema.schema(), &schema);
 ///
-/// let mut decoder = FileDecoder::new(schema, footer.version());
+/// let mut decoder = FileDecoder::new_with_ipc_schema(ipc_schema, footer.version());
 ///
 /// // Read dictionaries
 /// for block in footer.dictionaries().iter().flatten() {
@@ -1192,8 +1200,11 @@ pub struct FileDecoder {
 impl FileDecoder {
     /// Create a new [`FileDecoder`] with the given schema and version
     ///
-    /// Dictionary ids are taken from the deprecated `Field::dict_id`. Prefer
-    /// [`FileDecoder::new_with_ipc_schema`], which takes them from the file.
+    /// Dictionary ids are taken from the deprecated `Field::dict_id`.
+    #[deprecated(
+        since = "61.0.0",
+        note = "Use `FileDecoder::new_with_ipc_schema` instead"
+    )]
     pub fn new(schema: SchemaRef, version: MetadataVersion) -> Self {
         Self::new_with_ipc_schema(IpcSchema::from_schema_dict_ids(schema), version)
     }
@@ -2332,6 +2343,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_invalid_dictionary_batch_without_data() {
         use crate::r#gen::Message::*;
         use flatbuffers::FlatBufferBuilder;
@@ -2425,6 +2437,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_read_record_batch_buffer_out_of_bounds() {
         use crate::r#gen::Message::*;
         use flatbuffers::FlatBufferBuilder;
@@ -2459,6 +2472,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_union_short_buffers() {
         use crate::r#gen::Message::*;
 
@@ -3023,10 +3037,10 @@ mod tests {
         let footer = root_as_footer(&buffer[trailer_start - footer_len..trailer_start])
             .map_err(|e| ArrowError::InvalidArgumentError(format!("Invalid footer: {e}")))?;
 
-        let schema = try_fb_to_schema(footer.schema().unwrap()).unwrap();
+        let ipc_schema = IpcSchema::try_from_fb(footer.schema().unwrap()).unwrap();
 
         let mut decoder = unsafe {
-            FileDecoder::new(Arc::new(schema), footer.version())
+            FileDecoder::new_with_ipc_schema(ipc_schema, footer.version())
                 .with_skip_validation(skip_validation)
         };
         // Read dictionaries
@@ -4068,7 +4082,8 @@ mod tests {
 
         // An IpcSchema whose `Schema` has no `Field::dict_id` still decodes,
         // because the ids come from the tree and not from the fields.
-        let stripped = Arc::new(schema_without_dict_ids(ipc_schema.schema()));
+        let schema = Arc::clone(ipc_schema.schema());
+        let stripped = Arc::new(schema_without_dict_ids(&schema));
         let ipc_schema = IpcSchema {
             schema: stripped,
             ..ipc_schema
@@ -4089,8 +4104,13 @@ mod tests {
         let back = read(&mut decoder).unwrap();
         assert_eq!(back.columns(), batch.columns());
 
-        // The old constructor relies on `Field::dict_id`, and so cannot
-        // tell the dictionaries apart.
+        // The old constructor works when `Field::dict_id` is set
+        #[expect(deprecated)]
+        let mut decoder = FileDecoder::new(schema, footer.version());
+        assert_eq!(read(&mut decoder).unwrap().columns(), batch.columns());
+
+        // Without `Field::dict_id` it cannot tell the dictionaries apart.
+        #[expect(deprecated)]
         let mut decoder = FileDecoder::new(Arc::clone(ipc_schema.schema()), footer.version());
         assert!(
             read(&mut decoder)
@@ -4174,6 +4194,7 @@ mod tests {
         assert_eq!(back.columns(), batch.columns());
 
         // The old constructor relies on `Field::dict_id`, and so cannot find id 1
+        #[expect(deprecated)]
         let mut decoder = FileDecoder::new(Arc::clone(ipc_schema.schema()), footer.version());
         assert!(read(&mut decoder).is_err());
     }

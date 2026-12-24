@@ -296,6 +296,7 @@ impl IPCBufferDecoder {
 
         let schema = try_fb_to_schema(footer.schema().unwrap()).unwrap();
 
+        #[expect(deprecated)]
         let mut decoder = FileDecoder::new(Arc::new(schema), footer.version());
 
         // Read dictionaries
