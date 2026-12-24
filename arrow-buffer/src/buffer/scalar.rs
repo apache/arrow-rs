@@ -93,12 +93,7 @@ impl<T: ArrowNativeType> ScalarBuffer<T> {
         }
     }
 
-    /// Creates a scalar buffer retaining an owner for its owned typed view.
-    ///
-    /// The buffer covers the complete slice returned by `AsRef::as_ref` on `owner`,
-    /// which is called exactly once. The capacity reported by [`Self::inner`] is the
-    /// byte length of that view, not the capacity of `owner`'s allocation, which is
-    /// left unchanged.
+    /// Creates a scalar buffer from `owner.as_ref()` without copying the slice.
     ///
     /// # Example
     /// ```

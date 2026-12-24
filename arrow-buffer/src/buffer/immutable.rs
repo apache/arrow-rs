@@ -104,15 +104,7 @@ unsafe impl Sync for Buffer where Bytes: Sync {}
 struct StoredOwner<O>(O);
 
 impl Buffer {
-    /// Creates a buffer retaining an owner for its owned typed view.
-    ///
-    /// The buffer covers the complete slice returned by `AsRef::as_ref` on `owner`,
-    /// which is called exactly once. The reported [`Self::capacity`] is the byte
-    /// length of that view, not the capacity of `owner`'s allocation, which is left
-    /// unchanged.
-    ///
-    /// The buffer is not claimed in any memory pool; use `Buffer::claim` to account
-    /// for it.
+    /// Creates a buffer from `owner.as_ref()` without copying the slice.
     ///
     /// # Example
     /// ```
@@ -265,12 +257,9 @@ impl Buffer {
     /// For buffers allocated with the standard allocator this is the size of the
     /// underlying allocation, which may be larger than [`Self::len`].
     ///
-    /// For buffers backed by an external owner, such as those created with
-    /// [`Self::from_owner`] or [`Self::from_custom_allocation`], this is the byte
-    /// length recorded at creation. For [`Self::from_owner`] that is the length of
-    /// the initial view, so it excludes any spare capacity of the owner's
-    /// allocation. The owner's own capacity is unaffected, and memory claimed in a
-    /// memory pool with `Buffer::claim` reserves this reported value.
+    /// For buffers created with [`Self::from_owner`] or
+    /// [`Self::from_custom_allocation`], this is the byte length of the original
+    /// view.
     #[inline]
     pub fn capacity(&self) -> usize {
         self.data.capacity()
