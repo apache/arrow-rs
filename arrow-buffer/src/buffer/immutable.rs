@@ -144,11 +144,11 @@ impl Buffer {
     }
 
     /// Recovers the owner when this buffer uniquely owns its complete view.
-    pub fn try_into_owner<O: Allocation + 'static>(mut self) -> Result<O, Self> {
+    pub fn try_into_owner<O: Allocation + 'static>(self) -> Result<O, Self> {
         if self.ptr != self.data.ptr().as_ptr() || self.length != self.data.len() {
             return Err(self);
         }
-        if Arc::get_mut(&mut self.data).is_none() {
+        if Arc::strong_count(&self.data) != 1 {
             return Err(self);
         }
         let typed = match self.data.deallocation() {
@@ -160,11 +160,21 @@ impl Buffer {
         let Some(typed) = typed else {
             return Err(self);
         };
-        drop(self);
-        Ok(Arc::try_unwrap(typed)
-            .ok()
-            .expect("private StoredOwner has no other strong references")
-            .0)
+        let ptr = self.ptr;
+        let length = self.length;
+        match Arc::try_unwrap(self.data) {
+            Ok(bytes) => {
+                drop(bytes);
+                Ok(Arc::try_unwrap(typed)
+                    .ok()
+                    .expect("private StoredOwner has no other strong references")
+                    .0)
+            }
+            Err(data) => {
+                drop(typed);
+                Err(Self { data, ptr, length })
+            }
+        }
     }
 
     /// Returns the offset, in bytes, of `Self::ptr` to `Self::data`
