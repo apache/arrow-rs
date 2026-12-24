@@ -165,3 +165,200 @@ fn find_in_field<'a>(
         .enumerate()
         .find_map(|(i, f)| find_in_field(f, node.child(i), id))
 }
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::{Schema, UnionFields, UnionMode};
+
+    use super::*;
+    use crate::convert::IpcSchemaEncoder;
+    use crate::root_as_schema;
+    use crate::writer::DictionaryTracker;
+
+    fn node(dict_id: Option<i64>, children: Vec<DictIdNode>) -> DictIdNode {
+        DictIdNode { dict_id, children }
+    }
+
+    /// Encodes `schema` as an IPC schema message and reads it back
+    fn roundtrip(schema: &Schema) -> IpcSchema {
+        let mut tracker = DictionaryTracker::new(false);
+        let fbb = IpcSchemaEncoder::new()
+            .with_dictionary_tracker(&mut tracker)
+            .schema_to_fb(schema);
+        IpcSchema::try_from_fb(root_as_schema(fbb.finished_data()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_try_from_fb_nested_dict_ids() {
+        let item = |name: &str| {
+            Arc::new(Field::new_dictionary(
+                name,
+                DataType::Int32,
+                DataType::Utf8,
+                true,
+            ))
+        };
+        let schema = Schema::new(vec![
+            Field::new("plain", DataType::Int32, true),
+            Field::new_struct("struct", vec![item("struct.a"), item("struct.b")], true),
+            Field::new(
+                "union",
+                DataType::Union(
+                    UnionFields::try_new(vec![3, 7], vec![item("union.a"), item("union.b")])
+                        .unwrap(),
+                    UnionMode::Sparse,
+                ),
+                true,
+            ),
+            Field::new("list", DataType::List(item("list.item")), true),
+            Field::new("large", DataType::LargeList(item("large.item")), true),
+            Field::new("view", DataType::ListView(item("view.item")), true),
+            Field::new(
+                "large_view",
+                DataType::LargeListView(item("large_view.item")),
+                true,
+            ),
+            Field::new(
+                "fixed",
+                DataType::FixedSizeList(item("fixed.item"), 2),
+                true,
+            ),
+            Field::new_map("map", "entries", item("key"), item("value"), false, true),
+            Field::new(
+                "ree",
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                    item("ree.values"),
+                ),
+                true,
+            ),
+            Field::new_dictionary(
+                "outer",
+                DataType::Int32,
+                DataType::List(item("inner")),
+                true,
+            ),
+        ]);
+
+        let ipc_schema = roundtrip(&schema);
+        assert_eq!(ipc_schema.schema().as_ref(), &schema);
+
+        // The writer numbers dictionaries in depth-first order, children first
+        let leaf = |id: i64| node(Some(id), vec![]);
+        let expected = [
+            node(None, vec![]),
+            node(None, vec![leaf(0), leaf(1)]),
+            node(None, vec![leaf(2), leaf(3)]),
+            node(None, vec![leaf(4)]),
+            node(None, vec![leaf(5)]),
+            node(None, vec![leaf(6)]),
+            node(None, vec![leaf(7)]),
+            node(None, vec![leaf(8)]),
+            node(None, vec![node(None, vec![leaf(9), leaf(10)])]),
+            node(None, vec![node(None, vec![]), leaf(11)]),
+            node(Some(13), vec![leaf(12)]),
+        ];
+        assert_eq!(ipc_schema.dict_ids().as_ref(), &expected);
+
+        let names = [
+            "struct.a",
+            "struct.b",
+            "union.a",
+            "union.b",
+            "list.item",
+            "large.item",
+            "view.item",
+            "large_view.item",
+            "fixed.item",
+            "key",
+            "value",
+            "ree.values",
+            "inner",
+            "outer",
+        ];
+        for (id, name) in names.iter().enumerate() {
+            let (field, found) = ipc_schema.field_with_dict_id(id as i64).unwrap();
+            assert_eq!(field.name(), name);
+            assert_eq!(found.dict_id, Some(id as i64));
+        }
+    }
+
+    #[test]
+    fn test_missing_dict_ids() {
+        let dict = Field::new_dictionary("dict", DataType::Int32, DataType::Utf8, true);
+        let schema = Schema::new(vec![Field::new_struct("struct", vec![dict], true)]);
+        let ipc_schema = roundtrip(&schema);
+        assert!(ipc_schema.field_with_dict_id(0).is_some());
+        assert!(ipc_schema.field_with_dict_id(1).is_none());
+
+        // Fields without a node have no id, at the top level and when nested
+        for dict_ids in [vec![], vec![node(None, vec![])]] {
+            let ipc_schema = IpcSchema {
+                dict_ids: Arc::from(dict_ids),
+                ..ipc_schema.clone()
+            };
+            assert!(ipc_schema.field_with_dict_id(0).is_none());
+        }
+        assert_eq!(DictIdNode::nth(&[], 0), &EMPTY_NODE);
+    }
+
+    #[test]
+    #[expect(deprecated)]
+    fn test_field_with_dict_id_matches_fields_with_dict_id() {
+        let dict = |name: &str, id: i64| {
+            let data_type =
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+            Arc::new(Field::new_dict(name, data_type, true, id, false))
+        };
+        let dict_of_list_of_dict = |name: &str, outer_id: i64, inner_id: i64| {
+            let inner = DataType::List(dict("inner", inner_id));
+            let data_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(inner));
+            Field::new_dict(name, data_type, true, outer_id, false)
+        };
+        // Duplicate IDs check that the first match in pre-order wins.
+        let schema = Schema::new(vec![
+            // dict_id is ignored on non-dictionary fields.
+            Field::new_dict("not_a_dictionary", DataType::Utf8, true, 3, false),
+            Field::new_struct(
+                "struct",
+                vec![dict("struct.a", 1), dict("struct.b", 2)],
+                true,
+            ),
+            Field::new(
+                "union",
+                DataType::Union(
+                    UnionFields::try_new(vec![0, 1], vec![dict("union.a", 3), dict("union.b", 1)])
+                        .unwrap(),
+                    UnionMode::Dense,
+                ),
+                true,
+            ),
+            Field::new("list", DataType::List(dict("list.item", 4)), true),
+            Field::new_map(
+                "map",
+                "entries",
+                dict("key", 5),
+                dict("value", 2),
+                false,
+                true,
+            ),
+            Field::new(
+                "ree",
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                    dict("ree.values", 6),
+                ),
+                true,
+            ),
+            dict_of_list_of_dict("dict_of_list_of_dict", 7, 8),
+            dict_of_list_of_dict("same_outer_and_inner_id", 9, 9),
+        ]);
+
+        let ipc_schema = IpcSchema::from_schema_dict_ids(Arc::new(schema.clone()));
+        for id in -1..=10 {
+            let expected = schema.fields_with_dict_id(id).first().map(|f| f.name());
+            let actual = ipc_schema.field_with_dict_id(id).map(|(f, _)| f.name());
+            assert_eq!(actual, expected, "dictionary id {id}");
+        }
+    }
+}

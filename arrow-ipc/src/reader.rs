@@ -4200,66 +4200,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(deprecated)]
-    fn test_ipc_schema_field_with_dict_id_matches_fields_with_dict_id() {
-        let dict = |name: &str, id: i64| {
-            let data_type =
-                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-            Arc::new(Field::new_dict(name, data_type, true, id, false))
-        };
-        let dict_of_list_of_dict = |name: &str, outer_id: i64, inner_id: i64| {
-            let inner = DataType::List(dict("inner", inner_id));
-            let data_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(inner));
-            Field::new_dict(name, data_type, true, outer_id, false)
-        };
-        // Duplicate IDs check that the first match in pre-order wins.
-        let schema = Schema::new(vec![
-            // dict_id is ignored on non-dictionary fields.
-            Field::new_dict("not_a_dictionary", DataType::Utf8, true, 3, false),
-            Field::new_struct(
-                "struct",
-                vec![dict("struct.a", 1), dict("struct.b", 2)],
-                true,
-            ),
-            Field::new(
-                "union",
-                DataType::Union(
-                    UnionFields::try_new(vec![0, 1], vec![dict("union.a", 3), dict("union.b", 1)])
-                        .unwrap(),
-                    UnionMode::Dense,
-                ),
-                true,
-            ),
-            Field::new("list", DataType::List(dict("list.item", 4)), true),
-            Field::new_map(
-                "map",
-                "entries",
-                dict("key", 5),
-                dict("value", 2),
-                false,
-                true,
-            ),
-            Field::new(
-                "ree",
-                DataType::RunEndEncoded(
-                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
-                    dict("ree.values", 6),
-                ),
-                true,
-            ),
-            dict_of_list_of_dict("dict_of_list_of_dict", 7, 8),
-            dict_of_list_of_dict("same_outer_and_inner_id", 9, 9),
-        ]);
-
-        let ipc_schema = IpcSchema::from_schema_dict_ids(Arc::new(schema.clone()));
-        for id in -1..=10 {
-            let expected = schema.fields_with_dict_id(id).first().map(|f| f.name());
-            let actual = ipc_schema.field_with_dict_id(id).map(|(f, _)| f.name());
-            assert_eq!(actual, expected, "dictionary id {id}");
-        }
-    }
-
-    #[test]
     fn test_same_dict_id_without_preserve() {
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(
