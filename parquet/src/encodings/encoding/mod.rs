@@ -23,7 +23,7 @@ use crate::basic::*;
 use crate::data_type::private::ParquetValueType;
 use crate::data_type::*;
 use crate::encodings::alp::{
-    ALP_DEFAULT_LOG_VECTOR_SIZE, ALP_MAX_LOG_VECTOR_SIZE, ALP_MIN_LOG_VECTOR_SIZE,
+    ALP_DEFAULT_LOG_VECTOR_SIZE, ALP_MAX_LOG_VECTOR_SIZE, ALP_MIN_LOG_VECTOR_SIZE, AlpFloat,
 };
 use crate::encodings::rle::RleEncoder;
 use crate::errors::{ParquetError, Result};
@@ -199,28 +199,7 @@ pub(crate) mod private {
     impl GetEncoder for ByteArray {}
     impl GetEncoder for FixedLenByteArray {}
 
-    impl GetEncoder for f32 {
-        #[expect(
-            private_interfaces,
-            reason = "this trait is not nameable outside the crate"
-        )]
-        fn get_encoder<T: DataType<T = Self>>(
-            descr: &ColumnDescPtr,
-            encoding: Encoding,
-            options: Option<&ResolvedColumnProperties>,
-        ) -> Result<Box<dyn Encoder<T>>> {
-            match encoding {
-                Encoding::ALP => Ok(Box::new(AlpEncoder::new_with_options(
-                    options
-                        .and_then(|props| props.alp_encoder_options)
-                        .unwrap_or_default(),
-                ))),
-                _ => get_encoder_default(descr, encoding, options),
-            }
-        }
-    }
-
-    impl GetEncoder for f64 {
+    impl<F: AlpFloat> GetEncoder for F {
         #[expect(
             private_interfaces,
             reason = "this trait is not nameable outside the crate"
