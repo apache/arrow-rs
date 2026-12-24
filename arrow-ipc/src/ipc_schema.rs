@@ -19,14 +19,6 @@ use arrow_schema::{ArrowError, DataType, Field, Fields, SchemaRef};
 /// The IDs are stored in a tree with the same shape as the schema, so nested
 /// fields (for example a dictionary inside a struct, or inside the values of
 /// another dictionary) get their own ID, and several fields can share one ID.
-///
-/// Create one from an IPC schema message with [`IpcSchema::try_from_fb`]. The
-/// readers in this crate do this for you; use it directly with the low-level
-/// APIs such as [`read_record_batch_with_ipc_schema`] and
-/// [`FileDecoder::new_with_ipc_schema`].
-///
-/// [`read_record_batch_with_ipc_schema`]: crate::reader::read_record_batch_with_ipc_schema
-/// [`FileDecoder::new_with_ipc_schema`]: crate::reader::FileDecoder::new_with_ipc_schema
 #[derive(Debug, Clone, PartialEq)]
 pub struct IpcSchema {
     pub(crate) schema: SchemaRef,
@@ -35,10 +27,6 @@ pub struct IpcSchema {
 
 impl IpcSchema {
     /// Reads the schema and its dictionary IDs from an IPC schema message.
-    ///
-    /// The IDs always come from the message, so files that number
-    /// dictionaries in any order, or share one dictionary between fields,
-    /// are read correctly.
     pub fn try_from_fb(fb: crate::Schema) -> Result<Self, ArrowError> {
         let schema = crate::convert::try_fb_to_schema(fb)?;
         let dict_ids = match fb.fields() {
