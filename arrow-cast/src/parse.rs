@@ -156,7 +156,12 @@ impl TimestampParser {
 /// * `1997-01-31 09:26:56`             # close to RCF3339, no fractional seconds
 /// * `1997-01-31 092656`               # close to RCF3339, no fractional seconds
 /// * `1997-01-31 092656+04:00`         # close to RCF3339, no fractional seconds or time separator
+/// * `1883-11-18T12:00:00-07:52:58`    # offset with seconds, as written for local mean time
+/// * `2023-01-01 04:05:06.789 +07:30:00` # space before an offset that includes seconds
+/// * `2023-01-01 040506 +07:30:00`     # compact time, then a space and an offset with seconds
 /// * `1997-01-31`                      # close to RCF3339, only date no time
+/// * `+10999-12-31T09:26:56.123Z`      # ISO8601 year with more than four digits, needs a sign
+/// * `-0001-01-31T09:26:56.123Z`       # ISO8601 year before 0000
 ///
 /// [IANA timezones] are only supported if the `arrow-array/chrono-tz` or `arrow-array/jiff` feature is enabled
 ///
@@ -184,8 +189,6 @@ impl TimestampParser {
 /// Some formats supported by PostgresSql <https://www.postgresql.org/docs/current/datatype-datetime.html#DATATYPE-DATETIME-TIME-TABLE>
 /// are not supported, like
 ///
-/// * "2023-01-01 04:05:06.789 +07:30:00",
-/// * "2023-01-01 040506 +07:30:00",
 /// * "2023-01-01 04:05:06.789 PST",
 ///
 /// [IANA timezones]: https://www.iana.org/time-zones
@@ -198,8 +201,23 @@ pub fn string_to_datetime<T: TimeZone>(timezone: &T, s: &str) -> Result<DateTime
         return Err(err("timestamp must contain at least 10 characters"));
     }
 
+    // A signed extended year such as "+10999-12-31" makes the date longer; skip the
+    // extra bytes so the time and timezone are found at the usual offsets
+    let (extended_date, skip) = match bytes[0] {
+        b'+' | b'-' => {
+            let (date, len) = parse_extended_date(s).ok_or_else(|| err("error parsing date"))?;
+            // len("YYYY-MM-DD") = 10, so skip bytes beyond this format
+            (Some(date), len - 10)
+        }
+        _ => (None, 0),
+    };
+    let bytes = &bytes[skip..];
+
     let parser = TimestampParser::new(bytes);
-    let date = parser.date().ok_or_else(|| err("error parsing date"))?;
+    let date = match extended_date {
+        Some(date) => date,
+        None => parser.date().ok_or_else(|| err("error parsing date"))?,
+    };
     if bytes.len() == 10 {
         let datetime = date.and_time(NaiveTime::MIN);
         return resolve_local_datetime(timezone, &datetime)
@@ -230,7 +248,7 @@ pub fn string_to_datetime<T: TimeZone>(timezone: &T, s: &str) -> Result<DateTime
     }
 
     // Parse remainder of string as timezone
-    let parsed_tz: Tz = s[tz_offset..].trim_start().parse()?;
+    let parsed_tz: Tz = s[skip + tz_offset..].trim_start().parse()?;
     let parsed = resolve_local_datetime(&parsed_tz, &datetime)
         .ok_or_else(|| err("error computing timezone offset"))?;
 
@@ -301,6 +319,8 @@ fn to_timestamp_nanos(dt: NaiveDateTime) -> Result<i64, ArrowError> {
 /// * `6:00 pm`
 ///
 /// Internally, this function uses the `chrono` library for the time parsing
+///
+/// Leap seconds are rejected because Arrow time types cannot represent them.
 ///
 /// ## Timezone / Offset Handling
 ///
@@ -404,18 +424,18 @@ fn string_to_time(s: &str) -> Option<NaiveTime> {
         (h, None) => h,
     };
 
-    // Handle leap second
-    let (second, nanoseconds) = match digits[4] * 10 + digits[5] {
-        60 => (59, nanoseconds + 1_000_000_000),
-        s => (s, nanoseconds),
-    };
-
     NaiveTime::from_hms_nano_opt(
         hour as _,
         (digits[2] * 10 + digits[3]) as _,
-        second as _,
+        (digits[4] * 10 + digits[5]) as _,
         nanoseconds,
     )
+}
+
+fn string_to_time_formatted(string: &str, format: &str) -> Option<NaiveTime> {
+    let time = NaiveTime::parse_from_str(string, format).ok()?;
+    // Chrono represents leap seconds with a nanosecond value of at least 1_000_000_000.
+    (time.nanosecond() < 1_000_000_000).then_some(time)
 }
 
 /// Specialized parsing implementations to convert strings to Arrow types.
@@ -604,7 +624,7 @@ impl Parser for Time64NanosecondType {
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
-        let nt = NaiveTime::parse_from_str(string, format).ok()?;
+        let nt = string_to_time_formatted(string, format)?;
         Some(nt.num_seconds_from_midnight() as i64 * 1_000_000_000 + nt.nanosecond() as i64)
     }
 }
@@ -629,7 +649,7 @@ impl Parser for Time64MicrosecondType {
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
-        let nt = NaiveTime::parse_from_str(string, format).ok()?;
+        let nt = string_to_time_formatted(string, format)?;
         Some(nt.num_seconds_from_midnight() as i64 * 1_000_000 + nt.nanosecond() as i64 / 1_000)
     }
 }
@@ -654,7 +674,7 @@ impl Parser for Time32MillisecondType {
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
-        let nt = NaiveTime::parse_from_str(string, format).ok()?;
+        let nt = string_to_time_formatted(string, format)?;
         Some(nt.num_seconds_from_midnight() as i32 * 1_000 + nt.nanosecond() as i32 / 1_000_000)
     }
 }
@@ -679,7 +699,7 @@ impl Parser for Time32SecondType {
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
-        let nt = NaiveTime::parse_from_str(string, format).ok()?;
+        let nt = string_to_time_formatted(string, format)?;
         Some(nt.num_seconds_from_midnight() as i32 + nt.nanosecond() as i32 / 1_000_000_000)
     }
 }
@@ -695,8 +715,17 @@ const ERR_NANOSECONDS_NOT_SUPPORTED: &str = "The dates that can be represented a
 ///
 /// The caller must have already verified that `string` begins with `+` or `-`;
 /// the year must have at least 4 digits. Returns `None` if the shape is
-/// malformed or any component fails to parse numerically.
+/// malformed or any component is not made of ASCII digits only.
 fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
+    // Month or day: one or two ASCII digits, like the unsigned `parse_date` forms.
+    // `str::parse` alone would accept a leading `+` or any number of digits.
+    fn parse_digits(field: &str) -> Option<u32> {
+        if !(1..=2).contains(&field.len()) || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    }
+
     debug_assert!(string.starts_with('+') || string.starts_with('-'));
     // Skip the sign and look for the hyphen that terminates the year digits.
     // Per ISO 8601 the unsigned year part must be at least 4 digits.
@@ -711,9 +740,23 @@ fn parse_extended_ymd(string: &str) -> Option<(i32, u32, u32)> {
     // The remainder should begin with a '-' which we strip off, leaving the month-day part.
     let remainder = string[hyphen + 1..].strip_prefix('-')?;
     let mut parts = remainder.splitn(2, '-');
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = parse_digits(parts.next()?)?;
+    let day: u32 = parse_digits(parts.next()?)?;
     Some((year, month, day))
+}
+
+/// Parse the signed extended-year date (`±YYYY[Y...]-MM-DD`) at the start of
+/// `string`, returning the date and its length in bytes
+fn parse_extended_date(string: &str) -> Option<(NaiveDate, usize)> {
+    // The sign, the year digits, then "-MM-DD"
+    let len = string[1..].find('-')? + 7;
+    let date = string.get(..len)?;
+    // The fixed length only holds for exactly two month and two day digits
+    if date.as_bytes()[len - 3] != b'-' {
+        return None;
+    }
+    let (year, month, day) = parse_extended_ymd(date)?;
+    Some((NaiveDate::from_ymd_opt(year, month, day)?, len))
 }
 
 fn parse_date(string: &str) -> Option<NaiveDate> {
@@ -1820,6 +1863,9 @@ mod tests {
     use super::*;
     use arrow_array::temporal_conversions::date32_to_datetime;
     use arrow_buffer::i256;
+    use num_bigint::BigInt;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
 
     /// Parses `s` without a precision check, for probing the native range
     fn parse_native<T: DecimalType>(s: &str, scale: i8) -> Result<T::Native, DecimalParseError> {
@@ -1852,6 +1898,46 @@ mod tests {
             1599590549190855000,
             parse_timestamp("2020-09-08T13:42:29.190855-05:00").unwrap()
         );
+    }
+
+    #[test]
+    fn string_to_timestamp_timezone_offset_seconds() {
+        // Offsets with a seconds part, as written for instants before a zone
+        // adopted standard time (e.g. local mean time in America/Los_Angeles)
+        let cases = [
+            ("1883-11-18T12:00:00-07:52:58", "1883-11-18T19:52:58Z"),
+            ("1883-11-18T12:00:00-075258", "1883-11-18T19:52:58Z"),
+            ("1800-01-01T00:53:28.5+00:53:28", "1800-01-01T00:00:00.5Z"),
+            ("1800-01-01 00:53:28+00:53:28", "1800-01-01T00:00:00Z"),
+            ("2024-01-01T00:00:00+00:00:00", "2024-01-01T00:00:00Z"),
+            // A space before the offset is trimmed, including an offset with seconds.
+            (
+                "2023-01-01 04:05:06.789 +07:30:00",
+                "2022-12-31T20:35:06.789Z",
+            ),
+            ("2023-01-01 040506 +07:30:00", "2022-12-31T20:35:06Z"),
+        ];
+        for (input, utc) in cases {
+            assert_eq!(
+                parse_timestamp(input).unwrap(),
+                parse_timestamp(utc).unwrap(),
+                "{input}"
+            );
+        }
+
+        for input in [
+            "2024-01-01T00:00:00+00:00:0",
+            "2024-01-01T00:00:00+00:00:0a",
+            "2024-01-01T00:00:00+00:0000",
+            "2024-01-01T00:00:00+0000:00",
+            // Minutes and seconds above 59 are not a real offset.
+            "2024-01-01T00:00:00+01:00:67",
+            "2024-01-01T00:00:00+01:99:00",
+            // Abbreviations such as PST are not offsets or IANA names.
+            "2023-01-01 04:05:06.789 PST",
+        ] {
+            assert!(parse_timestamp(input).is_err(), "{input}");
+        }
     }
 
     #[test]
@@ -1986,6 +2072,50 @@ mod tests {
     }
 
     #[test]
+    fn string_to_timestamp_extended_year() {
+        let datetime = |y, m, d, h, min, s, milli| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_milli_opt(h, min, s, milli)
+                .unwrap()
+        };
+        let cases = [
+            ("+10999-12-31T00:00:00", datetime(10999, 12, 31, 0, 0, 0, 0)),
+            (
+                "+10999-12-31 23:59:59.123Z",
+                datetime(10999, 12, 31, 23, 59, 59, 123),
+            ),
+            ("-0001-01-01T00:00:00.123", datetime(-1, 1, 1, 0, 0, 0, 123)),
+            ("-0001-01-01T00:00:00-05:00", datetime(-1, 1, 1, 5, 0, 0, 0)),
+            (
+                "+57216-08-06T00:59:13Z",
+                datetime(57216, 8, 6, 0, 59, 13, 0),
+            ),
+            (
+                "+10000-01-01T09:26 +01:00",
+                datetime(10000, 1, 1, 8, 26, 0, 0),
+            ),
+            ("-0001-01-01", datetime(-1, 1, 1, 0, 0, 0, 0)),
+        ];
+        for (case, expected) in cases {
+            let custom = string_to_datetime(&Utc, case).unwrap();
+            assert_eq!(expected, custom.naive_utc(), "{case}");
+        }
+
+        // Date64 strings longer than 10 characters are parsed as timestamps
+        let cases = [
+            ("-0001-01-01", -1),
+            ("+10000-01-01", 10000),
+            ("+10000-01-01T00:00:00", 10000),
+        ];
+        for (case, year) in cases {
+            let date = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+            let expected = date.and_time(NaiveTime::MIN).and_utc().timestamp_millis();
+            assert_eq!(Date64Type::parse(case), Some(expected), "{case}");
+        }
+    }
+
+    #[test]
     fn string_to_timestamp_without_seconds() {
         let cases = [
             ("2025-08-14T00:00Z", (2025, 8, 14, 0, 0)),
@@ -2026,6 +2156,16 @@ mod tests {
             ("1997-01-10T09:26:Z", "error parsing time"),
             ("1997-01-10T09:26.5Z", "error parsing time"),
             ("1997-01-10T09:61Z", "error parsing time"),
+            ("+999-01-01T00:00:00", "error parsing date"),
+            ("-0001-02-30T00:00:00", "error parsing date"),
+            ("+10999-12-31H00:00:00", "invalid timestamp separator"),
+            ("+10999-12-31T25:00:00", "error parsing time"),
+            ("+10999-+1-01T00:00:00", "error parsing date"),
+            ("+10999-01-+1T00:00:00", "error parsing date"),
+            ("++1999-01-01T00:00:00", "error parsing date"),
+            ("+-1999-01-01T00:00:00", "error parsing date"),
+            ("+10999-1-011T00:00:00", "error parsing date"),
+            ("+10999-011-1T00:00:00", "error parsing date"),
         ];
 
         for (s, ctx) in cases {
@@ -2171,6 +2311,19 @@ mod tests {
         assert_eq!(Date32Type::parse("+2739877-02-30"), None);
         assert_eq!(Date32Type::parse("+2739877-13-01"), None);
         assert_eq!(Date32Type::parse("-2739877-02-30"), None);
+        // Month, day and year must be ASCII digits: a sign inside a field is
+        // not the extended-year form.
+        for input in [
+            "+10999-+1-01",
+            "+10999-01-+1",
+            "++1999-01-01",
+            "+-1999-01-01",
+            "+10999-1-011",
+            "+10999-011-1",
+            "+10999-001-01",
+        ] {
+            assert_eq!(Date32Type::parse(input), None, "input: {input}");
+        }
     }
 
     #[test]
@@ -2253,10 +2406,7 @@ mod tests {
         assert_eq!(Time64NanosecondType::parse("1"), Some(1));
 
         // leap second
-        assert_eq!(
-            Time64NanosecondType::parse("23:59:60"),
-            Some(86_400_000_000_000)
-        );
+        assert_eq!(Time64NanosecondType::parse("23:59:60"), None);
 
         // custom format
         assert_eq!(
@@ -2330,10 +2480,7 @@ mod tests {
         assert_eq!(Time64MicrosecondType::parse("1"), Some(1));
 
         // leap second
-        assert_eq!(
-            Time64MicrosecondType::parse("23:59:60"),
-            Some(86_400_000_000)
-        );
+        assert_eq!(Time64MicrosecondType::parse("23:59:60"), None);
 
         // custom format
         assert_eq!(
@@ -2380,7 +2527,7 @@ mod tests {
         assert_eq!(Time32MillisecondType::parse("1"), Some(1));
 
         // leap second
-        assert_eq!(Time32MillisecondType::parse("23:59:60"), Some(86_400_000));
+        assert_eq!(Time32MillisecondType::parse("23:59:60"), None);
 
         // custom format
         assert_eq!(
@@ -2410,13 +2557,49 @@ mod tests {
         assert_eq!(Time32SecondType::parse("1"), Some(1));
 
         // leap second
-        assert_eq!(Time32SecondType::parse("23:59:60"), Some(86400));
+        assert_eq!(Time32SecondType::parse("23:59:60"), None);
 
         // custom format
         assert_eq!(
             Time32SecondType::parse_formatted("02 - 10 - 01", "%H - %M - %S"),
             Some(7_801)
         );
+    }
+
+    #[test]
+    fn parse_time_boundaries() {
+        fn check<T: Parser>(units_per_second: i64)
+        where
+            T::Native: Into<i64>,
+        {
+            for (input, format, expected) in [
+                ("00:00:00", "%H:%M:%S", Some(0)),
+                (
+                    "23:59:59.999999999",
+                    "%H:%M:%S%.f",
+                    Some(86_400 * units_per_second - 1),
+                ),
+                ("23:59:60", "%H:%M:%S", None),
+                ("23:59:60.5", "%H:%M:%S%.f", None),
+                ("12:34:60", "%H:%M:%S", None),
+                ("11:59:60 PM", "%I:%M:%S %p", None),
+            ] {
+                assert_eq!(T::parse(input).map(Into::into), expected, "{input}");
+                assert_eq!(
+                    T::parse_formatted(input, format).map(Into::into),
+                    expected,
+                    "{input} ({format})"
+                );
+            }
+            assert_eq!(T::parse(" 23:59:60 "), None);
+        }
+
+        check::<Time32SecondType>(1);
+        check::<Time32MillisecondType>(1_000);
+        check::<Time64MicrosecondType>(1_000_000);
+        check::<Time64NanosecondType>(1_000_000_000);
+
+        assert!(string_to_time_nanoseconds("23:59:60").is_err());
     }
 
     #[test]
@@ -3571,10 +3754,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // Takes too long under Miri (adds ~1 hour to CI)
     fn test_parse_decimal_matches_bigint_reference() {
-        use num_bigint::BigInt;
-        use rand::rngs::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         /// Generates random decimal strings with a known exact value and checks
         /// that `parse_decimal` rounds them correctly or reports overflow
         fn check<T: DecimalType>(rng: &mut StdRng, iterations: usize)

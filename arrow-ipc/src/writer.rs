@@ -1072,24 +1072,6 @@ impl IpcDataGenerator {
         })
     }
 
-    /// Encodes a batch to a number of [EncodedData] items (dictionary batches + the record batch).
-    /// The [DictionaryTracker] keeps track of dictionaries with new `dict_id`s  (so they are only sent once)
-    /// Make sure the [DictionaryTracker] is initialized at the start of the stream.
-    #[deprecated(since = "57.0.0", note = "Use `encode` instead")]
-    pub fn encoded_batch(
-        &self,
-        batch: &RecordBatch,
-        dictionary_tracker: &mut DictionaryTracker,
-        write_options: &IpcWriteOptions,
-    ) -> Result<(Vec<EncodedData>, EncodedData), ArrowError> {
-        self.encode(
-            batch,
-            dictionary_tracker,
-            write_options,
-            &mut Default::default(),
-        )
-    }
-
     /// Encodes a `RecordBatch` into a flatbuffer IPC message and fills `sink` with the
     /// serialised buffer data.
     ///
@@ -1434,7 +1416,7 @@ pub enum DictionaryHandling {
     Delta,
 }
 
-/// Describes what kind of update took place after a call to [`DictionaryTracker::insert`].
+/// Describes what kind of update took place after a call to [`DictionaryTracker::insert_column`].
 #[derive(Debug, Clone)]
 pub enum DictionaryUpdate {
     /// No dictionary was written, the dictionary was identical to what was already
@@ -1492,45 +1474,6 @@ impl DictionaryTracker {
     /// traversing the schema
     pub fn dict_id(&mut self) -> &[i64] {
         &self.dict_ids
-    }
-
-    /// Keep track of the dictionary with the given ID and values. Behavior:
-    ///
-    /// * If this ID has been written already and has the same data, return `Ok(false)` to indicate
-    ///   that the dictionary was not actually inserted (because it's already been seen).
-    /// * If this ID has been written already but with different data, and this tracker is
-    ///   configured to return an error, return an error.
-    /// * If the tracker has not been configured to error on replacement or this dictionary
-    ///   has never been seen before, return `Ok(true)` to indicate that the dictionary was just
-    ///   inserted.
-    #[deprecated(since = "56.1.0", note = "Use `insert_column` instead")]
-    pub fn insert(&mut self, dict_id: i64, column: &ArrayRef) -> Result<bool, ArrowError> {
-        let dict_data = column.to_data();
-        let dict_values = &dict_data.child_data()[0];
-
-        // If a dictionary with this id was already emitted, check if it was the same.
-        if let Some(last) = self.written.get(&dict_id) {
-            if ArrayData::ptr_eq(&last.child_data()[0], dict_values) {
-                // Same dictionary values => no need to emit it again
-                return Ok(false);
-            }
-            if self.error_on_replacement {
-                // If error on replacement perform a logical comparison
-                if last.child_data()[0] == *dict_values {
-                    // Same dictionary values => no need to emit it again
-                    return Ok(false);
-                }
-                return Err(ArrowError::InvalidArgumentError(
-                    "Dictionary replacement detected when writing IPC file format. \
-                     Arrow IPC files only support a single dictionary for a given field \
-                     across all batches."
-                        .to_string(),
-                ));
-            }
-        }
-
-        self.written.insert(dict_id, dict_data);
-        Ok(true)
     }
 
     /// Keep track of the dictionary with the given ID and values. The return
@@ -2880,8 +2823,7 @@ fn pad_to_alignment(alignment: u8, len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use std::hash::Hasher;
-    use std::io::Cursor;
-    use std::io::Seek;
+    use std::io::{Cursor, Seek};
 
     use arrow_array::builder::FixedSizeListBuilder;
     use arrow_array::builder::Float32Builder;
@@ -2895,6 +2837,7 @@ mod tests {
     use arrow_array::builder::{PrimitiveRunBuilder, UInt32Builder};
     use arrow_array::types::*;
     use arrow_buffer::ScalarBuffer;
+    use rstest::rstest;
 
     use crate::MetadataVersion;
     use crate::convert::try_fb_to_schema;
@@ -2902,9 +2845,18 @@ mod tests {
     use crate::root_as_footer;
 
     use super::*;
+    use std::fmt::Write;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    #[test]
-    fn test_roundtrip_sliced_list_of_union() {
+    #[rstest]
+    #[case::full_slice(0, 2)]
+    #[case::suffix_slice(1, 1)]
+    #[case::empty_at_end(2, 0)]
+    fn test_roundtrip_sliced_list_of_union(
+        #[case] offset: usize,
+        #[case] len: usize,
+        #[values(UnionMode::Dense, UnionMode::Sparse)] mode: UnionMode,
+    ) {
         fn decoded(array: &ArrayRef) -> Vec<Vec<Option<i32>>> {
             (0..array.len())
                 .map(|row| {
@@ -2924,53 +2876,50 @@ mod tests {
                 .collect()
         }
 
-        for mode in [UnionMode::Dense, UnionMode::Sparse] {
-            let fields = UnionFields::try_new(
-                [3, 7],
-                [
-                    Field::new("a", DataType::Int32, true),
-                    Field::new("b", DataType::Int32, true),
+        let fields = UnionFields::try_new(
+            [3, 7],
+            [
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ],
+        )
+        .unwrap();
+        let offsets = (mode == UnionMode::Dense).then(|| vec![2, 0, 1].into());
+        let union: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                fields,
+                vec![3_i8, 7, 3].into(),
+                offsets,
+                vec![
+                    Arc::new(Int32Array::from(vec![Some(11), None, Some(33)])),
+                    Arc::new(Int32Array::from(vec![Some(101), Some(202), None])),
                 ],
             )
-            .unwrap();
-            let offsets = (mode == UnionMode::Dense).then(|| vec![2, 0, 1].into());
-            let union: ArrayRef = Arc::new(
-                UnionArray::try_new(
-                    fields,
-                    vec![3_i8, 7, 3].into(),
-                    offsets,
-                    vec![
-                        Arc::new(Int32Array::from(vec![Some(11), None, Some(33)])),
-                        Arc::new(Int32Array::from(vec![Some(101), Some(202), None])),
-                    ],
-                )
-                .unwrap(),
-            );
-            let item = Arc::new(Field::new("item", union.data_type().clone(), true));
-            let list: ArrayRef = Arc::new(ListArray::new(
-                item,
-                arrow_buffer::OffsetBuffer::from_lengths([1, 2]),
-                union,
-                None,
-            ));
-            for (offset, len) in [(0, 2), (1, 1), (2, 0)] {
-                let array = list.slice(offset, len);
-                array.to_data().validate_full().unwrap();
-                let expected = decoded(&array);
-                let schema = Arc::new(Schema::new(vec![Field::new(
-                    "v",
-                    array.data_type().clone(),
-                    true,
-                )]));
-                let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
-                for output in [
-                    deserialize_file(serialize_file(&batch)),
-                    deserialize_stream(serialize_stream(&batch)),
-                ] {
-                    output.column(0).to_data().validate_full().unwrap();
-                    assert_eq!(decoded(output.column(0)), expected);
-                }
-            }
+            .unwrap(),
+        );
+        let item = Arc::new(Field::new("item", union.data_type().clone(), true));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            item,
+            arrow_buffer::OffsetBuffer::from_lengths([1, 2]),
+            union,
+            None,
+        ));
+
+        let array = list.slice(offset, len);
+        array.to_data().validate_full().unwrap();
+        let expected = decoded(&array);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            array.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
+        for output in [
+            deserialize_file(serialize_file(&batch)),
+            deserialize_stream(serialize_stream(&batch)),
+        ] {
+            output.column(0).to_data().validate_full().unwrap();
+            assert_eq!(decoded(output.column(0)), expected);
         }
     }
 
@@ -3021,11 +2970,11 @@ mod tests {
         let mut bytes = Vec::new();
         for batch in batches {
             for buffer in encoder.encode(batch).unwrap() {
-                bytes.write_all(buffer.as_slice()).unwrap();
+                std::io::Write::write_all(&mut bytes, buffer.as_slice()).unwrap();
             }
         }
         for buffer in encoder.finish().unwrap() {
-            bytes.write_all(buffer.as_slice()).unwrap();
+            std::io::Write::write_all(&mut bytes, buffer.as_slice()).unwrap();
         }
         bytes
     }
@@ -3044,8 +2993,6 @@ mod tests {
     // verify the new sans-IO API preserves the existing IPC stream byte layout.
     #[tokio::test]
     async fn test_stream_encoder_async_writer_matches_stream_writer() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "y", "z"])).unwrap();
         let options = IpcWriteOptions::default();
         let expected = write_stream(
@@ -3427,58 +3374,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_empty_utf8_ipc_writes_nonempty_offsets_buffer() {
-        let name = StringArray::from(Vec::<String>::new());
-        let [offsets, values] = get_byte_array_buffers::<i32>(&name.to_data());
+    #[rstest]
+    #[case::utf8(StringArray::from(Vec::<String>::new()))]
+    #[case::large_utf8(LargeStringArray::from(Vec::<String>::new()))]
+    fn test_empty_utf8_ipc_writes_nonempty_offsets_buffer<O: OffsetSizeTrait>(
+        #[case] name: GenericStringArray<O>,
+    ) {
+        let [offsets, values] = get_byte_array_buffers::<O>(&name.to_data());
 
         assert_eq!(name.len(), 0);
         assert_eq!(
             offsets.len(),
-            std::mem::size_of::<i32>(),
-            "offsets buffer should contain one zero i32 offset"
+            std::mem::size_of::<O>(),
+            "offsets buffer should contain one zero offset"
         );
         assert_eq!(values.len(), 0, "values buffer should remain empty");
     }
 
-    #[test]
-    fn test_empty_large_utf8_ipc_writes_nonempty_offsets_buffer() {
-        let name = LargeStringArray::from(Vec::<String>::new());
-        let [offsets, values] = get_byte_array_buffers::<i64>(&name.to_data());
-
-        assert_eq!(name.len(), 0);
-        assert_eq!(
-            offsets.len(),
-            std::mem::size_of::<i64>(),
-            "offsets buffer should contain one zero i64 offset"
-        );
-        assert_eq!(values.len(), 0, "values buffer should remain empty");
-    }
-
-    #[test]
-    fn test_empty_list_ipc_writes_nonempty_offsets_buffer() {
-        let list = GenericListBuilder::<i32, _>::new(UInt32Builder::new()).finish();
-        let (offsets, child_data) = get_list_array_buffers::<i32>(&list.to_data());
+    #[rstest]
+    #[case::list(GenericListBuilder::<i32, _>::new(UInt32Builder::new()).finish())]
+    #[case::large_list(GenericListBuilder::<i64, _>::new(UInt32Builder::new()).finish())]
+    fn test_empty_list_ipc_writes_nonempty_offsets_buffer<O: OffsetSizeTrait>(
+        #[case] list: GenericListArray<O>,
+    ) {
+        let (offsets, child_data) = get_list_array_buffers::<O>(&list.to_data());
 
         assert_eq!(list.len(), 0);
         assert_eq!(
             offsets.len(),
-            std::mem::size_of::<i32>(),
-            "offsets buffer should contain one zero i32 offset"
-        );
-        assert_eq!(child_data.len(), 0, "child data should remain empty");
-    }
-
-    #[test]
-    fn test_empty_large_list_ipc_writes_nonempty_offsets_buffer() {
-        let list = GenericListBuilder::<i64, _>::new(UInt32Builder::new()).finish();
-        let (offsets, child_data) = get_list_array_buffers::<i64>(&list.to_data());
-
-        assert_eq!(list.len(), 0);
-        assert_eq!(
-            offsets.len(),
-            std::mem::size_of::<i64>(),
-            "offsets buffer should contain one zero i64 offset"
+            std::mem::size_of::<O>(),
+            "offsets buffer should contain one zero offset"
         );
         assert_eq!(child_data.len(), 0, "child data should remain empty");
     }
@@ -3999,7 +3924,6 @@ mod tests {
             if row_number % 2 == 0 {
                 for list_element in 0..1000 {
                     s.clear();
-                    use std::fmt::Write;
                     write!(&mut s, "value{row_number}-{list_element}").unwrap();
                     ls.values().append_value(&s);
                 }
@@ -4030,7 +3954,6 @@ mod tests {
             if row_number % 2 == 0 {
                 for list_element in 0..1000 {
                     s.clear();
-                    use std::fmt::Write;
                     write!(&mut s, "value{row_number}-{list_element}").unwrap();
                     ls.values().values().append_value(&s);
                 }
@@ -4782,8 +4705,20 @@ mod tests {
         assert_eq!(sliced_batch, output_batch);
     }
 
-    #[test]
-    fn test_roundtrip_dense_union_of_dict() {
+    #[rstest]
+    #[case::dense(
+        UnionMode::Dense,
+        Some(vec![0, 1, 0, 2, 1, 3, 4].into()),
+        vec![100, 200],
+        1
+    )]
+    #[case::sparse(UnionMode::Sparse, None, vec![0, 0, 100, 0, 200, 0, 0], 2)]
+    fn test_roundtrip_union_of_dict(
+        #[case] mode: UnionMode,
+        #[case] offsets: Option<ScalarBuffer<i32>>,
+        #[case] int_values: Vec<i32>,
+        #[case] dict_id: i64,
+    ) {
         let values = StringArray::from(vec![Some("alpha"), None, Some("beta"), Some("gamma")]);
         let keys = Int32Array::from_iter_values([0, 0, 1, 2, 3, 0, 2]);
         let dict_array = DictionaryArray::new(keys, Arc::new(values));
@@ -4793,51 +4728,7 @@ mod tests {
             "dict",
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
             true,
-            1,
-            false,
-        ));
-        let int_field = Arc::new(Field::new("int", DataType::Int32, false));
-        let union_fields = UnionFields::try_new(vec![0, 1], vec![dict_field, int_field]).unwrap();
-
-        let types = ScalarBuffer::from(vec![0i8, 0, 1, 0, 1, 0, 0]);
-        let offsets = ScalarBuffer::from(vec![0i32, 1, 0, 2, 1, 3, 4]);
-
-        let int_array = Int32Array::from(vec![100, 200]);
-
-        let union = UnionArray::try_new(
-            union_fields.clone(),
-            types,
-            Some(offsets),
-            vec![Arc::new(dict_array), Arc::new(int_array)],
-        )
-        .unwrap();
-
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "union",
-            DataType::Union(union_fields, UnionMode::Dense),
-            false,
-        )]));
-        let input_batch = RecordBatch::try_new(schema, vec![Arc::new(union)]).unwrap();
-
-        let output_batch = deserialize_file(serialize_file(&input_batch));
-        assert_eq!(input_batch, output_batch);
-
-        let output_batch = deserialize_stream(serialize_stream(&input_batch));
-        assert_eq!(input_batch, output_batch);
-    }
-
-    #[test]
-    fn test_roundtrip_sparse_union_of_dict() {
-        let values = StringArray::from(vec![Some("alpha"), None, Some("beta"), Some("gamma")]);
-        let keys = Int32Array::from_iter_values([0, 0, 1, 2, 3, 0, 2]);
-        let dict_array = DictionaryArray::new(keys, Arc::new(values));
-
-        #[expect(deprecated)]
-        let dict_field = Arc::new(Field::new_dict(
-            "dict",
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-            true,
-            2,
+            dict_id,
             false,
         ));
         let int_field = Arc::new(Field::new("int", DataType::Int32, false));
@@ -4845,19 +4736,19 @@ mod tests {
 
         let types = ScalarBuffer::from(vec![0i8, 0, 1, 0, 1, 0, 0]);
 
-        let int_array = Int32Array::from(vec![0, 0, 100, 0, 200, 0, 0]);
+        let int_array = Int32Array::from(int_values);
 
         let union = UnionArray::try_new(
             union_fields.clone(),
             types,
-            None,
+            offsets,
             vec![Arc::new(dict_array), Arc::new(int_array)],
         )
         .unwrap();
 
         let schema = Arc::new(Schema::new(vec![Field::new(
             "union",
-            DataType::Union(union_fields, UnionMode::Sparse),
+            DataType::Union(union_fields, mode),
             false,
         )]));
         let input_batch = RecordBatch::try_new(schema, vec![Arc::new(union)]).unwrap();

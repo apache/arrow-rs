@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+name: Archery peer build
+description: >-
+  Restore cached Archery integration build artifacts for a language (unless
+  cache-refresh-only is set), or build and cache them on a miss.
+
+inputs:
+  language:
+    description: One of CPP, DOTNET, GO, JAVA, JS, NANOARROW, RUBY or RUST
+    required: true
+  source:
+    description: Location of the language's git checkout
+    required: true
+  paths:
+    description: Space-separated build output paths, absolute or relative to the workspace
+    required: true
+  after-restore:
+    description: Command to run after restoring a cached build
+    default: ''
+  cache-refresh-only:
+    description: Build and cache on a miss, but do not restore an existing cache
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Identify build inputs
+      id: inputs
+      shell: bash
+      env:
+        SOURCE: ${{ inputs.source }}
+        LANGUAGE: ${{ inputs.language }}
+        # The job's environment variables, which the build scripts read.
+        JOB_ENV: ${{ toJSON(env) }}
+      run: |
+        conda run --no-capture-output bash -euo pipefail <<'BASH'
+        {
+          git -c safe.directory='*' -C "$SOURCE" rev-parse HEAD
+          # apache/arrow holds the build scripts.
+          git -c safe.directory='*' rev-parse HEAD
+          sha256sum rust/.github/actions/archery-peer-build/action.yml
+          printf '%s\n' "$JOB_ENV"
+          conda list --explicit
+          dpkg-query -W
+        } > "$RUNNER_TEMP/archery-$LANGUAGE-inputs"
+        echo "::group::$LANGUAGE cache key inputs"
+        cat "$RUNNER_TEMP/archery-$LANGUAGE-inputs"
+        echo "::endgroup::"
+        echo "key=archery-$LANGUAGE-v1-$(sha256sum "$RUNNER_TEMP/archery-$LANGUAGE-inputs" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+        BASH
+
+    - name: Restore cached build
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ runner.temp }}/archery-${{ inputs.language }}.tar
+        # Exact matches only: never accept an older source or build environment.
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
+        lookup-only: ${{ inputs.cache-refresh-only }}
+
+    - name: Restore build
+      if: steps.cache.outputs.cache-hit == 'true' && inputs.cache-refresh-only != 'true'
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        AFTER_RESTORE: ${{ inputs.after-restore }}
+      run: |
+        tar -xPf "$RUNNER_TEMP/archery-$LANGUAGE.tar"
+        conda run --no-capture-output bash -c "${AFTER_RESTORE:-true}"
+
+    - name: Build with upstream's script
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        OUTPUT_PATHS: ${{ inputs.paths }}
+      run: |
+        # Turn every language off, then turn this one back on.
+        for name in CPP DOTNET GO JAVA JS NANOARROW RUBY RUST; do
+          export "ARCHERY_INTEGRATION_WITH_$name=0"
+        done
+        export "ARCHERY_INTEGRATION_WITH_$LANGUAGE=1"
+        conda run --no-capture-output ci/scripts/integration_arrow_build.sh "$PWD" /build
+        tar --exclude=.git -cPf "$RUNNER_TEMP/archery-$LANGUAGE.tar" $OUTPUT_PATHS
+
+    # Only save on main, since PRs can't reuse caches from other PRs.
+    - name: Save build
+      if: (github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ runner.temp }}/archery-${{ inputs.language }}.tar
+        key: ${{ steps.cache.outputs.cache-primary-key }}

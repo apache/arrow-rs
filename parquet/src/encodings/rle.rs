@@ -716,7 +716,7 @@ impl RleDecoder {
             .as_mut()
             .ok_or_else(|| general_err!("bit_reader should be set"))?;
 
-        if let Some(indicator_value) = bit_reader.get_vlq_int() {
+        if let Some(indicator_value) = bit_reader.get_vlq_int()? {
             // fastparquet adds padding to the end of pages. This is not spec-compliant
             // but is handled by the C++ implementation
             // <https://github.com/apache/arrow/blob/8074496cb41bc8ec8fe9fc814ca5576d89a6eb94/cpp/src/arrow/util/rle_encoding.h#L653>
@@ -750,11 +750,39 @@ impl RleDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
     use crate::util::bit_util::ceil;
     use rand::{self, RngExt, SeedableRng, distr::StandardUniform, rng};
 
     const MAX_WIDTH: usize = 32;
+
+    #[test]
+    fn test_rle_decode_corrupt_vlq_header() {
+        // Run header with more than MAX_VLQ_BYTE_LEN bytes must error, not panic
+        let mut data = vec![0xFF; 11];
+        data.push(0x01);
+        let mut decoder = RleDecoder::new(3);
+        let err = decoder.set_data(data.into()).unwrap_err();
+        assert!(err.to_string().contains("VLQ"), "{err}");
+
+        // Run header whose 10th byte overflows 64 bits
+        let mut data = vec![0xFF; 9];
+        data.push(0x7F);
+        let mut decoder = RleDecoder::new(3);
+        let err = decoder.set_data(data.into()).unwrap_err();
+        assert!(err.to_string().contains("VLQ"), "{err}");
+
+        // A valid RLE run followed by a corrupt run header: error surfaces
+        // from get_batch rather than being treated as end of data
+        let mut data = vec![0x08, 0x05]; // RLE run: 4 x value 5
+        data.extend(std::iter::repeat_n(0x80, 16));
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(data.into()).unwrap();
+        let mut buffer = vec![0; 8];
+        let err = decoder.get_batch::<i32>(&mut buffer).unwrap_err();
+        assert!(err.to_string().contains("VLQ"), "{err}");
+    }
 
     #[test]
     fn test_rle_decode_int32() {
@@ -789,46 +817,44 @@ mod tests {
         assert_eq!(buffer, expected);
     }
 
-    #[test]
-    fn test_skip_and_count() {
-        for width in [0, 1, 2, 15, 64] {
-            let max = if width == 64 {
-                u64::MAX
-            } else {
-                (1_u64 << width) - 1
-            };
-            let values: Vec<u64> = std::iter::repeat_n(0, 1024)
-                .chain((0..128).map(|i| i & max))
-                .chain(std::iter::repeat_n(max, 2056))
-                .collect();
-            let mut encoder = RleEncoder::new(width, 1024);
-            for &value in &values {
-                encoder.put(value);
-            }
-            let data = Bytes::from(encoder.consume());
-            for value in [0, max] {
-                for prefix in [0, 1, 1023, 1024, 1027, 1152] {
-                    for requested in [0, 1, 7, 1024, usize::MAX] {
-                        let mut decoder = RleDecoder::new(width);
-                        decoder.set_data(data.clone()).unwrap();
-                        let mut read = vec![0; prefix];
-                        assert_eq!(decoder.get_batch(&mut read).unwrap(), prefix);
-                        assert_eq!(read, values[..prefix]);
-                        let skipped = requested.min(values.len() - prefix);
-                        let count = values[prefix..prefix + skipped]
-                            .iter()
-                            .filter(|&&v| v == value)
-                            .count();
-                        assert_eq!(
-                            decoder.skip_and_count(requested, value).unwrap(),
-                            (count, skipped),
-                            "width={width}, value={value}, prefix={prefix}, requested={requested}"
-                        );
-                        let mut rest = vec![0; values.len() - prefix - skipped];
-                        assert_eq!(decoder.get_batch(&mut rest).unwrap(), rest.len());
-                        assert_eq!(rest, values[prefix + skipped..]);
-                        assert_eq!(decoder.skip_and_count(1, value).unwrap(), (0, 0));
-                    }
+    #[rstest]
+    fn test_skip_and_count(#[values(0, 1, 2, 15, 64)] width: u8) {
+        let max = if width == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << width) - 1
+        };
+        let values: Vec<u64> = std::iter::repeat_n(0, 1024)
+            .chain((0..128).map(|i| i & max))
+            .chain(std::iter::repeat_n(max, 2056))
+            .collect();
+        let mut encoder = RleEncoder::new(width, 1024);
+        for &value in &values {
+            encoder.put(value);
+        }
+        let data = Bytes::from(encoder.consume());
+        for value in [0, max] {
+            for prefix in [0, 1, 1023, 1024, 1027, 1152] {
+                for requested in [0, 1, 7, 1024, usize::MAX] {
+                    let mut decoder = RleDecoder::new(width);
+                    decoder.set_data(data.clone()).unwrap();
+                    let mut read = vec![0; prefix];
+                    assert_eq!(decoder.get_batch(&mut read).unwrap(), prefix);
+                    assert_eq!(read, values[..prefix]);
+                    let skipped = requested.min(values.len() - prefix);
+                    let count = values[prefix..prefix + skipped]
+                        .iter()
+                        .filter(|&&v| v == value)
+                        .count();
+                    assert_eq!(
+                        decoder.skip_and_count(requested, value).unwrap(),
+                        (count, skipped),
+                        "width={width}, value={value}, prefix={prefix}, requested={requested}"
+                    );
+                    let mut rest = vec![0; values.len() - prefix - skipped];
+                    assert_eq!(decoder.get_batch(&mut rest).unwrap(), rest.len());
+                    assert_eq!(rest, values[prefix + skipped..]);
+                    assert_eq!(decoder.skip_and_count(1, value).unwrap(), (0, 0));
                 }
             }
         }

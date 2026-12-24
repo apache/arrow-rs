@@ -43,6 +43,20 @@ pub enum ParquetError {
     /// Returned when a function needs more data to complete properly.
     /// The `Range<u64>` indicates the range of bytes that are needed.
     NeedMoreDataRange(std::ops::Range<u64>),
+    /// A `DELTA_BINARY_PACKED` miniblock uses more bits per value than its integer type has.
+    InvalidDeltaBitWidth {
+        /// The bit width the miniblock declares.
+        actual: usize,
+        /// The bit width of the integer type, 32 or 64.
+        maximum: usize,
+    },
+    /// A `DELTA_BINARY_PACKED` minimum delta does not fit its integer type.
+    InvalidDeltaMinDelta {
+        /// The minimum delta stored in the block.
+        actual: i64,
+        /// The bit width of the integer type, 32 or 64.
+        bit_width: usize,
+    },
 }
 
 impl std::fmt::Display for ParquetError {
@@ -62,6 +76,13 @@ impl std::fmt::Display for ParquetError {
             ParquetError::NeedMoreData(needed) => write!(fmt, "NeedMoreData: {needed}"),
             ParquetError::NeedMoreDataRange(range) => {
                 write!(fmt, "NeedMoreDataRange: {}..{}", range.start, range.end)
+            }
+            ParquetError::InvalidDeltaBitWidth { actual, maximum } => write!(
+                fmt,
+                "Parquet error: Invalid delta bit width {actual} which is larger than expected {maximum}"
+            ),
+            ParquetError::InvalidDeltaMinDelta { .. } => {
+                write!(fmt, "Parquet error: 'min_delta' too large")
             }
         }
     }
@@ -186,7 +207,11 @@ macro_rules! arrow_err {
 #[cfg(feature = "arrow")]
 impl From<ParquetError> for ArrowError {
     fn from(p: ParquetError) -> Self {
-        Self::ParquetError(format!("{p}"))
+        match p {
+            p @ (ParquetError::InvalidDeltaBitWidth { .. }
+            | ParquetError::InvalidDeltaMinDelta { .. }) => Self::ExternalError(Box::new(p)),
+            other => Self::ParquetError(format!("{other}")),
+        }
     }
 }
 
@@ -209,5 +234,49 @@ mod tests {
             "NYI: not yet: 1"
         );
         assert_eq!(eof_err!("eof at {actual}").to_string(), "EOF: eof at 2");
+    }
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn delta_errors_keep_their_type_through_arrow() {
+        fn source(err: &ArrowError) -> Option<&ParquetError> {
+            match err {
+                ArrowError::ExternalError(source) => source.downcast_ref(),
+                _ => None,
+            }
+        }
+
+        let bit_width = ArrowError::from(ParquetError::InvalidDeltaBitWidth {
+            actual: 33,
+            maximum: 32,
+        });
+        assert!(
+            matches!(
+                source(&bit_width),
+                Some(ParquetError::InvalidDeltaBitWidth {
+                    actual: 33,
+                    maximum: 32
+                })
+            ),
+            "{bit_width:?}"
+        );
+
+        let min_delta = ArrowError::from(ParquetError::InvalidDeltaMinDelta {
+            actual: i64::MAX,
+            bit_width: 32,
+        });
+        assert!(
+            matches!(
+                source(&min_delta),
+                Some(ParquetError::InvalidDeltaMinDelta {
+                    actual: i64::MAX,
+                    bit_width: 32
+                })
+            ),
+            "{min_delta:?}"
+        );
+
+        let other = ArrowError::from(general_err!("something else"));
+        assert!(matches!(other, ArrowError::ParquetError(_)), "{other:?}");
     }
 }

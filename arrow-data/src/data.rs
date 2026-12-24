@@ -595,9 +595,13 @@ impl ArrayData {
     ///
     /// This is approximately the number of bytes if a new
     /// [`ArrayData`] was formed by creating new [`Buffer`]s with
-    /// exactly the data needed. For variadic layouts, this includes the full
-    /// capacity of every variadic buffer retained by a zero-copy slice, without
-    /// inspecting which buffers or ranges are referenced by the slice.
+    /// exactly the data needed. For [lists](DataType::List), [large lists](DataType::LargeList)
+    /// and [maps](DataType::Map), only the child values between the first
+    /// and last offsets of the slice are counted.
+    ///
+    /// For variadic layouts, this includes the full capacity of every variadic
+    /// buffer retained by a zero-copy slice, without inspecting which buffers
+    /// or ranges are referenced by the slice.
     ///
     /// For example, a [`DataType::Int64`] with `100` elements,
     /// [`Self::get_slice_memory_size`] would return `100 * 8 = 800`. If
@@ -605,6 +609,11 @@ impl ArrayData {
     /// first `20` elements, then [`Self::get_slice_memory_size`] on the
     /// sliced [`ArrayData`] would return `20 * 8 = 160`.
     pub fn get_slice_memory_size(&self) -> Result<usize, ArrowError> {
+        self.get_range_memory_size(0..self.len)
+    }
+
+    // Pass logical ranges down the tree to avoid slicing or cloning child arrays.
+    fn get_range_memory_size(&self, range: Range<usize>) -> Result<usize, ArrowError> {
         let mut result: usize = 0;
         let layout = layout(&self.data_type);
 
@@ -620,8 +629,8 @@ impl ArrayData {
                         | DataType::LargeBinary
                         | DataType::List(_)
                         | DataType::LargeList(_)
-                        | DataType::Map(_, _) => self.len + 1,
-                        _ => self.len,
+                        | DataType::Map(_, _) => range.len() + 1,
+                        _ => range.len(),
                     };
                     let buffer_size = len.checked_mul(*byte_width).ok_or_else(|| {
                         ArrowError::ComputeError(
@@ -631,14 +640,10 @@ impl ArrayData {
                     result += buffer_size;
                 }
                 BufferSpec::VariableWidth => {
-                    let buffer_len = match self.data_type {
-                        DataType::Utf8 | DataType::Binary => {
-                            let offsets = self.typed_offsets::<i32>()?;
-                            (offsets[self.len] - offsets[0]) as usize
-                        }
+                    let bytes = match self.data_type {
+                        DataType::Utf8 | DataType::Binary => self.value_range::<i32>(&range)?,
                         DataType::LargeUtf8 | DataType::LargeBinary => {
-                            let offsets = self.typed_offsets::<i64>()?;
-                            (offsets[self.len] - offsets[0]) as usize
+                            self.value_range::<i64>(&range)?
                         }
                         _ => {
                             return Err(ArrowError::NotYetImplemented(format!(
@@ -647,10 +652,10 @@ impl ArrayData {
                             )));
                         }
                     };
-                    result += buffer_len;
+                    result += bytes.len();
                 }
                 BufferSpec::BitMap => {
-                    let buffer_size = bit_util::ceil(self.len, 8);
+                    let buffer_size = bit_util::ceil(range.len(), 8);
                     result += buffer_size;
                 }
                 BufferSpec::AlwaysNull => {
@@ -667,13 +672,35 @@ impl ArrayData {
         }
 
         if self.nulls().is_some() {
-            result += bit_util::ceil(self.len, 8);
+            result += bit_util::ceil(range.len(), 8);
         }
 
         for child in &self.child_data {
-            result += child.get_slice_memory_size()?;
+            let child_range = match self.data_type {
+                DataType::List(_) | DataType::Map(_, _) => self.value_range::<i32>(&range)?,
+                DataType::LargeList(_) => self.value_range::<i64>(&range)?,
+                DataType::Struct(_) => self.offset + range.start..self.offset + range.end,
+                DataType::FixedSizeList(_, width) => {
+                    let width = width as usize;
+                    (self.offset + range.start) * width..(self.offset + range.end) * width
+                }
+                _ => 0..child.len,
+            };
+            result += child.get_range_memory_size(child_range)?;
         }
         Ok(result)
+    }
+
+    fn value_range<T: ArrowNativeType + num_traits::Num>(
+        &self,
+        range: &Range<usize>,
+    ) -> Result<Range<usize>, ArrowError> {
+        // An empty array may have no offsets.
+        if range.is_empty() {
+            return Ok(0..0);
+        }
+        let offsets = self.typed_offsets::<T>()?;
+        Ok(offsets[range.start].as_usize()..offsets[range.end].as_usize())
     }
 
     /// Returns the total number of bytes of memory occupied
@@ -1575,11 +1602,19 @@ impl ArrayData {
                 let child = &self.child_data[0];
                 if !field.is_nullable() {
                     let element_len = *len as usize;
-                    let child_nulls = child.nulls().map(|nulls| {
-                        nulls.slice(self.offset * element_len, self.len * element_len)
-                    });
-                    let expanded = self.nulls.as_ref().map(|nulls| nulls.expand(element_len));
-                    self.validate_non_nullable(expanded.as_ref(), child, child_nulls.as_ref())?;
+                    let child_nulls = child
+                        .nulls()
+                        .map(|nulls| nulls.slice(self.offset * element_len, self.len * element_len))
+                        .filter(|nulls| nulls.null_count() != 0);
+                    if let Some(child_nulls) = child_nulls {
+                        let expanded = self
+                            .nulls
+                            .as_ref()
+                            .map(|nulls| nulls.try_expand(element_len))
+                            .transpose()
+                            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                        self.validate_non_nullable(expanded.as_ref(), child, Some(&child_nulls))?;
+                    }
                 }
             }
             DataType::Struct(fields) => {
@@ -3307,6 +3342,69 @@ mod tests {
         let string_data_slice = string_data.slice(1, 2);
         assert!(string_data_slice.ptr_eq(&string_data_slice));
         assert!(!string_data_slice.ptr_eq(&string_data))
+    }
+
+    #[test]
+    fn test_slice_memory_size_nested_lists() {
+        let lists = ArrayData::builder(DataType::new_list(DataType::Int32, false))
+            .len(4)
+            .offset(1)
+            .add_buffer(Buffer::from_slice_ref([0_i32, 1, 3, 3, 6, 10]))
+            .add_child_data(valid_non_nullable_int32_array_data(10))
+            .build()
+            .unwrap();
+        // An empty list has two offsets and no values.
+        assert_eq!(lists.slice(1, 1).get_slice_memory_size().unwrap(), 8);
+
+        let outer = ArrayData::builder(DataType::new_large_list(lists.data_type().clone(), false))
+            .len(3)
+            .add_buffer(Buffer::from_slice_ref([0_i64, 1, 3, 4]))
+            .add_child_data(lists)
+            .build()
+            .unwrap();
+        // The middle row spans two lists, containing three i32 values in total.
+        assert_eq!(
+            outer.slice(1, 1).get_slice_memory_size().unwrap(),
+            2 * 8 + 3 * 4 + 3 * 4
+        );
+    }
+
+    #[test]
+    fn test_slice_memory_size_map() {
+        let values = ArrayData::builder(DataType::new_fixed_size_list(DataType::Int32, 2, false))
+            .len(6)
+            .add_child_data(valid_non_nullable_int32_array_data(12))
+            .build()
+            .unwrap();
+        let entries = ArrayData::builder(DataType::Struct(Fields::from(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("value", values.data_type().clone(), false),
+        ])))
+        .len(6)
+        .add_child_data(valid_non_nullable_int32_array_data(6))
+        .add_child_data(values)
+        .build()
+        .unwrap();
+        let field = Field::new("entries", entries.data_type().clone(), false);
+        let map = ArrayData::builder(DataType::Map(field.into(), false))
+            .len(3)
+            .add_buffer(Buffer::from_slice_ref([0_i32, 1, 3, 6]))
+            .add_child_data(entries)
+            .build()
+            .unwrap();
+        // Two offsets, two keys and two pairs of i32 values.
+        assert_eq!(map.slice(1, 1).get_slice_memory_size().unwrap(), 32);
+        assert_eq!(map.slice(3, 0).get_slice_memory_size().unwrap(), 4);
+    }
+
+    #[test]
+    fn test_slice_memory_size_empty_offsets() {
+        let empty = ArrayData::builder(DataType::new_list(DataType::Int32, false))
+            .add_buffer(Buffer::from_vec(Vec::<i32>::new()))
+            .add_child_data(valid_non_nullable_int32_array_data(0))
+            .build()
+            .unwrap();
+        assert_eq!(empty.get_slice_memory_size().unwrap(), 4);
     }
 
     #[test]

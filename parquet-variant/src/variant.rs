@@ -24,6 +24,7 @@ use arrow_schema::ArrowError;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 
 mod decimal;
+mod equivalence;
 mod list;
 mod metadata;
 mod object;
@@ -1908,8 +1909,6 @@ mod tests {
 
     #[test]
     fn test_variant_all_subtypes_debug() {
-        use crate::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         // Create a root object that contains one of every variant subtype

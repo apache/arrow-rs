@@ -32,8 +32,8 @@ prost = { version = "0.14.1", default-features = false, features = ["derive"] }
 # For Timestamp type
 prost-types = { version = "0.14.1", default-features = false }
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt", "rt-multi-thread"], optional = true }
-tonic = { version = "=0.14.9", default-features = false, features = ["transport", "codegen", "router"] }
-tonic-prost = { version = "=0.14.9", default-features = false }
+tonic = { version = "=0.14.11", default-features = false, features = ["transport", "codegen", "router"] }
+tonic-prost = { version = "=0.14.11", default-features = false }
 tonic-reflection = { version = "0.14.9", default-features = false, features = ["server"], optional = true }
 
 # CLI-related dependencies
@@ -67,6 +67,7 @@ http = "1.1.0"
 http-body = "1.0.0"
 hyper-util = "0.1"
 pin-project-lite = "0.2"
+rstest = { workspace = true }
 tempfile = "3.3"
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["net"] }

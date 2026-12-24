@@ -123,10 +123,10 @@ pub(crate) fn decode_dictionary_page(
     };
     let num_values = num_values as usize;
 
-    // The dictionary page is always PLAIN-encoded, regardless of what the
-    // data pages' encoding is (RLE_DICTIONARY/PLAIN_DICTIONARY only describe
-    // how *data* pages reference the dictionary by index).
-    if encoding != Encoding::PLAIN {
+    // Dictionary values are always PLAIN-encoded. Older writers, such as
+    // parquet-cpp 1.x, label the page with the deprecated PLAIN_DICTIONARY
+    // instead, which the column reader also accepts.
+    if !matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) {
         return Err(ParquetError::General(format!(
             "Dictionary page encoding must be PLAIN, got {encoding:?}"
         )));
@@ -179,6 +179,12 @@ mod tests {
     use super::*;
     use crate::arrow::ArrowWriter;
     use crate::basic::Encoding;
+    #[cfg(feature = "encryption")]
+    use crate::encryption::decrypt::FileDecryptionProperties;
+    #[cfg(feature = "encryption")]
+    use crate::encryption::encrypt::FileEncryptionProperties;
+    #[cfg(feature = "encryption")]
+    use crate::file::metadata::ParquetMetaDataBuilder;
     use crate::file::metadata::ParquetMetaDataReader;
     use crate::file::properties::WriterProperties;
     use crate::file::reader::{ChunkReader, FileReader, SerializedFileReader};
@@ -304,6 +310,18 @@ mod tests {
     }
 
     #[test]
+    fn decode_dictionary_page_accepts_plain_dictionary_encoding() {
+        let data = write_dictionary_encoded_strings(&["alpha", "beta", "alpha"]);
+        let (buffer, metadata) = dictionary_page_with_header_change(&data, |header| {
+            header.dictionary_page_header.as_mut().unwrap().encoding = Encoding::PLAIN_DICTIONARY;
+        });
+        let array = decode_dictionary_page(buffer, &metadata, 0, 0).unwrap();
+        let array = array.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let decoded: Vec<&[u8]> = array.iter().map(|v| v.unwrap()).collect();
+        assert_eq!(decoded, [b"alpha".as_slice(), b"beta".as_slice()]);
+    }
+
+    #[test]
     fn decode_dictionary_page_rejects_non_byte_array() {
         let schema = Arc::new(Schema::new(vec![Field::new("i", ArrowType::Int32, false)]));
         let array = Arc::new(arrow_array::Int32Array::from(vec![1, 2, 3]));
@@ -343,8 +361,6 @@ mod tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn read_column_dictionary_round_trips_with_encryption() {
-        use crate::encryption::decrypt::FileDecryptionProperties;
-        use crate::encryption::encrypt::FileEncryptionProperties;
         const FOOTER_KEY: &[u8] = b"0123456789012345";
 
         let distinct_values = ["alpha", "beta", "gamma"];
@@ -388,10 +404,6 @@ mod tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn read_column_dictionary_uses_file_ordinal_after_filtering() {
-        use crate::encryption::decrypt::FileDecryptionProperties;
-        use crate::encryption::encrypt::FileEncryptionProperties;
-        use crate::file::metadata::ParquetMetaDataBuilder;
-
         const FOOTER_KEY: &[u8] = b"0123456789012345";
         let schema = Arc::new(Schema::new(vec![Field::new("s", ArrowType::Utf8, false)]));
         let props = WriterProperties::builder()
@@ -452,8 +464,6 @@ mod tests {
 
     #[test]
     fn read_column_dictionary_returns_none_without_dictionary_page() {
-        use crate::file::metadata::ParquetMetaDataReader;
-
         let schema = Arc::new(Schema::new(vec![Field::new("s", ArrowType::Utf8, false)]));
         let array = Arc::new(StringArray::from_iter_values(["a", "b", "c"]));
         let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
