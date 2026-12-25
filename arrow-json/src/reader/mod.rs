@@ -152,6 +152,7 @@ use crate::reader::binary_array::{
 };
 use crate::reader::boolean_array::BooleanArrayDecoder;
 use crate::reader::decimal_array::DecimalArrayDecoder;
+use crate::reader::dictionary_array::DictionaryArrayDecoder;
 use crate::reader::list_array::{
     FixedSizeListArrayDecoder, ListArrayDecoder, ListViewArrayDecoder,
 };
@@ -174,6 +175,7 @@ pub use value_iter::ValueIter;
 mod binary_array;
 mod boolean_array;
 mod decimal_array;
+mod dictionary_array;
 mod list_array;
 mod map_array;
 mod null_array;
@@ -1206,6 +1208,10 @@ fn make_builtin_decoder(
             DataType::Int64 => Ok(Box::new(RunEndEncodedArrayDecoder::<Int64Type>::new(ctx, data_type, is_nullable)?)),
             d => unreachable!("unsupported run end index type: {d}"),
         },
+         DataType::Dictionary(ref k, _) => match k.as_ref() {
+            DataType::UInt8 => Ok(Box::new(DictionaryArrayDecoder::<UInt8Type>::new(ctx, field, is_nullable)?)),
+            _ => Err(ArrowError::JsonError(format!("Unsupported dictionary key type in {data_type}"))),
+         }
         _ => Err(ArrowError::NotYetImplemented(format!("Support for {data_type} in JSON reader")))
     }
 }
@@ -4259,6 +4265,7 @@ mod tests {
             true,
         )]));
         let batches = do_read(buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
 
         let dict = batches[0].column(0).as_dictionary::<UInt8Type>();
         assert_eq!(dict.len(), 5);
