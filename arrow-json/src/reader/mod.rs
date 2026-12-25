@@ -4239,6 +4239,38 @@ mod tests {
         assert_eq!(run_array.run_ends().values(), &[1, 2, 3]);
     }
 
+    fn dict_type(key: DataType, value: DataType) -> DataType {
+        DataType::Dictionary(Box::new(key), Box::new(value))
+    }
+
+    #[test]
+    fn test_dictionary_string() {
+        let buf = r#"
+        {"a": "x"}
+        {"a": "y"}
+        {"a": null}
+        {}
+        {"a": "x"}
+        "#;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::UInt8, DataType::Utf8),
+            true,
+        )]));
+        let batches = do_read(buf, 1024, false, false, schema);
+
+        let dict = batches[0].column(0).as_dictionary::<UInt8Type>();
+        assert_eq!(dict.len(), 5);
+
+        assert_eq!(
+            dict.keys(),
+            &arrow_array::UInt8Array::from(vec![Some(0), Some(1), None, None, Some(0)])
+        );
+        let values = dict.values().as_string::<i32>();
+        assert_eq!(values, &StringArray::from(vec!["x", "y"]));
+    }
+
     #[test]
     fn test_read_run_end_encoded_int16_run_ends() {
         let buf = r#"
