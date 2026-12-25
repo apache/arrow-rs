@@ -2490,6 +2490,55 @@ mod test {
     }
 
     #[test]
+    fn test_nullable_int_to_long_logical_types() {
+        let schema = ApacheSchema::parse_str(
+            r#"{"type":"record","name":"Root","fields":[
+                {"name":"value","type":["null","int"]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ApacheWriter::new(&schema, &mut bytes).unwrap();
+            for value in [
+                AvroValue::Union(1, Box::new(AvroValue::Int(1000))),
+                AvroValue::Union(0, Box::new(AvroValue::Null)),
+                AvroValue::Union(1, Box::new(AvroValue::Int(-5))),
+            ] {
+                writer
+                    .append_value(AvroValue::Record(vec![("value".into(), value)]))
+                    .unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        for logical_type in [
+            "time-micros",
+            "timestamp-millis",
+            "timestamp-micros",
+            "timestamp-nanos",
+            "local-timestamp-millis",
+            "local-timestamp-micros",
+            "local-timestamp-nanos",
+        ] {
+            let reader_schema = AvroSchema::new(format!(
+                r#"{{"type":"record","name":"Root","fields":[
+                    {{"name":"value","type":["null",{{"type":"long","logicalType":"{logical_type}"}}]}}
+                ]}}"#
+            ));
+            let mut reader = ReaderBuilder::new()
+                .with_reader_schema(reader_schema)
+                .build(Cursor::new(&bytes))
+                .unwrap();
+            let batch = reader.next().unwrap().unwrap();
+            let data = batch.column(0).to_data().into_builder();
+            let values = Int64Array::from(data.data_type(DataType::Int64).build().unwrap());
+            let expected = Int64Array::from(vec![Some(1000), None, Some(-5)]);
+            assert_eq!(values, expected, "{logical_type}");
+        }
+    }
+
+    #[test]
     // TODO: avoid requiring snappy for this file
     #[cfg(feature = "snappy")]
     fn test_alltypes_illegal_promotion_bool_to_double_errors() {

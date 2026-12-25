@@ -1475,7 +1475,31 @@ impl Decoder {
         }
         match promotion {
             Promotion::Direct => self.decode(buf),
-            Promotion::IntToLong => promote_numeric_to!(Int64, get_int, i64),
+            Promotion::IntToLong => match self {
+                Self::Int64(values)
+                | Self::TimeMicros(values)
+                | Self::TimestampMillis(_, values)
+                | Self::TimestampMicros(_, values)
+                | Self::TimestampNanos(_, values) => {
+                    values.push(i64::from(buf.get_int()?));
+                    Ok(())
+                }
+                #[cfg(feature = "avro_custom_types")]
+                Self::DurationSecond(values)
+                | Self::DurationMillisecond(values)
+                | Self::DurationMicrosecond(values)
+                | Self::DurationNanosecond(values)
+                | Self::Date64(values)
+                | Self::TimeNanos(values)
+                | Self::TimestampSecs(_, values) => {
+                    values.push(i64::from(buf.get_int()?));
+                    Ok(())
+                }
+                other => Err(AvroError::ParseError(format!(
+                    "Promotion {promotion} target mismatch: expected a long type, got {}",
+                    <Self as ::std::convert::AsRef<str>>::as_ref(other)
+                ))),
+            },
             Promotion::IntToFloat => promote_numeric_to!(Float32, get_int, f32),
             Promotion::IntToDouble => promote_numeric_to!(Float64, get_int, f64),
             Promotion::LongToFloat => promote_numeric_to!(Float32, get_long, f32),
