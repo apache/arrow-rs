@@ -2776,13 +2776,22 @@ mod tests {
     /// `DELTA_BINARY_PACKED` layout emitted by DuckDB when values span the full
     /// 32-bit integer range.
     fn encode_non_wrapping_i32_delta_binary_packed(values: &[i32]) -> Bytes {
-        const BLOCK_SIZE: usize = 128;
-        const MINI_BLOCKS: usize = 4;
-        const VALUES_PER_MINI_BLOCK: usize = BLOCK_SIZE / MINI_BLOCKS;
+        encode_non_wrapping_i32_delta_binary_packed_with_layout(values, 128, 4)
+    }
+
+    fn encode_non_wrapping_i32_delta_binary_packed_with_layout(
+        values: &[i32],
+        block_size: usize,
+        mini_blocks: usize,
+    ) -> Bytes {
+        debug_assert!(block_size.is_multiple_of(128));
+        debug_assert!(mini_blocks > 0 && block_size.is_multiple_of(mini_blocks));
+        let values_per_mini_block = block_size / mini_blocks;
+        debug_assert!(values_per_mini_block.is_multiple_of(32));
 
         let mut writer = BitWriter::new(256);
-        writer.put_vlq_int(BLOCK_SIZE as u64);
-        writer.put_vlq_int(MINI_BLOCKS as u64);
+        writer.put_vlq_int(block_size as u64);
+        writer.put_vlq_int(mini_blocks as u64);
         writer.put_vlq_int(values.len() as u64);
         writer.put_zigzag_vlq_int(values.first().copied().unwrap_or(0) as i64);
 
@@ -2792,12 +2801,12 @@ mod tests {
                 .map(|w| (w[1] as i64) - (w[0] as i64))
                 .collect();
 
-            for block in deltas.chunks(BLOCK_SIZE) {
+            for block in deltas.chunks(block_size) {
                 let min_delta = block.iter().copied().min().unwrap();
                 writer.put_zigzag_vlq_int(min_delta);
 
-                let mut bit_widths = [0_u8; MINI_BLOCKS];
-                for (mb_idx, mb) in block.chunks(VALUES_PER_MINI_BLOCK).enumerate() {
+                let mut bit_widths = vec![0_u8; mini_blocks];
+                for (mb_idx, mb) in block.chunks(values_per_mini_block).enumerate() {
                     let max_residual = mb
                         .iter()
                         .map(|&d| (d - min_delta) as u64)
@@ -2805,11 +2814,11 @@ mod tests {
                         .unwrap_or(0);
                     bit_widths[mb_idx] = (64 - max_residual.leading_zeros()) as u8;
                 }
-                for bw in bit_widths {
+                for &bw in &bit_widths {
                     writer.put_aligned(bw, 1);
                 }
 
-                for (mb_idx, mb) in block.chunks(VALUES_PER_MINI_BLOCK).enumerate() {
+                for (mb_idx, mb) in block.chunks(values_per_mini_block).enumerate() {
                     let bw = bit_widths[mb_idx] as usize;
                     if bw == 0 {
                         continue;
@@ -2817,7 +2826,7 @@ mod tests {
                     for &d in mb {
                         writer.put_value((d - min_delta) as u64, bw);
                     }
-                    for _ in mb.len()..VALUES_PER_MINI_BLOCK {
+                    for _ in mb.len()..values_per_mini_block {
                         writer.put_value(0, bw);
                     }
                     writer.flush_buffer();
@@ -2840,7 +2849,7 @@ mod tests {
             // Both wide min_delta (-4294967295) AND 33-bit residual (2^33 - 2)
             vec![i32::MAX, i32::MIN, i32::MAX],
             vec![i32::MIN, i32::MAX, i32::MIN],
-            // Multi-miniblock (> 64 values) alternating extremes to exercise 64-value chunking
+            // Multi-block (> 128 deltas) alternating extremes
             (0..150)
                 .map(|i| match i % 3 {
                     0 => 0,
@@ -2901,5 +2910,30 @@ mod tests {
         let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
         decoder.set_data(truncated, 3).unwrap();
         assert!(decoder.skip(3).is_err());
+    }
+
+    #[test]
+    fn test_delta_bit_packed_non_wrapping_i32_wide_mini_block() {
+        // A 128-value mini-block makes read_deltas process the buffer in
+        // 64-value chunks and exercises u64 bit unpacking for 33-bit residuals.
+        let expected: Vec<i32> = (0..140)
+            .map(|i| if i % 2 == 0 { i32::MAX } else { i32::MIN })
+            .collect();
+        let encoded = encode_non_wrapping_i32_delta_binary_packed_with_layout(&expected, 128, 1);
+
+        let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
+        decoder.set_data(encoded.clone(), expected.len()).unwrap();
+        let mut actual = vec![0; expected.len()];
+        assert_eq!(decoder.get(&mut actual).unwrap(), expected.len());
+        assert_eq!(actual, expected);
+
+        for skip_n in [0, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+            let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
+            decoder.set_data(encoded.clone(), expected.len()).unwrap();
+            assert_eq!(decoder.skip(skip_n).unwrap(), skip_n);
+            let mut rest = vec![0; expected.len() - skip_n];
+            assert_eq!(decoder.get(&mut rest).unwrap(), rest.len());
+            assert_eq!(rest, expected[skip_n..]);
+        }
     }
 }
