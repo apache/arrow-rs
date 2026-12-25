@@ -699,7 +699,7 @@ impl<'a> StructVariantToArrowRowBuilder<'a> {
 
 /// Builder for converting variant values into a [`UnionArray`].
 ///
-/// Each value is dispatched to the union field that most exactly represents its runtime type
+/// Each value is dispatched to the union field that most exactly represents its canonical type
 /// (see [`union_child_rank`]), with ties broken by declaration order. Unions have no top-level
 /// null buffer, so null rows -- and, in safe mode, values no field can represent -- become a
 /// null in the [`DataType::Null`] child if the union declares one, otherwise in the first child.
@@ -778,7 +778,8 @@ impl<'a> UnionVariantToArrowRowBuilder<'a> {
             self.append_null()?;
             return Ok(false);
         }
-        match self.select_child(value) {
+        // Rank by canonical value and let the child convert the original value.
+        match self.select_child(&value.canonical_primitive()) {
             Some(index) => self.append_to_child(index, Some(value)),
             None if self.cast_options.safe => {
                 self.append_null()?;
@@ -856,10 +857,8 @@ impl<'a> UnionVariantToArrowRowBuilder<'a> {
     }
 }
 
-/// Ranks how exactly a union child of type `data_type` can represent a variant value's runtime
-/// type: 0 is the value's natural Arrow type, higher ranks are lossless widenings, and `None`
-/// means the child cannot represent the value losslessly. Every pair admitted here must be
-/// convertible by the corresponding row builder.
+/// Ranks a union child against the value's canonical type. Rank 0 is the natural Arrow type,
+/// followed by widenings and an exact decimal fallback for integers.
 fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8> {
     use DataType::*;
     let rank = match (value, data_type) {
@@ -878,18 +877,23 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
         (Variant::Int32(_), Int32) => 0,
         (Variant::Int32(_), Int64) => 1,
         (Variant::Int64(_), Int64) => 0,
+        (Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_), dt)
+            if dt.is_decimal() =>
+        {
+            4
+        }
         (Variant::Float(_), Float32) => 0,
         (Variant::Float(_), Float64) => 1,
         (Variant::Double(_), Float64) => 0,
-        (Variant::Decimal4(_), Decimal32(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal4(_), Decimal64(..)) if variant_fits_decimal(value, data_type) => 1,
-        (Variant::Decimal4(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 2,
-        (Variant::Decimal4(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 3,
-        (Variant::Decimal8(_), Decimal64(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal8(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 1,
-        (Variant::Decimal8(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 2,
-        (Variant::Decimal16(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal16(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 1,
+        (Variant::Decimal4(_), Decimal32(..)) => 0,
+        (Variant::Decimal4(_), Decimal64(..)) => 1,
+        (Variant::Decimal4(_), Decimal128(..)) => 2,
+        (Variant::Decimal4(_), Decimal256(..)) => 3,
+        (Variant::Decimal8(_), Decimal64(..)) => 0,
+        (Variant::Decimal8(_), Decimal128(..)) => 1,
+        (Variant::Decimal8(_), Decimal256(..)) => 2,
+        (Variant::Decimal16(_), Decimal128(..)) => 0,
+        (Variant::Decimal16(_), Decimal256(..)) => 1,
         (Variant::Date(_), Date32) => 0,
         (Variant::Date(_), Date64) => 1,
         (Variant::TimestampMicros(_), Timestamp(TimeUnit::Microsecond, Some(_))) => 0,
@@ -912,29 +916,32 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
         (Variant::List(_), LargeListView(_)) => 3,
         _ => return None,
     };
-    Some(rank)
+    match *data_type {
+        Decimal32(precision, scale)
+        | Decimal64(precision, scale)
+        | Decimal128(precision, scale)
+        | Decimal256(precision, scale) => {
+            variant_fits_decimal(value, precision, scale).then_some(rank)
+        }
+        _ => Some(rank),
+    }
 }
 
-fn variant_fits_decimal(value: &Variant<'_, '_>, data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Decimal32(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal32Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal64(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal64Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal128(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal128Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal256(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal256Type>(value, *precision, *scale)
-                .is_some()
-        }
-        _ => false,
+fn variant_fits_decimal(value: &Variant<'_, '_>, precision: u8, scale: i8) -> bool {
+    let Some(decimal) = value.as_decimal16() else {
+        return false;
+    };
+    let unscaled = decimal.integer();
+    if unscaled == 0 {
+        return true;
     }
+    let shift = i16::from(scale) - i16::from(decimal.scale());
+    let digits = unscaled.unsigned_abs().ilog10() as i16 + 1;
+    digits + shift <= i16::from(precision)
+        && (shift >= 0
+            || 10_i128
+                .checked_pow(u32::from(shift.unsigned_abs()))
+                .is_some_and(|divisor| unscaled % divisor == 0))
 }
 
 /// Builder for converting variant objects into Arrow `MapArray`s.
