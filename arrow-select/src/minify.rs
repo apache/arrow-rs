@@ -1830,6 +1830,14 @@ mod tests {
         data.child_data().iter().for_each(|c| pointers(c, out));
     }
 
+    /// Asserts that `a` and `b` reference the same buffer start pointers.
+    fn assert_same_buffers(a: &ArrayData, b: &ArrayData) {
+        let (mut pa, mut pb) = (vec![], vec![]);
+        pointers(a, &mut pa);
+        pointers(b, &mut pb);
+        assert_eq!(pa, pb);
+    }
+
     fn nulls_every(k: usize) -> NullBuffer {
         NullBuffer::from_iter((0..N).map(|i| i % k != 0))
     }
@@ -1862,10 +1870,7 @@ mod tests {
 
             // A second call copies nothing
             let again = minify(minified.as_ref()).unwrap();
-            let (mut a, mut b) = (vec![], vec![]);
-            pointers(&data, &mut a);
-            pointers(&again.to_data(), &mut b);
-            assert_eq!(a, b, "{offset} {slice_len}");
+            assert_same_buffers(&data, &again.to_data());
         }
     }
 
@@ -2088,10 +2093,7 @@ mod tests {
         let array = byte_views(buffers, &[(0, 0, n), (1, n, n), (1, 0, n)]);
         let minified = minify(&array).unwrap();
         assert_eq!(minified.to_data(), array.to_data());
-        let (mut a, mut b) = (vec![], vec![]);
-        pointers(&array.to_data(), &mut a);
-        pointers(&minified.to_data(), &mut b);
-        assert_eq!(a, b);
+        assert_same_buffers(&array.to_data(), &minified.to_data());
     }
 
     fn buffer_lens(array: &ArrayRef) -> Vec<usize> {
@@ -2109,10 +2111,7 @@ mod tests {
         assert_eq!(minified.to_data(), array.to_data());
         assert_eq!(buffer_lens(&minified), [50 * 13]);
         // A second call keeps the merged buffer
-        let (mut a, mut b) = (vec![], vec![]);
-        pointers(&minified.to_data(), &mut a);
-        pointers(&minify(&minified).unwrap().to_data(), &mut b);
-        assert_eq!(a, b);
+        assert_same_buffers(&minified.to_data(), &minify(&minified).unwrap().to_data());
     }
 
     #[test]
@@ -2142,10 +2141,7 @@ mod tests {
         ];
         let array = byte_views(buffers, &[(0, 0, 13), (1, 0, n)]);
         let minified = minify(&array).unwrap();
-        let (mut a, mut b) = (vec![], vec![]);
-        pointers(&array.to_data(), &mut a);
-        pointers(&minified.to_data(), &mut b);
-        assert_eq!(a, b);
+        assert_same_buffers(&array.to_data(), &minified.to_data());
     }
 
     #[test]
@@ -3410,5 +3406,388 @@ mod tests {
             minified.as_union().offsets().unwrap().as_ref(),
             &[1, 0, 0, 1]
         );
+    }
+
+    /// Asserts that `minify(array)` validates, stays logically equal with
+    /// offset 0, and is idempotent (a second call reuses every buffer).
+    fn assert_hidden_minify_roundtrip(array: &dyn Array) -> ArrayRef {
+        let minified = minify(array).unwrap();
+        let data = minified.to_data();
+        data.validate_full().unwrap();
+        assert_eq!(data, array.to_data());
+        assert_eq!(data.offset(), 0);
+        assert_same_buffers(&data, &minify(minified.as_ref()).unwrap().to_data());
+        minified
+    }
+
+    fn padded_strings(len: usize, width: usize) -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(
+            (0..len).map(|i| format!("{i:0width$}")),
+        ))
+    }
+
+    fn padded_string_views(len: usize, width: usize) -> ArrayRef {
+        let mut b = StringViewBuilder::new();
+        for i in 0..len {
+            b.append_value(format!("{i:0width$}"));
+        }
+        Arc::new(b.finish())
+    }
+
+    fn fixed_len_list(len: usize, elems: usize) -> ArrayRef {
+        Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(elems, len)),
+            Arc::new(Int32Array::from_iter_values(0..(len * elems) as i32)),
+            None,
+        ))
+    }
+
+    fn wrap_struct(child: ArrayRef, nullable: bool, nulls: Option<NullBuffer>) -> StructArray {
+        let fields = Fields::from(vec![Field::new("c", child.data_type().clone(), nullable)]);
+        StructArray::new(fields, vec![child], nulls)
+    }
+
+    fn sparse_union_hiding_second(second: ArrayRef) -> UnionArray {
+        let len = second.len();
+        let fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("i", DataType::Int32, false),
+                Field::new("s", second.data_type().clone(), false),
+            ],
+        )
+        .unwrap();
+        let ints: ArrayRef = Arc::new(Int32Array::from_iter_values(0..len as i32));
+        UnionArray::try_new(fields, vec![0i8; len].into(), None, vec![ints, second]).unwrap()
+    }
+
+    #[test]
+    fn test_hidden_struct_rows_drop_non_nullable_child_data() {
+        let nulls = NullBuffer::from_iter((0..N).map(|i| i == 42));
+        let utf8 = padded_strings(N, 100);
+        let view = padded_string_views(N, 100);
+        let list = fixed_len_list(N, 3);
+
+        let mut mb = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        for i in 0..N {
+            mb.keys().append_value(format!("k{i:020}"));
+            mb.values().append_value(i as i32);
+            mb.append(true).unwrap();
+        }
+        let map: ArrayRef = Arc::new(mb.finish());
+
+        let list_view: ArrayRef = Arc::new(ListViewArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            (0..N as i32).map(|i| i * 2).collect(),
+            vec![2; N].into(),
+            Arc::new(Int32Array::from_iter_values(0..(2 * N) as i32)),
+            None,
+        ));
+        let nested_struct: ArrayRef = Arc::new(wrap_struct(utf8.clone(), false, None));
+        let fsl: ArrayRef = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(DataType::Utf8, false)),
+            2,
+            padded_strings(2 * N, 50),
+            None,
+        ));
+
+        let cols = vec![utf8, view, list, map, list_view, nested_struct, fsl];
+        let fields = Fields::from(
+            cols.iter()
+                .enumerate()
+                .map(|(i, c)| Field::new(format!("c{i}"), c.data_type().clone(), false))
+                .collect::<Vec<_>>(),
+        );
+        let minified = assert_hidden_minify_roundtrip(&StructArray::new(fields, cols, Some(nulls)));
+        let s = minified.as_struct();
+        assert!(s.columns().iter().all(|c| c.nulls().is_none()));
+        assert_eq!(s.column(0).as_string::<i32>().values().len(), 100);
+        let v = s.column(1).as_string_view();
+        assert_eq!(v.data_buffers().iter().map(|b| b.len()).sum::<usize>(), 100);
+        assert!((0..N).filter(|&i| i != 42).all(|i| v.views()[i] == 0));
+        assert_eq!(s.column(2).as_list::<i32>().values().len(), 3);
+        assert_eq!(s.column(3).as_map().entries().len(), 1);
+        let lv = s.column(4).as_list_view::<i32>();
+        assert_eq!(lv.values().len(), 2);
+        assert!(
+            (0..N)
+                .filter(|&i| i != 42)
+                .all(|i| lv.offsets()[i] == 0 && lv.sizes()[i] == 0)
+        );
+        let inner = s.column(5).as_struct().column(0).as_string::<i32>();
+        assert!(inner.nulls().is_none() && inner.values().len() == 100);
+        let fsl_child = s.column(6).as_fixed_size_list().values().as_string::<i32>();
+        assert!(fsl_child.nulls().is_none() && fsl_child.values().len() == 100);
+    }
+
+    #[test]
+    fn test_hidden_fixed_size_list_rows() {
+        let nulls = NullBuffer::from_iter((0..N).map(|i| i == 5));
+        let fsl = |size: i32, values: ArrayRef| {
+            FixedSizeListArray::new(
+                Arc::new(Field::new_list_field(values.data_type().clone(), false)),
+                size,
+                values,
+                Some(nulls.clone()),
+            )
+        };
+
+        let m = assert_hidden_minify_roundtrip(&fsl(3, padded_strings(3 * N, 40)));
+        let child = m.as_fixed_size_list().values().as_string::<i32>();
+        assert!(child.nulls().is_none() && child.values().len() == 3 * 40);
+
+        let m = assert_hidden_minify_roundtrip(&fsl(2, fixed_len_list(2 * N, 4)));
+        let child = m.as_fixed_size_list().values().as_list::<i32>();
+        assert!(child.nulls().is_none() && child.values().len() == 2 * 4);
+
+        assert_hidden_minify_roundtrip(&fsl(0, padded_strings(0, 0)));
+    }
+
+    #[test]
+    fn test_hidden_sparse_union_rows() {
+        let (utf8, view, list) = (
+            padded_strings(N, 100),
+            padded_string_views(N, 100),
+            fixed_len_list(N, 5),
+        );
+        let ints: ArrayRef = Arc::new(Int32Array::from_iter_values(0..N as i32));
+        let fields_4 = UnionFields::try_new(
+            [0, 1, 2, 3],
+            [
+                Field::new("utf8", DataType::Utf8, false),
+                Field::new("view", DataType::Utf8View, false),
+                Field::new("list", list.data_type().clone(), false),
+                Field::new("int", DataType::Int32, false),
+            ],
+        )
+        .unwrap();
+        let type_ids = (0..N)
+            .map(|i| match i {
+                0 => 0,
+                1 => 1,
+                _ => 3,
+            })
+            .collect();
+        let union = UnionArray::try_new(
+            fields_4,
+            type_ids,
+            None,
+            vec![utf8.clone(), view.clone(), list.clone(), ints],
+        )
+        .unwrap();
+        let m = assert_hidden_minify_roundtrip(&union);
+        let u = m.as_union();
+        assert!(u.child(0).nulls().is_none());
+        assert_eq!(u.child(0).as_string::<i32>().values().len(), 100);
+        assert!(u.child(1).nulls().is_none());
+        let view_bytes: usize = u
+            .child(1)
+            .as_string_view()
+            .data_buffers()
+            .iter()
+            .map(|b| b.len())
+            .sum();
+        assert_eq!(view_bytes, 100);
+        // No row selects type id 2
+        assert!(u.child(2).nulls().is_none());
+        assert_eq!(u.child(2).as_list::<i32>().values().len(), 0);
+
+        // SparseUnion nested inside a Struct with nulls intersects both masks
+        let fields_3 = UnionFields::try_new(
+            [0, 1, 2],
+            [
+                Field::new("utf8", DataType::Utf8, false),
+                Field::new("view", DataType::Utf8View, false),
+                Field::new("list", list.data_type().clone(), false),
+            ],
+        )
+        .unwrap();
+        let nested_union = UnionArray::try_new(
+            fields_3,
+            (0..N).map(|i| i8::from(i % 2 != 0)).collect(),
+            None,
+            vec![utf8, view, list],
+        )
+        .unwrap();
+        let s = wrap_struct(
+            Arc::new(nested_union),
+            false,
+            Some(NullBuffer::from_iter((0..N).map(|i| i == 0))),
+        );
+        let m = assert_hidden_minify_roundtrip(&s);
+        let u = m.as_struct().column(0).as_union();
+        assert_eq!(u.child(0).as_string::<i32>().values().len(), 100);
+        assert!(u.child(1).as_string_view().data_buffers().is_empty());
+        assert_eq!(u.child(2).as_list::<i32>().values().len(), 0);
+    }
+
+    #[test]
+    fn test_hidden_dictionary_dense_union_and_ree_rows() {
+        let one_valid = NullBuffer::from_iter((0..N).map(|i| i == 10));
+        let all_null = NullBuffer::new_null(N);
+
+        // Non-nullable dictionary: 1 valid row and all-hidden
+        let dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int16Type>::try_new(
+                Int16Array::from_iter_values(0..N as i16),
+                padded_strings(N, 100),
+            )
+            .unwrap(),
+        );
+        let m = assert_hidden_minify_roundtrip(&wrap_struct(
+            dict.clone(),
+            false,
+            Some(one_valid.clone()),
+        ));
+        let d = m.as_struct().column(0).as_dictionary::<Int16Type>();
+        assert!(d.nulls().is_none() && d.values().len() == 1);
+        assert_eq!(d.values().as_string::<i32>().values().len(), 100);
+
+        let m = assert_hidden_minify_roundtrip(&wrap_struct(dict, false, Some(all_null.clone())));
+        let d = m.as_struct().column(0).as_dictionary::<Int16Type>();
+        assert!(d.nulls().is_none() && d.values().len() == 1);
+        assert_eq!(d.values().as_string::<i32>().values().len(), 0);
+
+        // Nullable dictionary with all-null keys drops all values
+        let null_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int16Type>::try_new(
+                Int16Array::new(vec![0; N].into(), Some(all_null.clone())),
+                padded_strings(N, 100),
+            )
+            .unwrap(),
+        );
+        let m =
+            assert_hidden_minify_roundtrip(&wrap_struct(null_dict, true, Some(all_null.clone())));
+        assert_eq!(
+            m.as_struct()
+                .column(0)
+                .as_dictionary::<Int16Type>()
+                .values()
+                .len(),
+            0
+        );
+
+        // DenseUnion: 1 valid row and all-hidden
+        let dense_fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("a", DataType::Utf8, false),
+                Field::new("b", DataType::Utf8, false),
+            ],
+        )
+        .unwrap();
+        let dense: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                dense_fields,
+                (0..N).map(|i| (i % 2) as i8).collect(),
+                Some((0..N).map(|i| (i / 2) as i32).collect()),
+                vec![padded_strings(N / 2, 100), padded_strings(N / 2, 100)],
+            )
+            .unwrap(),
+        );
+        let m = assert_hidden_minify_roundtrip(&wrap_struct(
+            dense.clone(),
+            false,
+            Some(one_valid.clone()),
+        ));
+        let u = m.as_struct().column(0).as_union();
+        assert_eq!(u.child(0).len(), 1);
+        assert_eq!(u.child(0).as_string::<i32>().values().len(), 100);
+        assert_eq!(u.child(1).len(), 0);
+
+        let m = assert_hidden_minify_roundtrip(&wrap_struct(dense, false, Some(all_null)));
+        let u = m.as_struct().column(0).as_union();
+        assert_eq!(u.child(0).len(), 1);
+        assert_eq!(u.child(0).as_string::<i32>().values().len(), 0);
+        assert_eq!(u.child(1).len(), 0);
+
+        // RunEndEncoded of Utf8 under struct with 1 valid row
+        let run_ends = Int32Array::from_iter_values((1..=N as i32 / 10).map(|i| i * 10));
+        let ree: ArrayRef =
+            Arc::new(RunArray::try_new(&run_ends, padded_strings(N / 10, 100).as_ref()).unwrap());
+        let m = assert_hidden_minify_roundtrip(&wrap_struct(ree, false, Some(one_valid)));
+        let r = m.as_struct().column(0).as_run::<Int32Type>();
+        assert_eq!(r.values().len(), N / 10);
+        assert_eq!(r.values().as_string::<i32>().values().len(), 100);
+    }
+
+    #[test]
+    fn test_all_hidden_non_null_fallbacks() {
+        let long = "a".repeat(100);
+
+        // SparseUnion (hides child 1) -> Struct (no nulls) -> non-nullable
+        // Dictionary(keys [1, 1], values [null, "a"...])
+        let dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int16Type>::try_new(
+                Int16Array::from(vec![1, 1]),
+                Arc::new(StringArray::from(vec![None, Some(long.as_str())])),
+            )
+            .unwrap(),
+        );
+        let union = sparse_union_hiding_second(Arc::new(wrap_struct(dict, false, None)));
+        let m = assert_hidden_minify_roundtrip(&union);
+        let d = m
+            .as_union()
+            .child(1)
+            .as_struct()
+            .column(0)
+            .as_dictionary::<Int16Type>();
+        assert_eq!(d.values().len(), 1);
+        assert!(d.values().is_valid(0));
+        assert_eq!(d.values().as_string::<i32>().values().len(), 0);
+
+        // SparseUnion (hides child 1) -> Struct (row 0 null, row 1 valid) ->
+        // non-nullable DenseUnion where row 0 points to null and row 1 is valid
+        let dense_fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("a", DataType::Utf8, true),
+                Field::new("b", DataType::Utf8, true),
+            ],
+        )
+        .unwrap();
+        let dense: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                dense_fields,
+                vec![0i8, 1].into(),
+                Some(vec![0, 0].into()),
+                vec![
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                    Arc::new(StringArray::from(vec![Some(long.as_str())])),
+                ],
+            )
+            .unwrap(),
+        );
+        let s = wrap_struct(dense, false, Some(NullBuffer::from(vec![false, true])));
+        let m = assert_hidden_minify_roundtrip(&sparse_union_hiding_second(Arc::new(s)));
+        let u = m.as_union().child(1).as_struct().column(0).as_union();
+        assert_eq!(u.child(0).len(), 0);
+        assert_eq!(u.child(1).len(), 1);
+        assert!(u.child(1).is_valid(0));
+        assert_eq!(u.child(1).as_string::<i32>().values().len(), 0);
+    }
+
+    #[test]
+    fn test_no_hidden_rows_fast_path() {
+        let strings: ArrayRef = Arc::new(StringArray::new(
+            OffsetBuffer::from_lengths(std::iter::repeat_n(4, N)),
+            Buffer::from_vec(vec![b'a'; 4 * N]),
+            None,
+        ));
+        let s = wrap_struct(strings.clone(), false, None);
+        assert_same_buffers(&s.to_data(), &minify(&s).unwrap().to_data());
+
+        let fsl = FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(DataType::Utf8, false)),
+            2,
+            strings.clone(),
+            None,
+        );
+        assert_same_buffers(&fsl.to_data(), &minify(&fsl).unwrap().to_data());
+
+        let fields = UnionFields::try_new([0], [Field::new("s", DataType::Utf8, false)]).unwrap();
+        let u = UnionArray::try_new(fields, vec![0i8; N].into(), None, vec![strings]).unwrap();
+        assert_same_buffers(&u.to_data(), &minify(&u).unwrap().to_data());
     }
 }
