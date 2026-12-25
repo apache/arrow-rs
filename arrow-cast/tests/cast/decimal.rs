@@ -1906,13 +1906,13 @@ fn test_cast_integer_to_decimal_bounds() {
         &DataType::Decimal128(18, 2),
         vec![Some(-bound as i128 * 100), None, Some(bound as i128 * 100)]
     );
-    // A negative scale divides first, truncating toward zero.
-    let array = Int32Array::from(vec![Some(-1_234_567), Some(9_999_999)]);
+    // A negative scale rounds half away from zero.
+    let array = Int32Array::from(vec![Some(-1_234_567), Some(9_999_949)]);
     generate_cast_test_case!(
         &array,
         Decimal32Array,
         &DataType::Decimal32(5, -2),
-        vec![Some(-12_345), Some(99_999)]
+        vec![Some(-12_346), Some(99_999)]
     );
     // One value beyond the bound sends the whole array down the checked path.
     let array = Int64Array::from(vec![Some(bound + 1), Some(1)]);
@@ -2647,9 +2647,9 @@ fn test_cast_numeric_to_decimal128_negative() {
     let casted_array = cast(&array, &decimal_type).unwrap();
     let decimal_arr = casted_array.as_primitive::<Decimal128Type>();
 
-    assert_eq!("1123450", decimal_arr.value_as_string(0));
-    assert_eq!("2123450", decimal_arr.value_as_string(1));
-    assert_eq!("3123450", decimal_arr.value_as_string(2));
+    assert_eq!("1123460", decimal_arr.value_as_string(0));
+    assert_eq!("2123460", decimal_arr.value_as_string(1));
+    assert_eq!("3123460", decimal_arr.value_as_string(2));
 
     let array = Arc::new(Float32Array::from(vec![
         Some(1123.456),

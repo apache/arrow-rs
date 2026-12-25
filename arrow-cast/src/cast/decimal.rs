@@ -1152,12 +1152,13 @@ where
     M::from_decimal(value.into())
 }
 
-/// Returns true if every value of `array` has at most `digits` decimal digits.
+/// Returns true if the magnitude of every value of `array` is below
+/// `10^digits - margin`.
 ///
 /// If the source type cannot hold that many digits, every value fits;
 /// otherwise the data is scanned, including null slots, since `unary`
 /// converts those as well.
-fn integers_fit_digits<T>(array: &PrimitiveArray<T>, digits: u32) -> bool
+fn integers_fit_digits<T>(array: &PrimitiveArray<T>, digits: u32, margin: T::Native) -> bool
 where
     T: ArrowPrimitiveType,
     T::Native: ArrowNativeTypeOp,
@@ -1167,7 +1168,7 @@ where
         // in magnitude, is a power of two that no power of ten can equal.
         return true;
     };
-    let hi = bound.sub_wrapping(T::Native::ONE);
+    let hi = bound.sub_wrapping(margin).sub_wrapping(T::Native::ONE);
     // Unsigned types have no negative values to bound.
     let lo = T::Native::ZERO.sub_checked(hi).unwrap_or(T::Native::ZERO);
 
@@ -1178,6 +1179,20 @@ where
         .values()
         .chunks(64)
         .all(|chunk| chunk.iter().fold(true, |ok, &v| ok & (v >= lo) & (v <= hi)))
+}
+
+fn div_round<N: ArrowNativeTypeOp>(value: N, divisor: N, half: Option<N>) -> N {
+    let quotient = value.div_wrapping(divisor);
+    let remainder = value.mod_wrapping(divisor);
+    let Some(half) = half else {
+        return quotient;
+    };
+    // Round half away from zero without branching on the data
+    let up = remainder.is_ge(half);
+    let down = value.is_lt(N::ZERO) & remainder.is_le(half.neg_wrapping());
+    quotient
+        .add_wrapping(N::usize_as(up as usize))
+        .sub_wrapping(N::usize_as(down as usize))
 }
 
 fn cast_integer_to_decimal<
@@ -1216,38 +1231,51 @@ where
     // removes digits first. Validation guarantees the difference is not
     // negative.
     let digits = (precision as i32 - scale as i32) as u32;
-    let all_fit = integers_fit_digits(array, digits);
+    // Half of the scale factor of a negative scale, which may fit even when the
+    // factor does not
+    let ten = T::Native::usize_as(10);
+    let half = (scale < 0)
+        .then(|| {
+            ten.pow_checked(scale.unsigned_abs() as u32 - 1)
+                .and_then(|v| v.mul_checked(T::Native::usize_as(5)))
+                .ok()
+        })
+        .flatten();
+    // Values within half of the scale factor of the limit would round up to it
+    let all_fit = integers_fit_digits(array, digits, half.unwrap_or(T::Native::ZERO));
 
     let array = if scale < 0 {
         // Compute the scale factor once in the source type. Scaling before the
         // checked conversion permits values that only fit the decimal native
         // type after scaling.
         //
-        // scale_factor is always > 0, so div_wrapping(scale_factor) can never
-        // overflow/panic
-        let scale_factor = T::Native::usize_as(10)
-            .pow_checked(scale.unsigned_abs() as u32)
-            .ok();
+        // scale_factor is always > 0, so dividing by it can never overflow/panic
+        let exponent = scale.unsigned_abs() as u32;
+        let scale_factor = T::Native::usize_as(10).pow_checked(exponent).ok();
 
         match (scale_factor, cast_options.safe) {
             (Some(scale_factor), _) if all_fit => array.unary::<_, D>(|v| {
-                integer_to_decimal_native::<_, M>(v.div_wrapping(scale_factor))
+                integer_to_decimal_native::<_, M>(div_round(v, scale_factor, half))
                     .expect("value fits the decimal")
             }),
             (Some(scale_factor), true) => array.unary_opt::<_, D>(|v| {
-                let v = integer_to_decimal_native::<_, M>(v.div_wrapping(scale_factor))?;
+                let v = integer_to_decimal_native::<_, M>(div_round(v, scale_factor, half))?;
                 (D::is_valid_decimal_precision(v, precision)).then_some(v)
             }),
             (Some(scale_factor), false) => array.try_unary::<_, D, _>(|v| {
-                let v = integer_to_decimal_native::<_, M>(v.div_wrapping(scale_factor))
+                let v = integer_to_decimal_native::<_, M>(div_round(v, scale_factor, half))
                     .ok_or_else(|| overflow(v))?;
                 D::validate_decimal_precision(v, precision, scale).map(|()| v)
             })?,
             // A scale factor that overflows the source type is larger than all
-            // source values, so integer division produces zero.
-            //
-            // For a well formed decimal scale, this path should never be reachable.
-            (None, _) => array.unary::<_, D>(|_| M::ZERO),
+            // source values, but a value of at least half of it rounds to one
+            (None, _) => array.unary::<_, D>(|v| match half {
+                Some(half) if v.is_ge(half) => M::ONE,
+                Some(half) if v.is_lt(T::Native::ZERO) && v.is_le(half.neg_wrapping()) => {
+                    M::ZERO.sub_wrapping(M::ONE)
+                }
+                _ => M::ZERO,
+            }),
         }
     } else {
         let scale_factor = M::usize_as(10)
@@ -1843,5 +1871,47 @@ mod tests {
             ],
             |v| v.to_i128().is_some(),
         );
+    }
+
+    #[test]
+    fn test_cast_integer_to_negative_scale_rounds_half_away_from_zero() {
+        let cast = |array: &dyn Array, precision, scale| {
+            let result = crate::cast::cast(array, &DataType::Decimal128(precision, scale)).unwrap();
+            result
+                .as_primitive::<Decimal128Type>()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+
+        let array = Int32Array::from(vec![199, -199, 195, -195, 194, -194]);
+        let expected = [20, -20, 20, -20, 19, -19].map(Some);
+        assert_eq!(cast(&array, 5, -1), expected);
+
+        // Rounding carries into a digit the target can't hold
+        let array = Int32Array::from(vec![9999949, 9999999, -9999999]);
+        assert_eq!(cast(&array, 5, -2), [Some(99999), None, None]);
+
+        // The scale factor overflows the source type but half of it does not
+        let array = UInt16Array::from(vec![49999, 50000]);
+        assert_eq!(cast(&array, 5, -5), [Some(0), Some(1)]);
+        let array = Int16Array::from(vec![-32768]);
+        assert_eq!(cast(&array, 5, -5), [Some(0)]);
+        let array = UInt8Array::from(vec![255]);
+        assert_eq!(cast(&array, 5, -3), [Some(0)]);
+
+        // Rounding past the precision is an error when the cast is not safe
+        let options = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let data_type = DataType::Decimal32(5, -2);
+        for value in [9999949, -9999949] {
+            let array = Int32Array::from(vec![value]);
+            assert!(crate::cast::cast_with_options(&array, &data_type, &options).is_ok());
+        }
+        for value in [9999950, -9999950] {
+            let array = Int32Array::from(vec![value]);
+            assert!(crate::cast::cast_with_options(&array, &data_type, &options).is_err());
+        }
     }
 }
