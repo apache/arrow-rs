@@ -1121,11 +1121,120 @@ fn try_lexsort_packed(columns: &[SortColumn], row_count: usize, len: usize) -> O
         let next = acc + packed_column_bits(c.values.as_ref())?;
         (next <= 96).then_some(next)
     })?;
+    if total_bits == 0 || row_count <= 1 || is_packed_range_sorted(columns, 0, row_count) {
+        return Some(UInt32Array::from_iter_values(0..len as u32));
+    }
     Some(match total_bits {
-        0 => UInt32Array::from_iter_values(0..len as u32),
         1..=32 => lexsort_packed::<u64>(columns, row_count, len),
         _ => lexsort_packed::<u128>(columns, row_count, len),
     })
+}
+
+fn is_prim_range_sorted<T: SortableType>(
+    array: &PrimitiveArray<T>,
+    opts: SortOptions,
+    start: usize,
+    end: usize,
+    tail: &[SortColumn],
+) -> bool {
+    let values = array.values().as_ref();
+    let flip = u64::from(opts.descending).wrapping_neg() >> (64 - T::BITS.max(1));
+    let Some(nulls) = array.nulls().filter(|n| n.null_count() > 0) else {
+        let mut prev = T::encode(values[start]) ^ flip;
+        let mut tie_start = start;
+        for (i, &v) in values.iter().enumerate().take(end).skip(start + 1) {
+            let cur = T::encode(v) ^ flip;
+            if prev > cur {
+                return false;
+            }
+            if cur > prev {
+                if !tail.is_empty()
+                    && i - tie_start > 1
+                    && !is_packed_range_sorted(tail, tie_start, i)
+                {
+                    return false;
+                }
+                tie_start = i;
+                prev = cur;
+            }
+        }
+        return tail.is_empty()
+            || end - tie_start <= 1
+            || is_packed_range_sorted(tail, tie_start, end);
+    };
+    let key = |i: usize| -> (u8, u64) {
+        if nulls.is_null(i) {
+            (u8::from(!opts.nulls_first), 0)
+        } else {
+            (u8::from(opts.nulls_first), T::encode(values[i]) ^ flip)
+        }
+    };
+    let mut prev = key(start);
+    let mut tie_start = start;
+    for i in (start + 1)..end {
+        let cur = key(i);
+        if prev > cur {
+            return false;
+        }
+        if cur > prev {
+            if !tail.is_empty() && i - tie_start > 1 && !is_packed_range_sorted(tail, tie_start, i)
+            {
+                return false;
+            }
+            tie_start = i;
+            prev = cur;
+        }
+    }
+    tail.is_empty() || end - tie_start <= 1 || is_packed_range_sorted(tail, tie_start, end)
+}
+
+fn is_packed_range_sorted(columns: &[SortColumn], start: usize, end: usize) -> bool {
+    if end - start <= 1 {
+        return true;
+    }
+    let Some((first_idx, first)) = columns
+        .iter()
+        .enumerate()
+        .find(|(_, c)| packed_column_bits(c.values.as_ref()).unwrap_or(0) > 0)
+    else {
+        return true;
+    };
+    let tail = &columns[first_idx + 1..];
+    let array = first.values.as_ref();
+    let opts = first.options.unwrap_or_default();
+    downcast_primitive_array! {
+        array => is_prim_range_sorted(array, opts, start, end, tail),
+        DataType::Boolean => {
+            let arr = array.as_boolean();
+            let key = |i: usize| -> (u8, bool) {
+                if arr.is_null(i) {
+                    (u8::from(!opts.nulls_first), false)
+                } else {
+                    (u8::from(opts.nulls_first), arr.value(i) ^ opts.descending)
+                }
+            };
+            let mut prev = key(start);
+            let mut tie_start = start;
+            for i in (start + 1)..end {
+                let cur = key(i);
+                if prev > cur {
+                    return false;
+                }
+                if cur > prev {
+                    if !tail.is_empty()
+                        && i - tie_start > 1
+                        && !is_packed_range_sorted(tail, tie_start, i)
+                    {
+                        return false;
+                    }
+                    tie_start = i;
+                    prev = cur;
+                }
+            }
+            tail.is_empty() || end - tie_start <= 1 || is_packed_range_sorted(tail, tie_start, end)
+        }
+        _ => true,
+    }
 }
 
 fn lexsort_packed<K: PackedSlot>(

@@ -386,3 +386,139 @@ fn test_lexsort_packed_sliced_offsets_nulls_and_temporal_types() {
         );
     }
 }
+
+#[test]
+fn test_lexsort_packed_presorted_fast_path_and_edge_cases() {
+    // 1. Already-sorted multi-column ascending & descending (with and without limit)
+    let c0_sorted: ArrayRef = Arc::new(Int32Array::from(vec![1, 1, 2, 2, 3, 5, 5, 9]));
+    let c1_sorted: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 5, 5, -1, 0, 4, 0]));
+    for limit in [None, Some(1), Some(4), Some(8)] {
+        assert_lexsort_matches_comparator(
+            &[
+                SortColumn {
+                    values: c0_sorted.clone(),
+                    options: None,
+                },
+                SortColumn {
+                    values: c1_sorted.clone(),
+                    options: None,
+                },
+            ],
+            limit,
+        );
+    }
+
+    // 2. Last-row inversion in secondary column while primary column is tied (must NOT false-positive)
+    let c0_tied: ArrayRef = Arc::new(Int32Array::from(vec![1, 1, 2, 2, 3, 3]));
+    let c1_last_inv: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 1, 2, 5, 4]));
+    for limit in [None, Some(2), Some(5)] {
+        assert_lexsort_matches_comparator(
+            &[
+                SortColumn {
+                    values: c0_tied.clone(),
+                    options: None,
+                },
+                SortColumn {
+                    values: c1_last_inv.clone(),
+                    options: None,
+                },
+            ],
+            limit,
+        );
+    }
+
+    // 3. Sorted descending + nulls_first / nulls_last + leading all-null column + Boolean tie-break
+    let all_null: ArrayRef = Arc::new(Int32Array::from(vec![None; 6]));
+    let desc_nulls_first: ArrayRef = Arc::new(Int32Array::from(vec![
+        None,
+        None,
+        Some(10),
+        Some(10),
+        Some(5),
+        Some(-3),
+    ]));
+    let desc_nulls_last: ArrayRef = Arc::new(Int32Array::from(vec![
+        Some(10),
+        Some(10),
+        Some(5),
+        Some(-3),
+        None,
+        None,
+    ]));
+    let bool_tie: ArrayRef = Arc::new(BooleanArray::from(vec![
+        Some(false),
+        Some(true),
+        Some(false),
+        Some(true),
+        None,
+        None,
+    ]));
+    for (primary, nf) in [(&desc_nulls_first, true), (&desc_nulls_last, false)] {
+        for b_desc in [false, true] {
+            for b_nf in [false, true] {
+                assert_lexsort_matches_comparator(
+                    &[
+                        SortColumn {
+                            values: all_null.clone(),
+                            options: None,
+                        },
+                        SortColumn {
+                            values: primary.clone(),
+                            options: Some(SortOptions {
+                                descending: true,
+                                nulls_first: nf,
+                            }),
+                        },
+                        SortColumn {
+                            values: bool_tie.clone(),
+                            options: Some(SortOptions {
+                                descending: b_desc,
+                                nulls_first: b_nf,
+                            }),
+                        },
+                    ],
+                    None,
+                );
+            }
+        }
+    }
+
+    // 4. Signed zeros (-0.0 < +0.0) and NaN total ordering on sorted & inverted float pairs
+    let f_sorted: ArrayRef = Arc::new(Float32Array::from(vec![
+        -f32::NAN,
+        f32::NEG_INFINITY,
+        -0.0,
+        0.0,
+        f32::INFINITY,
+        f32::NAN,
+    ]));
+    let f_inv_zero: ArrayRef = Arc::new(Float32Array::from(vec![0.0, -0.0]));
+    let tie_u8: ArrayRef = Arc::new(UInt8Array::from(vec![0, 0, 0, 0, 0, 0]));
+    let tie_u8_2: ArrayRef = Arc::new(UInt8Array::from(vec![0, 0]));
+    assert_lexsort_matches_comparator(
+        &[
+            SortColumn {
+                values: f_sorted,
+                options: None,
+            },
+            SortColumn {
+                values: tie_u8,
+                options: None,
+            },
+        ],
+        None,
+    );
+    assert_lexsort_matches_comparator(
+        &[
+            SortColumn {
+                values: f_inv_zero,
+                options: None,
+            },
+            SortColumn {
+                values: tie_u8_2,
+                options: None,
+            },
+        ],
+        None,
+    );
+}
