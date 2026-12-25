@@ -1235,6 +1235,7 @@ mod tests {
     use arrow_schema::{Field, Fields};
     use rstest::rstest;
     use serde_json::json;
+    use std::fmt::Write;
     use std::fs::File;
     use std::io::{BufReader, Cursor, Seek};
     use std::sync::Mutex;
@@ -4343,6 +4344,27 @@ mod tests {
         assert_eq!(
             decoded.as_string::<i32>(),
             &StringArray::from(vec!["x", "y", "x"])
+        );
+    }
+
+    #[test]
+    fn test_read_dictionary_key_overflow() {
+        let buf = (0..300).fold(String::new(), |mut buf, i| {
+            writeln!(buf, r#"{{"a": "v{i}"}}"#).unwrap();
+            buf
+        });
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int8, DataType::Utf8),
+            true,
+        )]));
+        let mut decoder = ReaderBuilder::new(schema).build_decoder().unwrap();
+        decoder.decode(buf.as_bytes()).unwrap();
+        let err = decoder.flush().unwrap_err();
+        assert!(
+            matches!(err, ArrowError::DictionaryKeyOverflowError),
+            "unexpected error: {err}"
         );
     }
 
