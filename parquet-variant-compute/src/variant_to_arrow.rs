@@ -7,9 +7,9 @@ use crate::shred_variant::{
     make_variant_to_shredded_variant_arrow_row_builder,
 };
 use crate::type_conversion::{
-    PrimitiveFromVariant, ShredDecimalVariant, TimestampFromVariant, VariantCastMode,
-    shred_variant_to_unscaled_decimal, variant_cast_with_options, variant_to_boolean,
-    variant_to_unscaled_decimal, write_variant_to_string,
+    CompiledCastFormats, PrimitiveFromVariant, ShredDecimalVariant, TimestampFromVariant,
+    VariantCastMode, shred_variant_to_unscaled_decimal, variant_cast_with_options,
+    variant_to_boolean, variant_to_unscaled_decimal, write_variant_to_string,
 };
 use crate::variant_array::ShreddedVariantFieldArray;
 use crate::{VariantArray, VariantValueArrayBuilder};
@@ -1278,6 +1278,7 @@ pub(crate) struct VariantToStringArrowBuilder<'a, B: StringLikeArrayBuilder> {
     builder: B,
     cast_options: &'a CastOptions<'a>,
     cast_mode: VariantCastMode,
+    cast_formats: CompiledCastFormats<'a>,
     buffer: String,
 }
 
@@ -1287,6 +1288,7 @@ impl<'a, B: StringLikeArrayBuilder> VariantToStringArrowBuilder<'a, B> {
             builder: B::with_capacity(capacity),
             cast_options,
             cast_mode,
+            cast_formats: CompiledCastFormats::new(cast_options),
             buffer: String::new(),
         }
     }
@@ -1314,28 +1316,25 @@ impl<'a, B: StringLikeArrayBuilder> VariantToStringArrowBuilder<'a, B> {
 
     fn append_cast_value(&mut self, value: &Variant<'_, '_>) -> Result<bool> {
         self.buffer.clear();
-        match variant_cast_with_options(value, self.cast_options, |value| {
-            match self.cast_mode {
-                VariantCastMode::Get => match write_variant_to_string(&mut self.buffer, value) {
-                    true => Some(self.buffer.as_str()),
-                    false => None,
-                },
-                // this function only handle no-string variant, return None here because we don't support shred non-string to string.
-                VariantCastMode::Shred => None,
-            }
-        }) {
-            Ok(Some(value)) => {
-                self.builder.append_value(value);
-                Ok(true)
-            }
-            Ok(None) => {
-                self.builder.append_null();
-                Ok(false)
-            }
-            Err(_) => Err(ArrowError::CastError(format!(
+
+        // Formatting errors must be returned as-is, regardless of `safe`
+        // Only unsupported values go through safe/strict handling.
+        if matches!(self.cast_mode, VariantCastMode::Get)
+            && write_variant_to_string(&mut self.buffer, value, &self.cast_formats)?
+        {
+            self.builder.append_value(&self.buffer);
+            return Ok(true);
+        }
+
+        // Shredding only supports string Variants, which are handled by the fast path.
+        if self.cast_options.safe {
+            self.builder.append_null();
+            Ok(false)
+        } else {
+            Err(ArrowError::CastError(format!(
                 "Failed to extract primitive of type {} from variant {value:?}",
                 B::type_name()
-            ))),
+            )))
         }
     }
 
@@ -1794,14 +1793,17 @@ mod tests {
     use crate::type_conversion::VariantCastMode;
     use crate::{GetOptions, cast_to_variant, shred_variant, variant_get};
     use arrow::array::{
-        Array, ArrayRef, BooleanArray, Decimal32Array, FixedSizeBinaryArray, Float32Array,
-        Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, StringArray,
-        StructArray,
+        Array, ArrayRef, BooleanArray, Date32Array, Decimal32Array, FixedSizeBinaryArray,
+        Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray,
+        StringArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+        TimestampNanosecondArray,
     };
     use arrow::compute::{CastOptions, cast_with_options};
-    use arrow::datatypes::{DataType, Field, Fields, UnionFields, UnionMode};
+    use arrow::datatypes::{DataType, Date32Type, Field, Fields, UnionFields, UnionMode};
     use arrow::error::ArrowError;
+    use arrow::temporal_conversions::MICROSECONDS_IN_DAY;
     use arrow::util::display::FormatOptions;
+    use chrono::{NaiveDate, NaiveDateTime};
     use parquet_variant::{Variant, VariantBuilder, VariantDecimal4};
     use std::sync::Arc;
     use uuid::Uuid;
@@ -1974,9 +1976,56 @@ mod tests {
         assert!(struct_array.is_null(0));
     }
 
+    fn assert_variant_get_string_matches_arrow(input: &dyn Array, options: &CastOptions<'_>) {
+        let variants = ArrayRef::from(cast_to_variant(input).unwrap());
+        for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let field = Arc::new(Field::new("result", target_type.clone(), true));
+            let get_options = GetOptions::new()
+                .with_as_type(Some(field))
+                .with_cast_options(options.clone());
+
+            let actual = variant_get(&variants, get_options).unwrap();
+            let expected = cast_with_options(input, &target_type, options).unwrap();
+            assert_eq!(
+                actual.as_ref(),
+                expected.as_ref(),
+                "{} -> {target_type}",
+                input.data_type()
+            );
+        }
+    }
+
+    fn temporal_array_inputs() -> Vec<ArrayRef> {
+        let array: Vec<ArrayRef> = vec![
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                NaiveDateTime::MIN.and_utc().timestamp_micros(), // -8_334_601_228_800_000_000
+                NaiveDateTime::MAX.and_utc().timestamp_micros(), // 8_210_266_876_799_999_999,
+            ])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![
+                    NaiveDateTime::MIN.and_utc().timestamp_micros(), // -8_334_601_228_800_000_000
+                    NaiveDateTime::MAX.and_utc().timestamp_micros(), // 8_210_266_876_799_999_999,
+                ])
+                .with_timezone_utc(),
+            ),
+            Arc::new(TimestampNanosecondArray::from(vec![i64::MIN, i64::MAX])),
+            Arc::new(TimestampNanosecondArray::from(vec![i64::MIN, i64::MAX]).with_timezone_utc()),
+            Arc::new(Date32Array::from(vec![
+                Date32Type::from_naive_date(NaiveDate::MIN),
+                Date32Type::from_naive_date(NaiveDate::MAX),
+            ])),
+            Arc::new(Time64MicrosecondArray::from(vec![
+                0,
+                1,
+                MICROSECONDS_IN_DAY - 1,
+            ])),
+        ];
+        array
+    }
+
     #[test]
     fn test_variant_get_string_matches_cast_kernel() {
-        let inputs: Vec<ArrayRef> = vec![
+        let mut inputs: Vec<ArrayRef> = vec![
             Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
             Arc::new(Int8Array::from(vec![i8::MIN, i8::MAX])),
             Arc::new(Int16Array::from(vec![i16::MIN, i16::MAX])),
@@ -1994,6 +2043,7 @@ mod tests {
                 "a string longer than the sixty three bytes a short string can hold",
             ])),
         ];
+        inputs.extend(temporal_array_inputs());
         // Strict mode and non-default format options must not change the result.
         let options = CastOptions {
             safe: false,
@@ -2003,19 +2053,75 @@ mod tests {
         };
 
         for input in &inputs {
+            assert_variant_get_string_matches_arrow(input.as_ref(), &options);
+        }
+    }
+
+    #[test]
+    fn test_variant_get_temporal_string_custom_formats() {
+        let inputs: Vec<ArrayRef> = temporal_array_inputs();
+        let options = CastOptions {
+            safe: false,
+            format_options: FormatOptions::new()
+                .with_date_format(Some("%Y/%m/%d"))
+                .with_time_format(Some("%H-%M-%S%.f"))
+                .with_timestamp_format(Some("%Y/%m/%d %H:%M:%S%.f"))
+                .with_timestamp_tz_format(Some("%Y/%m/%d %H:%M:%S%.f%:z")),
+        };
+
+        for input in &inputs {
+            assert_variant_get_string_matches_arrow(input.as_ref(), &options);
+        }
+    }
+
+    #[test]
+    fn test_variant_get_string_for_time_related_types_format_error() {
+        let cases: Vec<(ArrayRef, FormatOptions)> = vec![
+            (
+                Arc::new(Date32Array::from(vec![12345])),
+                FormatOptions::new().with_date_format(Some("%Y-%m-%d %H")),
+            ),
+            (
+                Arc::new(Time64MicrosecondArray::from(vec![12345])),
+                FormatOptions::new().with_time_format(Some("%H:%M:%S%Z")),
+            ),
+            (
+                Arc::new(TimestampMicrosecondArray::from(vec![12345])),
+                FormatOptions::new().with_timestamp_format(Some("%Y-%m-%d %Q")),
+            ),
+            (
+                Arc::new(TimestampNanosecondArray::from(vec![12345]).with_timezone_utc()),
+                FormatOptions::new().with_timestamp_tz_format(Some("%Y-%m-%d %Q")),
+            ),
+        ];
+
+        for (input, format_options) in cases {
             let variants = ArrayRef::from(cast_to_variant(input.as_ref()).unwrap());
-            for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
-                let field = Arc::new(Field::new("result", target_type.clone(), true));
+            for safe in [true, false] {
+                let options = CastOptions {
+                    safe,
+                    format_options: format_options.clone(),
+                };
+
+                // Arrow cast also fails on a formatting error, regardless of `safe`.
+                let arrow_err =
+                    cast_with_options(input.as_ref(), &DataType::Utf8, &options).unwrap_err();
+                assert!(
+                    matches!(arrow_err, ArrowError::CastError(_))
+                        && arrow_err.to_string().contains("Format error"),
+                    "arrow cast error for {}: {arrow_err:?}",
+                    input.data_type()
+                );
+
+                let field = Arc::new(Field::new("result", DataType::Utf8, true));
                 let get_options = GetOptions::new()
                     .with_as_type(Some(field))
-                    .with_cast_options(options.clone());
-
-                let actual = variant_get(&variants, get_options).unwrap();
-                let expected = cast_with_options(input, &target_type, &options).unwrap();
-                assert_eq!(
-                    actual.as_ref(),
-                    expected.as_ref(),
-                    "{} -> {target_type}",
+                    .with_cast_options(options);
+                let err = variant_get(&variants, get_options).unwrap_err();
+                assert!(
+                    matches!(err, ArrowError::CastError(_))
+                        && err.to_string().contains("Format error"),
+                    "variant_get error for {}: {err:?}",
                     input.data_type()
                 );
             }

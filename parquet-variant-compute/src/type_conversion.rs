@@ -5,6 +5,7 @@
 //! Module for transforming a typed arrow `Array` to `VariantArray`.
 
 use arrow::array::ArrowNativeTypeOp;
+use arrow::array::timezone::Tz;
 use arrow::compute::kernels::cast_utils::parse_decimal;
 use arrow::compute::{
     CastOptions, DecimalCast, cast_num_to_bool, cast_single_string_to_boolean_default,
@@ -16,6 +17,7 @@ use arrow::datatypes::{
     Decimal256Type, DecimalNativeType, DecimalType,
 };
 use arrow::error::{ArrowError, Result};
+use arrow::util::display::{CompiledTimeFormat, FormatError, TemporalFormat};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use half::f16;
 use lexical_core::FormattedSize;
@@ -739,8 +741,40 @@ fn write_decimal_to_string<V: DecimalNativeType>(out: &mut String, value: V, sca
     }
 }
 
+pub(crate) struct CompiledCastFormats<'a> {
+    date: CompiledTimeFormat<'a>,
+    time: CompiledTimeFormat<'a>,
+    timestamp: CompiledTimeFormat<'a>,
+    timestamp_tz: CompiledTimeFormat<'a>,
+    utc: Tz,
+}
+
+impl<'a> CompiledCastFormats<'a> {
+    pub(crate) fn new(options: &CastOptions<'a>) -> Self {
+        let options = &options.format_options;
+        Self {
+            date: CompiledTimeFormat::new(options.date_format()),
+            time: CompiledTimeFormat::new(options.time_format()),
+            timestamp: CompiledTimeFormat::new(options.timestamp_format()),
+            timestamp_tz: CompiledTimeFormat::new(options.timestamp_tz_format()),
+            utc: "+00:00".parse().expect("valid UTC offset"),
+        }
+    }
+}
+
+fn format_to_arrow_err(e: FormatError) -> ArrowError {
+    match e {
+        FormatError::Arrow(e) => e,
+        FormatError::Format(_) => ArrowError::CastError("Format error".to_string()),
+    }
+}
+
 #[inline(always)]
-pub(crate) fn write_variant_to_string(out: &mut String, variant: &Variant<'_, '_>) -> bool {
+pub(crate) fn write_variant_to_string(
+    out: &mut String,
+    variant: &Variant<'_, '_>,
+    formats: &CompiledCastFormats<'_>,
+) -> Result<bool> {
     match variant {
         Variant::BooleanTrue => out.push_str("true"),
         Variant::BooleanFalse => out.push_str("false"),
@@ -757,13 +791,30 @@ pub(crate) fn write_variant_to_string(out: &mut String, variant: &Variant<'_, '_
         // Emit the canonical hyphenated UUID as a deliberate Variant extension.
         Variant::Uuid(u) => write!(out, "{u}").expect("writing to string shouldn't fail"),
         // Top level object can't cast to string
-        Variant::Object(_) => return false,
+        Variant::Object(_) => return Ok(false),
+        Variant::Date(d) => {
+            d.write_with_time_format(out, &formats.date)
+                .map_err(format_to_arrow_err)?;
+        }
+        Variant::Time(t) => {
+            t.write_with_time_format(out, &formats.time)
+                .map_err(format_to_arrow_err)?;
+        }
+        Variant::TimestampMicros(t) | Variant::TimestampNanos(t) => {
+            t.with_timezone(&formats.utc)
+                .write_with_time_format(out, &formats.timestamp_tz)
+                .map_err(format_to_arrow_err)?;
+        }
+        Variant::TimestampNtzMicros(t) | Variant::TimestampNtzNanos(t) => {
+            t.write_with_time_format(out, &formats.timestamp)
+                .map_err(format_to_arrow_err)?;
+        }
         // TODO: Other types need to be implemented
         // Null/String/ShortString has been handled in the caller, add them back when supporting list
-        _ => return false,
+        _ => return Ok(false),
     }
 
-    true
+    Ok(true)
 }
 
 /// Convert the value at a specific index in the given array into a `Variant`.

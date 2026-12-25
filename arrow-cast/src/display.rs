@@ -23,25 +23,29 @@ use arrow_buffer::ArrowNativeType;
 use arrow_data::decimal::write_decimal;
 use arrow_schema::*;
 use chrono::format::{Item, StrftimeItems};
-use chrono::{NaiveDate, NaiveDateTime, Offset, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Offset, SecondsFormat, TimeZone, Utc};
 use lexical_core::FormattedSize;
 
 type TimeFormat<'a> = Option<&'a str>;
 
 struct CompiledItems<'a>(Vec<Item<'a>>);
 
-enum CompiledTimeFormat<'a> {
+enum CompiledTimeFormatInner<'a> {
     Default,
     Custom(Box<CompiledItems<'a>>),
 }
-
+/// A precompiled `strftime` format for a temporal value.
+///
+/// Compiling the format once avoids reparsing it for every value.
+pub struct CompiledTimeFormat<'a>(CompiledTimeFormatInner<'a>);
 impl<'a> CompiledTimeFormat<'a> {
-    fn new(format: TimeFormat<'a>) -> Self {
+    /// Compiles `format`, or uses the default format when it is `None`.
+    pub fn new(format: TimeFormat<'a>) -> Self {
         match format {
-            Some(format) => Self::Custom(Box::new(CompiledItems(
+            Some(format) => Self(CompiledTimeFormatInner::Custom(Box::new(CompiledItems(
                 StrftimeItems::new(format).collect(),
-            ))),
-            None => Self::Default,
+            )))),
+            None => Self(CompiledTimeFormatInner::Default),
         }
     }
 }
@@ -740,6 +744,17 @@ macro_rules! decimal_display {
 
 decimal_display!(Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type);
 
+impl TemporalFormat for DateTime<Tz> {
+    #[inline]
+    fn write_with_time_format(
+        &self,
+        f: &mut dyn Write,
+        format: &CompiledTimeFormat<'_>,
+    ) -> FormatResult {
+        write_timestamp(f, self.naive_utc(), Some(self.timezone()), format)
+    }
+}
+
 fn write_timestamp(
     f: &mut dyn Write,
     naive: NaiveDateTime,
@@ -750,28 +765,62 @@ fn write_timestamp(
         Some(tz) => {
             let utc = Utc.from_utc_datetime(&naive);
             let date = utc.with_timezone(&tz);
-            match format {
-                CompiledTimeFormat::Custom(items) => {
-                    write!(f, "{}", date.format_with_items(items.0.iter()))?
+            match &format.0 {
+                CompiledTimeFormatInner::Custom(items) => {
+                    date.format_with_items(items.0.iter()).write_to(f)?
                 }
                 // RFC 3339 offsets have no seconds and the arrow parser rejects them, so only Z round-trips
-                CompiledTimeFormat::Default if date.offset().fix().local_minus_utc() % 60 != 0 => {
+                CompiledTimeFormatInner::Default
+                    if date.offset().fix().local_minus_utc() % 60 != 0 =>
+                {
                     write!(f, "{}", utc.to_rfc3339_opts(SecondsFormat::AutoSi, true))?
                 }
-                CompiledTimeFormat::Default => {
+                CompiledTimeFormatInner::Default => {
                     write!(f, "{}", date.to_rfc3339_opts(SecondsFormat::AutoSi, true))?
                 }
             }
         }
-        None => match format {
-            CompiledTimeFormat::Custom(items) => {
-                write!(f, "{}", naive.format_with_items(items.0.iter()))?
-            }
-            CompiledTimeFormat::Default => write!(f, "{naive:?}")?,
-        },
+        None => naive.write_with_time_format(f, format)?,
     }
     Ok(())
 }
+
+/// A temporal value that can be formatted with a [`CompiledTimeFormat`].
+///
+/// This trait is implemented for [`NaiveDate`], [`NaiveTime`], [`NaiveDateTime`], and [`DateTime<Tz>`].
+pub trait TemporalFormat {
+    /// Writes this value using the given compiled time format.
+    fn write_with_time_format(
+        &self,
+        f: &mut dyn Write,
+        format: &CompiledTimeFormat<'_>,
+    ) -> FormatResult;
+}
+
+macro_rules! impl_temporal_format {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl TemporalFormat for $t {
+                #[inline]
+                fn write_with_time_format(
+                    &self,
+                    f: &mut dyn Write,
+                    format: &CompiledTimeFormat<'_>,
+                ) -> FormatResult {
+                    match &format.0 {
+                        CompiledTimeFormatInner::Custom(items) => {
+                            self.format_with_items(items.0.iter()).write_to(f)?
+                        }
+                        CompiledTimeFormatInner::Default => write!(f, "{self:?}")?,
+                    }
+                    Ok(())
+                }
+            }
+        )+
+    };
+}
+
+impl_temporal_format!(NaiveDate, NaiveTime, NaiveDateTime);
 
 macro_rules! timestamp_display {
     ($($t:ty),+) => {
@@ -828,12 +877,7 @@ macro_rules! temporal_display {
                     ))
                 })?;
 
-                match fmt {
-                    CompiledTimeFormat::Custom(items) => {
-                        write!(f, "{}", naive.format_with_items(items.0.iter()))?
-                    }
-                    CompiledTimeFormat::Default => write!(f, "{naive:?}")?,
-                }
+                naive.write_with_time_format(f, fmt)?;
                 Ok(())
             }
         }
