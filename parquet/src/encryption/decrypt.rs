@@ -349,6 +349,7 @@ pub struct FileDecryptionProperties {
     keys: DecryptionKeys,
     aad_prefix: Option<Vec<u8>>,
     footer_signature_verification: bool,
+    pub(crate) plaintext_files_allowed: bool,
 }
 
 impl HeapSize for FileDecryptionProperties {
@@ -453,6 +454,7 @@ pub struct DecryptionPropertiesBuilder {
     column_keys: HashMap<String, Vec<u8>>,
     aad_prefix: Option<Vec<u8>>,
     footer_signature_verification: bool,
+    plaintext_files_allowed: bool,
 }
 
 impl DecryptionPropertiesBuilder {
@@ -464,6 +466,7 @@ impl DecryptionPropertiesBuilder {
             column_keys: HashMap::default(),
             aad_prefix: None,
             footer_signature_verification: true,
+            plaintext_files_allowed: false,
         }
     }
 
@@ -477,6 +480,7 @@ impl DecryptionPropertiesBuilder {
             keys,
             aad_prefix: self.aad_prefix,
             footer_signature_verification: self.footer_signature_verification,
+            plaintext_files_allowed: self.plaintext_files_allowed,
         }))
     }
 
@@ -516,6 +520,13 @@ impl DecryptionPropertiesBuilder {
         self.footer_signature_verification = false;
         self
     }
+
+    /// Allow reading unencrypted files, which are otherwise rejected.
+    /// Metadata that was loaded without decryption properties is not checked.
+    pub fn with_plaintext_files_allowed(mut self) -> Self {
+        self.plaintext_files_allowed = true;
+        self
+    }
 }
 
 /// Builder for [`FileDecryptionProperties`] that uses a [`KeyRetriever`]
@@ -525,6 +536,7 @@ pub struct DecryptionPropertiesBuilderWithRetriever {
     key_retriever: Arc<dyn KeyRetriever>,
     aad_prefix: Option<Vec<u8>>,
     footer_signature_verification: bool,
+    plaintext_files_allowed: bool,
 }
 
 impl DecryptionPropertiesBuilderWithRetriever {
@@ -535,6 +547,7 @@ impl DecryptionPropertiesBuilderWithRetriever {
             key_retriever,
             aad_prefix: None,
             footer_signature_verification: true,
+            plaintext_files_allowed: false,
         }
     }
 
@@ -545,6 +558,7 @@ impl DecryptionPropertiesBuilderWithRetriever {
             keys,
             aad_prefix: self.aad_prefix,
             footer_signature_verification: self.footer_signature_verification,
+            plaintext_files_allowed: self.plaintext_files_allowed,
         }))
     }
 
@@ -560,6 +574,13 @@ impl DecryptionPropertiesBuilderWithRetriever {
     /// Signature verification is enabled by default.
     pub fn disable_footer_signature_verification(mut self) -> Self {
         self.footer_signature_verification = false;
+        self
+    }
+
+    /// Allow reading unencrypted files, which are otherwise rejected.
+    /// Metadata that was loaded without decryption properties is not checked.
+    pub fn with_plaintext_files_allowed(mut self) -> Self {
+        self.plaintext_files_allowed = true;
         self
     }
 }
