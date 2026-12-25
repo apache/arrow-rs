@@ -550,75 +550,417 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
             offset: u32,
         }
 
-        // 1) Collect out-of-line byte ranges referenced by valid views.
-        // Null rows do not retain data; track whether any null row holds an
-        // out-of-line view so we zero it even if no valid out-of-line views remain.
-        let mut ranges = Vec::new();
-        let mut has_null_out_of_line = false;
-        let effective_nulls = nulls.as_ref().filter(|n| n.null_count() > 0);
-
-        for (i, &raw_view) in self.views().iter().enumerate() {
-            let view_len = raw_view as u32;
-            if view_len <= MAX_INLINE_VIEW_LEN {
-                continue;
-            }
-            if effective_nulls.is_some_and(|n| n.is_null(i)) {
-                has_null_out_of_line = true;
-                continue;
-            }
-            let view = ByteView::from(raw_view);
-            let start = view.offset as usize;
-            ranges.push(ViewRange {
-                buffer: view.buffer_index,
-                start,
-                end: start + view_len as usize,
-            });
-        }
-
-        // Fast path: no valid non-inline views remain.
-        if ranges.is_empty() {
-            let views = if has_null_out_of_line {
-                let nulls_ref = effective_nulls.expect("has_null_out_of_line implies nulls");
-                let views_buf: Vec<u128> = self
-                    .views()
+        #[inline]
+        fn remap_views(
+            views: &[u128],
+            effective_nulls: Option<&NullBuffer>,
+            mut remap_non_inline: impl FnMut(u128, u32) -> u128,
+        ) -> ScalarBuffer<u128> {
+            let views_buf: Vec<u128> = if let Some(nulls_ref) = effective_nulls {
+                views
                     .iter()
                     .enumerate()
-                    .map(|(i, &v)| if nulls_ref.is_null(i) { 0 } else { v })
-                    .collect();
-                ScalarBuffer::from(views_buf)
+                    .map(|(i, &raw_view)| {
+                        let view_len = raw_view as u32;
+                        if view_len <= MAX_INLINE_VIEW_LEN {
+                            raw_view
+                        } else if nulls_ref.is_null(i) {
+                            0
+                        } else {
+                            remap_non_inline(raw_view, view_len)
+                        }
+                    })
+                    .collect()
             } else {
-                self.views().clone()
+                views
+                    .iter()
+                    .map(|&raw_view| {
+                        let view_len = raw_view as u32;
+                        if view_len <= MAX_INLINE_VIEW_LEN {
+                            raw_view
+                        } else {
+                            remap_non_inline(raw_view, view_len)
+                        }
+                    })
+                    .collect()
             };
-            // SAFETY: all valid views are inline, and any non-inline null views
-            // have been replaced with empty inline views (`0`).
-            return unsafe { GenericByteViewArray::new_unchecked(views, Arc::from([]), nulls) };
+            ScalarBuffer::from(views_buf)
         }
 
-        // 2) Sort and merge overlapping or adjacent ranges per buffer.
+        let old_buffers = self.data_buffers();
+        let effective_nulls = nulls.as_ref().filter(|n| n.null_count() > 0);
+        let single_buf_cap = max_buffer_size.min(u32::MAX as usize);
+
+        // 1) Zero-allocation fast scan for common layouts:
+        //    - all inline / null views
+        //    - a single contiguous, reversed, or shared/overlapping range
+        //    - monotonic, strictly non-overlapping ranges fitting in one buffer
+        const SMALL_RANGES_CAP: usize = 32;
+        let mut small_ranges = [ViewRange {
+            buffer: 0,
+            start: 0,
+            end: 0,
+        }; SMALL_RANGES_CAP];
+        let mut range_count: usize = 0;
+        let mut non_inline_count: usize = 0;
+        let mut current = ViewRange {
+            buffer: 0,
+            start: 0,
+            end: 0,
+        };
+        let mut total_bytes: usize = 0;
+        let mut disjoint_monotonic = true;
+        let mut fast_pass_ok = true;
+        let mut has_null_out_of_line = false;
+
+        let mut visit_fast = |raw_view: u128, view_len: u32| -> bool {
+            non_inline_count += 1;
+            let view = ByteView::from(raw_view);
+            let b = view.buffer_index;
+            let start = view.offset as usize;
+            let end = start + view_len as usize;
+
+            if range_count == 0 {
+                current = ViewRange {
+                    buffer: b,
+                    start,
+                    end,
+                };
+                range_count = 1;
+                total_bytes = view_len as usize;
+            } else if b == current.buffer {
+                if start == current.end && end - current.start <= max_buffer_size {
+                    current.end = end;
+                    total_bytes = total_bytes.saturating_add(view_len as usize);
+                } else if start >= current.end {
+                    if range_count <= SMALL_RANGES_CAP {
+                        small_ranges[range_count - 1] = current;
+                    }
+                    current = ViewRange {
+                        buffer: b,
+                        start,
+                        end,
+                    };
+                    range_count += 1;
+                    total_bytes = total_bytes.saturating_add(view_len as usize);
+                } else if range_count == 1 {
+                    if end > current.start {
+                        // Overlapping with the sole range so far.
+                        disjoint_monotonic = false;
+                        current.start = current.start.min(start);
+                        current.end = current.end.max(end);
+                        total_bytes = current.end - current.start;
+                    } else if end == current.start && current.end - start <= max_buffer_size {
+                        // Contiguous immediately before the sole range (e.g. reversed views).
+                        disjoint_monotonic = false;
+                        current.start = start;
+                        total_bytes = current.end - current.start;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            } else if b > current.buffer {
+                if range_count <= SMALL_RANGES_CAP {
+                    small_ranges[range_count - 1] = current;
+                }
+                current = ViewRange {
+                    buffer: b,
+                    start,
+                    end,
+                };
+                range_count += 1;
+                total_bytes = total_bytes.saturating_add(view_len as usize);
+            } else {
+                return false;
+            }
+            true
+        };
+
+        if let Some(nulls_ref) = effective_nulls {
+            for (i, &raw_view) in self.views().iter().enumerate() {
+                let view_len = raw_view as u32;
+                if view_len <= MAX_INLINE_VIEW_LEN {
+                    continue;
+                }
+                if nulls_ref.is_null(i) {
+                    has_null_out_of_line = true;
+                    continue;
+                }
+                if !visit_fast(raw_view, view_len) {
+                    fast_pass_ok = false;
+                    break;
+                }
+            }
+        } else {
+            for &raw_view in self.views() {
+                let view_len = raw_view as u32;
+                if view_len <= MAX_INLINE_VIEW_LEN {
+                    continue;
+                }
+                if !visit_fast(raw_view, view_len) {
+                    fast_pass_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if fast_pass_ok {
+            // Fast path: no valid non-inline views remain.
+            if range_count == 0 {
+                let views = if has_null_out_of_line {
+                    let nulls_ref = effective_nulls.expect("has_null_out_of_line implies nulls");
+                    let views_buf: Vec<u128> = self
+                        .views()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| if nulls_ref.is_null(i) { 0 } else { v })
+                        .collect();
+                    ScalarBuffer::from(views_buf)
+                } else {
+                    self.views().clone()
+                };
+                // SAFETY: all valid views are inline, and any non-inline null views
+                // have been replaced with empty inline views (`0`).
+                return unsafe { GenericByteViewArray::new_unchecked(views, Arc::from([]), nulls) };
+            }
+
+            // Fast path: all valid non-inline views collapsed into a single range.
+            if range_count == 1 {
+                let data_buf = Buffer::from_slice_ref(
+                    &old_buffers[current.buffer as usize][current.start..current.end],
+                );
+                let range_start = current.start as u32;
+                let views_scalar = remap_views(self.views(), effective_nulls, |raw_view, len| {
+                    let view = ByteView::from(raw_view);
+                    debug_assert!(
+                        view.buffer_index == current.buffer
+                            && (view.offset as usize) >= current.start
+                            && (view.offset as usize) + (len as usize) <= current.end
+                    );
+                    view.with_buffer_index(0)
+                        .with_offset(view.offset - range_start)
+                        .as_u128()
+                });
+                // SAFETY: every valid view points to an exact copy of its original bytes
+                // in `data_buf`, inline views are preserved, and non-inline null views
+                // are zeroed.
+                return unsafe {
+                    GenericByteViewArray::new_unchecked(views_scalar, Arc::from([data_buf]), nulls)
+                };
+            }
+
+            // Fast path: strictly non-overlapping monotonic views fitting in one buffer.
+            if disjoint_monotonic && total_bytes <= single_buf_cap {
+                if range_count <= SMALL_RANGES_CAP {
+                    small_ranges[range_count - 1] = current;
+                    let ranges = &small_ranges[..range_count];
+                    let mut small_offsets = [0u32; SMALL_RANGES_CAP];
+                    let mut data_buf = Vec::with_capacity(total_bytes);
+                    for (idx, range) in ranges.iter().enumerate() {
+                        small_offsets[idx] = data_buf.len() as u32;
+                        data_buf.extend_from_slice(
+                            &old_buffers[range.buffer as usize][range.start..range.end],
+                        );
+                    }
+                    let mut cursor = 0usize;
+                    let views_scalar =
+                        remap_views(self.views(), effective_nulls, |raw_view, len| {
+                            let view = ByteView::from(raw_view);
+                            let b = view.buffer_index;
+                            let o = view.offset as usize;
+                            if ranges[cursor].buffer != b || o >= ranges[cursor].end {
+                                cursor += 1;
+                            }
+                            debug_assert!(
+                                ranges[cursor].buffer == b
+                                    && ranges[cursor].start <= o
+                                    && o + len as usize <= ranges[cursor].end
+                            );
+                            let rel_offset = (o - ranges[cursor].start) as u32;
+                            view.with_buffer_index(0)
+                                .with_offset(small_offsets[cursor] + rel_offset)
+                                .as_u128()
+                        });
+                    // SAFETY: every valid view points to an exact copy of its original bytes
+                    // in `data_buf`, inline views are preserved, and non-inline null views
+                    // are zeroed.
+                    return unsafe {
+                        GenericByteViewArray::new_unchecked(
+                            views_scalar,
+                            Arc::from([Buffer::from_vec(data_buf)]),
+                            nulls,
+                        )
+                    };
+                }
+
+                // Many disjoint ranges (e.g. one buffer per row, or small slices):
+                // copy directly in one pass without allocating range tables.
+                // For large payloads where many views coalesce into far fewer
+                // ranges, fall through to the general path for bulk memcpy.
+                if total_bytes < 256 * 1024 || range_count * 16 >= non_inline_count {
+                    let mut data_buf = Vec::with_capacity(total_bytes);
+                    let views_scalar =
+                        remap_views(self.views(), effective_nulls, |raw_view, len| {
+                            let view = ByteView::from(raw_view);
+                            let new_offset = data_buf.len() as u32;
+                            let start = view.offset as usize;
+                            data_buf.extend_from_slice(
+                                &old_buffers[view.buffer_index as usize]
+                                    [start..start + len as usize],
+                            );
+                            view.with_buffer_index(0).with_offset(new_offset).as_u128()
+                        });
+                    // SAFETY: every valid view points to an exact copy of its original bytes
+                    // in `data_buf`, inline views are preserved, and non-inline null views
+                    // are zeroed.
+                    return unsafe {
+                        GenericByteViewArray::new_unchecked(
+                            views_scalar,
+                            Arc::from([Buffer::from_vec(data_buf)]),
+                            nulls,
+                        )
+                    };
+                }
+            }
+        }
+
+        // 2) General path: collect and merge ranges on the fly.
         // Overlapping ranges share bytes and always merge. Adjacent ranges share
         // no bytes, so only coalesce them while the merged span fits within
         // `max_buffer_size` to avoid preventing buffer splits.
-        if !ranges.is_sorted() {
-            ranges.sort_unstable();
-        }
         let mut merged: Vec<ViewRange> = Vec::new();
-        for range in ranges {
+        let mut needs_sort = false;
+        let mut is_monotonic = true;
+
+        let mut push_range = |raw_view: u128, view_len: u32| {
+            let view = ByteView::from(raw_view);
+            let b = view.buffer_index;
+            let start = view.offset as usize;
+            let end = start + view_len as usize;
+
             match merged.last_mut() {
-                Some(last)
+                Some(last) if last.buffer == b => {
+                    if start >= last.start {
+                        if start < last.end
+                            || (start == last.end && end - last.start <= max_buffer_size)
+                        {
+                            last.end = last.end.max(end);
+                        } else {
+                            merged.push(ViewRange {
+                                buffer: b,
+                                start,
+                                end,
+                            });
+                        }
+                    } else {
+                        is_monotonic = false;
+                        if end > last.start
+                            || (end == last.start && last.end - start <= max_buffer_size)
+                        {
+                            last.start = start;
+                            last.end = last.end.max(end);
+                            if merged.len() > 1 {
+                                needs_sort = true;
+                            }
+                        } else {
+                            needs_sort = true;
+                            merged.push(ViewRange {
+                                buffer: b,
+                                start,
+                                end,
+                            });
+                        }
+                    }
+                }
+                Some(last) => {
+                    if b < last.buffer {
+                        needs_sort = true;
+                        is_monotonic = false;
+                    }
+                    merged.push(ViewRange {
+                        buffer: b,
+                        start,
+                        end,
+                    });
+                }
+                None => merged.push(ViewRange {
+                    buffer: b,
+                    start,
+                    end,
+                }),
+            }
+        };
+
+        if let Some(nulls_ref) = effective_nulls {
+            for (i, &raw_view) in self.views().iter().enumerate() {
+                let view_len = raw_view as u32;
+                if view_len <= MAX_INLINE_VIEW_LEN || nulls_ref.is_null(i) {
+                    continue;
+                }
+                push_range(raw_view, view_len);
+            }
+        } else {
+            for &raw_view in self.views() {
+                let view_len = raw_view as u32;
+                if view_len <= MAX_INLINE_VIEW_LEN {
+                    continue;
+                }
+                push_range(raw_view, view_len);
+            }
+        }
+
+        if needs_sort {
+            merged.sort_unstable();
+            let mut write = 0;
+            for read in 0..merged.len() {
+                let range = merged[read];
+                if write > 0 {
+                    let last = &mut merged[write - 1];
                     if last.buffer == range.buffer
                         && (range.start < last.end
                             || (range.start == last.end
-                                && range.end - last.start <= max_buffer_size)) =>
-                {
-                    last.end = last.end.max(range.end);
+                                && range.end - last.start <= max_buffer_size))
+                    {
+                        last.end = last.end.max(range.end);
+                        continue;
+                    }
                 }
-                _ => merged.push(range),
+                merged[write] = range;
+                write += 1;
             }
+            merged.truncate(write);
+        }
+
+        // If sorting and merging collapsed everything into one range (e.g. random
+        // views into a single buffer), skip `moved` and binary search.
+        if merged.len() == 1 {
+            let range = merged[0];
+            let data_buf =
+                Buffer::from_slice_ref(&old_buffers[range.buffer as usize][range.start..range.end]);
+            let range_start = range.start as u32;
+            let views_scalar = remap_views(self.views(), effective_nulls, |raw_view, len| {
+                let view = ByteView::from(raw_view);
+                debug_assert!(
+                    view.buffer_index == range.buffer
+                        && (view.offset as usize) >= range.start
+                        && (view.offset as usize) + (len as usize) <= range.end
+                );
+                view.with_buffer_index(0)
+                    .with_offset(view.offset - range_start)
+                    .as_u128()
+            });
+            // SAFETY: every valid view points to an exact copy of its original bytes
+            // in `data_buf`, inline views are preserved, and non-inline null views
+            // are zeroed.
+            return unsafe {
+                GenericByteViewArray::new_unchecked(views_scalar, Arc::from([data_buf]), nulls)
+            };
         }
 
         // 3) Copy each merged range once into compacted output buffer(s), each
         // capped at `max_buffer_size` (except when a single merged range exceeds it).
-        let old_buffers = self.data_buffers();
         let mut moved = vec![
             MovedRange {
                 buffer: 0,
@@ -658,35 +1000,52 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
 
         // 4) Remap each valid non-inline view into its copied range, and zero
         // non-inline null views so they do not reference compacted buffers.
-        let views_buf: Vec<u128> = self
-            .views()
-            .iter()
-            .enumerate()
-            .map(|(i, &raw_view)| {
-                let view_len = raw_view as u32;
-                if view_len <= MAX_INLINE_VIEW_LEN {
-                    return raw_view;
-                }
-                if effective_nulls.is_some_and(|n| n.is_null(i)) {
-                    return 0;
-                }
+        let views_scalar = if is_monotonic {
+            let mut cursor = 0usize;
+            remap_views(self.views(), effective_nulls, |raw_view, len| {
                 let view = ByteView::from(raw_view);
-                let (b, o) = (view.buffer_index, view.offset);
-                let r = merged.partition_point(|m| (m.buffer, m.start) <= (b, o as usize)) - 1;
+                let b = view.buffer_index;
+                let o = view.offset as usize;
+                if merged[cursor].buffer != b || o >= merged[cursor].end {
+                    cursor += 1;
+                }
                 debug_assert!(
-                    merged[r].buffer == b
-                        && merged[r].start <= o as usize
-                        && o as usize + view_len as usize <= merged[r].end
+                    merged[cursor].buffer == b
+                        && merged[cursor].start <= o
+                        && o + len as usize <= merged[cursor].end
                 );
-                let dst = moved[r];
-                let rel_offset = (o as usize - merged[r].start) as u32;
+                let dst = moved[cursor];
+                let rel_offset = (o - merged[cursor].start) as u32;
                 view.with_buffer_index(dst.buffer)
                     .with_offset(dst.offset + rel_offset)
                     .as_u128()
             })
-            .collect();
-
-        let views_scalar = ScalarBuffer::from(views_buf);
+        } else {
+            let mut last_idx = 0usize;
+            remap_views(self.views(), effective_nulls, |raw_view, len| {
+                let view = ByteView::from(raw_view);
+                let b = view.buffer_index;
+                let o = view.offset as usize;
+                let m = merged[last_idx];
+                let r = if m.buffer == b && o >= m.start && o < m.end {
+                    last_idx
+                } else {
+                    let idx = merged.partition_point(|m| (m.buffer, m.start) <= (b, o)) - 1;
+                    last_idx = idx;
+                    idx
+                };
+                debug_assert!(
+                    merged[r].buffer == b
+                        && merged[r].start <= o
+                        && o + len as usize <= merged[r].end
+                );
+                let dst = moved[r];
+                let rel_offset = (o - merged[r].start) as u32;
+                view.with_buffer_index(dst.buffer)
+                    .with_offset(dst.offset + rel_offset)
+                    .as_u128()
+            })
+        };
 
         // SAFETY: every valid view points to an exact copy of its original bytes
         // in `data_blocks`, inline views are preserved, and non-inline null views
@@ -1848,6 +2207,104 @@ mod tests {
             .for_each(|(a, b)| {
                 assert_eq!(a, b);
             });
+    }
+
+    #[test]
+    fn test_gc_fast_paths_and_reversed_views() {
+        // 1) Contiguous reversed views in a single buffer: single-range fast path
+        //    and multi-buffer split when `max_buffer_size` caps coalescing.
+        let s0 = "first_reversed_value_000"; // 24 bytes
+        let s1 = "second_reversed_val_0001"; // 24 bytes
+        let s2 = "third_reversed_valu_0002"; // 24 bytes
+        let mut raw = Vec::new();
+        raw.extend_from_slice(s0.as_bytes());
+        raw.extend_from_slice(s1.as_bytes());
+        raw.extend_from_slice(s2.as_bytes());
+        let buf = Buffer::from_vec(raw);
+
+        let rev_views = ScalarBuffer::from(vec![
+            crate::builder::make_view(s2.as_bytes(), 0, 48),
+            crate::builder::make_view(s1.as_bytes(), 0, 24),
+            crate::builder::make_view(s0.as_bytes(), 0, 0),
+        ]);
+        let rev_array = StringViewArray::new(rev_views, vec![buf.clone()], None);
+        let gced = rev_array.gc();
+        gced.to_data().validate_full().unwrap();
+        assert_eq!(gced.data_buffers().len(), 1);
+        assert_eq!(gced.data_buffers()[0].len(), 72);
+        assert_eq!(
+            rev_array.iter().collect::<Vec<_>>(),
+            gced.iter().collect::<Vec<_>>()
+        );
+
+        let split_rev = rev_array.gc_with_max_buffer_size(30);
+        split_rev.to_data().validate_full().unwrap();
+        assert_eq!(split_rev.data_buffers().len(), 3);
+        assert_eq!(
+            rev_array.iter().collect::<Vec<_>>(),
+            split_rev.iter().collect::<Vec<_>>()
+        );
+
+        // 2) Contiguous reversed views across multiple buffers (general path).
+        let buf2 = Buffer::from_slice_ref(b"buffer_two_aaa_00000buffer_two_bbb_00001");
+        let multi_rev = StringViewArray::new(
+            ScalarBuffer::from(vec![
+                crate::builder::make_view(b"buffer_two_bbb_00001", 1, 20),
+                crate::builder::make_view(b"buffer_two_aaa_00000", 1, 0),
+                crate::builder::make_view(s2.as_bytes(), 0, 48),
+                crate::builder::make_view(s1.as_bytes(), 0, 24),
+                crate::builder::make_view(s0.as_bytes(), 0, 0),
+            ]),
+            vec![buf.clone(), buf2],
+            None,
+        );
+        let gced_multi_rev = multi_rev.gc();
+        gced_multi_rev.to_data().validate_full().unwrap();
+        assert_eq!(gced_multi_rev.data_buffers().len(), 1);
+        assert_eq!(gced_multi_rev.data_buffers()[0].len(), 72 + 40);
+        assert_eq!(
+            multi_rev.iter().collect::<Vec<_>>(),
+            gced_multi_rev.iter().collect::<Vec<_>>()
+        );
+
+        // 3) Backward overlap extending across an earlier range in `merged`.
+        let overlap_buf = Buffer::from_slice_ref(b"00000_AAAAA_BBBBB_CCCCC_DDDDD_EEEEE");
+        let back_overlap = StringViewArray::new(
+            ScalarBuffer::from(vec![
+                crate::builder::make_view(&overlap_buf[0..15], 0, 0), // 0..15
+                crate::builder::make_view(&overlap_buf[20..35], 0, 20), // 20..35 (gap 15..20)
+                crate::builder::make_view(&overlap_buf[10..25], 0, 10), // overlaps both 0..15 and 20..35
+            ]),
+            vec![overlap_buf],
+            None,
+        );
+        let gced_back = back_overlap.gc();
+        gced_back.to_data().validate_full().unwrap();
+        assert_eq!(gced_back.data_buffers().len(), 1);
+        assert_eq!(gced_back.data_buffers()[0].len(), 35);
+        assert_eq!(
+            back_overlap.iter().collect::<Vec<_>>(),
+            gced_back.iter().collect::<Vec<_>>()
+        );
+
+        // 4) Monotonic disjoint ranges: both small (<= 32) and many (> 32) buffers.
+        for num_bufs in [3u32, 40u32] {
+            let bufs: Vec<Buffer> = (0..num_bufs)
+                .map(|i| Buffer::from_vec(format!("distinct_buffer_{i:04}").into_bytes()))
+                .collect();
+            let views: ScalarBuffer<u128> = (0..num_bufs)
+                .map(|i| crate::builder::make_view(bufs[i as usize].as_slice(), i, 0))
+                .collect();
+            let arr = StringViewArray::new(views, bufs, None);
+            let gced = arr.gc();
+            gced.to_data().validate_full().unwrap();
+            assert_eq!(gced.data_buffers().len(), 1);
+            assert_eq!(gced.data_buffers()[0].len(), (num_bufs as usize) * 20);
+            assert_eq!(
+                arr.iter().collect::<Vec<_>>(),
+                gced.iter().collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
