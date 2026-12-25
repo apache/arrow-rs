@@ -92,3 +92,7 @@ harness = false
 [[bench]]
 name = "format_boolean"
 harness = false
+
+[[bench]]
+name = "base64"
+harness = false
