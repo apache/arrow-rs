@@ -282,7 +282,8 @@ where
                     // Reuse the conversion for another batch from the same dictionary page.
                     // FixedSizeBinary values are a new array over the same buffer in each batch.
                     (true, Some((source, converted)))
-                        if source.to_data().ptr_eq(&values.to_data()) =>
+                        if Arc::ptr_eq(source, values)
+                            || source.to_data().ptr_eq(&values.to_data()) =>
                     {
                         Arc::clone(converted)
                     }

@@ -172,6 +172,7 @@ macro_rules! decimal_array {
 }
 
 /// Converts the raw values of a `FIXED_LEN_BYTE_ARRAY` column to `data_type`
+#[inline]
 pub(super) fn convert_fixed_len_binary(
     binary: FixedSizeBinaryArray,
     data_type: &ArrowType,
