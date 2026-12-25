@@ -4314,6 +4314,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_read_dictionary_non_nullable() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int32, DataType::Utf8),
+            false,
+        )]));
+        let mut decoder = ReaderBuilder::new(schema).build_decoder().unwrap();
+        decoder.decode(br#"{"a": "x"} {"a": null}"#).unwrap();
+        let err = decoder.flush().unwrap_err();
+        assert!(
+            err.to_string().contains("non-nullable"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[rstest]
     #[case::int8(DataType::Int8)]
     #[case::int16(DataType::Int16)]
