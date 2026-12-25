@@ -1988,10 +1988,11 @@ fn has_dictionary_support(kind: Type) -> bool {
     }
 }
 
-/// Calls [`Vec::shrink_to_fit`] only when spare capacity exceeds 10% of the length,
-/// so we don't pay for a reallocation and copy that saves just a few bytes.
+/// Calls [`Vec::shrink_to_fit`] only when the spare capacity exceeds both 10% of the length
+/// and 4 KiB. Freeing less than a page of memory would cost a copy and save nothing.
 fn shrink_to_fit_if_wasteful(buf: &mut Vec<u8>) {
-    if buf.capacity() - buf.len() > buf.len() / 10 {
+    let spare = buf.capacity() - buf.len();
+    if spare > buf.len() / 10 && spare > 4 * 1024 {
         buf.shrink_to_fit();
     }
 }
@@ -3033,17 +3034,21 @@ mod tests {
 
     #[test]
     fn test_shrink_to_fit_if_wasteful() {
-        let mut half_empty = Vec::with_capacity(200);
-        half_empty.extend_from_slice(&[1u8; 100]);
-        shrink_to_fit_if_wasteful(&mut half_empty);
-        assert!(half_empty.capacity() < 200);
-        assert_eq!(half_empty, vec![1u8; 100]);
-
-        let mut nearly_full = Vec::with_capacity(110);
-        nearly_full.extend_from_slice(&[1u8; 100]);
-        let capacity = nearly_full.capacity();
-        shrink_to_fit_if_wasteful(&mut nearly_full);
-        assert_eq!(nearly_full.capacity(), capacity);
+        // (length, spare capacity, expected to shrink)
+        for (len, spare, shrinks) in [
+            (100 * 1024, 50 * 1024, true),
+            // More than a page, but less than 10% of the length
+            (100 * 1024, 5 * 1024, false),
+            // More than 10% of the length, but less than a page
+            (100, 200, false),
+        ] {
+            let mut buf = Vec::with_capacity(len + spare);
+            buf.resize(len, 1u8);
+            let capacity = buf.capacity();
+            shrink_to_fit_if_wasteful(&mut buf);
+            assert_eq!(buf.capacity() < capacity, shrinks, "{len} + {spare}");
+            assert_eq!(buf, vec![1u8; len]);
+        }
     }
 
     #[test]
