@@ -14,6 +14,7 @@
 //! - [`cast_to_variant()`]: Cast Arrow arrays to `VariantArray`.
 //! - [`variant_get()`]: Convert `VariantArray` (or an inner path) to a strongly-typed Arrow array.
 //! - [`shred_variant()`]: Shred a `VariantArray` according to the provided shredding schema
+//! - [`infer_shredding_schema()`]: Infer a shredding schema from sampled `VariantArray` values.
 //! - [`unshred_variant()`]: Unshred a `VariantArray` to pure binary variant.
 //!
 //! ## 🚧 Work In Progress
@@ -36,6 +37,7 @@
 mod arrow_to_variant;
 mod cast_to_variant;
 mod from_json;
+mod infer_shredding_schema;
 mod shred_variant;
 mod to_json;
 mod type_conversion;
@@ -51,6 +53,10 @@ pub use variant_array_builder::{VariantArrayBuilder, VariantValueArrayBuilder};
 
 pub use cast_to_variant::{cast_to_variant, cast_to_variant_with_options};
 pub use from_json::{json_to_variant, json_to_variant_with_options};
+pub use infer_shredding_schema::{
+    InferShreddingSchemaOptions, ShreddingSchemaInferrer, infer_shredding_schema,
+    infer_shredding_schema_with_options,
+};
 pub use shred_variant::{IntoShreddingField, ShreddedSchemaBuilder, shred_variant};
 pub use to_json::variant_to_json;
 pub use unshred_variant::unshred_variant;
