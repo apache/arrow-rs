@@ -489,7 +489,7 @@ impl<'m, 'v> VariantObjectView<'m, 'v> {
     }
 
     #[inline]
-    fn read_offset(&self, i: usize) -> Result<u32, ArrowError> {
+    pub(crate) fn read_offset(&self, i: usize) -> Result<u32, ArrowError> {
         self.header.field_offset_size_bytes().unpack_u32_at_offset(
             self.value,
             self.first_field_offset_byte as _,
