@@ -315,7 +315,7 @@ impl StatsNode {
 }
 
 /// Stateful schema inferrer that accumulates statistics across one or more [`VariantArray`]
-/// batches and produces a target [`DataType`] suitable for [`crate::shred_variant`].
+/// batches and produces a target [`DataType`] suitable for [`crate::shred_variant()`].
 ///
 /// # Example
 /// ```
