@@ -73,8 +73,8 @@ impl FixedShapeTensor {
     ///
     /// # Error
     ///
-    /// Return an error if the provided dimension names or permutations are
-    /// invalid.
+    /// Return an error if the shape product exceeds [`i32::MAX`], or if the
+    /// provided dimension names or permutations are invalid.
     pub fn try_new(
         value_type: DataType,
         shape: impl IntoIterator<Item = usize>,
@@ -99,8 +99,7 @@ impl FixedShapeTensor {
     ) -> Result<&'a DataType, ArrowError> {
         match data_type {
             DataType::FixedSizeList(field, list_size) if !field.is_nullable() => {
-                metadata.validate()?;
-                let expected_size = i32::try_from(metadata.list_size()).expect("overflow");
+                let expected_size = metadata.validate()?;
                 if *list_size != expected_size {
                     Err(ArrowError::InvalidArgumentError(format!(
                         "FixedShapeTensor list size mismatch, expected {expected_size} (metadata), found {list_size} (data type)"
@@ -339,8 +338,8 @@ impl FixedShapeTensorMetadata {
     ///
     /// # Error
     ///
-    /// Return an error if the provided dimension names or permutations are
-    /// invalid.
+    /// Return an error if the shape product exceeds [`i32::MAX`], or if the
+    /// provided dimension names or permutations are invalid.
     pub fn try_new(
         shape: impl IntoIterator<Item = usize>,
         dimension_names: Option<Vec<String>>,
@@ -355,8 +354,24 @@ impl FixedShapeTensorMetadata {
         Ok(metadata)
     }
 
-    fn validate(&self) -> Result<(), ArrowError> {
+    fn validate(&self) -> Result<i32, ArrowError> {
         let dimensions = self.dimensions();
+
+        let list_size = if self.shape.contains(&0) {
+            0
+        } else {
+            self.shape
+                .iter()
+                .try_fold(1_i32, |size, &dimension| {
+                    let dimension = i32::try_from(dimension).ok()?;
+                    size.checked_mul(dimension)
+                })
+                .ok_or_else(|| {
+                    ArrowError::InvalidArgumentError(
+                        "FixedShapeTensor shape product exceeds i32::MAX".to_owned(),
+                    )
+                })?
+        };
 
         if let Some(dimension_names) = &self.dim_names
             && dimension_names.len() != dimensions
@@ -386,7 +401,7 @@ impl FixedShapeTensorMetadata {
             }
         }
 
-        Ok(())
+        Ok(list_size)
     }
 
     /// Returns the physical shape of the contained tensors.
@@ -396,7 +411,11 @@ impl FixedShapeTensorMetadata {
 
     /// Returns the product of all the elements in tensor shape.
     pub fn list_size(&self) -> usize {
-        self.shape.iter().product()
+        if self.shape.contains(&0) {
+            0
+        } else {
+            self.shape.iter().product()
+        }
     }
 
     /// Returns the number of dimensions in this fixed shape tensor.
@@ -558,6 +577,33 @@ mod tests {
         assert_eq!(tall.shape(), &[3, 4]);
         assert_ne!(wide.shape(), tall.shape());
         Ok(())
+    }
+
+    #[test]
+    fn shape_product_must_fit_fixed_size_list() {
+        let max =
+            FixedShapeTensor::try_new(DataType::Float32, [i32::MAX as usize], None, None).unwrap();
+        assert_eq!(max.list_size(), i32::MAX as usize);
+
+        let error =
+            FixedShapeTensor::try_new(DataType::Float32, [i32::MAX as usize, 2], None, None)
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid argument error: FixedShapeTensor shape product exceeds i32::MAX"
+        );
+
+        let field =
+            Field::new_fixed_size_list("", Field::new("", DataType::Float32, false), 1, false)
+                .with_metadata([
+                    (EXTENSION_TYPE_NAME_KEY, FixedShapeTensor::NAME),
+                    (EXTENSION_TYPE_METADATA_KEY, r#"{"shape":[2147483647,2]}"#),
+                ]);
+        assert!(field.try_extension_type::<FixedShapeTensor>().is_err());
+
+        let empty =
+            FixedShapeTensor::try_new(DataType::Float32, [usize::MAX, 2, 0], None, None).unwrap();
+        assert_eq!(empty.list_size(), 0);
     }
 
     #[test]
