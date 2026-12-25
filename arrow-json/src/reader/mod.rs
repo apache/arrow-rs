@@ -4285,6 +4285,34 @@ mod tests {
         assert_eq!(values, &StringArray::from(vec!["x", "y"]));
     }
 
+    #[test]
+    fn test_read_dictionary_int64_values() {
+        let buf = r#"
+        {"a": 7}
+        {"a": 9}
+        {"a": 7}
+        {"a": null}
+        "#;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int32, DataType::Int64),
+            true,
+        )]));
+        let batches = do_read(buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let dict = batches[0].column(0).as_dictionary::<Int32Type>();
+        assert_eq!(
+            dict.keys(),
+            &Int32Array::from(vec![Some(0), Some(1), Some(0), None])
+        );
+        assert_eq!(
+            dict.values().as_primitive::<Int64Type>(),
+            &arrow_array::Int64Array::from(vec![7, 9])
+        );
+    }
+
     #[rstest]
     #[case::int8(DataType::Int8)]
     #[case::int16(DataType::Int16)]
