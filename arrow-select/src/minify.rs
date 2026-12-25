@@ -14,6 +14,7 @@
 //!
 //! [`minify`] returns a logically equal array without this unused memory.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -104,14 +105,22 @@ use crate::take::take;
 ///
 /// `minify` does not deduplicate dictionary values or merge equal runs.
 pub fn minify(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
-    let minified = minify_inner(array)?;
+    let minified = minify_inner(array, None)?;
     // The `unsafe` constructors below skip validation. This check covers
     // their preconditions in debug builds.
     debug_assert!(minified.to_data().validate_full().is_ok());
     Ok(minified)
 }
 
-fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
+/// Mask of rows visible through enclosing parents (valid bit = visible).
+///
+/// Wrapped in a newtype so callers cannot swap a child's null bitmap with its
+/// parent visibility mask.
+#[derive(Clone, Copy)]
+struct Visible<'a>(&'a NullBuffer);
+
+fn minify_inner(array: &dyn Array, visible: Option<Visible<'_>>) -> Result<ArrayRef, ArrowError> {
+    let visible = visible.filter(|v| v.0.null_count() > 0);
     downcast_primitive_array! {
         array => Ok(Arc::new(minify_primitive(array))),
         DataType::Null => Ok(Arc::new(NullArray::new(array.len()))),
@@ -123,15 +132,26 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
                 minify_nulls(array.nulls()),
             )))
         }
-        DataType::Utf8 => Ok(Arc::new(minify_bytes(array.as_bytes::<Utf8Type>()))),
-        DataType::LargeUtf8 => Ok(Arc::new(minify_bytes(array.as_bytes::<LargeUtf8Type>()))),
-        DataType::Binary => Ok(Arc::new(minify_bytes(array.as_bytes::<BinaryType>()))),
-        DataType::LargeBinary => Ok(Arc::new(minify_bytes(array.as_bytes::<LargeBinaryType>()))),
+        DataType::Utf8 => Ok(Arc::new(minify_bytes(array.as_bytes::<Utf8Type>(), visible))),
+        DataType::LargeUtf8 => Ok(Arc::new(minify_bytes(
+            array.as_bytes::<LargeUtf8Type>(),
+            visible,
+        ))),
+        DataType::Binary => Ok(Arc::new(minify_bytes(
+            array.as_bytes::<BinaryType>(),
+            visible,
+        ))),
+        DataType::LargeBinary => Ok(Arc::new(minify_bytes(
+            array.as_bytes::<LargeBinaryType>(),
+            visible,
+        ))),
         DataType::Utf8View => Ok(Arc::new(minify_byte_view(
             array.as_byte_view::<StringViewType>(),
+            visible,
         ))),
         DataType::BinaryView => Ok(Arc::new(minify_byte_view(
             array.as_byte_view::<BinaryViewType>(),
+            visible,
         ))),
         DataType::FixedSizeBinary(size) => {
             let array = array.as_fixed_size_binary();
@@ -143,14 +163,16 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
                 array.len(),
             )?))
         }
-        DataType::List(field) => minify_list(array.as_list::<i32>(), field),
-        DataType::LargeList(field) => minify_list(array.as_list::<i64>(), field),
-        DataType::ListView(field) => minify_list_view(array.as_list_view::<i32>(), field),
-        DataType::LargeListView(field) => minify_list_view(array.as_list_view::<i64>(), field),
+        DataType::List(field) => minify_list(array.as_list::<i32>(), field, visible),
+        DataType::LargeList(field) => minify_list(array.as_list::<i64>(), field, visible),
+        DataType::ListView(field) => minify_list_view(array.as_list_view::<i32>(), field, visible),
+        DataType::LargeListView(field) => {
+            minify_list_view(array.as_list_view::<i64>(), field, visible)
+        }
         DataType::FixedSizeList(field, size) => {
             let array = array.as_fixed_size_list();
             // `FixedSizeListArray::slice` already slices the child array
-            let values = minify_inner(array.values().as_ref())?;
+            let values = minify_inner(array.values().as_ref(), None)?;
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(field),
                 *size,
@@ -161,8 +183,9 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
         }
         DataType::Map(field, ordered) => {
             let array = array.as_map();
+            let active = combine_visible(array.nulls(), visible);
             let (offsets, entries) =
-                minify_list_child(array.offsets(), array.entries(), array.nulls())?;
+                minify_list_child(array.offsets(), array.entries(), active.as_deref())?;
             Ok(Arc::new(MapArray::try_new(
                 Arc::clone(field),
                 offsets,
@@ -174,7 +197,7 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
         DataType::Struct(fields) => {
             let array = array.as_struct();
             // `StructArray::slice` already slices the child arrays
-            let columns = map_distinct_columns(array.columns(), minify_inner)?;
+            let columns = map_distinct_columns(array.columns(), |c| minify_inner(c, None))?;
             Ok(Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
                 columns,
@@ -182,24 +205,24 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
                 array.len(),
             )?))
         }
-        DataType::Union(fields, mode) => minify_union(array.as_union(), fields, *mode),
+        DataType::Union(fields, mode) => minify_union(array.as_union(), fields, *mode, visible),
         DataType::Dictionary(key, _) => match key.as_ref() {
-            DataType::Int8 => minify_dictionary(array.as_dictionary::<Int8Type>()),
-            DataType::Int16 => minify_dictionary(array.as_dictionary::<Int16Type>()),
-            DataType::Int32 => minify_dictionary(array.as_dictionary::<Int32Type>()),
-            DataType::Int64 => minify_dictionary(array.as_dictionary::<Int64Type>()),
-            DataType::UInt8 => minify_dictionary(array.as_dictionary::<UInt8Type>()),
-            DataType::UInt16 => minify_dictionary(array.as_dictionary::<UInt16Type>()),
-            DataType::UInt32 => minify_dictionary(array.as_dictionary::<UInt32Type>()),
-            DataType::UInt64 => minify_dictionary(array.as_dictionary::<UInt64Type>()),
+            DataType::Int8 => minify_dictionary(array.as_dictionary::<Int8Type>(), visible),
+            DataType::Int16 => minify_dictionary(array.as_dictionary::<Int16Type>(), visible),
+            DataType::Int32 => minify_dictionary(array.as_dictionary::<Int32Type>(), visible),
+            DataType::Int64 => minify_dictionary(array.as_dictionary::<Int64Type>(), visible),
+            DataType::UInt8 => minify_dictionary(array.as_dictionary::<UInt8Type>(), visible),
+            DataType::UInt16 => minify_dictionary(array.as_dictionary::<UInt16Type>(), visible),
+            DataType::UInt32 => minify_dictionary(array.as_dictionary::<UInt32Type>(), visible),
+            DataType::UInt64 => minify_dictionary(array.as_dictionary::<UInt64Type>(), visible),
             t => Err(ArrowError::InvalidArgumentError(format!(
                 "invalid dictionary key type {t}"
             ))),
         },
         DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
-            DataType::Int16 => minify_run(array.as_run::<Int16Type>()),
-            DataType::Int32 => minify_run(array.as_run::<Int32Type>()),
-            DataType::Int64 => minify_run(array.as_run::<Int64Type>()),
+            DataType::Int16 => minify_run(array.as_run::<Int16Type>(), visible),
+            DataType::Int32 => minify_run(array.as_run::<Int32Type>(), visible),
+            DataType::Int64 => minify_run(array.as_run::<Int64Type>(), visible),
             t => Err(ArrowError::InvalidArgumentError(format!(
                 "invalid run end type {t}"
             ))),
@@ -209,6 +232,40 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
         t => Err(ArrowError::InvalidArgumentError(format!(
             "invalid data type {t}"
         ))),
+    }
+}
+
+/// Intersects `nulls` and `visible` into a mask of rows that are both valid
+/// and visible, or `None` if every row is both.
+fn combine_visible<'a>(
+    nulls: Option<&'a NullBuffer>,
+    visible: Option<Visible<'a>>,
+) -> Option<Cow<'a, NullBuffer>> {
+    let nulls = nulls.filter(|n| n.null_count() > 0);
+    let visible = visible.map(|v| v.0).filter(|v| v.null_count() > 0);
+    match (nulls, visible) {
+        (None, None) => None,
+        (Some(n), None) | (None, Some(n)) => Some(Cow::Borrowed(n)),
+        (Some(n), Some(v)) => NullBuffer::union(Some(n), Some(v))
+            .filter(|n| n.null_count() > 0)
+            .map(Cow::Owned),
+    }
+}
+
+/// Calls `f(start, end)` for each contiguous range of active rows.
+#[inline]
+fn for_each_active_range(len: usize, active: Option<&NullBuffer>, mut f: impl FnMut(usize, usize)) {
+    match active {
+        None => {
+            if len > 0 {
+                f(0, len);
+            }
+        }
+        Some(active) => {
+            for (start, end) in active.valid_slices() {
+                f(start, end);
+            }
+        }
     }
 }
 
@@ -380,7 +437,7 @@ pub(crate) fn gather_ranges(
 ) -> Result<ArrayRef, ArrowError> {
     let len = ranges.iter().map(|r| r.len()).sum();
     if !gathers_parts(values.data_type()) {
-        return minify_inner(gather_ranges_copy(values, ranges, len)?.as_ref());
+        return minify_inner(gather_ranges_copy(values, ranges, len)?.as_ref(), None);
     }
     let gathered: ArrayRef = match values.data_type() {
         DataType::Union(fields, UnionMode::Dense) => {
@@ -496,7 +553,7 @@ pub(crate) fn gather_ranges(
             unreachable!("gathers_parts returns false for {}", values.data_type())
         }
     };
-    minify_inner(gathered.as_ref())
+    minify_inner(gathered.as_ref(), None)
 }
 
 /// Copies `ranges` of `values` with `MutableArrayData`.
@@ -693,20 +750,20 @@ fn select_dense_union(
 fn minify_list_child<O: OffsetSizeTrait>(
     offsets: &OffsetBuffer<O>,
     values: &dyn Array,
-    nulls: Option<&NullBuffer>,
+    active: Option<&NullBuffer>,
 ) -> Result<(OffsetBuffer<O>, ArrayRef), ArrowError> {
-    match nulls_with_ranges(offsets, nulls) {
+    match nulls_with_ranges(offsets, active) {
         None => {
             let (offsets, range) = rebase_offsets(offsets);
             Ok((
                 offsets,
-                minify_inner(&values.slice(range.start, range.len()))?,
+                minify_inner(&values.slice(range.start, range.len()), None)?,
             ))
         }
-        Some(nulls) => {
+        Some(active) => {
             let (offsets, ranges) = gather_offsets(
                 offsets,
-                Some(nulls),
+                Some(active),
                 std::slice::from_ref(&(0..offsets.len() - 1)),
             );
             Ok((offsets, gather_ranges(values, &ranges)?))
@@ -722,17 +779,21 @@ fn minify_primitive<T: ArrowPrimitiveType>(array: &PrimitiveArray<T>) -> Primiti
     .with_data_type(array.data_type().clone())
 }
 
-fn minify_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> GenericByteArray<T> {
-    let (offsets, values) = match nulls_with_ranges(array.offsets(), array.nulls()) {
+fn minify_bytes<T: ByteArrayType>(
+    array: &GenericByteArray<T>,
+    visible: Option<Visible<'_>>,
+) -> GenericByteArray<T> {
+    let active = combine_visible(array.nulls(), visible);
+    let (offsets, values) = match nulls_with_ranges(array.offsets(), active.as_deref()) {
         None => {
             let (offsets, range) = rebase_offsets(array.offsets());
             let values = minify_buffer(&array.values().slice_with_length(range.start, range.len()));
             (offsets, values)
         }
-        Some(nulls) => {
+        Some(active) => {
             let (offsets, ranges) = gather_offsets(
                 array.offsets(),
-                Some(nulls),
+                Some(active),
                 std::slice::from_ref(&(0..array.len())),
             );
             let bytes = array.values().as_slice();
@@ -744,8 +805,8 @@ fn minify_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> GenericByteArr
         }
     };
     // SAFETY: the offsets start at zero, never decrease and end at
-    // `values.len()`. Each valid row keeps its byte string from the valid
-    // input, and each null row has an empty range.
+    // `values.len()`. Each active row keeps its byte string from the valid
+    // input, and each null or hidden row has an empty range.
     unsafe { GenericByteArray::new_unchecked(offsets, values, minify_nulls(array.nulls())) }
 }
 
@@ -764,66 +825,67 @@ struct MovedRange {
     offset: u32,
 }
 
-/// The out-of-line bytes that the valid rows of a view array reference.
+/// The out-of-line bytes that the active (visible, non-null) rows of a view
+/// array reference.
 struct ViewData {
     /// The disjoint, sorted ranges. Bytes that several views share appear once.
     merged: Vec<ViewRange>,
     /// The bytes in `merged` per data buffer
     referenced: Vec<usize>,
-    /// `true` if a null row has a non-empty view, inline or out of line
-    null_views: bool,
+    /// `true` if an inactive (null or hidden) row has a non-empty view, inline
+    /// or out of line
+    clear_views: bool,
 }
 
-/// Merges the out-of-line ranges of the valid views of `array`.
+/// Merges the out-of-line ranges of the active (visible, non-null) views of
+/// `array`.
 ///
-/// Null rows reference nothing. `minify` gives them an empty view, as it
-/// gives null rows of a byte array an empty range.
+/// Inactive (null or hidden) rows reference nothing. `minify` gives them an
+/// empty view, as it gives inactive rows of a byte array an empty range.
 fn view_data<T: ByteViewType + ?Sized>(
     array: &GenericByteViewArray<T>,
-    nulls: Option<&NullBuffer>,
+    active: Option<&NullBuffer>,
 ) -> ViewData {
     let mut merged: Vec<ViewRange> = vec![];
     let mut needs_sort = false;
-    // This pass visits only the null rows. The loop below then reads the null
-    // bit only for an out-of-line view.
-    let mut null_views =
-        nulls.is_some_and(|n| (!n.inner()).set_indices().any(|i| array.views()[i] != 0));
-    for (i, v) in array.views().iter().enumerate() {
-        let len = *v as u32;
-        if len <= MAX_INLINE_VIEW_LEN {
-            continue;
-        }
-        if nulls.is_some_and(|n| n.is_null(i)) {
-            null_views = true;
-            continue;
-        }
-        let view = ByteView::from(*v);
-        // A data buffer can be longer than `u32::MAX`, so the end can overflow `u32`
-        let start = view.offset as usize;
-        let range = ViewRange {
-            buffer: view.buffer_index,
-            start,
-            end: start + len as usize,
-        };
-        // Builders and `gc` write views in order, so merging on the fly avoids
-        // allocating a per-row vector and sorting on the common path.
-        match merged.last_mut() {
-            Some(last) if last.buffer == range.buffer && range.start >= last.start => {
-                if range.start <= last.end {
-                    last.end = last.end.max(range.end);
-                } else {
+    // This pass visits only the inactive rows, so any inactive row with a
+    // non-empty view (inline or out of line) sets `clear_views`.
+    let clear_views =
+        active.is_some_and(|a| (!a.inner()).set_indices().any(|i| array.views()[i] != 0));
+    for_each_active_range(array.len(), active, |start, end| {
+        for &v in &array.views()[start..end] {
+            let len = v as u32;
+            if len <= MAX_INLINE_VIEW_LEN {
+                continue;
+            }
+            let view = ByteView::from(v);
+            // A data buffer can be longer than `u32::MAX`, so the end can overflow `u32`
+            let start = view.offset as usize;
+            let range = ViewRange {
+                buffer: view.buffer_index,
+                start,
+                end: start + len as usize,
+            };
+            // Builders and `gc` write views in order, so merging on the fly avoids
+            // allocating a per-row vector and sorting on the common path.
+            match merged.last_mut() {
+                Some(last) if last.buffer == range.buffer && range.start >= last.start => {
+                    if range.start <= last.end {
+                        last.end = last.end.max(range.end);
+                    } else {
+                        merged.push(range);
+                    }
+                }
+                Some(last) => {
+                    if range.buffer <= last.buffer {
+                        needs_sort = true;
+                    }
                     merged.push(range);
                 }
+                None => merged.push(range),
             }
-            Some(last) => {
-                if range.buffer <= last.buffer {
-                    needs_sort = true;
-                }
-                merged.push(range);
-            }
-            None => merged.push(range),
         }
-    }
+    });
     if needs_sort {
         merged.sort_unstable();
         let mut write = 0;
@@ -846,7 +908,7 @@ fn view_data<T: ByteViewType + ?Sized>(
     ViewData {
         merged,
         referenced,
-        null_views,
+        clear_views,
     }
 }
 
@@ -892,13 +954,15 @@ fn merge_small_view_buffers(buffers: &[Buffer], merged: &[ViewRange], kept: &mut
 /// bytes keep sharing them. Unreferenced buffers go away.
 fn minify_byte_view<T: ByteViewType + ?Sized>(
     array: &GenericByteViewArray<T>,
+    visible: Option<Visible<'_>>,
 ) -> GenericByteViewArray<T> {
     let nulls = minify_nulls(array.nulls());
+    let active = combine_visible(nulls.as_ref(), visible);
     let ViewData {
         merged,
         referenced,
-        null_views,
-    } = view_data(array, nulls.as_ref());
+        clear_views,
+    } = view_data(array, active.as_deref());
     let old_buffers = array.data_buffers();
     let mut kept: Vec<bool> = old_buffers
         .iter()
@@ -906,7 +970,7 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
         .map(|(b, r)| keeps_view_buffer(b, *r))
         .collect();
     merge_small_view_buffers(old_buffers, &merged, &mut kept);
-    if !null_views && kept.iter().all(|k| *k) {
+    if !clear_views && kept.iter().all(|k| *k) {
         let views = minify_scalar_buffer(array.views());
         // SAFETY: the views, data buffers and null bits are those of the
         // valid input
@@ -959,46 +1023,46 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
         start = end;
     }
 
-    let mut views: Vec<u128> = array
-        .views()
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let len = *v as u32;
-            if len <= MAX_INLINE_VIEW_LEN {
-                return *v;
-            }
-            if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
-                return 0;
-            }
-            let view = ByteView::from(*v);
-            let (b, o) = (view.buffer_index, view.offset);
-            if kept[b as usize] {
-                return view.with_buffer_index(new_index[b as usize]).as_u128();
-            }
-            let r = merged.partition_point(|m| (m.buffer, m.start) <= (b, o as usize)) - 1;
-            let dst = moved[r];
-            view.with_buffer_index(dst.buffer)
-                .with_offset(dst.offset + (o as usize - merged[r].start) as u32)
-                .as_u128()
-        })
-        .collect();
-    // The inline views of null rows
-    if let Some(nulls) = &nulls {
-        for i in (!nulls.inner()).set_indices() {
-            views[i] = 0;
+    let remap_view = |v: u128| {
+        let len = v as u32;
+        if len <= MAX_INLINE_VIEW_LEN {
+            return v;
         }
-    }
-    // SAFETY: every view of a valid row points at a copy of its bytes or at
-    // its kept buffer, and null rows have an empty view
+        let view = ByteView::from(v);
+        let (b, o) = (view.buffer_index, view.offset);
+        if kept[b as usize] {
+            return view.with_buffer_index(new_index[b as usize]).as_u128();
+        }
+        let r = merged.partition_point(|m| (m.buffer, m.start) <= (b, o as usize)) - 1;
+        let dst = moved[r];
+        view.with_buffer_index(dst.buffer)
+            .with_offset(dst.offset + (o as usize - merged[r].start) as u32)
+            .as_u128()
+    };
+    let views: Vec<u128> = match active.as_deref() {
+        None => array.views().iter().map(|&v| remap_view(v)).collect(),
+        Some(active) => {
+            let mut views = vec![0u128; array.len()];
+            for (start, end) in active.valid_slices() {
+                for (dst, &v) in views[start..end].iter_mut().zip(&array.views()[start..end]) {
+                    *dst = remap_view(v);
+                }
+            }
+            views
+        }
+    };
+    // SAFETY: every view of an active row points at a copy of its bytes or at
+    // its kept buffer, and null or hidden rows have an empty view
     unsafe { GenericByteViewArray::new_unchecked(views.into(), buffers.into(), nulls) }
 }
 
 fn minify_list<O: OffsetSizeTrait>(
     array: &GenericListArray<O>,
     field: &FieldRef,
+    visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
-    let (offsets, values) = minify_list_child(array.offsets(), array.values(), array.nulls())?;
+    let active = combine_visible(array.nulls(), visible);
+    let (offsets, values) = minify_list_child(array.offsets(), array.values(), active.as_deref())?;
     Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(field),
         offsets,
@@ -1009,70 +1073,54 @@ fn minify_list<O: OffsetSizeTrait>(
 
 /// The child rows that a set of list views references.
 struct ListViewChild {
-    /// The disjoint, sorted child ranges of the valid non-empty views
+    /// The disjoint, sorted child ranges of the active non-empty views
     merged: Vec<Range<usize>>,
-    /// `true` if a null view has a non-zero offset or size
-    null_views: bool,
-    /// The largest offset of an empty valid view. Validation requires it to
+    /// `true` if an inactive (null or hidden) view has a non-zero offset or size
+    clear_views: bool,
+    /// The largest offset of an empty active view. Validation requires it to
     /// lie inside the child, so the child slice must not cut it off.
     empty_end: usize,
 }
 
-/// Returns `(valid, offset, size)` for each row of `array`.
-fn list_views<O: OffsetSizeTrait>(
-    array: &GenericListViewArray<O>,
-) -> impl Iterator<Item = (bool, usize, usize)> + '_ {
-    let offsets = array.offsets().iter().zip(array.sizes());
-    offsets
-        .enumerate()
-        .map(|(i, (o, s))| (array.is_valid(i), o.as_usize(), s.as_usize()))
-}
-
 /// Merges the child ranges of the views of `array`.
-fn list_view_child<O: OffsetSizeTrait>(array: &GenericListViewArray<O>) -> ListViewChild {
+fn list_view_child<O: OffsetSizeTrait>(
+    array: &GenericListViewArray<O>,
+    active: Option<&NullBuffer>,
+) -> ListViewChild {
+    let offsets = array.offsets();
+    let sizes = array.sizes();
+    let clear_views = active.is_some_and(|a| {
+        (!a.inner())
+            .set_indices()
+            .any(|i| offsets[i] != O::zero() || sizes[i] != O::zero())
+    });
     let mut merged: Vec<Range<usize>> = vec![];
     let mut needs_sort = false;
-    let mut null_views = false;
     let mut empty_end = 0;
-    let mut push = |offset: usize, size: usize| {
-        if size == 0 {
-            empty_end = empty_end.max(offset);
-            return;
-        }
-        let range = offset..offset + size;
-        match merged.last_mut() {
-            Some(last) if range.start >= last.start => {
-                if range.start <= last.end {
-                    last.end = last.end.max(range.end);
-                } else {
+    for_each_active_range(array.len(), active, |start, end| {
+        for (&o, &s) in offsets[start..end].iter().zip(&sizes[start..end]) {
+            let (offset, size) = (o.as_usize(), s.as_usize());
+            if size == 0 {
+                empty_end = empty_end.max(offset);
+                continue;
+            }
+            let range = offset..offset + size;
+            match merged.last_mut() {
+                Some(last) if range.start >= last.start => {
+                    if range.start <= last.end {
+                        last.end = last.end.max(range.end);
+                    } else {
+                        merged.push(range);
+                    }
+                }
+                Some(_) => {
+                    needs_sort = true;
                     merged.push(range);
                 }
-            }
-            Some(_) => {
-                needs_sort = true;
-                merged.push(range);
-            }
-            None => merged.push(range),
-        }
-    };
-    let offsets = array.offsets().iter().zip(array.sizes());
-    match array.nulls().filter(|n| n.null_count() > 0) {
-        None => {
-            for (o, s) in offsets {
-                push(o.as_usize(), s.as_usize());
+                None => merged.push(range),
             }
         }
-        Some(nulls) => {
-            for (i, (o, s)) in offsets.enumerate() {
-                let (offset, size) = (o.as_usize(), s.as_usize());
-                if nulls.is_null(i) {
-                    null_views |= offset != 0 || size != 0;
-                } else {
-                    push(offset, size);
-                }
-            }
-        }
-    }
+    });
     if needs_sort {
         merged.sort_unstable_by_key(|r| r.start);
         let mut write = 0;
@@ -1090,7 +1138,7 @@ fn list_view_child<O: OffsetSizeTrait>(array: &GenericListViewArray<O>) -> ListV
     }
     ListViewChild {
         merged,
-        null_views,
+        clear_views,
         empty_end,
     }
 }
@@ -1108,14 +1156,16 @@ fn list_view_child<O: OffsetSizeTrait>(array: &GenericListViewArray<O>) -> ListV
 fn minify_list_view<O: OffsetSizeTrait>(
     array: &GenericListViewArray<O>,
     field: &FieldRef,
+    visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
     let nulls = minify_nulls(array.nulls());
+    let active = combine_visible(nulls.as_ref(), visible);
 
     let ListViewChild {
         merged,
-        null_views,
+        clear_views,
         empty_end,
-    } = list_view_child(array);
+    } = list_view_child(array, active.as_deref());
 
     // The offset in the new child of the first row of each merged range
     let mut bases = Vec::with_capacity(merged.len());
@@ -1130,20 +1180,25 @@ fn minify_list_view<O: OffsetSizeTrait>(
     };
 
     let remap = |map_offset: &dyn Fn(usize) -> usize| -> (ScalarBuffer<O>, ScalarBuffer<O>) {
-        let (offsets, sizes) = list_views(array)
-            .map(|(valid, offset, size)| match valid && size > 0 {
-                true => (O::usize_as(map_offset(offset)), O::usize_as(size)),
-                false => (O::zero(), O::zero()),
-            })
-            .unzip::<_, _, Vec<_>, Vec<_>>();
+        let mut offsets = vec![O::zero(); array.len()];
+        let mut sizes = vec![O::zero(); array.len()];
+        for_each_active_range(array.len(), active.as_deref(), |start, end| {
+            for i in start..end {
+                let s = array.sizes()[i];
+                if s > O::zero() {
+                    offsets[i] = O::usize_as(map_offset(array.offsets()[i].as_usize()));
+                    sizes[i] = s;
+                }
+            }
+        });
         (offsets.into(), sizes.into())
     };
 
     let (offsets, sizes, values) = match merged.as_slice() {
         [] | [_] => {
             let range = merged.first().cloned().unwrap_or(0..0);
-            let values = minify_inner(&array.values().slice(range.start, range.len()))?;
-            if range.start == 0 && !null_views && empty_end <= range.end {
+            let values = minify_inner(&array.values().slice(range.start, range.len()), None)?;
+            if range.start == 0 && !clear_views && empty_end <= range.end {
                 let offsets = minify_scalar_buffer(array.offsets());
                 let sizes = minify_scalar_buffer(array.sizes());
                 (offsets, sizes, values)
@@ -1174,6 +1229,7 @@ fn minify_union(
     array: &UnionArray,
     fields: &UnionFields,
     mode: UnionMode,
+    _visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
     let type_ids = minify_scalar_buffer(array.type_ids());
     match mode {
@@ -1181,7 +1237,7 @@ fn minify_union(
         UnionMode::Sparse => {
             let children = fields
                 .iter()
-                .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref()))
+                .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref(), None))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Arc::new(UnionArray::try_new(
                 fields.clone(),
@@ -1233,7 +1289,7 @@ fn minify_union(
             {
                 let children = fields
                     .iter()
-                    .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref()))
+                    .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref(), None))
                     .collect::<Result<Vec<_>, _>>()?;
                 let offsets = Some(minify_scalar_buffer(old_offsets));
                 return Ok(Arc::new(UnionArray::try_new(
@@ -1346,14 +1402,18 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
 
 fn minify_dictionary<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
+    _visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
     let array = garbage_collect_dictionary(array)?;
     let keys = minify_primitive(array.keys());
-    let values = minify_inner(array.values().as_ref())?;
+    let values = minify_inner(array.values().as_ref(), None)?;
     Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
 }
 
-fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, ArrowError> {
+fn minify_run<R: RunEndIndexType>(
+    array: &RunArray<R>,
+    _visible: Option<Visible<'_>>,
+) -> Result<ArrayRef, ArrowError> {
     let run_ends = array.run_ends();
     let values = array.values_slice();
     // The run ends are already minimal if the array uses all of them unchanged
@@ -1362,7 +1422,7 @@ fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, Arrow
     } else {
         PrimitiveArray::<R>::from_iter_values(run_ends.sliced_values())
     };
-    let values = minify_inner(values.as_ref())?;
+    let values = minify_inner(values.as_ref(), None)?;
     Ok(new_run_array::<R>(
         array.data_type(),
         run_ends.into_parts().1,
@@ -2915,9 +2975,9 @@ mod tests {
             Arc::clone(&values) as ArrayRef,
             None,
         );
-        let child = list_view_child(&array);
+        let child = list_view_child(&array, array.nulls());
         assert_eq!(child.merged, [0..2, 3..10]);
-        assert!(!child.null_views);
+        assert!(!child.clear_views);
         let minified = minify(&array).unwrap();
         assert_eq!(minified.to_data(), array.to_data());
 
@@ -2928,9 +2988,9 @@ mod tests {
             values,
             Some(NullBuffer::from(vec![true, false, true, true])),
         );
-        let child = list_view_child(&with_nulls);
+        let child = list_view_child(&with_nulls, with_nulls.nulls());
         assert_eq!(child.merged, [0..2, 5..10]);
-        assert!(child.null_views);
+        assert!(child.clear_views);
         let minified = minify(&with_nulls).unwrap();
         assert_eq!(minified.to_data(), with_nulls.to_data());
     }
