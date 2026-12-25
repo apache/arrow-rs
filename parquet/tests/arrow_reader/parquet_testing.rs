@@ -735,6 +735,7 @@ fn test_read_dict_page_offset_zero() {
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
     let column = builder.metadata().row_group(0).column(0);
     assert_eq!(column.dictionary_page_offset(), None);
+    assert_eq!(column.bloom_filter_length(), None);
     assert_eq!(column.byte_range(), (4, 40));
 
     let batches = builder

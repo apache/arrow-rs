@@ -1398,27 +1398,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dict_page_offset_zero() {
-        // Written by a parquet-mr fork that sets dictionary_page_offset to 0
-        // although the dictionary page is at data_page_offset,
-        // and uses ColumnMetaData field 15 for a list instead of an i32
-        // (ARROW-5322).
-        let reader =
-            SerializedFileReader::new(get_test_file("dict-page-offset-zero.parquet")).unwrap();
-        let column = reader.metadata().row_group(0).column(0);
-        assert_eq!(column.dictionary_page_offset(), None);
-        assert_eq!(column.bloom_filter_length(), None);
-        assert_eq!(column.byte_range(), (4, 40));
-
-        let values: Vec<i32> = reader
-            .get_row_iter(None)
-            .unwrap()
-            .map(|row| row.unwrap().get_int(0).unwrap())
-            .collect();
-        assert_eq!(values, vec![1552; 39]);
-    }
-
-    #[test]
     fn test_file_reader_try_from() {
         // Valid file path
         let test_file = get_test_file("alltypes_plain.parquet");
