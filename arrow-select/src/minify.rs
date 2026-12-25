@@ -9,24 +9,31 @@
 //! * A sliced array shares the buffers of the original, unsliced array.
 //! * A sliced list, map or byte array shares the full child array or value buffer.
 //! * A view array can reference a small part of large data buffers.
-//! * A dictionary can hold values that no key references.
+//! * A dictionary can hold values that no key references, or duplicate values.
+//! * A run-end encoded array can hold adjacent runs with equal values.
 //! * A dense union can hold child rows that no row references.
 //!
 //! [`minify`] returns a logically equal array without this unused memory.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
+use ahash::RandomState;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, OffsetBuffer,
-    RunEndBuffer, ScalarBuffer, bit_util,
+    RunEndBuffer, ScalarBuffer, ToByteSlice, bit_util,
 };
+use arrow_cmp::make_comparator;
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_data::{ArrayData, ByteView, MAX_INLINE_VIEW_LEN};
-use arrow_schema::{ArrowError, DataType, FieldRef, UnionFields, UnionMode};
+use arrow_schema::{ArrowError, DataType, FieldRef, SortOptions, UnionFields, UnionMode};
 
 use crate::take::take;
 
@@ -99,9 +106,12 @@ use crate::take::take;
 /// keeps their data today, and can replace them with empty values in a later
 /// release.
 ///
-/// # Limitations
+/// # Dictionaries and run-end encoded arrays
 ///
-/// `minify` does not deduplicate dictionary values or merge equal runs.
+/// `minify` drops unreferenced dictionary values, deduplicates equal
+/// dictionary values (preserving the order of first occurrence), and remaps
+/// keys accordingly. In run-end encoded arrays, `minify` merges adjacent runs
+/// with equal values.
 pub fn minify(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     let minified = minify_inner(array)?;
     // The `unsafe` constructors below skip validation. This check covers
@@ -1146,9 +1156,7 @@ fn minify_union(
                 .map(|(type_id, _)| {
                     let child = array.child(type_id).as_ref();
                     // `take` copies shared rows of a nested dense union once
-                    // per row, and merges equal runs of a run-end encoded
-                    // array. `gather_ranges` does neither, so the result does
-                    // not depend on the values.
+                    // per row. `gather_ranges` keeps shared child rows shared.
                     let mut ranges = vec![];
                     for i in std::mem::take(&mut indices[type_id as usize]) {
                         push_range(&mut ranges, i as usize..i as usize + 1);
@@ -1236,41 +1244,490 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
 fn minify_dictionary<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
 ) -> Result<ArrayRef, ArrowError> {
-    let array = garbage_collect_values(array)?;
-    let keys = minify_primitive(array.keys());
-    let values = minify_inner(array.values().as_ref())?;
-    Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
-}
-
-/// Like [`garbage_collect_dictionary`], but copies the values with
-/// [`gather_ranges`] and not with `filter`. `filter` copies a child row that
-/// several values share once per value, and splits a run that two kept
-/// values share. `gather_ranges` does neither.
-///
-/// [`garbage_collect_dictionary`]: crate::dictionary::garbage_collect_dictionary
-fn garbage_collect_values<K: ArrowDictionaryKeyType>(
-    array: &DictionaryArray<K>,
-) -> Result<DictionaryArray<K>, ArrowError> {
     let (min, mask) = used_values(array.keys());
-    if min == 0 && mask.len() == array.values().len() && mask.count_set_bits() == mask.len() {
-        return Ok(array.clone());
+    let used_count = mask.count_set_bits();
+    let all_used = min == 0 && mask.len() == array.values().len() && used_count == mask.len();
+    if all_used && used_count <= 1 {
+        let keys = minify_primitive(array.keys());
+        let values = minify_inner(array.values().as_ref())?;
+        return Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?));
+    }
+    let DedupPlan {
+        new_keys,
+        ranges,
+        has_duplicates,
+    } = dedup_values(array.values().as_ref(), min, &mask, used_count)?;
+    if all_used && !has_duplicates {
+        let keys = minify_primitive(array.keys());
+        let values = minify_inner(array.values().as_ref())?;
+        return Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?));
     }
     // The span of used keys bounds the cost, not the length of the values
-    let mut new_keys = vec![K::Native::ZERO; mask.len()];
-    for (new_key, old_key) in mask.set_indices().enumerate() {
-        new_keys[old_key] =
-            K::Native::from_usize(new_key).ok_or(ArrowError::DictionaryKeyOverflowError)?;
+    let mut remapped = vec![K::Native::ZERO; mask.len()];
+    for old_idx in mask.set_indices() {
+        remapped[old_idx] = K::Native::from_usize(new_keys[old_idx])
+            .ok_or(ArrowError::DictionaryKeyOverflowError)?;
     }
     // Null keys can hold any value
     let keys = array.keys().unary(|k| {
-        new_keys
+        remapped
             .get(k.as_usize().wrapping_sub(min))
             .copied()
             .unwrap_or(K::Native::ZERO)
     });
-    let ranges: Vec<_> = mask.set_slices().map(|(s, e)| s + min..e + min).collect();
+    let keys = minify_primitive(&keys);
     let values = gather_ranges(array.values().as_ref(), &ranges)?;
-    DictionaryArray::try_new(keys, values)
+    Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
+}
+
+/// The key mapping and kept value ranges for deduplicating dictionary values.
+struct DedupPlan {
+    /// For each set bit `i` in `mask`, `new_keys[i]` is the deduplicated key.
+    new_keys: Vec<usize>,
+    /// Contiguous ranges of `values` indices to keep, in order of first
+    /// occurrence.
+    ranges: Vec<Range<usize>>,
+    /// `true` if at least two referenced values are equal.
+    has_duplicates: bool,
+}
+
+/// Returns a [`DedupPlan`] over the values selected by `mask` (starting at
+/// `min`), preserving the order of first occurrence.
+fn dedup_values(
+    values: &dyn Array,
+    min: usize,
+    mask: &BooleanBuffer,
+    used_count: usize,
+) -> Result<DedupPlan, ArrowError> {
+    if used_count == 0 {
+        return Ok(DedupPlan {
+            new_keys: vec![],
+            ranges: vec![],
+            has_duplicates: false,
+        });
+    }
+    if used_count == 1 {
+        let old_idx = mask.set_indices().next().expect("one set bit");
+        return Ok(DedupPlan {
+            new_keys: vec![0; mask.len()],
+            ranges: std::iter::once(min + old_idx..min + old_idx + 1).collect(),
+            has_duplicates: false,
+        });
+    }
+
+    downcast_primitive_array! {
+        values => Ok(dedup_byte_slices(min, mask, used_count, |i| {
+            values.is_valid(i).then(|| values.values()[i].to_byte_slice())
+        })),
+        DataType::Null => {
+            let first = mask.set_indices().next().expect("at least two set bits");
+            Ok(DedupPlan {
+                new_keys: vec![0; mask.len()],
+                ranges: std::iter::once(min + first..min + first + 1).collect(),
+                has_duplicates: true,
+            })
+        }
+        DataType::Boolean => {
+            let array = values.as_boolean();
+            let mut seen = [None; 3];
+            let mut new_keys = vec![0usize; mask.len()];
+            let mut ranges = vec![];
+            let mut kept = 0usize;
+            let mut has_duplicates = false;
+            for old_idx in mask.set_indices() {
+                let old_key = old_idx + min;
+                let slot = if array.is_null(old_key) {
+                    0
+                } else if array.value(old_key) {
+                    2
+                } else {
+                    1
+                };
+                match seen[slot] {
+                    Some(k) => {
+                        new_keys[old_idx] = k;
+                        has_duplicates = true;
+                    }
+                    None => {
+                        seen[slot] = Some(kept);
+                        new_keys[old_idx] = kept;
+                        push_range(&mut ranges, old_key..old_key + 1);
+                        kept += 1;
+                    }
+                }
+            }
+            Ok(DedupPlan {
+                new_keys,
+                ranges,
+                has_duplicates,
+            })
+        }
+        DataType::Utf8 => {
+            let array = values.as_string::<i32>();
+            Ok(dedup_byte_slices(min, mask, used_count, |i| {
+                array.is_valid(i).then(|| array.value(i).as_bytes())
+            }))
+        }
+        DataType::LargeUtf8 => {
+            let array = values.as_string::<i64>();
+            Ok(dedup_byte_slices(min, mask, used_count, |i| {
+                array.is_valid(i).then(|| array.value(i).as_bytes())
+            }))
+        }
+        DataType::Binary => {
+            let array = values.as_binary::<i32>();
+            Ok(dedup_byte_slices(min, mask, used_count, |i| {
+                array.is_valid(i).then(|| array.value(i))
+            }))
+        }
+        DataType::LargeBinary => {
+            let array = values.as_binary::<i64>();
+            Ok(dedup_byte_slices(min, mask, used_count, |i| {
+                array.is_valid(i).then(|| array.value(i))
+            }))
+        }
+        DataType::Utf8View => {
+            let array = values.as_string_view();
+            Ok(dedup_byte_slices(min, mask, used_count, |i| {
+                array.is_valid(i).then(|| array.value(i).as_bytes())
+            }))
+        }
+        DataType::BinaryView => {
+            let array = values.as_binary_view();
+            Ok(dedup_byte_slices(min, mask, used_count, |i| {
+                array.is_valid(i).then(|| array.value(i))
+            }))
+        }
+        DataType::FixedSizeBinary(_) => {
+            let array = values.as_fixed_size_binary();
+            Ok(dedup_byte_slices(min, mask, used_count, |i| {
+                array.is_valid(i).then(|| array.value(i))
+            }))
+        }
+        _ => dedup_nested(values, min, mask, used_count),
+    }
+}
+
+fn dedup_byte_slices<'a>(
+    min: usize,
+    mask: &BooleanBuffer,
+    used_count: usize,
+    get: impl Fn(usize) -> Option<&'a [u8]>,
+) -> DedupPlan {
+    let mut table: HashMap<Option<&'a [u8]>, usize, RandomState> =
+        HashMap::with_capacity_and_hasher(used_count, RandomState::with_seeds(0, 0, 0, 0));
+    let mut new_keys = vec![0usize; mask.len()];
+    let mut ranges = vec![];
+    let mut kept = 0usize;
+    let mut has_duplicates = false;
+    for old_idx in mask.set_indices() {
+        let old_key = old_idx + min;
+        match table.entry(get(old_key)) {
+            Entry::Vacant(e) => {
+                e.insert(kept);
+                new_keys[old_idx] = kept;
+                push_range(&mut ranges, old_key..old_key + 1);
+                kept += 1;
+            }
+            Entry::Occupied(e) => {
+                new_keys[old_idx] = *e.get();
+                has_duplicates = true;
+            }
+        }
+    }
+    DedupPlan {
+        new_keys,
+        ranges,
+        has_duplicates,
+    }
+}
+
+enum DedupBucket {
+    One(usize, usize),
+    Many(Vec<(usize, usize)>),
+}
+
+fn dedup_nested(
+    values: &dyn Array,
+    min: usize,
+    mask: &BooleanBuffer,
+    used_count: usize,
+) -> Result<DedupPlan, ArrowError> {
+    let eq = make_slot_eq(values)?;
+    let hash_state = RandomState::with_seeds(0, 0, 0, 0);
+    let mut table: HashMap<u64, DedupBucket, RandomState> =
+        HashMap::with_capacity_and_hasher(used_count, RandomState::with_seeds(0, 0, 0, 0));
+    let mut new_keys = vec![0usize; mask.len()];
+    let mut ranges = vec![];
+    let mut kept = 0usize;
+    let mut has_duplicates = false;
+
+    for old_idx in mask.set_indices() {
+        let old_key = old_idx + min;
+        let mut hasher = hash_state.build_hasher();
+        hash_row(values, old_key, &mut hasher);
+        let hash = hasher.finish();
+
+        match table.entry(hash) {
+            Entry::Vacant(e) => {
+                e.insert(DedupBucket::One(old_key, kept));
+                new_keys[old_idx] = kept;
+                push_range(&mut ranges, old_key..old_key + 1);
+                kept += 1;
+            }
+            Entry::Occupied(mut e) => match e.get_mut() {
+                DedupBucket::One(prev_old, prev_new) => {
+                    if eq(*prev_old, old_key) {
+                        new_keys[old_idx] = *prev_new;
+                        has_duplicates = true;
+                    } else {
+                        let prev = (*prev_old, *prev_new);
+                        *e.get_mut() = DedupBucket::Many(vec![prev, (old_key, kept)]);
+                        new_keys[old_idx] = kept;
+                        push_range(&mut ranges, old_key..old_key + 1);
+                        kept += 1;
+                    }
+                }
+                DedupBucket::Many(entries) => {
+                    if let Some(&(_, prev_new)) =
+                        entries.iter().find(|&&(prev_old, _)| eq(prev_old, old_key))
+                    {
+                        new_keys[old_idx] = prev_new;
+                        has_duplicates = true;
+                    } else {
+                        entries.push((old_key, kept));
+                        new_keys[old_idx] = kept;
+                        push_range(&mut ranges, old_key..old_key + 1);
+                        kept += 1;
+                    }
+                }
+            },
+        }
+    }
+
+    Ok(DedupPlan {
+        new_keys,
+        ranges,
+        has_duplicates,
+    })
+}
+
+/// Hashes row `index` of `array` consistently with [`ArrayData::eq`].
+fn hash_row(array: &dyn Array, index: usize, h: &mut impl Hasher) {
+    downcast_primitive_array! {
+        array => {
+            if array.is_null(index) {
+                0u8.hash(h);
+            } else {
+                1u8.hash(h);
+                array.values()[index].to_byte_slice().hash(h);
+            }
+        }
+        DataType::Null => 0u8.hash(h),
+        DataType::Boolean => {
+            let a = array.as_boolean();
+            if a.is_null(index) {
+                0u8.hash(h);
+            } else {
+                1u8.hash(h);
+                a.value(index).hash(h);
+            }
+        }
+        DataType::Utf8 => hash_bytes(array.as_bytes::<Utf8Type>(), index, h),
+        DataType::LargeUtf8 => hash_bytes(array.as_bytes::<LargeUtf8Type>(), index, h),
+        DataType::Binary => hash_bytes(array.as_bytes::<BinaryType>(), index, h),
+        DataType::LargeBinary => hash_bytes(array.as_bytes::<LargeBinaryType>(), index, h),
+        DataType::Utf8View => hash_byte_view(array.as_byte_view::<StringViewType>(), index, h),
+        DataType::BinaryView => hash_byte_view(array.as_byte_view::<BinaryViewType>(), index, h),
+        DataType::FixedSizeBinary(_) => {
+            let a = array.as_fixed_size_binary();
+            if a.is_null(index) {
+                0u8.hash(h);
+            } else {
+                1u8.hash(h);
+                a.value(index).hash(h);
+            }
+        }
+        DataType::List(_) => hash_list(array.as_list::<i32>(), index, h),
+        DataType::LargeList(_) => hash_list(array.as_list::<i64>(), index, h),
+        DataType::ListView(_) => hash_list_view(array.as_list_view::<i32>(), index, h),
+        DataType::LargeListView(_) => hash_list_view(array.as_list_view::<i64>(), index, h),
+        DataType::FixedSizeList(_, size) => {
+            let a = array.as_fixed_size_list();
+            if a.is_null(index) {
+                0u8.hash(h);
+            } else {
+                1u8.hash(h);
+                let size = *size as usize;
+                let start = index * size;
+                let values = a.values().as_ref();
+                for i in start..start + size {
+                    hash_row(values, i, h);
+                }
+            }
+        }
+        DataType::Map(_, _) => {
+            let a = array.as_map();
+            if a.is_null(index) {
+                0u8.hash(h);
+            } else {
+                1u8.hash(h);
+                let start = a.offsets()[index].as_usize();
+                let end = a.offsets()[index + 1].as_usize();
+                (end - start).hash(h);
+                let entries = a.entries();
+                for i in start..end {
+                    hash_row(entries, i, h);
+                }
+            }
+        }
+        DataType::Struct(_) => {
+            let a = array.as_struct();
+            if a.is_null(index) {
+                0u8.hash(h);
+            } else {
+                1u8.hash(h);
+                for col in a.columns() {
+                    hash_row(col.as_ref(), index, h);
+                }
+            }
+        }
+        DataType::Union(_, _) => {
+            let a = array.as_union();
+            let type_id = a.type_id(index);
+            type_id.hash(h);
+            let offset = a.offsets().map(|o| o[index] as usize).unwrap_or(index);
+            hash_row(a.child(type_id).as_ref(), offset, h);
+        }
+        DataType::Dictionary(key, _) => match key.as_ref() {
+            DataType::Int8 => hash_dictionary(array.as_dictionary::<Int8Type>(), index, h),
+            DataType::Int16 => hash_dictionary(array.as_dictionary::<Int16Type>(), index, h),
+            DataType::Int32 => hash_dictionary(array.as_dictionary::<Int32Type>(), index, h),
+            DataType::Int64 => hash_dictionary(array.as_dictionary::<Int64Type>(), index, h),
+            DataType::UInt8 => hash_dictionary(array.as_dictionary::<UInt8Type>(), index, h),
+            DataType::UInt16 => hash_dictionary(array.as_dictionary::<UInt16Type>(), index, h),
+            DataType::UInt32 => hash_dictionary(array.as_dictionary::<UInt32Type>(), index, h),
+            DataType::UInt64 => hash_dictionary(array.as_dictionary::<UInt64Type>(), index, h),
+            _ => unreachable!("invalid dictionary key type"),
+        },
+        DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
+            DataType::Int16 => hash_run(array.as_run::<Int16Type>(), index, h),
+            DataType::Int32 => hash_run(array.as_run::<Int32Type>(), index, h),
+            DataType::Int64 => hash_run(array.as_run::<Int64Type>(), index, h),
+            _ => unreachable!("invalid run end type"),
+        },
+        _ => unreachable!("invalid data type"),
+    }
+}
+
+fn hash_bytes<T: ByteArrayType>(array: &GenericByteArray<T>, index: usize, h: &mut impl Hasher) {
+    if array.is_null(index) {
+        0u8.hash(h);
+    } else {
+        1u8.hash(h);
+        let bytes: &[u8] = array.value(index).as_ref();
+        bytes.hash(h);
+    }
+}
+
+fn hash_byte_view<T: ByteViewType + ?Sized>(
+    array: &GenericByteViewArray<T>,
+    index: usize,
+    h: &mut impl Hasher,
+) {
+    if array.is_null(index) {
+        0u8.hash(h);
+    } else {
+        1u8.hash(h);
+        let bytes: &[u8] = array.value(index).as_ref();
+        bytes.hash(h);
+    }
+}
+
+fn hash_list<O: OffsetSizeTrait>(array: &GenericListArray<O>, index: usize, h: &mut impl Hasher) {
+    if array.is_null(index) {
+        0u8.hash(h);
+    } else {
+        1u8.hash(h);
+        let start = array.offsets()[index].as_usize();
+        let end = array.offsets()[index + 1].as_usize();
+        (end - start).hash(h);
+        let values = array.values().as_ref();
+        for i in start..end {
+            hash_row(values, i, h);
+        }
+    }
+}
+
+fn hash_list_view<O: OffsetSizeTrait>(
+    array: &GenericListViewArray<O>,
+    index: usize,
+    h: &mut impl Hasher,
+) {
+    if array.is_null(index) {
+        0u8.hash(h);
+    } else {
+        1u8.hash(h);
+        let start = array.offsets()[index].as_usize();
+        let size = array.sizes()[index].as_usize();
+        size.hash(h);
+        let values = array.values().as_ref();
+        for i in start..start + size {
+            hash_row(values, i, h);
+        }
+    }
+}
+
+fn hash_dictionary<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+    index: usize,
+    h: &mut impl Hasher,
+) {
+    if array.keys().is_null(index) {
+        0u8.hash(h);
+    } else {
+        1u8.hash(h);
+        let key = array.keys().value(index).as_usize();
+        hash_row(array.values().as_ref(), key, h);
+    }
+}
+
+fn hash_run<R: RunEndIndexType>(array: &RunArray<R>, index: usize, h: &mut impl Hasher) {
+    let physical = array.get_physical_index(index);
+    hash_row(array.values().as_ref(), physical, h);
+}
+
+/// Returns `true` if [`ArrayData::eq`] differs from [`make_comparator`] on
+/// `data_type`. `Dictionary` distinguishes a null key from a valid key to a
+/// null value, and `Union` distinguishes nulls of different type ids.
+fn uses_exact_data_eq(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Union(_, _) | DataType::Dictionary(_, _) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => uses_exact_data_eq(f.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| uses_exact_data_eq(f.data_type())),
+        DataType::RunEndEncoded(_, values) => uses_exact_data_eq(values.data_type()),
+        _ => false,
+    }
+}
+
+/// Returns a predicate that reports whether slots `i` and `j` of `values` are
+/// logically equal according to [`ArrayData::eq`].
+fn make_slot_eq<'a>(
+    values: &'a dyn Array,
+) -> Result<Box<dyn Fn(usize, usize) -> bool + 'a>, ArrowError> {
+    if uses_exact_data_eq(values.data_type()) {
+        Ok(Box::new(move |i, j| {
+            values.slice(i, 1).to_data() == values.slice(j, 1).to_data()
+        }))
+    } else {
+        let cmp = make_comparator(values, values, SortOptions::default())?;
+        Ok(Box::new(move |i, j| cmp(i, j) == Ordering::Equal))
+    }
 }
 
 /// Returns the smallest valid key, and a mask over the keys from the
@@ -1293,19 +1750,172 @@ fn used_values<K: ArrowDictionaryKeyType>(keys: &PrimitiveArray<K>) -> (usize, B
     (min, used.finish())
 }
 
+/// The merged run ends and kept value ranges for a run-end encoded array.
+struct MergedRuns<T> {
+    run_ends: Vec<T>,
+    value_ranges: Vec<Range<usize>>,
+}
+
+/// Scans `len` runs for adjacent equal values using `eq`. Returns `None` if no
+/// two adjacent runs are equal; otherwise returns the merged run ends and the
+/// kept value ranges.
+fn merge_adjacent_runs<R: RunEndIndexType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    len: usize,
+    eq: impl Fn(usize, usize) -> bool,
+) -> Option<MergedRuns<R::Native>> {
+    let first_dup = (1..len).find(|&i| eq(i - 1, i))?;
+    let mut merged_ends = Vec::with_capacity(len);
+    let mut value_ranges = vec![];
+    let mut ends = run_ends.sliced_values();
+    for _ in 0..first_dup {
+        merged_ends.push(ends.next().expect("run end"));
+    }
+    push_range(&mut value_ranges, 0..first_dup);
+    for (i, end) in (first_dup..len).zip(ends) {
+        if eq(i - 1, i) {
+            *merged_ends.last_mut().expect("previous run") = end;
+        } else {
+            merged_ends.push(end);
+            push_range(&mut value_ranges, i..i + 1);
+        }
+    }
+    Some(MergedRuns {
+        run_ends: merged_ends,
+        value_ranges,
+    })
+}
+
+/// Dispatches [`merge_adjacent_runs`] with the null check hoisted out of the
+/// loop when `nulls` has no null bits.
+fn merge_runs_with_nulls<R: RunEndIndexType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    len: usize,
+    nulls: Option<&NullBuffer>,
+    eq_valid: impl Fn(usize, usize) -> bool,
+) -> Option<MergedRuns<R::Native>> {
+    match nulls.filter(|n| n.null_count() > 0) {
+        None => merge_adjacent_runs::<R>(run_ends, len, eq_valid),
+        Some(nulls) => merge_adjacent_runs::<R>(run_ends, len, |i, j| {
+            match (nulls.is_valid(i), nulls.is_valid(j)) {
+                (false, false) => true,
+                (true, true) => eq_valid(i, j),
+                _ => false,
+            }
+        }),
+    }
+}
+
+fn merge_bytes_runs<R: RunEndIndexType, T: ByteArrayType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    array: &GenericByteArray<T>,
+) -> Option<MergedRuns<R::Native>> {
+    merge_runs_with_nulls::<R>(run_ends, array.len(), array.nulls(), |i, j| {
+        let a: &[u8] = array.value(i).as_ref();
+        let b: &[u8] = array.value(j).as_ref();
+        a == b
+    })
+}
+
+fn merge_byte_view_runs<R: RunEndIndexType, T: ByteViewType + ?Sized>(
+    run_ends: &RunEndBuffer<R::Native>,
+    array: &GenericByteViewArray<T>,
+) -> Option<MergedRuns<R::Native>> {
+    let views = array.views();
+    let buffers = array.data_buffers();
+    merge_runs_with_nulls::<R>(run_ends, array.len(), array.nulls(), |i, j| {
+        let v1 = views[i];
+        let v2 = views[j];
+        if v1 == v2 {
+            return true;
+        }
+        let len = v1 as u32;
+        if len <= MAX_INLINE_VIEW_LEN || (v1 as u64) != (v2 as u64) {
+            return false;
+        }
+        let a = ByteView::from(v1);
+        let b = ByteView::from(v2);
+        let len = len as usize;
+        let sa = &buffers[a.buffer_index as usize][a.offset as usize..a.offset as usize + len];
+        let sb = &buffers[b.buffer_index as usize][b.offset as usize..b.offset as usize + len];
+        sa == sb
+    })
+}
+
+/// Merges adjacent runs with equal values according to [`ArrayData::eq`].
+/// Returns `None` if no adjacent runs are equal.
+fn merge_equal_runs<R: RunEndIndexType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    values: &dyn Array,
+) -> Result<Option<MergedRuns<R::Native>>, ArrowError> {
+    let len = values.len();
+    if len <= 1 {
+        return Ok(None);
+    }
+    downcast_primitive_array! {
+        values => {
+            let slice = values.values().as_ref();
+            Ok(merge_runs_with_nulls::<R>(run_ends, len, values.nulls(), |i, j| {
+                slice[i].to_byte_slice() == slice[j].to_byte_slice()
+            }))
+        }
+        DataType::Null => Ok(Some(MergedRuns {
+            run_ends: vec![R::Native::usize_as(run_ends.len())],
+            value_ranges: std::iter::once(0..1).collect(),
+        })),
+        DataType::Boolean => {
+            let array = values.as_boolean();
+            let bits = array.values();
+            Ok(merge_runs_with_nulls::<R>(run_ends, len, array.nulls(), |i, j| {
+                bits.value(i) == bits.value(j)
+            }))
+        }
+        DataType::Utf8 => Ok(merge_bytes_runs::<R, Utf8Type>(run_ends, values.as_bytes())),
+        DataType::LargeUtf8 => Ok(merge_bytes_runs::<R, LargeUtf8Type>(run_ends, values.as_bytes())),
+        DataType::Binary => Ok(merge_bytes_runs::<R, BinaryType>(run_ends, values.as_bytes())),
+        DataType::LargeBinary => Ok(merge_bytes_runs::<R, LargeBinaryType>(run_ends, values.as_bytes())),
+        DataType::Utf8View => Ok(merge_byte_view_runs::<R, StringViewType>(run_ends, values.as_byte_view())),
+        DataType::BinaryView => Ok(merge_byte_view_runs::<R, BinaryViewType>(run_ends, values.as_byte_view())),
+        DataType::FixedSizeBinary(_) => {
+            let array = values.as_fixed_size_binary();
+            Ok(merge_runs_with_nulls::<R>(run_ends, len, array.nulls(), |i, j| {
+                array.value(i) == array.value(j)
+            }))
+        }
+        _ => {
+            let eq = make_slot_eq(values)?;
+            Ok(merge_adjacent_runs::<R>(run_ends, len, eq))
+        }
+    }
+}
+
 fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, ArrowError> {
     let run_ends = array.run_ends();
     let values = array.values_slice();
+    if let Some(MergedRuns {
+        run_ends,
+        value_ranges,
+    }) = merge_equal_runs::<R>(run_ends, values.as_ref())?
+    {
+        let run_ends = minify_scalar_buffer(&ScalarBuffer::from(run_ends));
+        let values = gather_ranges(values.as_ref(), &value_ranges)?;
+        return Ok(new_run_array::<R>(
+            array.data_type(),
+            run_ends,
+            array.len(),
+            values,
+        ));
+    }
     // The run ends are already minimal if the array uses all of them unchanged
     let run_ends = if run_ends.offset() == 0 && run_ends.len() == run_ends.max_value() {
-        PrimitiveArray::<R>::new(minify_scalar_buffer(run_ends.inner()), None)
+        minify_scalar_buffer(run_ends.inner())
     } else {
-        PrimitiveArray::<R>::from_iter_values(run_ends.sliced_values())
+        minify_scalar_buffer(&ScalarBuffer::from_iter(run_ends.sliced_values()))
     };
     let values = minify_inner(values.as_ref())?;
     Ok(new_run_array::<R>(
         array.data_type(),
-        run_ends.into_parts().1,
+        run_ends,
         array.len(),
         values,
     ))
@@ -2590,26 +3200,26 @@ mod tests {
     }
 
     #[test]
-    fn test_gathered_runs_are_not_merged() {
-        // Runs 0 and 1 hold equal values. `minify` does not merge them.
+    fn test_gathered_runs_are_merged() {
+        // Runs 0 and 1 hold equal values, so `minify` merges them.
         let runs = RunArray::<Int32Type>::try_new(
             &Int32Array::from(vec![1, 2, 3]),
             &Int32Array::from(vec![5, 5, 6]),
         )
         .unwrap();
         let direct = minify(&runs.slice(0, 2)).unwrap();
-        assert_eq!(run_count(&direct.to_data()), 2);
+        assert_eq!(run_count(&direct.to_data()), 1);
 
         let union = dense_union_of(Arc::new(runs.clone()), &[0, 1]);
         let minified = minify(&union).unwrap();
         assert_eq!(minified.to_data(), union.to_data());
-        assert_eq!(run_count(&minified.to_data()), 2);
+        assert_eq!(run_count(&minified.to_data()), 1);
 
         let keys = Int8Array::from(vec![0, 1]);
         let dict = DictionaryArray::<Int8Type>::try_new(keys, Arc::new(runs)).unwrap();
         let minified = minify(&dict).unwrap();
         assert_eq!(minified.to_data(), dict.to_data());
-        assert_eq!(run_count(&minified.to_data()), 2);
+        assert_eq!(run_count(&minified.to_data()), 1);
     }
 
     #[test]
@@ -2797,5 +3407,499 @@ mod tests {
         let values = gathered.as_string::<i32>().values();
         assert_eq!(values.len(), 129);
         assert!(!is_oversized(values));
+    }
+
+    fn assert_idempotent(array: &ArrayRef) {
+        let again = minify(array.as_ref()).unwrap();
+        let (mut a, mut b) = (vec![], vec![]);
+        pointers(&array.to_data(), &mut a);
+        pointers(&again.to_data(), &mut b);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_dictionary_dedup_primitives_and_floats() {
+        // Duplicate int32 values with null keys and null dictionary values
+        let values = Arc::new(Int32Array::from(vec![
+            Some(20),
+            Some(10),
+            Some(20),
+            None,
+            Some(10),
+            None,
+            Some(99), // unreferenced
+        ]));
+        let keys = Int16Array::from(vec![
+            Some(0),
+            None,
+            Some(2),
+            Some(1),
+            Some(3),
+            Some(4),
+            Some(5),
+        ]);
+        let dict = DictionaryArray::<Int16Type>::try_new(keys, values).unwrap();
+        let minified = minify(&dict).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), dict.to_data());
+
+        let m = minified.as_dictionary::<Int16Type>();
+        // Order of first occurrence: [20, 10, null]
+        assert_eq!(
+            m.values().as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(20), Some(10), None])
+        );
+        assert_eq!(
+            m.keys(),
+            &Int16Array::from(vec![
+                Some(0),
+                None,
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(1),
+                Some(2),
+            ])
+        );
+        assert_idempotent(&minified);
+
+        // Floats: -0.0 and +0.0 stay distinct; identical NaN bits deduplicate;
+        // different NaN payloads stay distinct (matching `ArrayData::eq`).
+        let nan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan2 = f64::from_bits(0x7ff8_0000_0000_0002);
+        let fvalues = Arc::new(Float64Array::from(vec![
+            Some(-0.0),
+            Some(0.0),
+            Some(nan1),
+            Some(nan1),
+            Some(nan2),
+            Some(-0.0),
+            None,
+            None,
+        ]));
+        let fkeys = Int8Array::from_iter_values(0..8i8);
+        let fdict = DictionaryArray::<Int8Type>::try_new(fkeys, fvalues).unwrap();
+        let minified = minify(&fdict).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), fdict.to_data());
+        let fm = minified.as_dictionary::<Int8Type>();
+        // Unique: [-0.0, +0.0, nan1, nan2, null]
+        assert_eq!(fm.values().len(), 5);
+        assert_eq!(fm.keys().values(), &[0, 1, 2, 2, 3, 0, 4, 4]);
+        assert_idempotent(&minified);
+    }
+
+    #[test]
+    fn test_dictionary_dedup_strings_and_byte_views() {
+        // Large duplicate strings shrink memory noticeably
+        let long_a = "a".repeat(200);
+        let long_b = "b".repeat(200);
+        let values = Arc::new(StringArray::from(vec![
+            Some(long_a.as_str()),
+            Some(long_b.as_str()),
+            Some(long_a.as_str()),
+            Some(long_b.as_str()),
+            None,
+            None,
+        ]));
+        let keys = Int16Array::from(vec![Some(0), Some(2), None, Some(1), Some(3), Some(5)]);
+        let dict = DictionaryArray::<Int16Type>::try_new(keys, values).unwrap();
+        let minified = minify(&dict).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), dict.to_data());
+        assert!(allocated(&minified.to_data()) < allocated(&dict.to_data()));
+        let m = minified.as_dictionary::<Int16Type>();
+        assert_eq!(m.values().len(), 3);
+        assert_eq!(
+            m.keys(),
+            &Int16Array::from(vec![Some(0), Some(0), None, Some(1), Some(1), Some(2)])
+        );
+        assert_idempotent(&minified);
+
+        // StringView dictionary with inline, out-of-line, and null duplicates
+        let mut vb = StringViewBuilder::new();
+        for v in [
+            Some("short"),
+            Some(long_a.as_str()),
+            Some("short"),
+            None,
+            Some(long_a.as_str()),
+            None,
+        ] {
+            vb.append_option(v);
+        }
+        let vdict = DictionaryArray::<Int16Type>::try_new(
+            Int16Array::from(vec![
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                None,
+            ]),
+            Arc::new(vb.finish()),
+        )
+        .unwrap();
+        let minified = minify(&vdict).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), vdict.to_data());
+        assert!(allocated(&minified.to_data()) < allocated(&vdict.to_data()));
+        let vm = minified.as_dictionary::<Int16Type>();
+        assert_eq!(vm.values().len(), 3);
+        assert_eq!(
+            vm.keys(),
+            &Int16Array::from(vec![
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(2),
+                Some(1),
+                Some(2),
+                None,
+            ])
+        );
+        assert_idempotent(&minified);
+    }
+
+    #[test]
+    fn test_dictionary_dedup_struct_list_and_null() {
+        // Struct values with duplicates and two null struct rows whose hidden
+        // child values differ
+        let fields = Fields::from(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+        let ids: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 1, 99, 100]));
+        let names: ArrayRef = Arc::new(StringArray::from(vec!["x", "y", "x", "h1", "h2"]));
+        let structs = StructArray::new(
+            fields,
+            vec![ids, names],
+            Some(NullBuffer::from(vec![true, true, true, false, false])),
+        );
+        let dict = DictionaryArray::<Int16Type>::try_new(
+            Int16Array::from(vec![Some(0), Some(1), Some(2), Some(3), Some(4), None]),
+            Arc::new(structs),
+        )
+        .unwrap();
+        let minified = minify(&dict).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), dict.to_data());
+        let m = minified.as_dictionary::<Int16Type>();
+        // Unique: [(1,"x"), (2,"y"), null]
+        assert_eq!(m.values().len(), 3);
+        assert_eq!(
+            m.keys(),
+            &Int16Array::from(vec![Some(0), Some(1), Some(0), Some(2), Some(2), None])
+        );
+        assert_idempotent(&minified);
+
+        // List values with duplicate non-empty, empty, and null lists
+        let mut lb = ListBuilder::new(Int32Builder::new());
+        lb.append_value([Some(1), Some(2)]);
+        lb.append_value([]);
+        lb.append_null();
+        lb.append_value([Some(1), Some(2)]);
+        lb.append_value([]);
+        lb.append_null();
+        let list_dict = DictionaryArray::<Int16Type>::try_new(
+            Int16Array::from_iter_values(0..6i16),
+            Arc::new(lb.finish()),
+        )
+        .unwrap();
+        let minified = minify(&list_dict).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), list_dict.to_data());
+        let lm = minified.as_dictionary::<Int16Type>();
+        assert_eq!(lm.values().len(), 3);
+        assert_eq!(lm.keys().values(), &[0, 1, 2, 0, 1, 2]);
+        assert_idempotent(&minified);
+
+        // NullArray values deduplicate to 1 value
+        let null_dict = DictionaryArray::<Int16Type>::try_new(
+            Int16Array::from(vec![Some(0), Some(3), None, Some(1)]),
+            Arc::new(NullArray::new(5)),
+        )
+        .unwrap();
+        let minified = minify(&null_dict).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), null_dict.to_data());
+        let nm = minified.as_dictionary::<Int16Type>();
+        assert_eq!(nm.values().len(), 1);
+        assert_eq!(
+            nm.keys(),
+            &Int16Array::from(vec![Some(0), Some(0), None, Some(0)])
+        );
+        assert_idempotent(&minified);
+
+        // Boolean values with duplicates and nulls
+        let bool_dict = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from_iter_values(0..6i8),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                None,
+                Some(true),
+                None,
+                Some(false),
+            ])),
+        )
+        .unwrap();
+        let minified = minify(&bool_dict).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), bool_dict.to_data());
+        let bm = minified.as_dictionary::<Int8Type>();
+        assert_eq!(bm.values().len(), 3);
+        assert_eq!(bm.keys().values(), &[0, 1, 2, 0, 2, 1]);
+        assert_idempotent(&minified);
+    }
+
+    #[test]
+    fn test_dictionary_already_unique_zero_copies() {
+        let values = Arc::new(StringArray::from_iter_values(["a", "b", "c"]));
+        let keys = Int32Array::from_iter_values([2, 0, 1, 0]);
+        let dict = DictionaryArray::<Int32Type>::try_new(keys, values).unwrap();
+        let first = minify(&dict).unwrap();
+        first.to_data().validate_full().unwrap();
+        assert_eq!(first.to_data(), dict.to_data());
+        assert_eq!(
+            first.as_dictionary::<Int32Type>().keys().values(),
+            &[2, 0, 1, 0]
+        );
+        assert_idempotent(&first);
+    }
+
+    #[test]
+    fn test_run_end_encoded_merges_adjacent_equal_runs() {
+        // Direct merge of primitives, preserving custom field names
+        let data_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("ends", DataType::Int32, false)),
+            Arc::new(Field::new("vals", DataType::Int32, true)),
+        );
+        let run_ends = RunEndBuffer::new(vec![2, 5, 6, 9, 10, 12].into(), 0, 12);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(1),
+            Some(1),
+            None,
+            None,
+            Some(2),
+            Some(2),
+        ]));
+        // SAFETY: 6 runs with 6 values of the field type
+        let runs =
+            unsafe { RunArray::<Int32Type>::new_unchecked(data_type.clone(), run_ends, values) };
+        let minified = minify(&runs).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), runs.to_data());
+        assert_eq!(minified.data_type(), &data_type);
+        let m = minified.as_run::<Int32Type>();
+        assert_eq!(m.run_ends().values(), &[5, 9, 12]);
+        assert_eq!(
+            m.values().as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(1), None, Some(2)])
+        );
+        assert_idempotent(&minified);
+
+        // Slicing + merging rebases run ends and preserves custom field names
+        let sliced = runs.slice(1, 9); // logical [1, 1, 1, 1, null, null, null, null, 2]
+        let minified = minify(&sliced).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), sliced.to_data());
+        assert_eq!(minified.data_type(), &data_type);
+        let m = minified.as_run::<Int32Type>();
+        assert_eq!(m.run_ends().values(), &[4, 8, 9]);
+        assert_eq!(
+            m.values().as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(1), None, Some(2)])
+        );
+        assert_idempotent(&minified);
+
+        // Strings with adjacent equal runs and runs that become adjacent after gathering
+        let sruns = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![2, 4, 6, 8]),
+            &StringArray::from(vec![Some("a"), Some("b"), Some("a"), Some("a")]),
+        )
+        .unwrap();
+        // Gather indices 0, 1 (value "a") and 4, 5, 6 (value "a"), skipping "b":
+        // all gathered rows become one run of length 5.
+        let union = dense_union_of(Arc::new(sruns), &[0, 1, 4, 5, 6]);
+        let minified = minify(&union).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), union.to_data());
+        let child = minified.as_union().child(0).as_run::<Int32Type>();
+        assert_eq!(child.run_ends().values(), &[5]);
+        assert_eq!(child.values().as_string::<i32>().value(0), "a");
+        assert_idempotent(&minified);
+    }
+
+    #[test]
+    fn test_run_end_encoded_merge_nested_and_edge_cases() {
+        // Nested struct values
+        let fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let structs = StructArray::new(
+            fields,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 2, 3, 4])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["x", "x", "y", "h1", "h2"])) as ArrayRef,
+            ],
+            Some(NullBuffer::from(vec![true, true, true, false, false])),
+        );
+        let runs =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 4, 5, 7, 10]), &structs)
+                .unwrap();
+        let minified = minify(&runs).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), runs.to_data());
+        let m = minified.as_run::<Int32Type>();
+        assert_eq!(m.run_ends().values(), &[4, 5, 10]);
+        assert_eq!(m.values().len(), 3);
+        assert_idempotent(&minified);
+
+        // Dictionary values: null key and valid key to null value stay distinct
+        // (matching `ArrayData::eq`), while two null keys or two equal valid keys merge.
+        let dict_vals = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![None, None, Some(0), Some(1), Some(2)]),
+            Arc::new(StringArray::from(vec![None, Some("a"), Some("a")])),
+        )
+        .unwrap();
+        let druns =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2, 3, 4, 5]), &dict_vals)
+                .unwrap();
+        let minified = minify(&druns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), druns.to_data());
+        let dm = minified.as_run::<Int32Type>();
+        // Runs: [null-key (len 2), key->null (len 1), key->"a" (len 2)]
+        assert_eq!(dm.run_ends().values(), &[2, 3, 5]);
+        assert_idempotent(&minified);
+
+        // Union values: nulls of different type ids stay distinct, while nulls
+        // of the same type id merge.
+        let ufields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("i", DataType::Int32, true),
+                Field::new("s", DataType::Utf8, true),
+            ],
+        )
+        .unwrap();
+        let union_vals = UnionArray::try_new(
+            ufields,
+            vec![0i8, 0, 1, 1].into(),
+            Some(vec![0, 1, 0, 1].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![None, None])) as ArrayRef,
+                Arc::new(StringArray::from(vec![None::<&str>, None])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let uruns =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2, 3, 4]), &union_vals)
+                .unwrap();
+        let minified = minify(&uruns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), uruns.to_data());
+        let um = minified.as_run::<Int32Type>();
+        assert_eq!(um.run_ends().values(), &[2, 4]);
+        assert_idempotent(&minified);
+
+        // Floats: -0.0 and +0.0 stay distinct; identical NaN bits merge;
+        // different NaN payloads stay distinct (matching `ArrayData::eq`).
+        let nan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan2 = f64::from_bits(0x7ff8_0000_0000_0002);
+        let fruns = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 2, 3, 4, 5]),
+            &Float64Array::from(vec![-0.0, 0.0, nan1, nan1, nan2]),
+        )
+        .unwrap();
+        let minified = minify(&fruns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), fruns.to_data());
+        let fm = minified.as_run::<Int32Type>();
+        assert_eq!(fm.run_ends().values(), &[1, 2, 4, 5]);
+        assert_idempotent(&minified);
+
+        // ByteView: inline equal/unequal, out-of-line equal across distinct
+        // offsets, out-of-line same prefix with different tail, and nulls
+        let mut vb = StringViewBuilder::new();
+        for v in [
+            Some("short"),
+            Some("short"),
+            Some("other"),
+            Some("shared_prefix_aaaa"),
+            Some("shared_prefix_aaaa"),
+            Some("shared_prefix_bbbb"),
+            None,
+            None,
+        ] {
+            vb.append_option(v);
+        }
+        let vruns = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            &vb.finish(),
+        )
+        .unwrap();
+        let minified = minify(&vruns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), vruns.to_data());
+        let vm = minified.as_run::<Int32Type>();
+        assert_eq!(vm.run_ends().values(), &[2, 3, 5, 6, 8]);
+        assert_idempotent(&minified);
+
+        // Boolean, FixedSizeBinary, and Null
+        let bruns = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 3, 4, 6, 7]),
+            &BooleanArray::from(vec![Some(true), Some(true), Some(false), None, None]),
+        )
+        .unwrap();
+        let minified = minify(&bruns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), bruns.to_data());
+        assert_eq!(
+            minified.as_run::<Int32Type>().run_ends().values(),
+            &[3, 4, 7]
+        );
+        assert_idempotent(&minified);
+
+        let fsb = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(*b"abcd"), Some(*b"abcd"), None, None, Some(*b"efgh")].into_iter(),
+            4,
+        )
+        .unwrap();
+        let fsb_runs =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 5, 6, 9, 10]), &fsb).unwrap();
+        let minified = minify(&fsb_runs).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), fsb_runs.to_data());
+        assert_eq!(
+            minified.as_run::<Int32Type>().run_ends().values(),
+            &[5, 9, 10]
+        );
+        assert_idempotent(&minified);
+
+        let nruns =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 5, 9]), &NullArray::new(3))
+                .unwrap();
+        let minified = minify(&nruns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), nruns.to_data());
+        assert_eq!(minified.as_run::<Int32Type>().run_ends().values(), &[9]);
+        assert_idempotent(&minified);
+    }
+
+    #[test]
+    fn test_run_end_encoded_already_minimal_zero_copies() {
+        let runs = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![2, 5, 9]),
+            &Int32Array::from(vec![10, 20, 30]),
+        )
+        .unwrap();
+        let first = minify(&runs).unwrap();
+        first.to_data().validate_full().unwrap();
+        assert_eq!(first.to_data(), runs.to_data());
+        assert_idempotent(&first);
     }
 }
