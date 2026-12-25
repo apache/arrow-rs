@@ -659,9 +659,10 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
         // Ensure schema of ParquetRecordBatchStream respects projection, and does
         // not store metadata (same as for ParquetRecordBatchReader and emitted RecordBatches)
         let projection_len = projection.mask.as_ref().map_or(usize::MAX, |m| m.len());
+        // Virtual columns come after the Parquet leaves, so they have no entry in the mask
         let projected_fields = schema
             .fields
-            .filter_leaves(|idx, _| idx < projection_len && projection.leaf_included(idx));
+            .filter_leaves(|idx, _| idx >= projection_len || projection.leaf_included(idx));
         let projected_schema = Arc::new(Schema::new(projected_fields));
 
         let decoder = ParquetPushDecoderBuilder {
@@ -1005,14 +1006,14 @@ mod tests {
     use crate::arrow::ProjectionMask;
     use crate::arrow::arrow_reader::tests::test_row_numbers_with_multiple_row_groups_helper;
     use crate::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-    use crate::arrow::schema::virtual_type::RowNumber;
+    use crate::arrow::schema::virtual_type::{RowGroupIndex, RowNumber};
     use crate::basic::Encoding;
     use crate::file::metadata::PageIndexPolicy;
     use crate::file::metadata::ParquetMetaDataReader;
     use crate::file::metadata::page_index::PageIndex;
     use crate::file::properties::WriterProperties;
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, ArrayRef, BinaryArray, StringArray};
+    use arrow_array::{Array, ArrayRef, BinaryArray, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
     use std::sync::{Arc, Mutex};
@@ -1057,6 +1058,152 @@ mod tests {
                 metadata_reader.parse_and_finish(&self.data).unwrap(),
             ));
             futures::future::ready(Ok(self.metadata.clone().unwrap().clone())).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_projected_stream_schema_includes_virtual_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![4, 5, 6])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let data = Bytes::from(buf);
+
+        let row_number_field = Arc::new(
+            Field::new("row_number", DataType::Int64, false)
+                .with_metadata([("key".to_string(), "row_number".to_string())])
+                .with_extension_type(RowNumber),
+        );
+        let row_group_index_field = Arc::new(
+            Field::new("row_group_index", DataType::Int64, false)
+                .with_metadata([("key".to_string(), "row_group_index".to_string())])
+                .with_extension_type(RowGroupIndex),
+        );
+        let options = ArrowReaderOptions::new()
+            .with_virtual_columns(vec![
+                row_number_field.clone(),
+                row_group_index_field.clone(),
+            ])
+            .unwrap();
+
+        enum TestProjection {
+            Default,
+            All,
+            Roots(Vec<usize>),
+            None,
+        }
+
+        let a = Arc::new(Field::new("a", DataType::Int64, false));
+        let b = Arc::new(Field::new("b", DataType::Int64, false));
+        let cases = vec![
+            (
+                TestProjection::Default,
+                vec![
+                    a.clone(),
+                    b.clone(),
+                    row_number_field.clone(),
+                    row_group_index_field.clone(),
+                ],
+            ),
+            (
+                TestProjection::All,
+                vec![
+                    a.clone(),
+                    b,
+                    row_number_field.clone(),
+                    row_group_index_field.clone(),
+                ],
+            ),
+            (
+                TestProjection::Roots(vec![0]),
+                vec![a, row_number_field.clone(), row_group_index_field.clone()],
+            ),
+            (
+                TestProjection::None,
+                vec![row_number_field, row_group_index_field],
+            ),
+        ];
+
+        for (projection, expected_fields) in cases {
+            let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+                TestReader::new(data.clone()),
+                options.clone(),
+            )
+            .await
+            .unwrap();
+            let builder = match projection {
+                TestProjection::Default => builder,
+                TestProjection::All => builder.with_projection(ProjectionMask::all()),
+                TestProjection::Roots(roots) => {
+                    let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+                    builder.with_projection(mask)
+                }
+                TestProjection::None => {
+                    let mask = ProjectionMask::none(builder.parquet_schema().num_columns());
+                    builder.with_projection(mask)
+                }
+            };
+            let stream = builder.build().unwrap();
+            let stream_schema = stream.schema().clone();
+            assert_eq!(stream_schema, Arc::new(Schema::new(expected_fields)));
+
+            let batches: Vec<_> = stream.try_collect().await.unwrap();
+            assert!(!batches.is_empty());
+            for batch in batches {
+                assert_eq!(stream_schema, batch.schema());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_projected_stream_schema_excludes_unselected_column_with_virtual_metadata() {
+        // A file written from batches that had a virtual column stores it as a regular column
+        let row_number_field =
+            Field::new("row_number", DataType::Int64, false).with_extension_type(RowNumber);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            row_number_field,
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![0, 1, 2])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let builder = ParquetRecordBatchStreamBuilder::new(TestReader::new(Bytes::from(buf)))
+            .await
+            .unwrap();
+        let mask = ProjectionMask::roots(builder.parquet_schema(), [0]);
+        let stream = builder.with_projection(mask).build().unwrap();
+        let stream_schema = stream.schema().clone();
+        assert_eq!(
+            stream_schema,
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]))
+        );
+
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert!(!batches.is_empty());
+        for batch in batches {
+            assert_eq!(stream_schema, batch.schema());
         }
     }
 
