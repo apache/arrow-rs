@@ -4388,6 +4388,31 @@ mod tests {
     }
 
     #[test]
+    fn test_read_dictionary_coerce_primitive() {
+        let buf = r#"
+        {"a": 1}
+        {"a": true}
+        {"a": "1"}
+        "#;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int32, DataType::Utf8),
+            true,
+        )]));
+        let batches = do_read(buf, 1024, true, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let dict = batches[0].column(0).as_dictionary::<Int32Type>();
+        assert_eq!(dict.keys(), &Int32Array::from(vec![0, 1, 0]));
+        assert_eq!(
+            dict.values().as_string::<i32>(),
+            &StringArray::from(vec!["1", "true"])
+        );
+    }
+
+
+    #[test]
     fn test_read_run_end_encoded_int16_run_ends() {
         let buf = r#"
         {"a": "x"}
