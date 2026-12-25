@@ -29,6 +29,7 @@ mod dictionary;
 mod fixed_size_binary;
 mod generic;
 mod list;
+mod nested_byte_view;
 mod primitive;
 
 use boolean::InProgressBooleanArray;
@@ -38,6 +39,7 @@ use dictionary::create_in_progress_dictionary;
 use fixed_size_binary::InProgressFixedSizeBinaryArray;
 use generic::GenericInProgressArray;
 use list::InProgressListArray;
+use nested_byte_view::compact_nested_byte_views;
 use primitive::InProgressPrimitiveArray;
 
 /// Appends the validity bits selected by `indices` to `nulls`.
@@ -816,9 +818,15 @@ impl BatchCoalescer {
             .iter_mut()
             .zip(self.schema.fields())
             .map(|(array, field)| {
-                array.finish().map_err(|e| {
+                let finished = array.finish().map_err(|e| {
                     ArrowError::ComputeError(format!(
                         "Failed to concatenate column '{}': {e}",
+                        field.name()
+                    ))
+                })?;
+                compact_nested_byte_views(&finished).map_err(|e| {
+                    ArrowError::ComputeError(format!(
+                        "Failed to compact column '{}': {e}",
                         field.name()
                     ))
                 })
@@ -1115,12 +1123,12 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int32Type, UInt8Type};
     use arrow_array::{
-        BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
-        RecordBatchOptions, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array,
-        UInt32Array, UInt64Array, make_array, record_batch,
+        BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array, ListArray,
+        RecordBatchOptions, StringArray, StringViewArray, StructArray, TimestampNanosecondArray,
+        UInt8Array, UInt32Array, UInt64Array, make_array, record_batch,
     };
-    use arrow_buffer::BooleanBufferBuilder;
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_buffer::{BooleanBufferBuilder, OffsetBuffer};
+    use arrow_schema::{DataType, Field, Fields, Schema};
     use rand::{RngExt, SeedableRng};
     use std::ops::Range;
 
@@ -3650,5 +3658,171 @@ mod tests {
         let output = coalescer.next_completed_batch().expect("one batch");
         assert_eq!(output.num_rows(), 500);
         assert!(coalescer.next_completed_batch().is_none());
+    }
+
+    fn make_nested_byte_view_batch(num_rows: usize, seed: usize) -> RecordBatch {
+        let mut builder = StringViewBuilder::with_capacity(num_rows)
+            .with_fixed_block_size((num_rows * 100) as u32);
+        for i in 0..num_rows {
+            builder.append_value(format!("{:0100}", seed * num_rows + i));
+        }
+        let views = builder.finish();
+        let list_field = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+        let struct_fields = Fields::from(vec![Field::new("s", DataType::Utf8View, false)]);
+        let list_col: ArrayRef = Arc::new(ListArray::new(
+            list_field,
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, num_rows)),
+            Arc::new(views.clone()),
+            None,
+        ));
+        let struct_col: ArrayRef = Arc::new(StructArray::new(
+            struct_fields,
+            vec![Arc::new(views.clone())],
+            None,
+        ));
+        RecordBatch::try_from_iter([
+            ("top", Arc::new(views) as ArrayRef),
+            ("list", list_col),
+            ("struct", struct_col),
+        ])
+        .unwrap()
+    }
+
+    fn nested_view_capacity(array: &dyn Array) -> usize {
+        let views = match array.data_type() {
+            DataType::Utf8View => array.as_string_view(),
+            DataType::List(_) => array.as_list::<i32>().values().as_string_view(),
+            DataType::Struct(_) => array.as_struct().column(0).as_string_view(),
+            _ => unreachable!(),
+        };
+        views.data_buffers().iter().map(|b| b.capacity()).sum()
+    }
+
+    #[test]
+    fn test_coalesce_nested_byte_view_sparse_compaction() {
+        let num_rows = 1000;
+        let sparse_indices = UInt32Array::from_iter_values((0..num_rows as u32).step_by(10));
+        let schema = make_nested_byte_view_batch(1, 0).schema();
+        // 5 batches × 100 rows hits `target_batch_size` and flushes automatically.
+        let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), 500);
+        let expected_batches: Vec<_> = (0..5)
+            .map(|seed| {
+                let taken = take_record_batch(
+                    &make_nested_byte_view_batch(num_rows, seed),
+                    &sparse_indices,
+                )
+                .unwrap();
+                coalescer.push_batch(taken.clone()).unwrap();
+                taken
+            })
+            .collect();
+
+        let out = coalescer.next_completed_batch().unwrap();
+        assert!(coalescer.next_completed_batch().is_none());
+        let expected = concat_batches(&schema, &expected_batches).unwrap();
+        assert_eq!(out, expected);
+
+        // Live data is 50_000 bytes vs 500_000 bytes uncompacted across 5 source buffers.
+        assert!(nested_view_capacity(out.column(0).as_ref()) < 200_000);
+        assert!(nested_view_capacity(out.column(1).as_ref()) < 60_000);
+        assert!(nested_view_capacity(out.column(2).as_ref()) < 60_000);
+    }
+
+    #[test]
+    fn test_coalesce_nested_byte_view_sparse_filter_compaction() {
+        let num_rows = 1000;
+        let filter = BooleanArray::from_iter((0..num_rows).map(|i| Some(i % 20 == 0)));
+        // Omit `Struct` so `BatchCoalescer` takes the sparse `InProgressListArray` filter path.
+        let list_only = |seed| {
+            make_nested_byte_view_batch(num_rows, seed)
+                .project(&[0, 1])
+                .unwrap()
+        };
+        let schema = list_only(0).schema();
+        let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), 1024);
+        assert!(!coalescer.has_non_specialized_filter_columns);
+
+        let expected_batches: Vec<_> = (0..3)
+            .map(|seed| {
+                let batch = list_only(seed);
+                coalescer
+                    .push_batch_with_filter(batch.clone(), &filter)
+                    .unwrap();
+                filter_record_batch(&batch, &filter).unwrap()
+            })
+            .collect();
+        coalescer.finish_buffered_batch().unwrap();
+
+        let out = coalescer.next_completed_batch().unwrap();
+        let expected = concat_batches(&schema, &expected_batches).unwrap();
+        assert_eq!(out, expected);
+
+        // Live data is 15_000 bytes vs 300_000 bytes uncompacted across 3 source buffers.
+        assert!(nested_view_capacity(out.column(1).as_ref()) < 20_000);
+    }
+
+    #[test]
+    fn test_coalesce_nested_byte_view_dense_zero_copy() {
+        let batch = make_nested_byte_view_batch(1000, 0);
+        let orig_ptr = batch.column(0).as_string_view().data_buffers()[0].as_ptr();
+        let dense_indices = UInt32Array::from_iter_values(0..600u32);
+        let dense = take_record_batch(&batch, &dense_indices).unwrap();
+
+        let mut coalescer = BatchCoalescer::new(batch.schema(), 1024);
+        coalescer.push_batch(dense.clone()).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+
+        let out = coalescer.next_completed_batch().unwrap();
+        assert_eq!(out, dense);
+        for views in [
+            out.column(1).as_list::<i32>().values(),
+            out.column(2).as_struct().column(0),
+        ] {
+            assert!(std::ptr::addr_eq(
+                views.as_string_view().data_buffers()[0].as_ptr(),
+                orig_ptr,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_coalesce_nested_byte_view_slices_of_one_batch() {
+        let batch = make_nested_byte_view_batch(1000, 0);
+        let orig_ptr = batch.column(0).as_string_view().data_buffers()[0].as_ptr();
+
+        // Dense slices cover the whole shared buffer, so nothing is copied.
+        let mut coalescer = BatchCoalescer::new(batch.schema(), 1024);
+        for i in 0..10 {
+            coalescer.push_batch(batch.slice(i * 100, 100)).unwrap();
+        }
+        coalescer.finish_buffered_batch().unwrap();
+        let dense_out = coalescer.next_completed_batch().unwrap();
+        assert_eq!(dense_out, batch);
+        for values in [
+            dense_out.column(1).as_list::<i32>().values(),
+            dense_out.column(2).as_struct().column(0),
+        ] {
+            let buffers = values.as_string_view().data_buffers();
+            assert!(!buffers.is_empty());
+            assert!(
+                buffers
+                    .iter()
+                    .all(|b| std::ptr::addr_eq(b.as_ptr(), orig_ptr))
+            );
+        }
+
+        // Sparse slices (< 50% of the shared buffer) still compact.
+        let mut coalescer = BatchCoalescer::new(batch.schema(), 1024);
+        let slice_a = batch.slice(0, 100);
+        let slice_b = batch.slice(500, 100);
+        coalescer.push_batch(slice_a.clone()).unwrap();
+        coalescer.push_batch(slice_b.clone()).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+        let sparse_out = coalescer.next_completed_batch().unwrap();
+        let expected = concat_batches(&batch.schema(), &[slice_a, slice_b]).unwrap();
+        assert_eq!(sparse_out, expected);
+        // Live data is 20_000 bytes vs 100_000 bytes in the shared source buffer.
+        assert!(nested_view_capacity(sparse_out.column(1).as_ref()) < 25_000);
+        assert!(nested_view_capacity(sparse_out.column(2).as_ref()) < 25_000);
     }
 }
