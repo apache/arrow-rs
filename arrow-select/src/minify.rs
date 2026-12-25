@@ -1245,13 +1245,18 @@ fn minify_dictionary<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
 ) -> Result<ArrayRef, ArrowError> {
     let (min, mask) = used_values(array.keys());
-    let all_used =
-        min == 0 && mask.len() == array.values().len() && mask.count_set_bits() == mask.len();
+    let used_count = mask.count_set_bits();
+    let all_used = min == 0 && mask.len() == array.values().len() && used_count == mask.len();
+    if all_used && used_count <= 1 {
+        let keys = minify_primitive(array.keys());
+        let values = minify_inner(array.values().as_ref())?;
+        return Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?));
+    }
     let DedupPlan {
         new_keys,
         ranges,
         has_duplicates,
-    } = dedup_values(array.values().as_ref(), min, &mask)?;
+    } = dedup_values(array.values().as_ref(), min, &mask, used_count)?;
     if all_used && !has_duplicates {
         let keys = minify_primitive(array.keys());
         let values = minify_inner(array.values().as_ref())?;
@@ -1292,8 +1297,8 @@ fn dedup_values(
     values: &dyn Array,
     min: usize,
     mask: &BooleanBuffer,
+    used_count: usize,
 ) -> Result<DedupPlan, ArrowError> {
-    let used_count = mask.count_set_bits();
     if used_count == 0 {
         return Ok(DedupPlan {
             new_keys: vec![],
@@ -1745,36 +1750,161 @@ fn used_values<K: ArrowDictionaryKeyType>(keys: &PrimitiveArray<K>) -> (usize, B
     (min, used.finish())
 }
 
+/// The merged run ends and kept value ranges for a run-end encoded array.
+struct MergedRuns<T> {
+    run_ends: Vec<T>,
+    value_ranges: Vec<Range<usize>>,
+}
+
+/// Scans `len` runs for adjacent equal values using `eq`. Returns `None` if no
+/// two adjacent runs are equal; otherwise returns the merged run ends and the
+/// kept value ranges.
+fn merge_adjacent_runs<R: RunEndIndexType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    len: usize,
+    eq: impl Fn(usize, usize) -> bool,
+) -> Option<MergedRuns<R::Native>> {
+    let first_dup = (1..len).find(|&i| eq(i - 1, i))?;
+    let mut merged_ends = Vec::with_capacity(len);
+    let mut value_ranges = vec![];
+    let mut ends = run_ends.sliced_values();
+    for _ in 0..first_dup {
+        merged_ends.push(ends.next().expect("run end"));
+    }
+    push_range(&mut value_ranges, 0..first_dup);
+    for (i, end) in (first_dup..len).zip(ends) {
+        if eq(i - 1, i) {
+            *merged_ends.last_mut().expect("previous run") = end;
+        } else {
+            merged_ends.push(end);
+            push_range(&mut value_ranges, i..i + 1);
+        }
+    }
+    Some(MergedRuns {
+        run_ends: merged_ends,
+        value_ranges,
+    })
+}
+
+/// Dispatches [`merge_adjacent_runs`] with the null check hoisted out of the
+/// loop when `nulls` has no null bits.
+fn merge_runs_with_nulls<R: RunEndIndexType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    len: usize,
+    nulls: Option<&NullBuffer>,
+    eq_valid: impl Fn(usize, usize) -> bool,
+) -> Option<MergedRuns<R::Native>> {
+    match nulls.filter(|n| n.null_count() > 0) {
+        None => merge_adjacent_runs::<R>(run_ends, len, eq_valid),
+        Some(nulls) => merge_adjacent_runs::<R>(run_ends, len, |i, j| {
+            match (nulls.is_valid(i), nulls.is_valid(j)) {
+                (false, false) => true,
+                (true, true) => eq_valid(i, j),
+                _ => false,
+            }
+        }),
+    }
+}
+
+fn merge_bytes_runs<R: RunEndIndexType, T: ByteArrayType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    array: &GenericByteArray<T>,
+) -> Option<MergedRuns<R::Native>> {
+    merge_runs_with_nulls::<R>(run_ends, array.len(), array.nulls(), |i, j| {
+        let a: &[u8] = array.value(i).as_ref();
+        let b: &[u8] = array.value(j).as_ref();
+        a == b
+    })
+}
+
+fn merge_byte_view_runs<R: RunEndIndexType, T: ByteViewType + ?Sized>(
+    run_ends: &RunEndBuffer<R::Native>,
+    array: &GenericByteViewArray<T>,
+) -> Option<MergedRuns<R::Native>> {
+    let views = array.views();
+    let buffers = array.data_buffers();
+    merge_runs_with_nulls::<R>(run_ends, array.len(), array.nulls(), |i, j| {
+        let v1 = views[i];
+        let v2 = views[j];
+        if v1 == v2 {
+            return true;
+        }
+        let len = v1 as u32;
+        if len <= MAX_INLINE_VIEW_LEN || (v1 as u64) != (v2 as u64) {
+            return false;
+        }
+        let a = ByteView::from(v1);
+        let b = ByteView::from(v2);
+        let len = len as usize;
+        let sa = &buffers[a.buffer_index as usize][a.offset as usize..a.offset as usize + len];
+        let sb = &buffers[b.buffer_index as usize][b.offset as usize..b.offset as usize + len];
+        sa == sb
+    })
+}
+
+/// Merges adjacent runs with equal values according to [`ArrayData::eq`].
+/// Returns `None` if no adjacent runs are equal.
+fn merge_equal_runs<R: RunEndIndexType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    values: &dyn Array,
+) -> Result<Option<MergedRuns<R::Native>>, ArrowError> {
+    let len = values.len();
+    if len <= 1 {
+        return Ok(None);
+    }
+    downcast_primitive_array! {
+        values => {
+            let slice = values.values().as_ref();
+            Ok(merge_runs_with_nulls::<R>(run_ends, len, values.nulls(), |i, j| {
+                slice[i].to_byte_slice() == slice[j].to_byte_slice()
+            }))
+        }
+        DataType::Null => Ok(Some(MergedRuns {
+            run_ends: vec![R::Native::usize_as(run_ends.len())],
+            value_ranges: std::iter::once(0..1).collect(),
+        })),
+        DataType::Boolean => {
+            let array = values.as_boolean();
+            let bits = array.values();
+            Ok(merge_runs_with_nulls::<R>(run_ends, len, array.nulls(), |i, j| {
+                bits.value(i) == bits.value(j)
+            }))
+        }
+        DataType::Utf8 => Ok(merge_bytes_runs::<R, Utf8Type>(run_ends, values.as_bytes())),
+        DataType::LargeUtf8 => Ok(merge_bytes_runs::<R, LargeUtf8Type>(run_ends, values.as_bytes())),
+        DataType::Binary => Ok(merge_bytes_runs::<R, BinaryType>(run_ends, values.as_bytes())),
+        DataType::LargeBinary => Ok(merge_bytes_runs::<R, LargeBinaryType>(run_ends, values.as_bytes())),
+        DataType::Utf8View => Ok(merge_byte_view_runs::<R, StringViewType>(run_ends, values.as_byte_view())),
+        DataType::BinaryView => Ok(merge_byte_view_runs::<R, BinaryViewType>(run_ends, values.as_byte_view())),
+        DataType::FixedSizeBinary(_) => {
+            let array = values.as_fixed_size_binary();
+            Ok(merge_runs_with_nulls::<R>(run_ends, len, array.nulls(), |i, j| {
+                array.value(i) == array.value(j)
+            }))
+        }
+        _ => {
+            let eq = make_slot_eq(values)?;
+            Ok(merge_adjacent_runs::<R>(run_ends, len, eq))
+        }
+    }
+}
+
 fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, ArrowError> {
     let run_ends = array.run_ends();
     let values = array.values_slice();
-    if values.len() > 1 {
-        let eq = make_slot_eq(values.as_ref())?;
-        if let Some(first_dup) = (1..values.len()).find(|&i| eq(i - 1, i)) {
-            let mut merged_ends = Vec::with_capacity(values.len());
-            let mut value_ranges = vec![];
-            let mut ends = run_ends.sliced_values();
-            for _ in 0..first_dup {
-                merged_ends.push(ends.next().expect("run end"));
-            }
-            push_range(&mut value_ranges, 0..first_dup);
-            for (i, end) in (first_dup..values.len()).zip(ends) {
-                if eq(i - 1, i) {
-                    *merged_ends.last_mut().expect("previous run") = end;
-                } else {
-                    merged_ends.push(end);
-                    push_range(&mut value_ranges, i..i + 1);
-                }
-            }
-            let run_ends = minify_scalar_buffer(&ScalarBuffer::from(merged_ends));
-            let values = gather_ranges(values.as_ref(), &value_ranges)?;
-            return Ok(new_run_array::<R>(
-                array.data_type(),
-                run_ends,
-                array.len(),
-                values,
-            ));
-        }
+    if let Some(MergedRuns {
+        run_ends,
+        value_ranges,
+    }) = merge_equal_runs::<R>(run_ends, values.as_ref())?
+    {
+        let run_ends = minify_scalar_buffer(&ScalarBuffer::from(run_ends));
+        let values = gather_ranges(values.as_ref(), &value_ranges)?;
+        return Ok(new_run_array::<R>(
+            array.data_type(),
+            run_ends,
+            array.len(),
+            values,
+        ));
     }
     // The run ends are already minimal if the array uses all of them unchanged
     let run_ends = if run_ends.offset() == 0 && run_ends.len() == run_ends.max_value() {
@@ -3676,17 +3806,87 @@ mod tests {
         assert_eq!(um.run_ends().values(), &[2, 4]);
         assert_idempotent(&minified);
 
-        // Floats: -0.0 and +0.0 stay distinct; identical NaN bits merge
+        // Floats: -0.0 and +0.0 stay distinct; identical NaN bits merge;
+        // different NaN payloads stay distinct (matching `ArrayData::eq`).
+        let nan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan2 = f64::from_bits(0x7ff8_0000_0000_0002);
         let fruns = RunArray::<Int32Type>::try_new(
-            &Int32Array::from(vec![1, 2, 3, 4]),
-            &Float64Array::from(vec![-0.0, 0.0, f64::NAN, f64::NAN]),
+            &Int32Array::from(vec![1, 2, 3, 4, 5]),
+            &Float64Array::from(vec![-0.0, 0.0, nan1, nan1, nan2]),
         )
         .unwrap();
         let minified = minify(&fruns).unwrap();
         minified.to_data().validate_full().unwrap();
         assert_eq!(minified.to_data(), fruns.to_data());
         let fm = minified.as_run::<Int32Type>();
-        assert_eq!(fm.run_ends().values(), &[1, 2, 4]);
+        assert_eq!(fm.run_ends().values(), &[1, 2, 4, 5]);
+        assert_idempotent(&minified);
+
+        // ByteView: inline equal/unequal, out-of-line equal across distinct
+        // offsets, out-of-line same prefix with different tail, and nulls
+        let mut vb = StringViewBuilder::new();
+        for v in [
+            Some("short"),
+            Some("short"),
+            Some("other"),
+            Some("shared_prefix_aaaa"),
+            Some("shared_prefix_aaaa"),
+            Some("shared_prefix_bbbb"),
+            None,
+            None,
+        ] {
+            vb.append_option(v);
+        }
+        let vruns = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            &vb.finish(),
+        )
+        .unwrap();
+        let minified = minify(&vruns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), vruns.to_data());
+        let vm = minified.as_run::<Int32Type>();
+        assert_eq!(vm.run_ends().values(), &[2, 3, 5, 6, 8]);
+        assert_idempotent(&minified);
+
+        // Boolean, FixedSizeBinary, and Null
+        let bruns = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 3, 4, 6, 7]),
+            &BooleanArray::from(vec![Some(true), Some(true), Some(false), None, None]),
+        )
+        .unwrap();
+        let minified = minify(&bruns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), bruns.to_data());
+        assert_eq!(
+            minified.as_run::<Int32Type>().run_ends().values(),
+            &[3, 4, 7]
+        );
+        assert_idempotent(&minified);
+
+        let fsb = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(*b"abcd"), Some(*b"abcd"), None, None, Some(*b"efgh")].into_iter(),
+            4,
+        )
+        .unwrap();
+        let fsb_runs =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 5, 6, 9, 10]), &fsb).unwrap();
+        let minified = minify(&fsb_runs).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), fsb_runs.to_data());
+        assert_eq!(
+            minified.as_run::<Int32Type>().run_ends().values(),
+            &[5, 9, 10]
+        );
+        assert_idempotent(&minified);
+
+        let nruns =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 5, 9]), &NullArray::new(3))
+                .unwrap();
+        let minified = minify(&nruns).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), nruns.to_data());
+        assert_eq!(minified.as_run::<Int32Type>().run_ends().values(), &[9]);
         assert_idempotent(&minified);
     }
 
