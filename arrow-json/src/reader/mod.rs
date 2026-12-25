@@ -4369,6 +4369,25 @@ mod tests {
     }
 
     #[test]
+    fn test_read_dictionary_writer_round_trip() {
+        let data_type = dict_type(DataType::UInt16, DataType::Utf8);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", data_type, true)]));
+        let array: arrow_array::DictionaryArray<UInt16Type> =
+            vec![Some("x"), None, Some("y"), Some("x")]
+                .into_iter()
+                .collect();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+
+        let mut writer = crate::LineDelimitedWriter::new(Vec::new());
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let json = String::from_utf8(writer.into_inner()).unwrap();
+
+        let batches = do_read(&json, 1024, false, false, schema);
+        assert_eq!(batches, vec![batch]);
+    }
+
+    #[test]
     fn test_read_run_end_encoded_int16_run_ends() {
         let buf = r#"
         {"a": "x"}
