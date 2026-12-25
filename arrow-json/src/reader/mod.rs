@@ -4467,6 +4467,67 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::float16(DataType::Float16, "1.5", "2.5")]
+    #[case::float64(DataType::Float64, "1.5", "2.5")]
+    #[case::decimal128(DataType::Decimal128(10, 2), "1.25", "2.5")]
+    #[case::date32(DataType::Date32, r#""2024-01-01""#, r#""2024-01-02""#)]
+    #[case::time64(
+        DataType::Time64(TimeUnit::Microsecond),
+        r#""12:00:00""#,
+        r#""13:00:00""#
+    )]
+    #[case::timestamp(
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        r#""2024-01-01T00:00:00""#,
+        r#""2024-01-02T00:00:00""#
+    )]
+    #[case::large_utf8(DataType::LargeUtf8, r#""x""#, r#""y""#)]
+    #[case::utf8_view(DataType::Utf8View, r#""x""#, r#""y""#)]
+    #[case::binary(DataType::Binary, r#""6869""#, r#""6a6b""#)]
+    #[case::large_binary(DataType::LargeBinary, r#""6869""#, r#""6a6b""#)]
+    #[case::binary_view(DataType::BinaryView, r#""6869""#, r#""6a6b""#)]
+    #[case::fixed_size_binary(DataType::FixedSizeBinary(2), r#""6869""#, r#""6a6b""#)]
+    fn test_read_dictionary_value_types(
+        #[case] value_type: DataType,
+        #[case] first: &str,
+        #[case] second: &str,
+    ) {
+        let buf = format!("{{\"a\": {first}}}\n{{\"a\": {second}}}\n{{\"a\": {first}}}\n");
+
+        let data_type = dict_type(DataType::Int32, value_type.clone());
+        let schema = Arc::new(Schema::new(vec![Field::new("a", data_type.clone(), true)]));
+        let batches = do_read(&buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let col = batches[0].column(0);
+        assert_eq!(col.data_type(), &data_type);
+        let dict = col.as_dictionary::<Int32Type>();
+        assert_eq!(dict.keys(), &Int32Array::from(vec![0, 1, 0]));
+        assert_eq!(dict.values().data_type(), &value_type);
+        assert_eq!(dict.values().len(), 2);
+    }
+
+    #[rstest]
+    #[case::boolean(DataType::Boolean)]
+    #[case::null(DataType::Null)]
+    #[case::duration(DataType::Duration(TimeUnit::Second))]
+    #[case::list(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))))]
+    #[case::struct_(DataType::Struct(Fields::from(vec![Field::new("d", DataType::Utf8, true)])))]
+    #[case::dictionary(dict_type(DataType::Int32, DataType::Utf8))]
+    fn test_read_dictionary_unsupported_value_type(#[case] value_type: DataType) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int32, value_type),
+            true,
+        )]));
+        let err = ReaderBuilder::new(schema).build_decoder().unwrap_err();
+        assert!(
+            matches!(err, ArrowError::NotYetImplemented(_)),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn test_read_run_end_encoded_int16_run_ends() {
         let buf = r#"
