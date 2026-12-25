@@ -4427,6 +4427,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_read_dictionary_nested() {
+        let buf = r#"
+        {"l": ["x", "y", "x"], "s": {"d": "p"}}
+        {"l": [null, "y"], "s": {"d": "q"}}
+        {"l": null, "s": {"d": "p"}}
+        "#;
+
+        let dict = dict_type(DataType::Int32, DataType::Utf8);
+        let list_type = DataType::List(Arc::new(Field::new_list_field(dict.clone(), true)));
+        let struct_type = DataType::Struct(Fields::from(vec![Field::new("d", dict.clone(), true)]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l", list_type, true),
+            Field::new("s", struct_type, true),
+        ]));
+        let batches = do_read(buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let list = batches[0].column(0).as_list::<i32>();
+        assert_eq!(list.value_offsets(), &[0, 3, 5, 5]);
+        assert!(list.is_null(2));
+        let items = list.values().as_dictionary::<Int32Type>();
+        assert_eq!(
+            items.keys(),
+            &Int32Array::from(vec![Some(0), Some(1), Some(0), None, Some(1)])
+        );
+        assert_eq!(
+            items.values().as_string::<i32>(),
+            &StringArray::from(vec!["x", "y"])
+        );
+
+        let s = batches[0].column(1).as_struct();
+        let d = s.column(0).as_dictionary::<Int32Type>();
+        assert_eq!(d.keys(), &Int32Array::from(vec![0, 1, 0]));
+        assert_eq!(
+            d.values().as_string::<i32>(),
+            &StringArray::from(vec!["p", "q"])
+        );
+    }
 
     #[test]
     fn test_read_run_end_encoded_int16_run_ends() {
