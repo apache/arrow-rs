@@ -1208,7 +1208,7 @@ fn make_builtin_decoder(
             DataType::Int64 => Ok(Box::new(RunEndEncodedArrayDecoder::<Int64Type>::new(ctx, data_type, is_nullable)?)),
             d => unreachable!("unsupported run end index type: {d}"),
         },
-         DataType::Dictionary(ref k, _) => match k.as_ref() {
+        DataType::Dictionary(ref k, _) => match k.as_ref() {
             DataType::Int8 => Ok(Box::new(DictionaryArrayDecoder::<Int8Type>::new(ctx, field, is_nullable)?)),
             DataType::Int16 => Ok(Box::new(DictionaryArrayDecoder::<Int16Type>::new(ctx, field, is_nullable)?)),
             DataType::Int32 => Ok(Box::new(DictionaryArrayDecoder::<Int32Type>::new(ctx, field, is_nullable)?)),
@@ -1218,7 +1218,7 @@ fn make_builtin_decoder(
             DataType::UInt32 => Ok(Box::new(DictionaryArrayDecoder::<UInt32Type>::new(ctx, field, is_nullable)?)),
             DataType::UInt64 => Ok(Box::new(DictionaryArrayDecoder::<UInt64Type>::new(ctx, field, is_nullable)?)),
             _ => Err(ArrowError::JsonError(format!("Unsupported dictionary key type in {data_type}"))),
-         }
+        },
         _ => Err(ArrowError::NotYetImplemented(format!("Support for {data_type} in JSON reader")))
     }
 }
