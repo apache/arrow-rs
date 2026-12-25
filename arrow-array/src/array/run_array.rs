@@ -184,20 +184,35 @@ impl<R: RunEndIndexType> RunArray<R> {
 
         // 3. run_ends must be strictly increasing, strictly positive integers.
         if let Some(first) = run_ends.values().first() {
-            let mut prev_value = *first;
+            let prev_value = *first;
             if prev_value <= R::Native::usize_as(0) {
                 return Err(ArrowError::InvalidArgumentError(format!(
                     "The values in run_ends array should be strictly positive. Found value {prev_value:?} at index 0 that does not match the criteria."
                 )));
             }
 
-            for (ix, &run_end) in run_ends.values().iter().enumerate().skip(1) {
-                if run_end <= prev_value {
-                    return Err(ArrowError::InvalidArgumentError(format!(
-                        "The values in run_ends array should be strictly increasing. Found value {run_end:?} at index {ix} with previous value {prev_value:?} that does not match the criteria."
-                    )));
+            let ends = run_ends.values();
+            // Reducing a block permits SIMD; only a failing block needs a scalar error scan.
+            if let Some((block, (next, previous))) = ends[1..]
+                .chunks(64)
+                .zip(ends[..ends.len() - 1].chunks(64))
+                .enumerate()
+                .find(|(_, (next, previous))| {
+                    next.iter()
+                        .zip(previous.iter())
+                        .fold(false, |invalid, (next, previous)| {
+                            invalid | (next <= previous)
+                        })
+                })
+            {
+                for (index, (&run_end, &prev_value)) in next.iter().zip(previous).enumerate() {
+                    if run_end <= prev_value {
+                        let ix = block * 64 + index + 1;
+                        return Err(ArrowError::InvalidArgumentError(format!(
+                            "The values in run_ends array should be strictly increasing. Found value {run_end:?} at index {ix} with previous value {prev_value:?} that does not match the criteria."
+                        )));
+                    }
                 }
-                prev_value = run_end;
             }
         }
 
@@ -1271,6 +1286,42 @@ mod tests {
         let actual = RunArray::<Int32Type>::try_new(&run_ends, &values);
         let expected = ArrowError::InvalidArgumentError("The values in run_ends array should be strictly increasing. Found value 4 at index 2 with previous value 4 that does not match the criteria.".to_string());
         assert_eq!(expected.to_string(), actual.err().unwrap().to_string());
+    }
+
+    fn check_try_new_first_invalid<R: RunEndIndexType>() {
+        for len in [2, 64, 65, 66, 129, 130] {
+            let ends: Vec<_> = (1..=len).map(R::Native::usize_as).collect();
+            let values = Int32Array::from_iter_values(0..len as i32);
+            for offset in [0, 3] {
+                let mut padded = vec![R::Native::usize_as(0); offset + len + 1];
+                padded[offset..offset + len].copy_from_slice(&ends);
+                let valid =
+                    PrimitiveArray::<R>::from_iter_values(padded.clone()).slice(offset, len);
+                let array = RunArray::<R>::try_new(&valid, &values).unwrap();
+                assert_eq!(array.run_ends().values(), ends);
+                assert_eq!(array.len(), len);
+                for index in [1, len - 1] {
+                    let mut invalid = padded.clone();
+                    invalid[offset + index] = R::Native::usize_as(index);
+                    if index + 1 < len {
+                        invalid[offset + index + 1] = R::Native::usize_as(0);
+                    }
+                    let invalid = PrimitiveArray::<R>::from_iter_values(invalid).slice(offset, len);
+                    let error = RunArray::<R>::try_new(&invalid, &values).unwrap_err();
+                    let expected = ArrowError::InvalidArgumentError(format!(
+                        "The values in run_ends array should be strictly increasing. Found value {index} at index {index} with previous value {index} that does not match the criteria."
+                    ));
+                    assert_eq!(error.to_string(), expected.to_string());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_new_first_invalid_boundary() {
+        check_try_new_first_invalid::<Int16Type>();
+        check_try_new_first_invalid::<Int32Type>();
+        check_try_new_first_invalid::<Int64Type>();
     }
 
     #[test]
