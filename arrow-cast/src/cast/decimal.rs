@@ -1152,12 +1152,13 @@ where
     M::from_decimal(value.into())
 }
 
-/// Returns true if every value of `array` has at most `digits` decimal digits.
+/// Returns true if the magnitude of every value of `array` is below
+/// `10^digits - margin`.
 ///
 /// If the source type cannot hold that many digits, every value fits;
 /// otherwise the data is scanned, including null slots, since `unary`
 /// converts those as well.
-fn integers_fit_digits<T>(array: &PrimitiveArray<T>, digits: u32) -> bool
+fn integers_fit_digits<T>(array: &PrimitiveArray<T>, digits: u32, margin: T::Native) -> bool
 where
     T: ArrowPrimitiveType,
     T::Native: ArrowNativeTypeOp,
@@ -1167,7 +1168,7 @@ where
         // in magnitude, is a power of two that no power of ten can equal.
         return true;
     };
-    let hi = bound.sub_wrapping(T::Native::ONE);
+    let hi = bound.sub_wrapping(margin).sub_wrapping(T::Native::ONE);
     // Unsigned types have no negative values to bound.
     let lo = T::Native::ZERO.sub_checked(hi).unwrap_or(T::Native::ZERO);
 
@@ -1183,14 +1184,15 @@ where
 fn div_round<N: ArrowNativeTypeOp>(value: N, divisor: N, half: Option<N>) -> N {
     let quotient = value.div_wrapping(divisor);
     let remainder = value.mod_wrapping(divisor);
-    match half {
-        // Round half away from zero, as casts from other types do
-        Some(half) if remainder.is_ge(half) => quotient.add_wrapping(N::ONE),
-        Some(half) if value.is_lt(N::ZERO) && remainder.is_le(half.neg_wrapping()) => {
-            quotient.sub_wrapping(N::ONE)
-        }
-        _ => quotient,
-    }
+    let Some(half) = half else {
+        return quotient;
+    };
+    // Round half away from zero without branching on the data
+    let up = remainder.is_ge(half);
+    let down = value.is_lt(N::ZERO) & remainder.is_le(half.neg_wrapping());
+    quotient
+        .add_wrapping(N::usize_as(up as usize))
+        .sub_wrapping(N::usize_as(down as usize))
 }
 
 fn cast_integer_to_decimal<
@@ -1228,9 +1230,19 @@ where
     // nonnegative scale appends that many trailing zeros, and a negative scale
     // removes digits first. Validation guarantees the difference is not
     // negative.
-    // With a negative scale, rounding can carry into one more digit.
     let digits = (precision as i32 - scale as i32) as u32;
-    let all_fit = integers_fit_digits(array, digits - (scale < 0) as u32);
+    // Half of the scale factor of a negative scale, which may fit even when the
+    // factor does not
+    let ten = T::Native::usize_as(10);
+    let half = (scale < 0)
+        .then(|| {
+            ten.pow_checked(scale.unsigned_abs() as u32 - 1)
+                .and_then(|v| v.mul_checked(T::Native::usize_as(5)))
+                .ok()
+        })
+        .flatten();
+    // Values within half of the scale factor of the limit would round up to it
+    let all_fit = integers_fit_digits(array, digits, half.unwrap_or(T::Native::ZERO));
 
     let array = if scale < 0 {
         // Compute the scale factor once in the source type. Scaling before the
@@ -1239,13 +1251,7 @@ where
         //
         // scale_factor is always > 0, so dividing by it can never overflow/panic
         let exponent = scale.unsigned_abs() as u32;
-        let ten = T::Native::usize_as(10);
-        let scale_factor = ten.pow_checked(exponent).ok();
-        // Half of the scale factor, which may fit even when the factor does not
-        let half = ten
-            .pow_checked(exponent - 1)
-            .and_then(|v| v.mul_checked(T::Native::usize_as(5)))
-            .ok();
+        let scale_factor = T::Native::usize_as(10).pow_checked(exponent).ok();
 
         match (scale_factor, cast_options.safe) {
             (Some(scale_factor), _) if all_fit => array.unary::<_, D>(|v| {
@@ -1892,5 +1898,20 @@ mod tests {
         assert_eq!(cast(&array, 5, -5), [Some(0)]);
         let array = UInt8Array::from(vec![255]);
         assert_eq!(cast(&array, 5, -3), [Some(0)]);
+
+        // Rounding past the precision is an error when the cast is not safe
+        let options = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let data_type = DataType::Decimal32(5, -2);
+        for value in [9999949, -9999949] {
+            let array = Int32Array::from(vec![value]);
+            assert!(crate::cast::cast_with_options(&array, &data_type, &options).is_ok());
+        }
+        for value in [9999950, -9999950] {
+            let array = Int32Array::from(vec![value]);
+            assert!(crate::cast::cast_with_options(&array, &data_type, &options).is_err());
+        }
     }
 }
