@@ -97,9 +97,15 @@ use crate::take::take;
 ///
 /// The child rows under a null struct or fixed size list row, and the rows
 /// of a sparse union child that the type ids do not select, are not visible
-/// through the parent. Their values in the result are unspecified. `minify`
-/// keeps their data today, and can replace them with empty values in a later
-/// release.
+/// through the parent. `minify` drops their variable-length data without
+/// changing the null bitmap of any child:
+///
+/// * Hidden rows of a byte, list, map or list view child get an empty value
+///   range, and hidden rows of a byte view child get an empty view.
+/// * A run-end encoded child applies the same rule to runs with no visible
+///   rows.
+/// * Struct, fixed size list and sparse union children propagate hidden rows
+///   to their own children.
 ///
 /// # Limitations
 ///
@@ -171,8 +177,15 @@ fn minify_inner(array: &dyn Array, visible: Option<Visible<'_>>) -> Result<Array
         }
         DataType::FixedSizeList(field, size) => {
             let array = array.as_fixed_size_list();
+            let child_visible = if *size > 0 && uses_visible(field.data_type()) {
+                combine_visible(array.nulls(), visible)
+                    .map(|v| expand_visible(&v, *size as usize))
+            } else {
+                None
+            };
             // `FixedSizeListArray::slice` already slices the child array
-            let values = minify_inner(array.values().as_ref(), None)?;
+            let values =
+                minify_inner(array.values().as_ref(), child_visible.as_ref().map(Visible))?;
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(field),
                 *size,
@@ -196,8 +209,11 @@ fn minify_inner(array: &dyn Array, visible: Option<Visible<'_>>) -> Result<Array
         }
         DataType::Struct(fields) => {
             let array = array.as_struct();
+            let child_visible = combine_visible(array.nulls(), visible);
             // `StructArray::slice` already slices the child arrays
-            let columns = map_distinct_columns(array.columns(), |c| minify_inner(c, None))?;
+            let columns = map_distinct_columns(array.columns(), |c| {
+                minify_inner(c, child_visible.as_deref().map(Visible))
+            })?;
             Ok(Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
                 columns,
@@ -267,6 +283,76 @@ fn for_each_active_range(len: usize, active: Option<&NullBuffer>, mut f: impl Fn
             }
         }
     }
+}
+
+/// Returns `true` if `minify` can drop data of hidden rows for `data_type`.
+fn uses_visible(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::Utf8View
+        | DataType::BinaryView
+        | DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Map(_, _) => true,
+        DataType::Struct(fields) => fields.iter().any(|f| uses_visible(f.data_type())),
+        DataType::FixedSizeList(field, size) => *size > 0 && uses_visible(field.data_type()),
+        DataType::Union(fields, UnionMode::Sparse) => {
+            fields.iter().any(|(_, f)| uses_visible(f.data_type()))
+        }
+        DataType::RunEndEncoded(_, values) => uses_visible(values.data_type()),
+        DataType::Null
+        | DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::FixedSizeBinary(_)
+        | DataType::Union(_, UnionMode::Dense)
+        | DataType::Dictionary(_, _) => false,
+    }
+}
+
+/// Repeats each bit of `visible` `size` times for a fixed size list child.
+fn expand_visible(visible: &NullBuffer, size: usize) -> NullBuffer {
+    if size == 1 {
+        return visible.clone();
+    }
+    let mut builder = BooleanBufferBuilder::new(visible.len() * size);
+    let mut pos = 0;
+    for (start, end) in visible.valid_slices() {
+        if start > pos {
+            builder.append_n((start - pos) * size, false);
+        }
+        builder.append_n((end - start) * size, true);
+        pos = end;
+    }
+    if pos < visible.len() {
+        builder.append_n((visible.len() - pos) * size, false);
+    }
+    NullBuffer::new(builder.build())
 }
 
 /// Applies `f` to each column of a struct. Columns over the same rows of the
@@ -912,7 +998,7 @@ fn view_data<T: ByteViewType + ?Sized>(
     }
 }
 
-/// Returns `true` if `minify` keeps `buffer`, a data buffer whose valid
+/// Returns `true` if `minify` keeps `buffer`, a data buffer whose active
 /// views reference `referenced` distinct bytes. The views must reference
 /// every byte, and the allocation must not be oversized.
 fn keeps_view_buffer(buffer: &Buffer, referenced: usize) -> bool {
@@ -948,7 +1034,7 @@ fn merge_small_view_buffers(buffers: &[Buffer], merged: &[ViewRange], kept: &mut
 /// Byte views can share bytes, appear out of order and leave gaps in the
 /// data buffers.
 ///
-/// `minify` keeps each data buffer whose bytes the valid views all reference,
+/// `minify` keeps each data buffer whose bytes the active views all reference,
 /// except small buffers that [`merge_small_view_buffers`] merges. It copies the referenced ranges of the other buffers back to back into new
 /// buffers, and moves each view to the copy of its range. Views that share
 /// bytes keep sharing them. Unreferenced buffers go away.
@@ -1145,14 +1231,15 @@ fn list_view_child<O: OffsetSizeTrait>(
 
 /// List views can overlap, appear out of order and leave gaps in the child.
 ///
-/// `minify` merges the child ranges of the valid views into disjoint ranges.
+/// `minify` merges the child ranges of the active views into disjoint ranges.
 /// It copies these ranges back to back into a new child, and moves each view
 /// by the size of the gaps before it. Overlapping views stay shared, and the
-/// gaps go away. If the valid views cover one range, `minify` slices the
+/// gaps go away. If the active views cover one range, `minify` slices the
 /// child to it instead of a copy.
 ///
-/// Null rows get an offset and a size of zero. Valid empty views also get an
-/// offset of zero, unless `minify` reuses the offsets buffer unchanged.
+/// Null and hidden rows get an offset and a size of zero. Active empty views
+/// also get an offset of zero, unless `minify` reuses the offsets buffer
+/// unchanged.
 fn minify_list_view<O: OffsetSizeTrait>(
     array: &GenericListViewArray<O>,
     field: &FieldRef,
@@ -1222,14 +1309,31 @@ fn minify_list_view<O: OffsetSizeTrait>(
     )?))
 }
 
+/// Returns a visibility mask for a child of a sparse union, marking rows
+/// where `type_ids` selects `type_id` and `visible` is set.
+fn sparse_union_visible(
+    type_ids: &[i8],
+    type_id: i8,
+    visible: Option<Visible<'_>>,
+) -> Option<NullBuffer> {
+    let buf = match visible {
+        None => BooleanBuffer::collect_bool(type_ids.len(), |i| type_ids[i] == type_id),
+        Some(v) => BooleanBuffer::collect_bool(type_ids.len(), |i| {
+            type_ids[i] == type_id && v.0.is_valid(i)
+        }),
+    };
+    let nulls = NullBuffer::new(buf);
+    (nulls.null_count() > 0).then_some(nulls)
+}
+
 /// Dense unions keep only the child rows that a row references, in ascending
 /// order. Rows that reference the same child row keep sharing it. Sparse
-/// unions slice every child to the union's rows.
+/// unions propagate unselected rows as hidden to each child.
 fn minify_union(
     array: &UnionArray,
     fields: &UnionFields,
     mode: UnionMode,
-    _visible: Option<Visible<'_>>,
+    visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
     let type_ids = minify_scalar_buffer(array.type_ids());
     match mode {
@@ -1237,7 +1341,13 @@ fn minify_union(
         UnionMode::Sparse => {
             let children = fields
                 .iter()
-                .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref(), None))
+                .map(|(type_id, field)| {
+                    let child = array.child(type_id).as_ref();
+                    let child_visible = uses_visible(field.data_type())
+                        .then(|| sparse_union_visible(array.type_ids(), type_id, visible))
+                        .flatten();
+                    minify_inner(child, child_visible.as_ref().map(Visible))
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Arc::new(UnionArray::try_new(
                 fields.clone(),
@@ -1410,19 +1520,44 @@ fn minify_dictionary<K: ArrowDictionaryKeyType>(
     Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
 }
 
+/// Returns a visibility mask over the runs of `run_ends` where a run is
+/// visible if `visible` marks any of its logical rows visible.
+fn run_visible<R: RunEndIndexType>(
+    run_ends: &RunEndBuffer<R::Native>,
+    num_runs: usize,
+    visible: Visible<'_>,
+) -> Option<NullBuffer> {
+    let mut valid_slices = visible.0.valid_slices().peekable();
+    let mut builder = BooleanBufferBuilder::new(num_runs);
+    let mut run_start = 0;
+    for run_end in run_ends.sliced_values() {
+        let run_end = run_end.as_usize();
+        while valid_slices.peek().is_some_and(|&(_, ve)| ve <= run_start) {
+            valid_slices.next();
+        }
+        let is_vis = valid_slices.peek().is_some_and(|&(vs, _)| vs < run_end);
+        builder.append(is_vis);
+        run_start = run_end;
+    }
+    let nulls = NullBuffer::new(builder.build());
+    (nulls.null_count() > 0).then_some(nulls)
+}
 fn minify_run<R: RunEndIndexType>(
     array: &RunArray<R>,
-    _visible: Option<Visible<'_>>,
+    visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
     let run_ends = array.run_ends();
     let values = array.values_slice();
+    let values_visible = visible
+        .filter(|_| uses_visible(values.data_type()))
+        .and_then(|v| run_visible::<R>(run_ends, values.len(), v));
     // The run ends are already minimal if the array uses all of them unchanged
     let run_ends = if run_ends.offset() == 0 && run_ends.len() == run_ends.max_value() {
         PrimitiveArray::<R>::new(minify_scalar_buffer(run_ends.inner()), None)
     } else {
         PrimitiveArray::<R>::from_iter_values(run_ends.sliced_values())
     };
-    let values = minify_inner(values.as_ref(), None)?;
+    let values = minify_inner(values.as_ref(), values_visible.as_ref().map(Visible))?;
     Ok(new_run_array::<R>(
         array.data_type(),
         run_ends.into_parts().1,
