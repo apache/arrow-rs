@@ -521,8 +521,8 @@ fn read_column_metadata(
             }
             11 => {
                 // Offset 0 holds the file's magic bytes, so it can't be a page.
-                // Some writers set it anyway when the dictionary page is at
-                // data_page_offset (ARROW-5322); treat it as unset.
+                // Some writers set it anyway (ARROW-5322, a chunk with no
+                // dictionary page); treat it as unset.
                 let offset = i64::read_thrift(&mut *prot)?;
                 column.dictionary_page_offset = (offset != 0).then_some(offset);
             }

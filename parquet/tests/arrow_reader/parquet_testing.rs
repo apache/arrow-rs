@@ -723,8 +723,9 @@ fn test_read_old_nested_list() {
     assert_eq!(r0arr, &a);
 }
 
-/// Written by a parquet-mr fork that sets `dictionary_page_offset` to 0 although
-/// the dictionary page is at `data_page_offset`, and that uses `ColumnMetaData`
+/// Written by a parquet-mr fork that sets `dictionary_page_offset` to 0 in a
+/// column chunk that has no dictionary page (its one page, at `data_page_offset`,
+/// is a PLAIN data page), and that uses `ColumnMetaData`
 /// field 15 for a list instead of an i32 (ARROW-5322).
 #[test]
 fn test_read_dict_page_offset_zero() {
