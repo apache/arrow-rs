@@ -2984,6 +2984,46 @@ mod tests {
     }
 
     #[test]
+    fn test_fixed_size_list_nullable_with_non_nullable_nested_child() {
+        let int = Arc::new(Field::new_list_field(DataType::Int32, false));
+        let cases = [
+            (
+                DataType::Struct(vec![Field::new("b", DataType::Int32, false)].into()),
+                r#"{"b": 1}"#,
+            ),
+            (DataType::List(int.clone()), "[1]"),
+            (DataType::ListView(int.clone()), "[1]"),
+            (DataType::FixedSizeList(int, 1), "[1]"),
+        ];
+
+        for (child_type, value) in cases {
+            let child = Arc::new(Field::new_list_field(child_type, false));
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                DataType::FixedSizeList(child, 2),
+                true,
+            )]));
+
+            let buf = format!(r#"{{"a": [{value}, {value}]}} {{"a": null}}"#);
+            let batches = do_read(&buf, 1024, false, false, schema.clone());
+            let col = batches[0].column(0).as_fixed_size_list();
+            assert!(col.is_valid(0));
+            assert!(col.is_null(1));
+            assert_eq!(col.values().len(), 4);
+
+            // A null inside a valid list is still rejected
+            let buf = format!(r#"{{"a": [{value}, null]}}"#);
+            let err = ReaderBuilder::new(schema)
+                .build(Cursor::new(buf.as_bytes()))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.to_string().contains("unmasked nulls"), "{err}");
+        }
+    }
+
+    #[test]
     fn test_fixed_size_list_zero_size_non_nullable() {
         let buf = r#"
         {"a": []}
