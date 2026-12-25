@@ -41,8 +41,6 @@ fn do_bench(c: &mut Criterion, name: &str, cols: Vec<ArrayRef>) {
     }
 }
 
-/// Creates a decimal array of `size` random values with `digits` significant
-/// digits (no leading zero) for the given `precision` and `scale`
 fn do_infer_bench(c: &mut Criterion, name: &str, cols: Vec<ArrayRef>) {
     let batch = RecordBatch::try_from_iter(cols.into_iter().map(|a| ("col", a))).unwrap();
 
@@ -61,6 +59,8 @@ fn do_infer_bench(c: &mut Criterion, name: &str, cols: Vec<ArrayRef>) {
     });
 }
 
+/// Creates a decimal array of `size` random values with `digits` significant
+/// digits (no leading zero) for the given `precision` and `scale`
 fn create_decimal_array<T: DecimalType>(
     size: usize,
     null_density: f32,
