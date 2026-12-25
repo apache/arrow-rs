@@ -67,6 +67,38 @@ pub(crate) fn run_len(indicator_value: u64) -> Result<u32> {
     Ok(len as u32)
 }
 
+/// A value [`RleEncoder::put_batch_with_observer`] encodes as its `u64` bit pattern.
+pub(crate) trait RleValue: Copy + PartialEq {
+    /// Must be injective, so that equal values are exactly equal `u64`s.
+    fn to_u64(self) -> u64;
+
+    /// Whether every value of `group` equals `value`.
+    #[inline]
+    fn all_equal(group: &[Self], value: Self) -> bool {
+        group.iter().all(|&v| v == value)
+    }
+}
+
+impl RleValue for u64 {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        self
+    }
+}
+
+impl RleValue for i16 {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        self as u64
+    }
+
+    /// Levels change unpredictably, so compare without a branch per value
+    #[inline]
+    fn all_equal(group: &[Self], value: Self) -> bool {
+        group.iter().fold(true, |all, &v| all & (v == value))
+    }
+}
+
 /// A RLE/Bit-Packing hybrid encoder.
 // TODO: tracking memory usage
 pub struct RleEncoder {
@@ -199,15 +231,27 @@ impl RleEncoder {
     /// the per-value run tracking wherever a whole group of values can be examined at
     /// once.
     pub fn put_batch(&mut self, values: &[u64]) {
+        self.put_batch_with_observer(values, |_, _| {});
+    }
+
+    /// Like [`Self::put_batch`], and also calls `observer(value, count)` for every
+    /// `count` consecutive copies of `value` it encodes. The counts sum to
+    /// `values.len()`.
+    #[inline]
+    pub(crate) fn put_batch_with_observer<T: RleValue, F: FnMut(T, usize)>(
+        &mut self,
+        values: &[T],
+        mut observer: F,
+    ) {
         let mut i = 0;
         while i < values.len() {
+            let value = values[i];
+
             // Extend an active RLE run with its whole continuation at once
-            if self.repeat_count >= BIT_PACK_GROUP_SIZE && values[i] == self.current_value {
-                let run_len = values[i..]
-                    .iter()
-                    .take_while(|&&v| v == self.current_value)
-                    .count();
+            if self.repeat_count >= BIT_PACK_GROUP_SIZE && value.to_u64() == self.current_value {
+                let run_len = values[i..].iter().take_while(|&&v| v == value).count();
                 self.repeat_count += run_len;
+                observer(value, run_len);
                 i += run_len;
                 continue;
             }
@@ -226,28 +270,62 @@ impl RleEncoder {
                 debug_assert_eq!(self.repeat_count, 0);
                 let group = &values[i..i + BIT_PACK_GROUP_SIZE];
                 i += BIT_PACK_GROUP_SIZE;
-                if group.iter().all(|&v| v == group[0]) {
+                if T::all_equal(group, value) {
                     // The same decision `commit_group` makes for a group holding a
                     // single repeated value, without appending it first
                     if !self.pending_values.is_empty() {
                         self.close_bit_packed_run();
                     }
-                    self.current_value = group[0];
+                    self.current_value = value.to_u64();
                     self.repeat_count = BIT_PACK_GROUP_SIZE;
+                    observer(value, BIT_PACK_GROUP_SIZE);
                 } else {
-                    self.pending_values.extend_from_slice(group);
-                    self.current_value = group[BIT_PACK_GROUP_SIZE - 1];
+                    self.pending_values
+                        .extend(group.iter().map(|&v| v.to_u64()));
+                    self.current_value = group[BIT_PACK_GROUP_SIZE - 1].to_u64();
                     let num_groups = self.pending_values.len() / BIT_PACK_GROUP_SIZE;
                     if num_groups + 1 >= MAX_GROUPS_PER_BIT_PACKED_RUN {
                         self.close_bit_packed_run();
+                    }
+                    // Only once the encoder is consistent again, as with `put`
+                    for &v in group {
+                        observer(v, 1);
                     }
                 }
                 continue;
             }
 
-            // Ending an RLE run, filling up a partial group, or a trailing partial
-            // group: fall back to the per-value path
-            self.put(values[i]);
+            // Complete a partial group (left by an RLE run ending, or by the previous
+            // call) at once. `put` for each value would do the same: no RLE run can
+            // start or end before the group completes, since `repeat_count` counts
+            // only within the group and stays below its size until the last value
+            let partial = self.pending_values.len() % BIT_PACK_GROUP_SIZE;
+            if self.repeat_count < BIT_PACK_GROUP_SIZE
+                && partial != 0
+                && values.len() - i >= BIT_PACK_GROUP_SIZE - partial
+            {
+                let fill = &values[i..i + BIT_PACK_GROUP_SIZE - partial];
+                i += fill.len();
+                let last = fill[fill.len() - 1];
+                let trailing = fill.iter().rev().take_while(|&&v| v == last).count();
+                if trailing == fill.len() && last.to_u64() == self.current_value {
+                    self.repeat_count += trailing;
+                } else {
+                    self.repeat_count = trailing;
+                }
+                self.current_value = last.to_u64();
+                self.pending_values.extend(fill.iter().map(|&v| v.to_u64()));
+                self.commit_group();
+                for &v in fill {
+                    observer(v, 1);
+                }
+                continue;
+            }
+
+            // Ending an RLE run, or a trailing partial group: fall back to the
+            // per-value path
+            self.put(value.to_u64());
+            observer(value, 1);
             i += 1;
         }
     }
