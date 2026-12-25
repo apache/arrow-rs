@@ -1069,6 +1069,66 @@ fn test_cast_list_view_to_fsl() {
 }
 
 #[test]
+fn test_cast_list_view_to_fsl_mixed_runs() {
+    fn test<O: OffsetSizeTrait>() {
+        let input = GenericListViewArray::<O>::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            ScalarBuffer::from_iter([7, 2, 4, 0, 2, 5, 5].map(O::usize_as)),
+            ScalarBuffer::from_iter([1, 2, 2, 2, 1, 2, 2].map(O::usize_as)),
+            Arc::new(Int32Array::from_iter_values(1..=8)),
+            None,
+        )
+        .slice(1, 6);
+        let expected = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [
+                Some([3, 4]),
+                Some([5, 6]),
+                Some([1, 2]),
+                None,
+                Some([6, 7]),
+                Some([6, 7]),
+            ]
+            .map(|row| row.map(|values| values.map(Some))),
+            2,
+        );
+        let actual = cast(&input, expected.data_type()).unwrap();
+        assert_eq!(actual.as_ref(), &expected as &dyn Array);
+    }
+    test::<i32>();
+    test::<i64>();
+}
+
+#[test]
+fn test_cast_list_view_to_fsl_wrong_length_at_end() {
+    fn test<O: OffsetSizeTrait>() {
+        let input = GenericListViewArray::<O>::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            ScalarBuffer::from_iter([0, 2, 4].map(O::usize_as)),
+            ScalarBuffer::from_iter([2, 2, 1].map(O::usize_as)),
+            Arc::new(Int32Array::from_iter_values(1..=5)),
+            None,
+        );
+        let expected = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [Some([Some(1), Some(2)]), Some([Some(3), Some(4)]), None],
+            2,
+        );
+        let actual = cast(&input, expected.data_type()).unwrap();
+        assert_eq!(actual.as_ref(), &expected as &dyn Array);
+        let options = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let error = cast_with_options(&input, expected.data_type(), &options).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Cast error: Cannot cast to FixedSizeList(2): value at index 2 has length 1"
+        );
+    }
+    test::<i32>();
+    test::<i64>();
+}
+
+#[test]
 fn test_cast_list_to_fsl_safety() {
     let values = vec![
         Some(vec![Some(1), Some(2), Some(3)]),
