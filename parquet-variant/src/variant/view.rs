@@ -272,9 +272,9 @@ impl<'m, 'v> VariantView<'m, 'v> {
     /// let (metadata, value) = builder.finish();
     ///
     /// let view = VariantView::try_new(VariantMetadataView::try_new(&metadata)?, &value)?;
-    /// let found = view.get_path(&VariantPath::try_from("scores[1]")?)?;
+    /// let found = view.get_path(&VariantPath::try_from("$.scores[1]")?)?;
     /// assert_eq!(found.map(|v| v.try_to_variant()).transpose()?, Some(Variant::Int8(9)));
-    /// assert!(view.get_path(&VariantPath::try_from("scores[2]")?)?.is_none());
+    /// assert!(view.get_path(&VariantPath::try_from("$.scores[2]")?)?.is_none());
     /// # Ok(())
     /// # }
     /// ```
@@ -796,7 +796,14 @@ mod tests {
         let variant = Variant::try_new(&metadata, &value).unwrap();
         let root = view(&metadata, &value);
 
-        for path in ["", "a", "list[1]", "list[2].x", "nested.k", "nested"] {
+        for path in [
+            "$",
+            "$.a",
+            "$.list[1]",
+            "$.list[2].x",
+            "$.nested.k",
+            "$.nested",
+        ] {
             let path = VariantPath::try_from(path).unwrap();
             let found = root.get_path(&path).unwrap().unwrap();
             assert_eq!(
@@ -804,7 +811,14 @@ mod tests {
                 variant.get_path(&path).unwrap()
             );
         }
-        for path in ["missing", "a.b", "a[0]", "list[3]", "list.x", "nested.k.z"] {
+        for path in [
+            "$.missing",
+            "$.a.b",
+            "$.a[0]",
+            "$.list[3]",
+            "$.list.x",
+            "$.nested.k.z",
+        ] {
             let path = VariantPath::try_from(path).unwrap();
             assert!(root.get_path(&path).unwrap().is_none(), "{path:?}");
             assert!(variant.get_path(&path).is_none(), "{path:?}");

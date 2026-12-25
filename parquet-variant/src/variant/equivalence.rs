@@ -39,7 +39,7 @@ impl<'m, 'v> Variant<'m, 'v> {
     /// * Objects and lists are returned unchanged; their contents are not visited.
     ///
     /// The match is exhaustive on purpose: a type added to the spec must be classified here.
-    pub(crate) fn canonical_primitive(&self) -> Variant<'m, 'v> {
+    pub fn canonical_primitive(&self) -> Variant<'m, 'v> {
         match self {
             Variant::Int8(_)
             | Variant::Int16(_)

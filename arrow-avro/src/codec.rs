@@ -1253,7 +1253,12 @@ fn named_type_namespace<'a>(
 ) -> Option<&'a str> {
     match name.rsplit_once('.') {
         Some((ns, _)) => Some(ns),
-        None => namespace.or(enclosing_ns),
+        // An empty namespace denotes the null namespace.
+        None => match namespace {
+            Some("") => None,
+            Some(ns) => Some(ns),
+            None => enclosing_ns.filter(|ns| !ns.is_empty()),
+        },
     }
 }
 

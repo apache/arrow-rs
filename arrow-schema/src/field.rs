@@ -532,6 +532,7 @@ impl Field {
     /// # type Metadata = String;
     /// # fn supports_data_type(&self, data_type: &DataType) -> Result<(), ArrowError> { Ok(()) }
     /// # fn try_new(data_type: &DataType, metadata: Self::Metadata) -> Result<Self, ArrowError> { Ok(Self) }
+    /// # fn validate(data_type: &DataType, metadata: Self::Metadata) -> Result<(), ArrowError> { Ok(()) }
     /// # fn serialize_metadata(&self) -> Option<String> { unimplemented!() }
     /// # fn deserialize_metadata(s: Option<&str>) -> Result<Self::Metadata, ArrowError> { unimplemented!() }
     /// # fn metadata(&self) -> &<Self as ExtensionType>::Metadata { todo!() }
@@ -1017,6 +1018,10 @@ mod test {
 
         fn try_new(_data_type: &DataType, _metadata: Self::Metadata) -> Result<Self, ArrowError> {
             Ok(Self)
+        }
+
+        fn validate(_data_type: &DataType, _metadata: Self::Metadata) -> Result<(), ArrowError> {
+            Ok(())
         }
     }
 
