@@ -91,9 +91,7 @@ fn build_i64_for_fallible_cast(size: usize, workload: FallibleIntWorkload) -> Ar
             }
         }
         FallibleIntWorkload::AllNull => {
-            for value in &mut values {
-                *value = 3_000_000_000;
-            }
+            values.fill(3_000_000_000);
         }
     }
 
