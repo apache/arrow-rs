@@ -1209,7 +1209,14 @@ fn make_builtin_decoder(
             d => unreachable!("unsupported run end index type: {d}"),
         },
          DataType::Dictionary(ref k, _) => match k.as_ref() {
+            DataType::Int8 => Ok(Box::new(DictionaryArrayDecoder::<Int8Type>::new(ctx, field, is_nullable)?)),
+            DataType::Int16 => Ok(Box::new(DictionaryArrayDecoder::<Int16Type>::new(ctx, field, is_nullable)?)),
+            DataType::Int32 => Ok(Box::new(DictionaryArrayDecoder::<Int32Type>::new(ctx, field, is_nullable)?)),
+            DataType::Int64 => Ok(Box::new(DictionaryArrayDecoder::<Int64Type>::new(ctx, field, is_nullable)?)),
             DataType::UInt8 => Ok(Box::new(DictionaryArrayDecoder::<UInt8Type>::new(ctx, field, is_nullable)?)),
+            DataType::UInt16 => Ok(Box::new(DictionaryArrayDecoder::<UInt16Type>::new(ctx, field, is_nullable)?)),
+            DataType::UInt32 => Ok(Box::new(DictionaryArrayDecoder::<UInt32Type>::new(ctx, field, is_nullable)?)),
+            DataType::UInt64 => Ok(Box::new(DictionaryArrayDecoder::<UInt64Type>::new(ctx, field, is_nullable)?)),
             _ => Err(ArrowError::JsonError(format!("Unsupported dictionary key type in {data_type}"))),
          }
         _ => Err(ArrowError::NotYetImplemented(format!("Support for {data_type} in JSON reader")))
@@ -4276,6 +4283,39 @@ mod tests {
         );
         let values = dict.values().as_string::<i32>();
         assert_eq!(values, &StringArray::from(vec!["x", "y"]));
+    }
+
+    #[rstest]
+    #[case::int8(DataType::Int8)]
+    #[case::int16(DataType::Int16)]
+    #[case::int32(DataType::Int32)]
+    #[case::int64(DataType::Int64)]
+    #[case::uint8(DataType::UInt8)]
+    #[case::uint16(DataType::UInt16)]
+    #[case::uint32(DataType::UInt32)]
+    #[case::uint64(DataType::UInt64)]
+    fn test_read_dictionary_key_types(#[case] key: DataType) {
+        let buf = r#"
+        {"a": "x"}
+        {"a": "y"}
+        {"a": "x"}
+        "#;
+
+        let data_type = dict_type(key, DataType::Utf8);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", data_type.clone(), true)]));
+
+        let batches = do_read(buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let col = batches[0].column(0);
+        assert_eq!(col.data_type(), &data_type);
+        let dict = col.as_any_dictionary();
+        assert_eq!(dict.values().len(), 2);
+        let decoded = arrow_cast::cast(col, &DataType::Utf8).unwrap();
+        assert_eq!(
+            decoded.as_string::<i32>(),
+            &StringArray::from(vec!["x", "y", "x"])
+        );
     }
 
     #[test]
