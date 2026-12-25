@@ -5383,4 +5383,32 @@ mod tests {
         let union = empty_sparse_union(ree(DataType::Int32, no_fields));
         assert!(take(&union, &UInt32Array::from(vec![None]), None).is_err());
     }
+    /// The placeholder recurses, so a non-nullable child that is itself a
+    /// struct, dictionary, run-end encoded array or fixed-size list of another
+    /// nested type is also filled without introducing a null.
+    #[test]
+    fn test_take_empty_sparse_union_null_indices_nested_placeholder() {
+        let ree_ty = ree(DataType::Int32, DataType::Int32);
+        let struct_of_ree =
+            DataType::Struct(Fields::from(vec![Field::new("r", ree_ty.clone(), false)]));
+        for data_type in [
+            struct_of_ree.clone(),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(struct_of_ree.clone())),
+            ree(
+                DataType::Int32,
+                DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int16, false)])),
+            ),
+            DataType::FixedSizeList(Arc::new(Field::new("i", ree_ty, false)), 2),
+        ] {
+            let union = empty_sparse_union(data_type.clone());
+            let taken = take(&union, &UInt32Array::from(vec![None, None, None]), None).unwrap();
+            let taken = taken.as_union();
+            assert_eq!(taken.len(), 3, "{data_type}");
+            let child = taken.child(1).to_data();
+            child
+                .validate_full()
+                .unwrap_or_else(|e| panic!("{data_type}: {e}"));
+            assert_no_nulls(&child);
+        }
+    }
 }
