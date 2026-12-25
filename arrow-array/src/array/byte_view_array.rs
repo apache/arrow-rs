@@ -268,7 +268,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
         let iter = iter.into_iter();
         let mut builder = GenericByteViewBuilder::<T>::with_capacity(iter.size_hint().0);
         for v in iter {
-            builder.append_value(v);
+            builder.append_value_no_pending(v);
         }
         builder.finish()
     }
@@ -1097,7 +1097,12 @@ where
     fn from_iter<I: IntoIterator<Item = Option<Ptr>>>(iter: I) -> Self {
         let iter = iter.into_iter();
         let mut builder = GenericByteViewBuilder::<T>::with_capacity(iter.size_hint().0);
-        builder.extend(iter);
+        for value in iter {
+            match value {
+                Some(value) => builder.append_value_no_pending(value),
+                None => builder.append_null_no_pending(),
+            }
+        }
         builder.finish()
     }
 }
