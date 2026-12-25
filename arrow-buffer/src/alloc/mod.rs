@@ -5,6 +5,7 @@
 //! Defines the low-level [`Allocation`] API for shared memory regions
 
 use std::alloc::Layout;
+use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::panic::RefUnwindSafe;
 use std::sync::Arc;
@@ -15,9 +16,24 @@ pub use alignment::ALIGNMENT;
 
 /// The owner of an allocation.
 /// The trait implementation is responsible for dropping the allocations once no more references exist.
-pub trait Allocation: RefUnwindSafe + Send + Sync {}
+pub trait Allocation: RefUnwindSafe + Send + Sync {
+    /// Converts the allocation into an `Any` handle when recovery is supported.
+    fn into_any_allocation(self: Arc<Self>) -> Option<Arc<dyn Any + Send + Sync>>
+    where
+        Self: 'static,
+    {
+        None
+    }
+}
 
-impl<T: RefUnwindSafe + Send + Sync> Allocation for T {}
+impl<T: RefUnwindSafe + Send + Sync> Allocation for T {
+    fn into_any_allocation(self: Arc<Self>) -> Option<Arc<dyn Any + Send + Sync>>
+    where
+        Self: 'static,
+    {
+        Some(self)
+    }
+}
 
 /// Mode of deallocating memory regions
 pub(crate) enum Deallocation {

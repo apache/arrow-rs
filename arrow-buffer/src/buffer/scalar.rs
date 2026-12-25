@@ -93,6 +93,37 @@ impl<T: ArrowNativeType> ScalarBuffer<T> {
         }
     }
 
+    /// Creates a scalar buffer from `owner.as_ref()` without copying the slice.
+    ///
+    /// # Example
+    /// ```
+    /// # use arrow_buffer::ScalarBuffer;
+    /// let buffer = ScalarBuffer::from_owner(vec![1_i32, 2, 3]);
+    /// assert_eq!(&buffer, &[1, 2, 3]);
+    /// ```
+    pub fn from_owner<O>(owner: O) -> Self
+    where
+        O: AsRef<[T]> + crate::alloc::Allocation + 'static,
+    {
+        Self::from(Buffer::from_owner::<T, _>(owner))
+    }
+
+    /// Recovers the owner retained by [`Self::from_owner`], which is the owner
+    /// stored by the underlying [`Buffer::from_owner`].
+    ///
+    /// This succeeds only if the buffer still covers the complete initial view of
+    /// that owner, is held by nothing else, and `O` is the original owner type.
+    /// Covering the same view again is enough, so a full-range slice, a
+    /// `ScalarBuffer` built with [`Self::new`] over the whole view, or one converted
+    /// from a [`Buffer`] created that way can still succeed. Buffers not created by
+    /// [`Buffer::from_owner`], such as those from `from_vec` or
+    /// `from_custom_allocation`, never succeed.
+    ///
+    /// On failure the original buffer is returned unchanged, without copying.
+    pub fn try_into_owner<O: crate::alloc::Allocation + 'static>(self) -> Result<O, Self> {
+        self.buffer.try_into_owner().map_err(Self::from)
+    }
+
     /// Free up unused memory.
     pub fn shrink_to_fit(&mut self) {
         self.buffer.shrink_to_fit();
@@ -290,6 +321,92 @@ mod tests {
 
         let typed = ScalarBuffer::<i32>::new(buffer, 3, 0);
         assert!(typed.is_empty());
+    }
+
+    #[test]
+    fn owner_roundtrip_and_rejection() {
+        let mut values = Vec::with_capacity(8);
+        values.extend([1_i32, 2, 3]);
+        let vec_capacity = values.capacity();
+        assert!(vec_capacity > values.len());
+        let view_len = 3 * std::mem::size_of::<i32>();
+        let buffer = ScalarBuffer::from_owner(values);
+        let ptr = buffer.inner().as_ptr();
+        // Only the view is reported, not the spare capacity of the `Vec`
+        assert_eq!(buffer.inner().capacity(), view_len);
+        let buffer = buffer.try_into_owner::<Vec<u8>>().unwrap_err();
+        assert_eq!(&buffer, &[1, 2, 3]);
+        let owner = buffer.try_into_owner::<Vec<i32>>().unwrap();
+        assert_eq!(owner.as_ptr().cast::<u8>(), ptr);
+        assert_eq!(owner.capacity(), vec_capacity);
+
+        let buffer = ScalarBuffer::from_owner([4_i32]);
+        let buffer = buffer.try_into_owner::<[i32; 2]>().unwrap_err();
+        assert_eq!(&buffer, &[4]);
+        assert_eq!(buffer.try_into_owner::<[i32; 1]>().unwrap(), [4]);
+    }
+
+    #[test]
+    fn owner_rejects_shared_and_sliced_views() {
+        let buffer = ScalarBuffer::from_owner(vec![1_i32, 2, 3]);
+        let shared = buffer.clone();
+        let buffer = buffer.try_into_owner::<Vec<i32>>().unwrap_err();
+        drop(shared);
+        assert_eq!(buffer.try_into_owner::<Vec<i32>>().unwrap(), vec![1, 2, 3]);
+
+        let buffer = ScalarBuffer::from_owner(vec![1_i32, 2, 3]);
+        let sliced = buffer.slice(1, 2);
+        drop(buffer);
+        let buffer = sliced.try_into_owner::<Vec<i32>>().unwrap_err();
+        assert_eq!(&buffer, &[2, 3]);
+
+        let buffer = ScalarBuffer::from_owner(vec![1_i32, 2, 3]);
+        let shortened = ScalarBuffer::new(buffer.into_inner(), 0, 2);
+        let buffer = shortened.try_into_owner::<Vec<i32>>().unwrap_err();
+        assert_eq!(&buffer, &[1, 2]);
+    }
+
+    #[test]
+    fn owner_empty_vec_keeps_reserved_capacity() {
+        let buffer = ScalarBuffer::from_owner(Vec::<i32>::with_capacity(4));
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.inner().capacity(), 0);
+        let owner = buffer.try_into_owner::<Vec<i32>>().unwrap();
+        assert!(owner.is_empty());
+        assert!(owner.capacity() >= 4);
+    }
+
+    #[test]
+    fn owner_rejects_existing_custom_allocation() {
+        let owner = Arc::new(vec![1_i32, 2]);
+        let ptr = NonNull::new(owner.as_ptr().cast_mut().cast()).unwrap();
+        let len = std::mem::size_of_val(owner.as_slice());
+        // SAFETY: `owner` retains the allocation described by `ptr` and `len`.
+        let buffer = unsafe { Buffer::from_custom_allocation(ptr, len, owner) };
+        let buffer = ScalarBuffer::<i32>::from(buffer);
+        let buffer = buffer.try_into_owner::<Vec<i32>>().unwrap_err();
+        assert_eq!(&buffer, &[1, 2]);
+    }
+
+    #[cfg(feature = "pool")]
+    #[test]
+    fn owner_retains_pool_claim() {
+        let pool = crate::pool::TrackingMemoryPool::default();
+        let mut values = Vec::with_capacity(4);
+        values.extend([1_i32, 2]);
+        let view_len = 2 * std::mem::size_of::<i32>();
+        let buffer = ScalarBuffer::from_owner(values);
+        // External owners are not claimed in the pool by construction
+        assert_eq!(pool.allocated(), 0);
+        buffer.claim(&pool);
+        // Only the initial view is reported, not the capacity of the `Vec`
+        assert_eq!(pool.allocated(), view_len);
+        let buffer = buffer.try_into_owner::<Vec<u8>>().unwrap_err();
+        assert_eq!(&buffer, &[1, 2]);
+        assert_eq!(pool.allocated(), view_len);
+        let owner = buffer.try_into_owner::<Vec<i32>>().unwrap();
+        assert_eq!(owner, vec![1, 2]);
+        assert_eq!(pool.allocated(), 0);
     }
 
     #[test]
