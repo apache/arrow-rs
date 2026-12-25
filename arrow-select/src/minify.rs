@@ -102,6 +102,11 @@ use crate::take::take;
 ///
 /// * Hidden rows of a byte, list, map or list view child get an empty value
 ///   range, and hidden rows of a byte view child get an empty view.
+/// * A dictionary child keeps only the values that visible rows reference, or
+///   one emptied value if a hidden row holds a non-null key.
+/// * A dense union child keeps only the child rows that visible rows
+///   reference, or one emptied row if all rows are hidden. Hidden rows may
+///   have their type ids rewritten.
 /// * A run-end encoded child applies the same rule to runs with no visible
 ///   rows.
 /// * Struct, fixed size list and sparse union children propagate hidden rows
@@ -298,7 +303,9 @@ fn uses_visible(data_type: &DataType) -> bool {
         | DataType::LargeList(_)
         | DataType::ListView(_)
         | DataType::LargeListView(_)
-        | DataType::Map(_, _) => true,
+        | DataType::Map(_, _)
+        | DataType::Union(_, UnionMode::Dense)
+        | DataType::Dictionary(_, _) => true,
         DataType::Struct(fields) => fields.iter().any(|f| uses_visible(f.data_type())),
         DataType::FixedSizeList(field, size) => *size > 0 && uses_visible(field.data_type()),
         DataType::Union(fields, UnionMode::Sparse) => {
@@ -329,9 +336,7 @@ fn uses_visible(data_type: &DataType) -> bool {
         | DataType::Timestamp(_, _)
         | DataType::Duration(_)
         | DataType::Interval(_)
-        | DataType::FixedSizeBinary(_)
-        | DataType::Union(_, UnionMode::Dense)
-        | DataType::Dictionary(_, _) => false,
+        | DataType::FixedSizeBinary(_) => false,
     }
 }
 
@@ -1326,19 +1331,19 @@ fn sparse_union_visible(
     (nulls.null_count() > 0).then_some(nulls)
 }
 
-/// Dense unions keep only the child rows that a row references, in ascending
-/// order. Rows that reference the same child row keep sharing it. Sparse
-/// unions propagate unselected rows as hidden to each child.
+/// Dense unions keep only the child rows that a visible row references, in
+/// ascending order. Rows that reference the same child row keep sharing it.
+/// Sparse unions propagate unselected rows as hidden to each child.
 fn minify_union(
     array: &UnionArray,
     fields: &UnionFields,
     mode: UnionMode,
     visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
-    let type_ids = minify_scalar_buffer(array.type_ids());
     match mode {
         // `UnionArray::slice` already slices the children of a sparse union
         UnionMode::Sparse => {
+            let type_ids = minify_scalar_buffer(array.type_ids());
             let children = fields
                 .iter()
                 .map(|(type_id, field)| {
@@ -1358,9 +1363,13 @@ fn minify_union(
         }
         UnionMode::Dense => {
             let old_offsets = array.offsets().expect("dense union has offsets");
-            let mut next = [0i32; 128];
-            let monotonic =
-                array
+            if let Some(v) = visible {
+                if v.0.null_count() == array.len() {
+                    return minify_all_hidden_dense_union(array, fields, old_offsets);
+                }
+            } else {
+                let mut next = [0i32; 128];
+                let monotonic = array
                     .type_ids()
                     .iter()
                     .zip(old_offsets.iter())
@@ -1370,28 +1379,31 @@ fn minify_union(
                         *expected += 1;
                         ok
                     });
-            if monotonic
-                && fields
-                    .iter()
-                    .all(|(id, _)| next[id as usize] as usize == array.child(id).len())
-            {
-                let children = fields
-                    .iter()
-                    .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let offsets = Some(minify_scalar_buffer(old_offsets));
-                return Ok(Arc::new(UnionArray::try_new(
-                    fields.clone(),
-                    type_ids,
-                    offsets,
-                    children,
-                )?));
+                if monotonic
+                    && fields
+                        .iter()
+                        .all(|(id, _)| next[id as usize] as usize == array.child(id).len())
+                {
+                    let children = fields
+                        .iter()
+                        .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref(), None))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let type_ids = minify_scalar_buffer(array.type_ids());
+                    let offsets = Some(minify_scalar_buffer(old_offsets));
+                    return Ok(Arc::new(UnionArray::try_new(
+                        fields.clone(),
+                        type_ids,
+                        offsets,
+                        children,
+                    )?));
+                }
             }
             let DenseUnionRows {
+                type_ids,
                 offsets,
                 mut indices,
                 in_order,
-            } = dense_union_rows(array, fields);
+            } = dense_union_rows(array, fields, visible);
             if in_order
                 && fields
                     .iter()
@@ -1401,6 +1413,7 @@ fn minify_union(
                     .iter()
                     .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref(), None))
                     .collect::<Result<Vec<_>, _>>()?;
+                let type_ids = minify_scalar_buffer(array.type_ids());
                 let offsets = Some(minify_scalar_buffer(old_offsets));
                 return Ok(Arc::new(UnionArray::try_new(
                     fields.clone(),
@@ -1424,9 +1437,14 @@ fn minify_union(
                     gather_ranges(child, &ranges)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let type_ids = match type_ids {
+                Some(t) => ScalarBuffer::from(t),
+                None => minify_scalar_buffer(array.type_ids()),
+            };
             let offsets = Some(ScalarBuffer::from(offsets));
-            // SAFETY: each row keeps its type id, and its new offset indexes
-            // the child row that `gather_ranges` copied for it
+            // SAFETY: each visible row keeps its type id, and its new offset
+            // indexes the child row that `gather_ranges` copied for it; each
+            // hidden row points to a valid `(type_id, offset)` of a visible row
             Ok(Arc::new(unsafe {
                 UnionArray::new_unchecked(fields.clone(), type_ids, offsets, children)
             }))
@@ -1434,33 +1452,106 @@ fn minify_union(
     }
 }
 
+/// Minifies a non-empty dense union whose rows are all hidden. Keeps one
+/// emptied row from the first logically non-null row (falling back to row 0)
+/// so every offset stays in bounds without introducing unmasked nulls, and
+/// empties all other children.
+fn minify_all_hidden_dense_union(
+    array: &UnionArray,
+    fields: &UnionFields,
+    old_offsets: &ScalarBuffer<i32>,
+) -> Result<ArrayRef, ArrowError> {
+    let mut child_nulls: [Option<Option<NullBuffer>>; 128] = [const { None }; 128];
+    let keep_row = (0..array.len())
+        .find(|&i| {
+            let t = array.type_ids()[i];
+            let nulls =
+                child_nulls[t as usize].get_or_insert_with(|| array.child(t).logical_nulls());
+            nulls
+                .as_ref()
+                .is_none_or(|n| n.is_valid(old_offsets[i] as usize))
+        })
+        .unwrap_or(0);
+    let keep_type_id = array.type_ids()[keep_row];
+    let keep_offset = old_offsets[keep_row] as usize;
+    let already_minimal = array.type_ids().iter().all(|&t| t == keep_type_id)
+        && old_offsets.iter().all(|&o| o == 0)
+        && fields
+            .iter()
+            .all(|(id, _)| array.child(id).len() == usize::from(id == keep_type_id));
+    let hidden = NullBuffer::new_null(1);
+    let children = fields
+        .iter()
+        .map(|(type_id, _)| {
+            let child = array.child(type_id);
+            let (slice, vis) = if type_id == keep_type_id {
+                (
+                    (!already_minimal).then(|| child.slice(keep_offset, 1)),
+                    Some(Visible(&hidden)),
+                )
+            } else {
+                ((!already_minimal).then(|| child.slice(0, 0)), None)
+            };
+            minify_inner(slice.as_deref().unwrap_or_else(|| child.as_ref()), vis)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (type_ids, offsets) = if already_minimal {
+        (
+            minify_scalar_buffer(array.type_ids()),
+            minify_scalar_buffer(old_offsets),
+        )
+    } else {
+        (
+            ScalarBuffer::from(vec![keep_type_id; array.len()]),
+            ScalarBuffer::from(vec![0i32; array.len()]),
+        )
+    };
+    Ok(Arc::new(UnionArray::try_new(
+        fields.clone(),
+        type_ids,
+        Some(offsets),
+        children,
+    )?))
+}
+
 /// The child rows that a set of dense union rows references.
 struct DenseUnionRows {
+    /// The new type id of each row, if hidden rows may have changed type ids
+    type_ids: Option<Vec<i8>>,
     /// The new offset of each row
     offsets: Vec<i32>,
     /// The referenced child rows of each type id, in ascending order
     indices: [Vec<u32>; 128],
-    /// `true` if every new offset equals the old offset
+    /// `true` if every new type id and offset equals the old one
     in_order: bool,
 }
 
-/// Numbers the child rows that the rows of `array` reference in ascending
-/// order. Rows that share a child row keep sharing it.
-fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows {
+/// Numbers the child rows that the visible rows of `array` reference in
+/// ascending order. Rows that share a child row keep sharing it.
+///
+/// Precondition: if `visible` is `Some`, at least one row is visible.
+fn dense_union_rows(
+    array: &UnionArray,
+    fields: &UnionFields,
+    visible: Option<Visible<'_>>,
+) -> DenseUnionRows {
     let rows = 0..array.len();
-    let type_ids = array.type_ids();
+    let old_type_ids = array.type_ids();
     let old_offsets = array.offsets().expect("dense union has offsets");
+    let vis_mask = visible.map(|v| v.0);
     // Type ids are in `0..128`, so fixed-size stack arrays can index them
     let mut indices: [Vec<u32>; 128] = [const { Vec::new() }; 128];
     // The smallest and largest offset per type id. The lookup tables span
     // only these offsets, so the cost depends on the rows and not on the
     // child length.
     let mut bounds = [(i32::MAX, -1); 128];
-    for i in rows.clone() {
-        let (min, max) = &mut bounds[type_ids[i] as usize];
-        *min = (*min).min(old_offsets[i]);
-        *max = (*max).max(old_offsets[i]);
-    }
+    for_each_active_range(array.len(), vis_mask, |start, end| {
+        for i in start..end {
+            let (min, max) = &mut bounds[old_type_ids[i] as usize];
+            *min = (*min).min(old_offsets[i]);
+            *max = (*max).max(old_offsets[i]);
+        }
+    });
     // Maps each child row in the bounds to its new offset, or -1 if no row
     // uses it yet
     let mut new_offsets: [Vec<i32>; 128] = [const { Vec::new() }; 128];
@@ -1471,14 +1562,16 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
         }
     }
     let mut used = [0usize; 128];
-    for i in rows.clone() {
-        let (type_id, offset) = (type_ids[i] as usize, old_offsets[i]);
-        let slot = &mut new_offsets[type_id][(offset - bounds[type_id].0) as usize];
-        if *slot == -1 {
-            *slot = 0;
-            used[type_id] += 1;
+    for_each_active_range(array.len(), vis_mask, |start, end| {
+        for i in start..end {
+            let (type_id, offset) = (old_type_ids[i] as usize, old_offsets[i]);
+            let slot = &mut new_offsets[type_id][(offset - bounds[type_id].0) as usize];
+            if *slot == -1 {
+                *slot = 0;
+                used[type_id] += 1;
+            }
         }
-    }
+    });
     // Numbers the used child rows in ascending order. Gathered ranges then
     // never go back, so a run-end encoded child copies each run value once.
     for (type_id, _) in fields.iter() {
@@ -1494,16 +1587,48 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
             }
         }
     }
+    let lookup = |type_id: i8, offset: i32| {
+        let t = type_id as usize;
+        new_offsets[t][(offset - bounds[t].0) as usize]
+    };
     let mut in_order = true;
-    let offsets = rows
-        .map(|i| {
-            let (type_id, offset) = (type_ids[i] as usize, old_offsets[i]);
-            let new_offset = new_offsets[type_id][(offset - bounds[type_id].0) as usize];
-            in_order &= new_offset == offset;
-            new_offset
-        })
-        .collect();
+    let (type_ids, offsets) = match visible {
+        None => {
+            let offsets = rows
+                .map(|i| {
+                    let new_offset = lookup(old_type_ids[i], old_offsets[i]);
+                    in_order &= new_offset == old_offsets[i];
+                    new_offset
+                })
+                .collect();
+            (None, offsets)
+        }
+        Some(v) => {
+            let first =
+                v.0.valid_slices()
+                    .next()
+                    .expect("at least one visible row")
+                    .0;
+            let fallback_type_id = old_type_ids[first];
+            let fallback_offset = lookup(fallback_type_id, old_offsets[first]);
+            let mut type_ids = Vec::with_capacity(array.len());
+            let mut offsets = Vec::with_capacity(array.len());
+            for i in rows {
+                let (new_type_id, new_offset) = if v.0.is_valid(i) {
+                    let t = old_type_ids[i];
+                    (t, lookup(t, old_offsets[i]))
+                } else {
+                    (fallback_type_id, fallback_offset)
+                };
+                in_order &= new_type_id == old_type_ids[i] && new_offset == old_offsets[i];
+                type_ids.push(new_type_id);
+                offsets.push(new_offset);
+            }
+            (Some(type_ids), offsets)
+        }
+    };
     DenseUnionRows {
+        type_ids,
         offsets,
         indices,
         in_order,
@@ -1512,14 +1637,105 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
 
 fn minify_dictionary<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
-    _visible: Option<Visible<'_>>,
+    visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
-    let array = garbage_collect_dictionary(array)?;
+    let array = if visible.is_none() {
+        garbage_collect_dictionary(array)?
+    } else {
+        let active = combine_visible(array.keys().nulls(), visible);
+        let (min, mask) = used_values(array.keys(), active.as_deref());
+        if mask.is_empty() && array.keys().null_count() < array.keys().len() {
+            // No active rows, but at least one hidden row holds a non-null key,
+            // so `values` must keep one row for key `0` to stay in bounds. Pick
+            // the value of the first logically non-null row so a non-nullable
+            // parent struct does not gain unmasked nulls.
+            let value_nulls = array.values().logical_nulls();
+            let keep = (0..array.len())
+                .filter(|&i| array.keys().is_valid(i))
+                .map(|i| array.keys().value(i).as_usize())
+                .find(|&k| value_nulls.as_ref().is_none_or(|n| n.is_valid(k)))
+                .unwrap_or(0);
+            let keys = if array.values().len() == 1 {
+                minify_primitive(array.keys())
+            } else {
+                PrimitiveArray::<K>::new(
+                    vec![K::Native::ZERO; array.len()].into(),
+                    minify_nulls(array.keys().nulls()),
+                )
+            };
+            let hidden = NullBuffer::new_null(1);
+            let values = minify_inner(&array.values().slice(keep, 1), Some(Visible(&hidden)))?;
+            return Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?));
+        }
+        garbage_collect_values(array, min, &mask)?
+    };
     let keys = minify_primitive(array.keys());
     let values = minify_inner(array.values().as_ref(), None)?;
     Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
 }
 
+/// Like [`garbage_collect_dictionary`], but copies the values with
+/// [`gather_ranges`] and not with `filter`. `filter` copies a child row that
+/// several values share once per value, and splits a run that two kept
+/// values share. `gather_ranges` does neither.
+///
+/// [`garbage_collect_dictionary`]: crate::dictionary::garbage_collect_dictionary
+fn garbage_collect_values<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+    min: usize,
+    mask: &BooleanBuffer,
+) -> Result<DictionaryArray<K>, ArrowError> {
+    if min == 0 && mask.len() == array.values().len() && mask.count_set_bits() == mask.len() {
+        return Ok(array.clone());
+    }
+    // The span of used keys bounds the cost, not the length of the values
+    let mut new_keys = vec![K::Native::ZERO; mask.len()];
+    for (new_key, old_key) in mask.set_indices().enumerate() {
+        new_keys[old_key] =
+            K::Native::from_usize(new_key).ok_or(ArrowError::DictionaryKeyOverflowError)?;
+    }
+    // Null and hidden keys map to `0` (or another valid new key), which stays
+    // in bounds whenever `mask` is non-empty
+    let keys = array.keys().unary(|k| {
+        new_keys
+            .get(k.as_usize().wrapping_sub(min))
+            .copied()
+            .unwrap_or(K::Native::ZERO)
+    });
+    let ranges: Vec<_> = mask.set_slices().map(|(s, e)| s + min..e + min).collect();
+    let values = gather_ranges(array.values().as_ref(), &ranges)?;
+    DictionaryArray::try_new(keys, values)
+}
+
+/// Returns the smallest active key, and a mask over the keys from the
+/// smallest to the largest active key with a bit for each used key.
+fn used_values<K: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<K>,
+    active: Option<&NullBuffer>,
+) -> (usize, BooleanBuffer) {
+    let values = keys.values();
+    let (mut min, mut max) = (usize::MAX, 0);
+    let mut any = false;
+    for_each_active_range(values.len(), active, |start, end| {
+        any = true;
+        for &k in &values[start..end] {
+            let k = k.as_usize();
+            min = min.min(k);
+            max = max.max(k);
+        }
+    });
+    if !any {
+        return (0, BooleanBuffer::new_unset(0));
+    }
+    let mut used = BooleanBufferBuilder::new(max - min + 1);
+    used.append_n(max - min + 1, false);
+    for_each_active_range(values.len(), active, |start, end| {
+        for &k in &values[start..end] {
+            used.set_bit(k.as_usize() - min, true);
+        }
+    });
+    (min, used.finish())
+}
 /// Returns a visibility mask over the runs of `run_ends` where a run is
 /// visible if `visible` marks any of its logical rows visible.
 fn run_visible<R: RunEndIndexType>(
@@ -2146,7 +2362,7 @@ mod tests {
             let (type_ids, offsets) = (type_ids.into(), Some(offsets.into()));
             UnionArray::try_new(fields.clone(), type_ids, offsets, vec![child.clone()]).unwrap()
         };
-        let rows = dense_union_rows(&union(vec![0; 3], vec![6, 5, 6]), &fields);
+        let rows = dense_union_rows(&union(vec![0; 3], vec![6, 5, 6]), &fields, None);
         assert_eq!(rows.offsets, [1, 0, 1]);
         assert_eq!(rows.indices[0], [5, 6]);
         let array = union(vec![0; n], (0..n as i32).collect());
