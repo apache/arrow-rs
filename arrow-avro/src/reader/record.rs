@@ -1492,7 +1492,7 @@ impl Decoder {
                     Ok(())
                 }
                 other => Err(AvroError::ParseError(format!(
-                    "Promotion {promotion} target mismatch: expected string (String/StringView/BytesToString), got {}",
+                    "Promotion {promotion} target mismatch: expected string (String/StringView), got {}",
                     <Self as AsRef<str>>::as_ref(other)
                 ))),
             },
