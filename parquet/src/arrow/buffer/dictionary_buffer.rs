@@ -171,12 +171,12 @@ impl<K: ArrowNativeType + Ord, V: OffsetSizeTrait> DictionaryBuffer<K, V> {
                     let min = K::from_usize(0).unwrap();
                     let max = K::from_usize(values.len()).unwrap();
 
-                    let (observed_min, observed_max) = keys.as_slice().iter().copied().fold(
-                        (max, min),
-                        |(current_min, current_max), key| {
-                            (current_min.min(key), current_max.max(key))
-                        },
-                    );
+                    let (observed_min, observed_max) =
+                        keys.iter()
+                            .copied()
+                            .fold((max, min), |(current_min, current_max), key| {
+                                (current_min.min(key), current_max.max(key))
+                            });
 
                     if observed_min < min || observed_max >= max {
                         return Err(general_err!(
