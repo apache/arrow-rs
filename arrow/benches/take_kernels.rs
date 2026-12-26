@@ -509,6 +509,28 @@ fn add_benchmark(c: &mut Criterion) {
         b.iter(|| bench_take(&values, &indices))
     });
 
+    let values = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Boolean, true)),
+        64,
+        Arc::new(create_boolean_array(1024 * 64, 0.0, 0.5)),
+        None,
+    );
+    let indices = create_random_index(1024, 0.0, 1024);
+    c.bench_function("take fixed_size_list<bool>[64] 1024", |b| {
+        b.iter(|| bench_take(&values, &indices))
+    });
+
+    let values = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Utf8, true)),
+        4,
+        Arc::new(create_string_array_with_len::<i32>(1024 * 4, 0.1, 8)),
+        None,
+    );
+    let indices = create_random_index(1024, 0.0, 1024);
+    c.bench_function("take fixed_size_list<str>[4] 1024", |b| {
+        b.iter(|| bench_take(&values, &indices))
+    });
+
     // Map
     let values = create_string_map_array::<Int32Type>(512, 0.0, 10, 8);
     let indices = create_random_index(512, 0.0, 512);
