@@ -14,8 +14,11 @@
 //!
 //! [`minify`] returns a logically equal array without this unused memory.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+
+use ahash::RandomState;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
@@ -761,6 +764,44 @@ struct ViewData {
     null_views: bool,
 }
 
+/// Maps each index in `buffers` to the first index with the same `(ptr, len)`.
+/// Returns `None` when all buffers are distinct.
+///
+/// Operations like `concat` over slices of one view array place the same
+/// backing buffer at multiple indices. Remapping them to a canonical index
+/// lets `minify` merge overlapping ranges across duplicates and copy each
+/// referenced byte at most once.
+fn canonical_view_buffers(buffers: &[Buffer]) -> Option<Vec<u32>> {
+    if buffers.len() <= 1 {
+        return None;
+    }
+    let key = |b: &Buffer| (b.as_ptr(), b.len());
+    if buffers.len() <= 32 {
+        let mut map: Option<Vec<u32>> = None;
+        for (i, b) in buffers.iter().enumerate().skip(1) {
+            let k = key(b);
+            if let Some(j) = buffers[..i].iter().position(|prev| key(prev) == k) {
+                let map = map.get_or_insert_with(|| (0..buffers.len() as u32).collect());
+                map[i] = j as u32;
+            }
+        }
+        return map;
+    }
+
+    let mut seen: HashMap<(*const u8, usize), u32, RandomState> =
+        HashMap::with_capacity_and_hasher(buffers.len(), RandomState::with_seeds(0, 0, 0, 0));
+    let mut map: Option<Vec<u32>> = None;
+    for (i, b) in buffers.iter().enumerate() {
+        let idx = i as u32;
+        let canonical = *seen.entry(key(b)).or_insert(idx);
+        if canonical != idx {
+            let map = map.get_or_insert_with(|| (0..buffers.len() as u32).collect());
+            map[i] = canonical;
+        }
+    }
+    map
+}
+
 /// Merges the out-of-line ranges of the valid views of `array`.
 ///
 /// Null rows reference nothing. `minify` gives them an empty view, as it
@@ -768,6 +809,7 @@ struct ViewData {
 fn view_data<T: ByteViewType + ?Sized>(
     array: &GenericByteViewArray<T>,
     nulls: Option<&NullBuffer>,
+    canonical: Option<&[u32]>,
 ) -> ViewData {
     let mut ranges = vec![];
     // This pass visits only the null rows. The loop below then reads the null
@@ -784,10 +826,11 @@ fn view_data<T: ByteViewType + ?Sized>(
             continue;
         }
         let view = ByteView::from(*v);
+        let buffer = canonical.map_or(view.buffer_index, |m| m[view.buffer_index as usize]);
         // A data buffer can be longer than `u32::MAX`, so the end can overflow `u32`
         let start = view.offset as usize;
         ranges.push(ViewRange {
-            buffer: view.buffer_index,
+            buffer,
             start,
             end: start + len as usize,
         });
@@ -860,12 +903,13 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
     array: &GenericByteViewArray<T>,
 ) -> GenericByteViewArray<T> {
     let nulls = minify_nulls(array.nulls());
+    let old_buffers = array.data_buffers();
+    let canonical = canonical_view_buffers(old_buffers);
     let ViewData {
         merged,
         referenced,
         null_views,
-    } = view_data(array, nulls.as_ref());
-    let old_buffers = array.data_buffers();
+    } = view_data(array, nulls.as_ref(), canonical.as_deref());
     let mut kept: Vec<bool> = old_buffers
         .iter()
         .zip(&referenced)
@@ -937,7 +981,10 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
                 return 0;
             }
             let view = ByteView::from(*v);
-            let (b, o) = (view.buffer_index, view.offset);
+            let b = canonical
+                .as_deref()
+                .map_or(view.buffer_index, |m| m[view.buffer_index as usize]);
+            let o = view.offset;
             if kept[b as usize] {
                 return view.with_buffer_index(new_index[b as usize]).as_u128();
             }
@@ -1767,6 +1814,104 @@ mod tests {
         let minified = minify(array.as_ref()).unwrap();
         assert_eq!(minified.to_data(), array.to_data());
         assert_eq!(buffer_lens(&minified), [n as usize]);
+    }
+
+    #[test]
+    fn test_byte_views_concat_deduplicates_shared_buffer() {
+        let mut builder = StringViewBuilder::new().with_fixed_block_size(64 * 1024);
+        for i in 0..200 {
+            builder.append_value(format!("shared-dictionary-value-{i:04}"));
+        }
+        let array = builder.finish();
+        assert_eq!(array.data_buffers().len(), 1);
+        let orig_len = array.data_buffers()[0].len();
+
+        // Test both small (<= 32) and larger (> 32) duplicate counts
+        for count in [8, 40] {
+            let slices: Vec<ArrayRef> = (0..count)
+                .map(|_| Arc::new(array.slice(0, 100)) as _)
+                .collect();
+            let refs: Vec<&dyn Array> = slices.iter().map(|a| a.as_ref()).collect();
+            let concatenated = crate::concat::concat(&refs).unwrap();
+            assert_eq!(concatenated.as_string_view().data_buffers().len(), count);
+
+            let minified = minify(concatenated.as_ref()).unwrap();
+            minified.to_data().validate_full().unwrap();
+            assert_eq!(minified.to_data(), concatenated.to_data());
+            let buffers = minified.as_string_view().data_buffers();
+            assert_eq!(buffers.len(), 1);
+            assert!(buffers[0].len() <= orig_len);
+            assert_eq!(buffers[0].len(), 100 * "shared-dictionary-value-0000".len());
+
+            // A second call reuses all buffers without copying
+            let again = minify(minified.as_ref()).unwrap();
+            let (mut a, mut b) = (vec![], vec![]);
+            pointers(&minified.to_data(), &mut a);
+            pointers(&again.to_data(), &mut b);
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn test_byte_views_overlapping_ranges_across_duplicate_buffers() {
+        let data: Vec<u8> = (0u8..200).collect();
+        let shared = Buffer::from_vec(data.clone());
+        let array = byte_views(
+            vec![shared.clone(), shared],
+            &[(0, 10, 40), (1, 30, 50), (1, 100, 20)],
+        );
+        let minified = minify(&array).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        let buffers = minified.as_binary_view().data_buffers();
+        assert_eq!(buffers.len(), 1);
+        // 10..50 and 30..80 merge into 10..80 (70 bytes); 100..120 adds 20 bytes
+        assert_eq!(
+            buffers[0].as_slice(),
+            [&data[10..80], &data[100..120]].concat()
+        );
+    }
+
+    #[test]
+    fn test_byte_views_mixed_duplicate_and_unique_buffers_with_nulls_and_inline() {
+        let n = SMALL_VIEW_BUFFER;
+        let shared = Buffer::from_vec((0..200u8).collect());
+        let unique_large = Buffer::from_vec(vec![b'b'; n]);
+        let unique_partial = Buffer::from_vec((0..200u8).map(|i| i.wrapping_add(1)).collect());
+        let buffers = vec![
+            shared.clone(),
+            unique_large.clone(),
+            shared.clone(),
+            unique_partial.clone(),
+        ];
+        let views = vec![
+            make_view(&shared[0..20], 0, 0),
+            make_view(b"short", 0, 0),
+            make_view(&shared[100..150], 2, 100), // null row, out-of-line on duplicate buffer
+            make_view(&unique_large[0..n], 1, 0),
+            make_view(&shared[10..40], 2, 10), // overlaps row 0 across duplicate buffer
+            make_view(b"null", 0, 0),          // null row, inline
+            make_view(&unique_partial[50..75], 3, 50),
+        ];
+        let nulls = NullBuffer::from(vec![true, true, false, true, true, false, true]);
+        let array = BinaryViewArray::new(views.into(), Arc::from(buffers), Some(nulls));
+
+        let minified = minify(&array).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+
+        let minified = minified.as_binary_view();
+        assert_eq!(minified.data_buffers().len(), 2);
+        // Fully referenced large unique buffer is kept zero-copy
+        assert_eq!(minified.data_buffers()[0].as_ptr(), unique_large.as_ptr());
+        // Merged shared[0..40] (40 bytes) + unique_partial[50..75] (25 bytes)
+        assert_eq!(
+            minified.data_buffers()[1].as_slice(),
+            [&shared[0..40], &unique_partial[50..75]].concat()
+        );
+        // Null rows have empty views
+        assert_eq!(minified.views()[2], 0);
+        assert_eq!(minified.views()[5], 0);
     }
 
     #[test]
@@ -2698,7 +2843,7 @@ mod tests {
         let buffers: Arc<[Buffer]> = Arc::from([Buffer::from_vec(vec![b'x'; 20])]);
         // SAFETY: the test reads only the views, never the bytes they point to
         let array = unsafe { BinaryViewArray::new_unchecked(vec![view].into(), buffers, None) };
-        let data = view_data(&array, None);
+        let data = view_data(&array, None, None);
         assert_eq!(
             data.merged,
             [ViewRange {
