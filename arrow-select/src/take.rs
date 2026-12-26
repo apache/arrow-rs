@@ -504,17 +504,87 @@ fn take_sparse_union_child<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES
     if values.is_empty() {
         // Dummy index 0 is OOB on an empty child. Sparse children have the same
         // length as the union, so a non-null index is also OOB and already
-        // panics in `take_native` via [`take_union_type_ids`].
-        return Ok(make_array(
-            new_null_array(values.data_type(), indices.len())
-                .to_data()
-                .into_builder()
-                .nulls(None)
-                .build()?,
-        ));
+        // panics in `take_native` via [`take_union_type_ids`]. Fill the slots
+        // with valid, unspecified values and no nulls at any level, so a
+        // non-nullable nested child (dictionary, run-end encoded, struct,
+        // fixed-size list) is not given a null its metadata forbids.
+        return Ok(make_array(new_placeholder_data(
+            values.data_type(),
+            indices.len(),
+        )?));
     }
 
     take_impl::<_, VALIDATE_INDICES>(values, &indices_without_nulls(indices))
+}
+
+/// Builds `len` unspecified values of `data_type` with no nulls at any level.
+///
+/// The parent buffers come from [`ArrayData::new_null`] with the top-level null
+/// bitmap dropped; only the children, which `new_null` fills with nulls or with
+/// an empty value, are replaced by null-free placeholders. A type that cannot
+/// hold `len` values (a run end that would overflow, a union with no fields)
+/// returns an error rather than panicking.
+fn new_placeholder_data(data_type: &DataType, len: usize) -> Result<ArrayData, ArrowError> {
+    let children = match data_type {
+        DataType::Dictionary(_, values) => vec![new_placeholder_data(values, len.min(1))?],
+        DataType::FixedSizeList(field, size) => {
+            vec![new_placeholder_data(
+                field.data_type(),
+                len * *size as usize,
+            )?]
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| new_placeholder_data(field.data_type(), len))
+            .collect::<Result<Vec<_>, _>>()?,
+        DataType::Union(fields, _) if len > 0 && fields.is_empty() => {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Cannot build {len} values of a union with no fields"
+            )));
+        }
+        // Matches `ArrayData::new_null`, which puts every slot in the first child.
+        DataType::Union(fields, mode) => fields
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, field))| match (idx, mode) {
+                (0, _) | (_, UnionMode::Sparse) => new_placeholder_data(field.data_type(), len),
+                _ => Ok(ArrayData::new_empty(field.data_type())),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        DataType::RunEndEncoded(run_ends, values) if len > 0 => {
+            let run_end = match run_ends.data_type() {
+                DataType::Int16 => i16::from_usize(len).map(|i| Buffer::from_slice_ref([i])),
+                DataType::Int32 => i32::from_usize(len).map(|i| Buffer::from_slice_ref([i])),
+                DataType::Int64 => i64::from_usize(len).map(|i| Buffer::from_slice_ref([i])),
+                dt => {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "invalid run ends data type {dt}"
+                    )));
+                }
+            }
+            .ok_or_else(|| {
+                ArrowError::InvalidArgumentError(format!(
+                    "run end type {} cannot hold length {len}",
+                    run_ends.data_type()
+                ))
+            })?;
+            let run_ends = ArrayData::builder(run_ends.data_type().clone())
+                .len(1)
+                .add_buffer(run_end)
+                .build()?;
+            vec![run_ends, new_placeholder_data(values.data_type(), 1)?]
+        }
+        _ => vec![],
+    };
+
+    let data = ArrayData::new_null(data_type, len)
+        .into_builder()
+        .nulls(None);
+    if children.is_empty() {
+        data.build()
+    } else {
+        data.child_data(children).build()
+    }
 }
 
 /// Takes a child of a struct or fixed-size list for `indices`.
@@ -5235,5 +5305,110 @@ mod tests {
         assert_eq!(taken.num_rows(), 4);
 
         assert!(take_record_batch(&batch, &UInt32Array::from(vec![3])).is_err());
+    }
+
+    /// An empty sparse union whose second, non-nullable child has type `b`.
+    fn empty_sparse_union(b: DataType) -> UnionArray {
+        let fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", b.clone(), false),
+            ],
+        )
+        .unwrap();
+        UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(vec![]),
+            None,
+            vec![new_empty_array(&DataType::Int32), new_empty_array(&b)],
+        )
+        .unwrap()
+    }
+
+    fn ree(run_ends: DataType, values: DataType) -> DataType {
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", run_ends, false)),
+            Arc::new(Field::new("values", values, false)),
+        )
+    }
+
+    /// Asserts a placeholder carries no nulls at any depth, so a non-nullable
+    /// child field is never given a null its metadata forbids.
+    fn assert_no_nulls(data: &ArrayData) {
+        assert_eq!(data.null_count(), 0, "{}", data.data_type());
+        data.child_data().iter().for_each(assert_no_nulls);
+    }
+
+    /// Taking a null index on an empty sparse union fills each non-null child
+    /// that doesn't carry the null with a valid, null-free placeholder. Every
+    /// one of these child types once failed to build that placeholder: a
+    /// dictionary errored on its keys, a run-end encoded child kept a null in
+    /// its values, and a struct or fixed-size list errored on a non-nullable
+    /// field or item.
+    #[test]
+    fn test_take_empty_sparse_union_null_indices_non_nullable_nested_child() {
+        let data_types = [
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            ree(DataType::Int32, DataType::Int32),
+            DataType::Struct(Fields::from(vec![Field::new("c", DataType::Int16, false)])),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int16, false)), 2),
+        ];
+        for data_type in data_types {
+            let union = empty_sparse_union(data_type.clone());
+            let taken = take(&union, &UInt32Array::from(vec![None, None]), None).unwrap();
+            let taken = taken.as_union();
+            assert_eq!(taken.len(), 2);
+            assert_eq!(taken.logical_null_count(), 2);
+            let child = taken.child(1).to_data();
+            child.validate_full().unwrap();
+            assert_eq!(child.len(), 2, "{data_type}");
+            assert_no_nulls(&child);
+        }
+    }
+
+    /// A placeholder that cannot be built returns an error rather than panicking.
+    #[test]
+    fn test_take_empty_sparse_union_null_indices_placeholder_errors() {
+        // A run end of `Int16` cannot hold more than `i16::MAX` values.
+        let union = empty_sparse_union(ree(DataType::Int16, DataType::Int32));
+        let indices = UInt32Array::from(vec![None; i16::MAX as usize + 1]);
+        assert!(take(&union, &indices, None).is_err());
+
+        // A union with no fields has no slot value to carry.
+        let no_fields = DataType::Union(
+            UnionFields::try_new(Vec::<i8>::new(), Vec::<Field>::new()).unwrap(),
+            UnionMode::Sparse,
+        );
+        let union = empty_sparse_union(ree(DataType::Int32, no_fields));
+        assert!(take(&union, &UInt32Array::from(vec![None]), None).is_err());
+    }
+    /// The placeholder recurses, so a non-nullable child that is itself a
+    /// struct, dictionary, run-end encoded array or fixed-size list of another
+    /// nested type is also filled without introducing a null.
+    #[test]
+    fn test_take_empty_sparse_union_null_indices_nested_placeholder() {
+        let ree_ty = ree(DataType::Int32, DataType::Int32);
+        let struct_of_ree =
+            DataType::Struct(Fields::from(vec![Field::new("r", ree_ty.clone(), false)]));
+        for data_type in [
+            struct_of_ree.clone(),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(struct_of_ree.clone())),
+            ree(
+                DataType::Int32,
+                DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int16, false)])),
+            ),
+            DataType::FixedSizeList(Arc::new(Field::new("i", ree_ty, false)), 2),
+        ] {
+            let union = empty_sparse_union(data_type.clone());
+            let taken = take(&union, &UInt32Array::from(vec![None, None, None]), None).unwrap();
+            let taken = taken.as_union();
+            assert_eq!(taken.len(), 3, "{data_type}");
+            let child = taken.child(1).to_data();
+            child
+                .validate_full()
+                .unwrap_or_else(|e| panic!("{data_type}: {e}"));
+            assert_no_nulls(&child);
+        }
     }
 }
