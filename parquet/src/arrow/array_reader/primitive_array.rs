@@ -15,15 +15,17 @@ use crate::errors::Result;
 use crate::schema::types::ColumnDescPtr;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date64Array, Decimal64Array, Decimal128Array, Decimal256Array,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, PrimitiveArray,
-    UInt8Array, UInt16Array, builder::PrimitiveDictionaryBuilder, cast::AsArray, downcast_integer,
-    types::*,
+    DictionaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    PrimitiveArray, UInt8Array, UInt16Array, builder::PrimitiveDictionaryBuilder, cast::AsArray,
+    downcast_integer, types::*,
 };
 use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt32Array, UInt64Array,
 };
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer, i256};
+use arrow_buffer::{
+    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer, i256,
+};
 use arrow_schema::{DataType as ArrowType, TimeUnit};
 use std::any::Any;
 use std::sync::Arc;
@@ -421,6 +423,7 @@ fn coerce_i64(array: &Int64Array, target_type: &ArrowType) -> Result<ArrayRef> {
 macro_rules! pack_dictionary_helper {
     ($t:ty, $values:ident) => {
         match $values.data_type() {
+            ArrowType::Boolean => pack_boolean_dictionary::<$t>($values.as_boolean()),
             ArrowType::Int32 => pack_dictionary_impl::<$t, Int32Type>($values.as_primitive()),
             ArrowType::Int64 => pack_dictionary_impl::<$t, Int64Type>($values.as_primitive()),
             ArrowType::Float32 => pack_dictionary_impl::<$t, Float32Type>($values.as_primitive()),
@@ -443,6 +446,18 @@ fn pack_dictionary_impl<K: ArrowDictionaryKeyType, V: ArrowPrimitiveType>(
     let mut builder = PrimitiveDictionaryBuilder::<K, V>::with_capacity(1024, values.len());
     builder.extend(values);
     Ok(Arc::new(builder.finish()))
+}
+
+/// Uses `[false, true]` as the dictionary values, so that the keys are 0 and 1
+fn pack_boolean_dictionary<K: ArrowDictionaryKeyType>(values: &BooleanArray) -> Result<ArrayRef> {
+    let keys = values
+        .values()
+        .iter()
+        .map(|value| K::Native::usize_as(value as usize))
+        .collect();
+    let keys = PrimitiveArray::<K>::new(keys, values.nulls().cloned());
+    let values = Arc::new(BooleanArray::from(vec![false, true]));
+    Ok(Arc::new(DictionaryArray::try_new(keys, values)?))
 }
 
 #[cfg(test)]
