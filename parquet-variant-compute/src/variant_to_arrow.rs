@@ -1223,6 +1223,7 @@ macro_rules! define_variant_to_primitive_builder {
                 }
             }
 
+            // Specifically for FakeNullBuilder
             #[allow(unused_mut)]
             fn finish(mut self) -> Result<ArrayRef> {
                 // If the builder produces T: Array, the compiler infers `<Arc<T> as From<T>>::from`
