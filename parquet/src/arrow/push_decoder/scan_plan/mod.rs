@@ -140,8 +140,9 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 ///   before that row group. An example is a row selection with more rows
 ///   than the row group.
 ///
-/// Keep the fetched ranges in your own cache, and answer each `NeedsData`
-/// with exactly the requested ranges. See [`ParquetPushDecoder::push_ranges`].
+/// You can push the fetched ranges before the decoder requests them, or
+/// keep them in your own cache and answer each `NeedsData` from it. See
+/// [`ParquetPushDecoder::push_ranges`].
 ///
 /// # Example
 ///
