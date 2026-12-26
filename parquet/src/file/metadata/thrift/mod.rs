@@ -42,6 +42,7 @@ use crate::{
     },
     schema::types::{
         ColumnDescriptor, SchemaDescriptor, TypePtr, num_nodes, parquet_schema_from_array,
+        parquet_schema_from_array_with_max_depth,
     },
     thrift_struct,
     util::bit_util::FromBytes,
@@ -824,7 +825,13 @@ pub(crate) fn file_metadata_and_row_groups_from_bytes(
                     // read schema and convert to SchemaDescriptor for use when reading row groups
                     let val =
                         read_thrift_vec::<SchemaElement, ThriftSliceInputProtocol>(&mut prot)?;
-                    let val = parquet_schema_from_array(val)?;
+                    let val = match options {
+                        Some(options) => parquet_schema_from_array_with_max_depth(
+                            val,
+                            options.max_schema_depth(),
+                        )?,
+                        None => parquet_schema_from_array(val)?,
+                    };
                     schema_descr = Some(Arc::new(SchemaDescriptor::new(val)));
                 }
             }
