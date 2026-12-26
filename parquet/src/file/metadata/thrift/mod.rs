@@ -327,6 +327,11 @@ fn convert_stats(
                     .with_min_is_exact(stats.is_min_value_exact.unwrap_or(false)),
                 ),
             };
+            let res = crate::file::statistics::apply_exact_flags(
+                res,
+                stats.is_max_value_exact,
+                stats.is_min_value_exact,
+            );
 
             Some(res)
         }
@@ -1940,6 +1945,67 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(decoded_zero.null_count_opt(), Some(0));
+    }
+
+    #[test]
+    fn test_convert_stats_honors_exact_flags_fixed_width() {
+        // Footer (row-group) statistics: an inexact bound must stay inexact after reading,
+        // for every fixed-width physical type.
+        let descr = |t| {
+            let primitive = crate::schema::types::Type::primitive_type_builder("col", t)
+                .build()
+                .unwrap();
+            Arc::new(ColumnDescriptor::new(
+                Arc::new(primitive),
+                0,
+                0,
+                ColumnPath::new(vec![]),
+            ))
+        };
+        let cases: Vec<(PhysicalType, Vec<u8>)> = vec![
+            (PhysicalType::BOOLEAN, vec![1]),
+            (PhysicalType::INT32, 7i32.to_le_bytes().to_vec()),
+            (PhysicalType::INT64, 7i64.to_le_bytes().to_vec()),
+            (PhysicalType::INT96, vec![0; 12]),
+            (PhysicalType::FLOAT, 7f32.to_le_bytes().to_vec()),
+            (PhysicalType::DOUBLE, 7f64.to_le_bytes().to_vec()),
+        ];
+        for (t, bytes) in cases {
+            for (max_exact, min_exact) in [(Some(false), Some(true)), (Some(true), Some(false))] {
+                let stats = super::Statistics {
+                    max: None,
+                    min: None,
+                    null_count: Some(0),
+                    distinct_count: None,
+                    max_value: Some(&bytes),
+                    min_value: Some(&bytes),
+                    is_max_value_exact: max_exact,
+                    is_min_value_exact: min_exact,
+                    nan_count: None,
+                };
+                let s = super::convert_stats(&descr(t), Some(stats))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(s.max_is_exact(), max_exact.unwrap(), "{t:?} max");
+                assert_eq!(s.min_is_exact(), min_exact.unwrap(), "{t:?} min");
+            }
+            // Without the flags, fixed-width bounds keep the existing default (exact).
+            let stats = super::Statistics {
+                max: None,
+                min: None,
+                null_count: Some(0),
+                distinct_count: None,
+                max_value: Some(&bytes),
+                min_value: Some(&bytes),
+                is_max_value_exact: None,
+                is_min_value_exact: None,
+                nan_count: None,
+            };
+            let s = super::convert_stats(&descr(t), Some(stats))
+                .unwrap()
+                .unwrap();
+            assert!(s.max_is_exact() && s.min_is_exact(), "{t:?} default");
+        }
     }
 
     #[test]
