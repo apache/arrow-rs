@@ -15,6 +15,8 @@ use arrow_schema::DataType::*;
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{FixedOffset, NaiveDate, NaiveTime};
 use half::f16;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 /// Number of `unit`s per second; mirrors the private `time_unit_multiple` in `arrow_cast`.
 const fn time_unit_multiple(unit: &TimeUnit) -> i64 {
@@ -73,14 +75,111 @@ fn test_cast_date32_to_date64() {
 }
 
 #[test]
+fn test_cast_timestamp_to_coarser_unit_floors() {
+    // An instant before the epoch stays in the coarser interval containing it,
+    // as the `Timestamp` to `Date32` cast does, instead of truncating toward the epoch.
+    let array =
+        TimestampMillisecondArray::from(vec![-1, -999, -1_000, -1_500, 0, 999, 1_000, 1_500]);
+    let to_type = DataType::Timestamp(TimeUnit::Second, None);
+
+    let casted = cast(&array, &to_type).unwrap();
+    assert_eq!(
+        casted.as_primitive::<TimestampSecondType>().values(),
+        &[-1, -1, -1, -2, 0, 0, 1, 1]
+    );
+
+    // The same input cast to Date32 agrees on the day boundary.
+    let date = cast(&array, &DataType::Date32).unwrap();
+    assert_eq!(
+        date.as_primitive::<Date32Type>().values(),
+        &[-1, -1, -1, -1, 0, 0, 0, 0]
+    );
+
+    // Every unit pair must floor, not truncate toward zero.
+    let base = TimestampNanosecondArray::from(vec![-1, -1_500, 1_500]);
+    for unit in [
+        TimeUnit::Microsecond,
+        TimeUnit::Millisecond,
+        TimeUnit::Second,
+    ] {
+        let divisor = time_unit_multiple(&TimeUnit::Nanosecond) / time_unit_multiple(&unit);
+        let expected: Vec<i64> = [-1i64, -1_500, 1_500]
+            .iter()
+            .map(|v| v.div_euclid(divisor))
+            .collect();
+        let casted = cast(&base, &DataType::Timestamp(unit, None)).unwrap();
+        let values = match unit {
+            TimeUnit::Second => casted
+                .as_primitive::<TimestampSecondType>()
+                .values()
+                .clone(),
+            TimeUnit::Millisecond => casted
+                .as_primitive::<TimestampMillisecondType>()
+                .values()
+                .clone(),
+            TimeUnit::Microsecond => casted
+                .as_primitive::<TimestampMicrosecondType>()
+                .values()
+                .clone(),
+            TimeUnit::Nanosecond => unreachable!(),
+        };
+        assert_eq!(values.as_ref(), expected.as_slice(), "{unit}");
+    }
+}
+
+#[test]
+fn test_cast_date64_negative_floors() {
+    // `Date64` to `Timestamp(Second)` floors like `Date64` to `Date32`, so an
+    // instant before the epoch does not round up to the epoch.
+    let array = Date64Array::from(vec![-1, -1_000, -MILLISECONDS_IN_DAY, 0, 1]);
+
+    let date = cast(&array, &DataType::Date32).unwrap();
+    assert_eq!(
+        date.as_primitive::<Date32Type>().values(),
+        &[-1, -1, -1, 0, 0]
+    );
+
+    let ts = cast(&array, &DataType::Timestamp(TimeUnit::Second, None)).unwrap();
+    assert_eq!(
+        ts.as_primitive::<TimestampSecondType>().values(),
+        &[-1, -1, -86_400, 0, 0]
+    );
+
+    // Both paths agree with the `Timestamp` to `Date32` cast for the same instant.
+    let millis = TimestampMillisecondArray::from(vec![-1, -1_000, -86_400_000, 0, 1]);
+    let ts_date = cast(&millis, &DataType::Date32).unwrap();
+    assert_eq!(
+        ts_date.as_primitive::<Date32Type>().values(),
+        &[-1, -1, -1, 0, 0]
+    );
+}
+
+#[test]
 fn test_cast_date64_to_date32() {
-    let a = Date64Array::from(vec![Some(864000000005), Some(1545696000001), None]);
+    let a = Date64Array::from(vec![
+        Some(864000000005),
+        Some(1545696000001),
+        None,
+        Some(-1),
+        Some(-86400000),
+        Some(-86400001),
+    ]);
     let array = Arc::new(a) as ArrayRef;
     let b = cast(&array, &DataType::Date32).unwrap();
     let c = b.as_primitive::<Date32Type>();
     assert_eq!(10000, c.value(0));
     assert_eq!(17890, c.value(1));
     assert!(c.is_null(2));
+    assert_eq!(-1, c.value(3));
+    assert_eq!(-1, c.value(4));
+    assert_eq!(-2, c.value(5));
+
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let d = cast_with_options(&array, &DataType::Date32, &options).unwrap();
+    assert_eq!(c, d.as_primitive::<Date32Type>());
 }
 
 #[test]
@@ -255,7 +354,7 @@ fn test_cast_string_to_time32second() {
         let b = cast(array, &to_type).unwrap();
         let c = b.as_primitive::<Time32SecondType>();
         assert_eq!(29315, c.value(0));
-        assert_eq!(29340, c.value(1));
+        assert!(c.is_null(1));
         assert!(c.is_null(2));
         assert!(c.is_null(3));
         assert!(c.is_null(4));
@@ -267,7 +366,7 @@ fn test_cast_string_to_time32second() {
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cast error: Cannot cast string '08:08:61.091323414' to value of Time32(s) type"
+            "Cast error: Cannot cast string '08:08:60.091323414' to value of Time32(s) type"
         );
     }
 }
@@ -300,7 +399,7 @@ fn test_cast_string_to_time32millisecond() {
         let b = cast(array, &to_type).unwrap();
         let c = b.as_primitive::<Time32MillisecondType>();
         assert_eq!(29315091, c.value(0));
-        assert_eq!(29340091, c.value(1));
+        assert!(c.is_null(1));
         assert!(c.is_null(2));
         assert!(c.is_null(3));
         assert!(c.is_null(4));
@@ -312,7 +411,7 @@ fn test_cast_string_to_time32millisecond() {
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cast error: Cannot cast string '08:08:61.091323414' to value of Time32(ms) type"
+            "Cast error: Cannot cast string '08:08:60.091323414' to value of Time32(ms) type"
         );
     }
 }
@@ -321,16 +420,19 @@ fn test_cast_string_to_time32millisecond() {
 fn test_cast_string_to_time64microsecond() {
     let a0 = Arc::new(StringViewArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
     let a1 = Arc::new(StringArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
     let a2 = Arc::new(LargeStringArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
@@ -341,6 +443,7 @@ fn test_cast_string_to_time64microsecond() {
         assert_eq!(29315091323, c.value(0));
         assert!(c.is_null(1));
         assert!(c.is_null(2));
+        assert!(c.is_null(3));
 
         let options = CastOptions {
             safe: false,
@@ -349,7 +452,7 @@ fn test_cast_string_to_time64microsecond() {
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cast error: Cannot cast string 'Not a valid time' to value of Time64(µs) type"
+            "Cast error: Cannot cast string '23:59:60' to value of Time64(µs) type"
         );
     }
 }
@@ -358,16 +461,19 @@ fn test_cast_string_to_time64microsecond() {
 fn test_cast_string_to_time64nanosecond() {
     let a0 = Arc::new(StringViewArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
     let a1 = Arc::new(StringArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
     let a2 = Arc::new(LargeStringArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
@@ -378,6 +484,7 @@ fn test_cast_string_to_time64nanosecond() {
         assert_eq!(29315091323414, c.value(0));
         assert!(c.is_null(1));
         assert!(c.is_null(2));
+        assert!(c.is_null(3));
 
         let options = CastOptions {
             safe: false,
@@ -386,7 +493,7 @@ fn test_cast_string_to_time64nanosecond() {
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cast error: Cannot cast string 'Not a valid time' to value of Time64(ns) type"
+            "Cast error: Cannot cast string '23:59:60' to value of Time64(ns) type"
         );
     }
 }
@@ -486,7 +593,6 @@ fn test_cast_date64_to_string() {
 
 #[test]
 fn test_cast_utf8_to_date32() {
-    use chrono::NaiveDate;
     let from_ymd = chrono::NaiveDate::from_ymd_opt;
     let since = chrono::NaiveDate::signed_duration_since;
 
@@ -1137,9 +1243,6 @@ fn test_cast_large_string_and_view_to_duration() {
 /// Compares arithmetic casts with Chrono for representable dates, including
 /// negative and fractional boundaries, nulls, and nonzero-offset slices.
 fn check_timestamp_casts<T: ArrowTimestampType>() {
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
-
     let units = time_unit_multiple(&T::UNIT);
     let around = |x: i64| [x - 1, x, x + 1, -x - 1, -x, -x + 1];
     let mut values = vec![i64::MIN, i64::MAX];
@@ -2705,4 +2808,64 @@ fn test_cast_temporal_scaling_boundaries() {
     check::<Time64MicrosecondType, Time64NanosecondType>(NANOSECONDS / MICROSECONDS);
     check::<Date64Type, TimestampMicrosecondType>(MICROSECONDS / MILLISECONDS);
     check::<Date64Type, TimestampNanosecondType>(NANOSECONDS / MILLISECONDS);
+}
+
+#[test]
+fn test_cast_timestamp_and_duration_to_coarser_unit() {
+    // A timestamp floors before the epoch and a duration truncates toward zero,
+    // and both keep nulls.
+    let edges = [
+        i64::MIN,
+        i64::MIN + 1,
+        -1_000_000_001,
+        -1_000_000_000,
+        -999_999_999,
+        -1001,
+        -1000,
+        -999,
+        -1,
+        0,
+        1,
+        999,
+        1000,
+        1001,
+        999_999_999,
+        1_000_000_000,
+        1_000_000_001,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    let values: Int64Array = edges.into_iter().map(Some).chain([None]).collect();
+    let units = [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ];
+    for array in [values.clone(), values.slice(3, 15)] {
+        for (i, from) in units.into_iter().enumerate() {
+            for to in &units[..i] {
+                let ratio = time_unit_multiple(&from) / time_unit_multiple(to);
+                let floored: Int64Array = array
+                    .iter()
+                    .map(|v| v.map(|v| v.div_euclid(ratio)))
+                    .collect();
+                let truncated: Int64Array = array.iter().map(|v| v.map(|v| v / ratio)).collect();
+                for (from_type, to_type, expected) in [
+                    (Timestamp(from, None), Timestamp(*to, None), floored),
+                    (Duration(from), Duration(*to), truncated),
+                ] {
+                    let input = cast(&array, &from_type).unwrap();
+                    let output = cast(&input, &to_type).unwrap();
+                    assert_eq!(output.data_type(), &to_type);
+                    let output = cast(&output, &Int64).unwrap();
+                    assert_eq!(
+                        output.as_primitive::<Int64Type>(),
+                        &expected,
+                        "{from_type} to {to_type}"
+                    );
+                }
+            }
+        }
+    }
 }

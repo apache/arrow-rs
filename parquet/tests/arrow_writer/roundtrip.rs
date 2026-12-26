@@ -375,7 +375,6 @@ fn large_list_single_column() {
 #[test]
 #[cfg_attr(miri, ignore)] // Takes too long
 fn list_nested_nulls() {
-    use arrow::datatypes::Int32Type;
     let data = vec![
         Some(vec![Some(1)]),
         Some(vec![Some(2), Some(3)]),
@@ -2206,8 +2205,6 @@ fn test_time_utc_roundtrip() -> Result<()> {
 
 #[test]
 fn test_date32_roundtrip() -> Result<()> {
-    use arrow_array::Date32Array;
-
     let schema = Arc::new(Schema::new(vec![Field::new(
         "date32",
         ArrowDataType::Date32,
@@ -2240,8 +2237,6 @@ fn test_date32_roundtrip() -> Result<()> {
 
 #[test]
 fn test_date64_roundtrip() -> Result<()> {
-    use arrow_array::Date64Array;
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("small-date64", ArrowDataType::Date64, false),
         Field::new("big-date64", ArrowDataType::Date64, false),

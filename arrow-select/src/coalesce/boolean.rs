@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::InProgressArray;
+use super::{InProgressArray, append_gathered_nulls};
 use crate::filter::{FilterPredicate, Packer};
+use crate::take::append_taken_bits;
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, BooleanArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, UInt32Array};
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, NullBufferBuilder};
 use arrow_schema::ArrowError;
@@ -128,6 +129,10 @@ impl InProgressBooleanArray {
 }
 
 impl InProgressArray for InProgressBooleanArray {
+    fn supports_dense_indexed_copy(&self) -> bool {
+        true
+    }
+
     fn set_source(&mut self, source: Option<ArrayRef>) {
         self.source = source;
     }
@@ -199,6 +204,29 @@ impl InProgressArray for InProgressBooleanArray {
         } else {
             copy_filter_words_without_nulls(output_values, &source_value_chunks, &filter_chunks);
             self.nulls.append_n_non_nulls(selected_count);
+        }
+        Ok(())
+    }
+
+    unsafe fn copy_rows_by_indices(
+        &mut self,
+        source: &ArrayRef,
+        indices: &UInt32Array,
+    ) -> Result<(), ArrowError> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let source = source.as_boolean();
+        // SAFETY: the caller validated every index against `source.len()`
+        // and guaranteed `indices` has no nulls.
+        unsafe { append_taken_bits(self.values(), source.values(), indices) };
+
+        if let Some(source_nulls) = source.nulls() {
+            // SAFETY: the caller validated every index against `source.len()`,
+            // which equals the length of its null buffer.
+            unsafe { append_gathered_nulls(&mut self.nulls, source_nulls, indices) };
+        } else {
+            self.nulls.append_n_non_nulls(indices.len());
         }
         Ok(())
     }
@@ -277,6 +305,102 @@ mod tests {
         let second = in_progress.finish().unwrap();
         assert_eq!(second.as_boolean(), &source.slice(2, 2));
         assert_eq!(in_progress.finish().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn indexed_copy_matches_take_for_sliced_values_and_validity() {
+        let values: BooleanBuffer = [true, false, true, true, false, false, true, false]
+            .into_iter()
+            .collect();
+        let validity: BooleanBuffer = [
+            true, true, false, true, true, false, true, true, true, false,
+        ]
+        .into_iter()
+        .collect();
+        let source = BooleanArray::new(
+            values.slice(1, 6),
+            Some(NullBuffer::new(validity.slice(3, 6))),
+        );
+        assert_ne!(source.values().offset(), source.nulls().unwrap().offset());
+        let source = Arc::new(source) as ArrayRef;
+        let indices = UInt32Array::from(vec![5, 0, 2, 2, 1]);
+        let expected = crate::take::take(source.as_ref(), &indices, None).unwrap();
+
+        let mut in_progress = InProgressBooleanArray::new(8);
+        // SAFETY: the indices are non-null and in bounds for `source`.
+        unsafe { in_progress.copy_rows_by_indices(&source, &indices).unwrap() };
+
+        let actual = in_progress.finish().unwrap();
+        assert_eq!(actual.as_boolean(), expected.as_boolean());
+    }
+
+    #[test]
+    fn indexed_copy_preserves_lazy_validity() {
+        let values: BooleanBuffer = [true, false, true, false].into_iter().collect();
+        let without_validity = BooleanArray::new(values.clone(), None);
+        let all_valid = BooleanArray::new(values, Some(NullBuffer::new_valid(4)));
+        let indices = UInt32Array::from(vec![3, 1, 1, 0]);
+
+        for source in [without_validity, all_valid] {
+            let source = Arc::new(source) as ArrayRef;
+            let mut in_progress = InProgressBooleanArray::new(8);
+            // SAFETY: the indices are non-null and in bounds for `source`.
+            unsafe {
+                in_progress.copy_rows_by_indices(&source, &indices).unwrap();
+                in_progress
+                    .copy_rows_by_indices(&source, &UInt32Array::from(Vec::<u32>::new()))
+                    .unwrap();
+            }
+
+            let actual = in_progress.finish().unwrap();
+            let expected = crate::take::take(source.as_ref(), &indices, None).unwrap();
+            assert_eq!(actual.as_boolean(), expected.as_boolean());
+            assert!(actual.nulls().is_none());
+        }
+    }
+
+    #[test]
+    fn indexed_copy_multi_push_unaligned_and_lazy_validity() {
+        let values: BooleanBuffer = (0..90).map(|i| i % 3 == 0 || i % 5 == 1).collect();
+        let validity: BooleanBuffer = (0..95).map(|i| i % 4 != 0).collect();
+        let source_nullable = Arc::new(BooleanArray::new(
+            values.slice(3, 80),
+            Some(NullBuffer::new(validity.slice(5, 80))),
+        )) as ArrayRef;
+        let source_non_null = Arc::new(BooleanArray::new(values.slice(2, 80), None)) as ArrayRef;
+
+        let chunk_lens = [1usize, 3, 5, 7, 13, 64, 65];
+        for source in [&source_nullable, &source_non_null] {
+            let mut in_progress = InProgressBooleanArray::new(256);
+            let mut expected_chunks = Vec::with_capacity(chunk_lens.len());
+            for (step, &len) in chunk_lens.iter().enumerate() {
+                let indices = UInt32Array::from_iter_values(
+                    (0..len).map(|i| ((i * 9 + step * 7) % source.len()) as u32),
+                );
+                // SAFETY: all indices are non-null and `< source.len()`.
+                unsafe { in_progress.copy_rows_by_indices(source, &indices).unwrap() };
+                expected_chunks.push(crate::take::take(source.as_ref(), &indices, None).unwrap());
+            }
+            let refs: Vec<&dyn Array> = expected_chunks.iter().map(|a| a.as_ref()).collect();
+            let expected = crate::concat::concat(&refs).unwrap();
+            let actual = in_progress.finish().unwrap();
+            assert_eq!(actual.as_boolean(), expected.as_boolean());
+        }
+
+        // Source has nulls (`validity.slice(5, 80)` is false at index 3, true at index 0),
+        // but indices select only valid rows -> output nulls remain unmaterialized (`None`).
+        assert!(source_nullable.null_count() > 0);
+        assert!(source_nullable.is_valid(0));
+        let mut in_progress = InProgressBooleanArray::new(128);
+        let valid_indices = UInt32Array::from(vec![0u32; 70]);
+        // SAFETY: `valid_indices` contains only `0 < source_nullable.len()`.
+        unsafe {
+            in_progress
+                .copy_rows_by_indices(&source_nullable, &valid_indices)
+                .unwrap();
+        }
+        let actual = in_progress.finish().unwrap();
+        assert!(actual.nulls().is_none());
     }
 
     const FILTER_LEN: usize = 269;

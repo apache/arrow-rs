@@ -116,6 +116,11 @@ impl ReadPlanBuilder {
         self.selection.as_ref()
     }
 
+    /// Returns the number of rows per batch
+    pub(crate) fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
     /// Specifies the number of rows in the row group, before filtering is applied.
     ///
     /// Returns a [`LimitedReadPlanBuilder`] that can apply
@@ -405,6 +410,12 @@ impl ReadPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::ProjectionMask;
+    use crate::arrow::array_reader::StructArrayReader;
+    use crate::arrow::array_reader::test_util::make_int32_page_reader;
+    use crate::arrow::arrow_reader::ArrowPredicateFn;
+    use arrow_schema::{DataType as ArrowType, Field, Fields};
+    use rand::{RngExt, rng};
 
     const DEFAULT_AUTO_THRESHOLD: usize = 32;
 
@@ -417,12 +428,6 @@ mod tests {
         batch_size: usize,
         limit: Option<usize>,
     ) -> ReadPlanBuilder {
-        use crate::arrow::ProjectionMask;
-        use crate::arrow::array_reader::StructArrayReader;
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::arrow::arrow_reader::ArrowPredicateFn;
-        use arrow_schema::{DataType as ArrowType, Field, Fields};
-
         let total_rows = pattern.len();
         let data: Vec<i32> = (0..total_rows as i32).collect();
         let levels = vec![0; total_rows];
@@ -573,8 +578,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // Takes too long
     fn preferred_selection_strategy_mask_matches_selector_backing() {
-        use rand::{RngExt, rng};
-
         let mut rand = rng();
         for _ in 0..200 {
             let len = rand.random_range(0..256);
@@ -691,12 +694,6 @@ mod tests {
 
     #[test]
     fn with_predicate_options_limit_pads_tail_when_no_prior_selection() {
-        use crate::arrow::ProjectionMask;
-        use crate::arrow::array_reader::StructArrayReader;
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::arrow::arrow_reader::ArrowPredicateFn;
-        use arrow_schema::{DataType as ArrowType, Field, Fields};
-
         // 100 rows, all match the predicate. Limit stops the loop after 10
         // matches — but the resulting RowSelection must still describe the
         // full 100-row row group (90 trailing rows as "not selected"), not
@@ -743,12 +740,6 @@ mod tests {
 
     #[test]
     fn with_predicate_options_preserves_mask_selection() {
-        use crate::arrow::ProjectionMask;
-        use crate::arrow::array_reader::StructArrayReader;
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::arrow::arrow_reader::ArrowPredicateFn;
-        use arrow_schema::{DataType as ArrowType, Field, Fields};
-
         let data: Vec<i32> = (0..6).collect();
         let levels = vec![0; data.len()];
         let leaf = make_int32_page_reader(&data, &levels, &levels, 0, 0, None);
@@ -787,12 +778,6 @@ mod tests {
 
     #[test]
     fn with_predicate_options_limit_handles_null_filters() {
-        use crate::arrow::ProjectionMask;
-        use crate::arrow::array_reader::StructArrayReader;
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::arrow::arrow_reader::ArrowPredicateFn;
-        use arrow_schema::{DataType as ArrowType, Field, Fields};
-
         const TOTAL_ROWS: usize = 100;
         const LIMIT: usize = 10;
 

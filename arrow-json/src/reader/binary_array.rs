@@ -117,11 +117,15 @@ impl FixedSizeBinaryArrayDecoder {
 
 impl ArrayDecoder for FixedSizeBinaryArrayDecoder {
     fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
-        let mut builder = FixedSizeBinaryBuilder::with_capacity(pos.len(), self.len);
         // Preallocate for the decoded byte width (FixedSizeBinary len), not the hex string length.
         let capacity: usize = self.len.try_into().map_err(|_| {
             ArrowError::InvalidArgumentError(format!("Cannot convert size '{}' to usize", self.len))
         })?;
+        let values_capacity = pos.len().checked_mul(capacity).ok_or_else(|| {
+            ArrowError::JsonError("FixedSizeBinary capacity overflow".to_string())
+        })?;
+        super::check_capacity::<u8>(values_capacity)?;
+        let mut builder = FixedSizeBinaryBuilder::with_capacity(pos.len(), self.len);
         let mut scratch = Vec::with_capacity(capacity);
 
         for p in pos {
@@ -134,7 +138,7 @@ impl ArrayDecoder for FixedSizeBinaryArrayDecoder {
                     builder.append_value(&scratch)?;
                 }
                 TapeElement::Null => builder.append_null(),
-                _ => unreachable!(),
+                _ => return Err(tape.error(*p, "binary data encoded as string")),
             }
         }
 
@@ -241,6 +245,21 @@ mod tests {
             None => {}
             Some(Err(_)) => {}
             Some(Ok(_)) => panic!("expected terminal error after invalid hex"),
+        }
+    }
+
+    #[test]
+    fn test_fixed_size_binary_reader_non_string() {
+        let field = Field::new("item", DataType::FixedSizeBinary(2), true);
+        for value in ["1", "true", "[1]"] {
+            let mut reader = ReaderBuilder::new_with_field(field.clone())
+                .build(Cursor::new(format!("{value}\n")))
+                .unwrap();
+            let err = reader.next().unwrap().unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!("Json error: expected binary data encoded as string got {value}")
+            );
         }
     }
 }

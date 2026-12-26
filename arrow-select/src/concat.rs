@@ -567,7 +567,7 @@ pub fn concat(arrays: &[&dyn Array]) -> Result<ArrayRef, ArrowError> {
         ));
     } else if arrays.len() == 1 {
         let array = arrays[0];
-        return Ok(array.slice(0, array.len()));
+        return Ok(array.to_arc());
     }
 
     let d = arrays[0].data_type();
@@ -714,13 +714,11 @@ mod tests {
         GenericListBuilder, Int32Builder as Int32ArrayBuilder, Int64Builder, ListViewBuilder,
         MapBuilder, StringBuilder, StringDictionaryBuilder,
     };
-    use arrow_schema::{Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, UnionFields};
     use std::fmt::Debug;
 
     #[test]
     fn test_dict_overflow_9366() {
-        use arrow_schema::DataType;
-
         let schema = Arc::new(Schema::new(vec![Field::new(
             "a",
             DataType::Dictionary(
@@ -744,8 +742,6 @@ mod tests {
 
     #[test]
     fn test_dict_overflow_i8_9366() {
-        use arrow_schema::DataType;
-
         // Same boundary for a signed key type: i8 holds 128 keys (0..=127).
         let schema = Arc::new(Schema::new(vec![Field::new(
             "a",
@@ -2076,6 +2072,43 @@ mod tests {
 
         let err = concat(&[&array1, &array2]).unwrap_err();
         assert!(matches!(err, ArrowError::RunEndIndexOverflowError));
+    }
+
+    #[test]
+    fn test_concat_list_run_end_index_overflow() {
+        let values = RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![20_000]),
+            &Int32Array::from(vec![7]),
+        )
+        .unwrap();
+        let field = Arc::new(Field::new("item", values.data_type().clone(), true));
+        let offsets = OffsetBuffer::from_lengths([values.len()]);
+        let list = ListArray::new(field, offsets, Arc::new(values), None);
+
+        let err = concat(&[&list, &list]).unwrap_err();
+        assert!(
+            matches!(err, ArrowError::RunEndIndexOverflowError),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_concat_sparse_union_run_end_index_overflow() {
+        let values = RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![20_000]),
+            &Int32Array::from(vec![7]),
+        )
+        .unwrap();
+        let field = Field::new("item", values.data_type().clone(), true);
+        let fields = UnionFields::try_new([0], [field]).unwrap();
+        let type_ids = vec![0; values.len()].into();
+        let union = UnionArray::try_new(fields, type_ids, None, vec![Arc::new(values)]).unwrap();
+
+        let err = concat(&[&union, &union]).unwrap_err();
+        assert!(
+            matches!(err, ArrowError::RunEndIndexOverflowError),
+            "{err:?}"
+        );
     }
 
     #[test]
