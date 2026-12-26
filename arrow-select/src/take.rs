@@ -5,7 +5,6 @@
 //! Defines take kernel for [Array]
 
 use std::fmt::Display;
-use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use arrow_array::builder::UInt32Builder;
@@ -1778,10 +1777,7 @@ fn take_fixed_size<IndexType: ArrowPrimitiveType, const N: usize>(
             .collect::<Vec<_>>(),
     };
 
-    let mut vec = ManuallyDrop::new(result_buffer); // Prevent de-allocation
-    let ptr = vec.as_mut_ptr();
-    let len = vec.len();
-    let cap = vec.capacity();
+    let (ptr, len, cap) = result_buffer.into_raw_parts();
     let result_buffer = unsafe {
         // SAFETY: flattening an already valid Vec.
         Vec::from_raw_parts(ptr.cast::<u8>(), len * N, cap * N)
