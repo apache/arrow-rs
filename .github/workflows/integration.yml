@@ -18,7 +18,6 @@ permissions:
 
 jobs:
   integration:
-    if: ${{ !inputs.cache-refresh-only }}
     name: Archery test With other arrows
     runs-on: ubuntu-latest
     container:
@@ -29,6 +28,8 @@ jobs:
       ARROW_NANOARROW_PATH: /build/nanoarrow
       ARROW_RUST_EXE_PATH: /build/rust/debug
       BUILD_DOCS_CPP: OFF
+      BUILD_DOCS_JS: OFF
+      GOBIN: /build/go/bin
       ARROW_INTEGRATION_CPP: ON
       ARROW_INTEGRATION_CSHARP: ON
       ARCHERY_INTEGRATION_TARGET_IMPLEMENTATIONS: "rust"
@@ -55,6 +56,13 @@ jobs:
 
       - name: Remove unnecessary preinstalled software
         run: |
+          # The checkouts and builds use about 10 GiB, so 32 GiB is plenty.
+          available_kib=$(df -Pk / | awk 'NR == 2 {print $4}')
+          if (( available_kib >= 32 * 1024 * 1024 )); then
+            echo "At least 32 GiB free, skipping disk cleanup."
+            exit 0
+          fi
+
           echo "=== Cleaning up host disk space ==="
           echo "Disk space before cleanup:"
           df -h /
@@ -140,21 +148,72 @@ jobs:
           df -h /
           echo ""
 
+      # PRs can only reuse caches saved on main, so these also run in
+      # cache-refresh-only mode, where existing caches are not downloaded.
+      # .NET is not cached because restoring it takes about 25s and building it
+      # takes about 32s. The Build step below builds it.
+      - name: Prepare C++ build
+        uses: $/.github/actions/archery-peer-build
+        with:
+          language: CPP
+          source: .
+          paths: /build/cpp
+          # Upstream's C++ build also installs into ARROW_HOME.
+          after-restore: cmake --install /build/cpp && ldconfig
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
+      - name: Prepare Go build
+        uses: $/.github/actions/archery-peer-build
+        with:
+          language: GO
+          source: go
+          paths: /build/go go/arrow/internal/cdata_integration
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
+      - name: Prepare Java build
+        uses: $/.github/actions/archery-peer-build
+        with:
+          language: JAVA
+          source: java
+          paths: /build/java
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
+      - name: Prepare JavaScript build
+        uses: $/.github/actions/archery-peer-build
+        with:
+          language: JS
+          source: js
+          paths: /build/js
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
+      - name: Prepare nanoarrow build
+        uses: $/.github/actions/archery-peer-build
+        with:
+          language: NANOARROW
+          source: nanoarrow
+          paths: /build/nanoarrow
+          cache-refresh-only: ${{ inputs.cache-refresh-only }}
+
       - name: Build
+        if: ${{ !inputs.cache-refresh-only }}
+        env:
+          # Override build preparation only. The Run step still enables every language.
+          ARCHERY_INTEGRATION_WITH_CPP: "0"
+          ARCHERY_INTEGRATION_WITH_GO: "0"
+          ARCHERY_INTEGRATION_WITH_JAVA: "0"
+          ARCHERY_INTEGRATION_WITH_JS: "0"
+          ARCHERY_INTEGRATION_WITH_NANOARROW: "0"
         run: conda run --no-capture-output ci/scripts/integration_arrow_build.sh $PWD /build
 
       - name: Monitor disk usage - After build
-        if: always()
+        if: ${{ always() && !inputs.cache-refresh-only }}
         run: |
           echo "=== After Build ==="
           df -h /
           echo ""
 
       - name: Run
+        if: ${{ !inputs.cache-refresh-only }}
         run: conda run --no-capture-output ci/scripts/integration_arrow.sh $PWD /build
 
       - name: Monitor disk usage - After tests
-        if: always()
+        if: ${{ always() && !inputs.cache-refresh-only }}
         run: |
           echo "=== After Tests ==="
           df -h /
@@ -180,14 +239,16 @@ jobs:
           rustup toolchain install ${{ matrix.rust }}
           rustup default ${{ matrix.rust }}
           rustup component add rustfmt clippy
-      - name: Cache Cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: /home/runner/.cargo
           key: cargo-maturin-cache-${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: cargo-maturin-cache-
-      - name: Cache Rust dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - name: Restore Rust dependencies cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: arrow-pyarrow-integration-testing/target
           # this key is not equal because maturin uses different compilation flags.
@@ -233,3 +294,17 @@ jobs:
           source venv/bin/activate
           cd arrow-pyarrow-integration-testing
           pytest -v .
+      # PR and merge queue caches cannot be restored by later runs, so only
+      # main (and forks) save; PRs restore main's cache via restore-keys.
+      - name: Save Cargo cache
+        if: (github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: /home/runner/.cargo
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Save Rust dependencies cache
+        if: (github.repository != 'apache/arrow-rs' || github.ref == 'refs/heads/main') && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: arrow-pyarrow-integration-testing/target
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}

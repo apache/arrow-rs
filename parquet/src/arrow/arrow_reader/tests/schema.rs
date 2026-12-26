@@ -6,8 +6,11 @@
 
 use super::*;
 use crate::arrow::arrow_writer::ArrowWriterOptions;
+use crate::arrow::schema::{ArrowBinaryType, ArrowListType, ArrowStringType};
 use crate::basic::EncodingMask;
 use crate::schema::types::SchemaDescriptor;
+use arrow_array::types::Int32Type as ArrowInt32Type;
+use arrow_array::{BinaryArray, LargeListArray, LargeStringArray};
 
 #[test]
 fn test_arrow_reader_all_columns() {
@@ -1289,4 +1292,98 @@ fn test_raw_repetition() {
         assert_eq!(projected.num_columns(), 1);
         assert_eq!(full.column(idx), projected.column(0));
     }
+}
+
+#[test]
+fn test_arrow_schema_precedence() {
+    let col1 = Arc::new(LargeStringArray::from(vec!["a", "b"])) as Arc<dyn Array>;
+    let col2 =
+        Arc::new(BinaryArray::from_opt_vec(vec![Some(b"one"), Some(b"two")])) as Arc<dyn Array>;
+    let col3 = Arc::new(LargeListArray::from_iter_primitive::<ArrowInt32Type, _, _>(
+        vec![Some([Some(1)]), Some([Some(2)])],
+    )) as Arc<dyn Array>;
+
+    let schema = {
+        let mut builder = arrow_schema::SchemaBuilder::new();
+        builder.push(Field::new("col1", col1.data_type().clone(), true));
+        builder.push(Field::new("col2", col2.data_type().clone(), true));
+        builder.push(Field::new("col3", col3.data_type().clone(), true));
+        Arc::new(builder.finish())
+    };
+
+    let batch = RecordBatch::try_new(schema, vec![col1, col2, col3]).unwrap();
+
+    let mut parquet_data = vec![];
+    let mut writer = ArrowWriter::try_new(&mut parquet_data, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(parquet_data);
+
+    let int32_field = Arc::new(Field::new("item", arrow_schema::DataType::Int32, true));
+
+    // Supplied arrow schema takes precedence over type overrides.
+    let schema = {
+        let mut builder = arrow_schema::SchemaBuilder::new();
+        builder.push(Field::new("col1", arrow_schema::DataType::Utf8, true));
+        builder.push(Field::new("col2", arrow_schema::DataType::Binary, true));
+        builder.push(Field::new(
+            "col3",
+            arrow_schema::DataType::LargeList(int32_field.clone()),
+            true,
+        ));
+        Arc::new(builder.finish())
+    };
+    let reader_options = ArrowReaderOptions::new()
+        .with_schema(schema.clone())
+        .with_arrow_string_type(Some(ArrowStringType::Utf8View))
+        .with_arrow_binary_type(Some(ArrowBinaryType::LargeBinary))
+        .with_arrow_list_type(Some(ArrowListType::LargeListView));
+    let reader = ArrowReaderMetadata::load(&bytes, reader_options).unwrap();
+    assert_eq!(reader.schema(), &schema);
+
+    // Supplied type overrides take precedence over embedded arrow schema.
+    let reader_options = ArrowReaderOptions::new()
+        .with_arrow_string_type(Some(ArrowStringType::Utf8View))
+        .with_arrow_binary_type(Some(ArrowBinaryType::LargeBinary))
+        .with_arrow_list_type(Some(ArrowListType::LargeListView));
+    let reader = ArrowReaderMetadata::load(&bytes, reader_options).unwrap();
+    let schema = {
+        let mut builder = arrow_schema::SchemaBuilder::new();
+        builder.push(Field::new("col1", arrow_schema::DataType::Utf8View, true));
+        builder.push(Field::new(
+            "col2",
+            arrow_schema::DataType::LargeBinary,
+            true,
+        ));
+        builder.push(Field::new(
+            "col3",
+            arrow_schema::DataType::LargeListView(int32_field.clone()),
+            true,
+        ));
+        Arc::new(builder.finish())
+    };
+    assert_eq!(reader.schema(), &schema);
+
+    // Embedded arrow schema takes precedence if neither arrow schema nor type
+    // overrides provided.
+    let reader_options = ArrowReaderOptions::new();
+    let reader = ArrowReaderMetadata::load(&bytes, reader_options).unwrap();
+    assert_eq!(reader.schema(), &batch.schema());
+
+    // Default Parquet-to-Arrow type mapping used if the embedded arrow
+    // schema is skipped.
+    let reader_options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let reader = ArrowReaderMetadata::load(&bytes, reader_options).unwrap();
+    let schema = {
+        let mut builder = arrow_schema::SchemaBuilder::new();
+        builder.push(Field::new("col1", arrow_schema::DataType::Utf8, true));
+        builder.push(Field::new("col2", arrow_schema::DataType::Binary, true));
+        builder.push(Field::new(
+            "col3",
+            arrow_schema::DataType::List(int32_field.clone()),
+            true,
+        ));
+        Arc::new(builder.finish())
+    };
+    assert_eq!(reader.schema(), &schema);
 }

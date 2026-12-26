@@ -391,10 +391,7 @@ impl VariantArray {
     /// Use `try_value` if you need to handle conversion errors gracefully.
     ///
     /// # Panics
-    /// Panics if
-    /// * the index is out of bounds,
-    /// * the `metadata`/`value` bytes of the row are invalid, which includes reading a null row, or
-    /// * both `value` and `typed_value` are non-null for a non-struct `typed_value`.
+    /// Panics if [`VariantArray::try_value`] would error.
     pub fn value(&self, index: usize) -> Variant<'_, '_> {
         self.try_value(index)
             .unwrap_or_else(|err| panic!("VariantArray::value({index}) failed: {err}"))
@@ -411,6 +408,25 @@ impl VariantArray {
     /// - the index is out of bounds
     /// - the data in `typed_value` cannot be interpreted as a valid `Variant`
     /// - both `value` and `typed_value` are non-null for a non-struct `typed_value`
+    /// - `typed_value` is a non-null struct or list for the row, even when the data is valid
+    ///   (see below)
+    ///
+    /// # Shredded structs and lists
+    ///
+    /// Rows with a non-null struct or list `typed_value` return an error
+    /// because the returned [`Variant`] borrows its bytes from this array.
+    ///
+    /// [`Variant::Object`] and [`Variant::List`] are implemented as views over
+    /// a contiguous section of bytes, but a shredded struct or list has no
+    /// variant-encoded bytes (its values are stored as Arrow arrays). Given
+    /// the current implementation of [`Variant`], reading such a row would
+    /// require encoding the row back into variant-formatted bytes, and there
+    /// is nowhere to put those bytes. Note that a `typed_value` with primitive
+    /// values does not have the same problem, because the [`Variant`] holds
+    /// those values inline or borrows a string or binary slice directly.
+    ///
+    /// To read these rows, call [`unshred_variant`](crate::unshred_variant())
+    /// once and read from the result.
     ///
     /// # Panics
     ///
@@ -1297,7 +1313,10 @@ impl ShreddedVariantFieldArray {
 
 #[cfg(test)]
 mod test {
-    use crate::{GetOptions, VariantArrayBuilder, json_to_variant, variant_get, variant_to_json};
+    use crate::{
+        GetOptions, VariantArrayBuilder, json_to_variant, shred_variant, variant_get,
+        variant_to_json,
+    };
     use std::str::FromStr;
 
     use super::*;
@@ -1401,7 +1420,7 @@ mod test {
             assert_eq!(variant.value(2), baseline.value(3));
 
             let input: ArrayRef = Arc::new(input);
-            let options = GetOptions::new_with_path("b".try_into().unwrap())
+            let options = GetOptions::new_with_path("$.b".try_into().unwrap())
                 .with_as_type(Some(Arc::new(Field::new("b", DataType::Int8, true))));
             let result = variant_get(&input, options).unwrap();
             assert_eq!(
@@ -1876,9 +1895,6 @@ mod test {
     );
     #[test]
     fn try_value_errors_on_unimplemented_typed_value_type() {
-        use crate::{json_to_variant, shred_variant};
-        use arrow::array::StringArray;
-
         let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"qty": 3}"#]));
         let variant = json_to_variant(&json).unwrap();
         let shred_type = DataType::Struct(vec![Field::new("qty", DataType::Int64, true)].into());

@@ -597,8 +597,10 @@ where
             .get_zigzag_vlq_int()?
             .ok_or_else(|| eof_err!("Not enough data to decode 'min_delta'"))?;
 
-        self.min_delta =
-            T::T::from_i64(min_delta).ok_or_else(|| general_err!("'min_delta' too large"))?;
+        self.min_delta = T::T::from_i64(min_delta).ok_or(ParquetError::InvalidDeltaMinDelta {
+            actual: min_delta,
+            bit_width: std::mem::size_of::<T::T>() * 8,
+        })?;
 
         self.mini_block_bit_widths.clear();
         self.bit_reader
@@ -645,11 +647,10 @@ where
     #[inline]
     fn check_bit_width(&self, bit_width: usize) -> Result<()> {
         if bit_width > std::mem::size_of::<T::T>() * 8 {
-            return Err(general_err!(
-                "Invalid delta bit width {} which is larger than expected {} ",
-                bit_width,
-                std::mem::size_of::<T::T>() * 8
-            ));
+            return Err(ParquetError::InvalidDeltaBitWidth {
+                actual: bit_width,
+                maximum: std::mem::size_of::<T::T>() * 8,
+            });
         }
         Ok(())
     }
@@ -2249,6 +2250,70 @@ mod tests {
         test_byte_stream_split_decode::<Int64Type>(data, -1);
     }
 
+    #[test]
+    fn test_byte_stream_split_uses_encoded_value_count() {
+        let mut decoder = ByteStreamSplitDecoder::<DoubleType>::new();
+
+        for count in [8, 63, usize::MAX] {
+            decoder.set_data(Bytes::from(vec![0; 64]), count).unwrap();
+            assert_eq!(decoder.values_left(), 8);
+            let mut values = vec![0.; 63];
+            assert_eq!(decoder.get(&mut values[..3]).unwrap(), 3);
+            assert_eq!(decoder.skip(2).unwrap(), 2);
+            assert_eq!(decoder.get(&mut values).unwrap(), 3);
+            assert_eq!(decoder.values_left(), 0);
+            assert_eq!(decoder.get(&mut values).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn test_byte_stream_split_rejects_invalid_data_length() {
+        let mut decoder = ByteStreamSplitDecoder::<DoubleType>::new();
+
+        let err = decoder.set_data(Bytes::from(vec![0; 63]), 8).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Invalid BYTE_STREAM_SPLIT data length 63 for values of size 8"
+        );
+    }
+
+    #[test]
+    fn test_byte_stream_split_rejects_more_values_than_expected() {
+        let mut decoder = ByteStreamSplitDecoder::<DoubleType>::new();
+        let err = decoder.set_data(Bytes::from(vec![0; 64]), 7).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Invalid BYTE_STREAM_SPLIT data: 8 encoded values exceeds the 7 values expected"
+        );
+
+        let mut decoder = VariableWidthByteStreamSplitDecoder::<FixedLenByteArrayType>::new(5);
+        let err = decoder.set_data(Bytes::from(vec![0; 40]), 7).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Invalid BYTE_STREAM_SPLIT data: 8 encoded values exceeds the 7 values expected"
+        );
+    }
+
+    #[test]
+    fn test_byte_stream_split_flba_uses_encoded_value_count() {
+        for width in [5, 16] {
+            let mut decoder =
+                VariableWidthByteStreamSplitDecoder::<FixedLenByteArrayType>::new(width);
+            for count in [8, 63, usize::MAX] {
+                decoder
+                    .set_data(Bytes::from(vec![0; 8 * width as usize]), count)
+                    .unwrap();
+                assert_eq!(decoder.values_left(), 8);
+                let mut values = vec![FixedLenByteArray::default(); 63];
+                assert_eq!(decoder.get(&mut values[..3]).unwrap(), 3);
+                assert_eq!(decoder.skip(2).unwrap(), 2);
+                assert_eq!(decoder.get(&mut values).unwrap(), 3);
+                assert_eq!(decoder.values_left(), 0);
+                assert_eq!(decoder.get(&mut values).unwrap(), 0);
+            }
+        }
+    }
+
     fn test_byte_stream_split_flba(type_width: usize) {
         let data = vec![
             vec![
@@ -2570,6 +2635,16 @@ mod tests {
             "{}",
             err
         );
+        assert!(
+            matches!(
+                err,
+                ParquetError::InvalidDeltaBitWidth {
+                    actual: 33,
+                    maximum: 32
+                }
+            ),
+            "{err:?}"
+        );
 
         let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
         decoder.set_data(corrupted_buffer, 32).unwrap();
@@ -2579,6 +2654,46 @@ mod tests {
                 .contains("Invalid delta bit width 33 which is larger than expected 32"),
             "{}",
             err
+        );
+        assert!(
+            matches!(
+                err,
+                ParquetError::InvalidDeltaBitWidth {
+                    actual: 33,
+                    maximum: 32
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_delta_bit_packed_invalid_min_delta() {
+        // One more than an INT32 can hold
+        const MIN_DELTA: i64 = i32::MAX as i64 + 1;
+
+        let buffer = vec![
+            128, 1, // block_size = 128
+            4, // mini_blocks_per_block = 4
+            2, // num_values = 2
+            0, // first_value = 0
+            0x80, 0x80, 0x80, 0x80, 0x10, // min_delta = MIN_DELTA, zigzag VLQ encoded
+            0, 0, 0, 0, // bit_widths, one for each of the 4 mini blocks
+        ];
+
+        let mut decoder = DeltaBitPackDecoder::<Int32Type>::new();
+        decoder.set_data(Bytes::from(buffer), 2).unwrap();
+        let err = decoder.get(&mut [0; 2]).unwrap_err();
+        assert_eq!(err.to_string(), "Parquet error: 'min_delta' too large");
+        assert!(
+            matches!(
+                err,
+                ParquetError::InvalidDeltaMinDelta {
+                    actual: MIN_DELTA,
+                    bit_width: 32
+                }
+            ),
+            "{err:?}"
         );
     }
 }

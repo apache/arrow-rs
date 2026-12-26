@@ -2792,6 +2792,7 @@ unsafe fn fit_dense_union_nulls<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use DataType::*;
     use arrow_array::builder::*;
     use arrow_array::types::*;
     use arrow_buffer::{Buffer, OffsetBuffer};
@@ -2942,6 +2943,27 @@ mod tests {
                         new_empty_array(&DataType::Boolean),
                         nulls,
                         5,
+                    )
+                    .unwrap(),
+                );
+
+                test_roundtrip(sort_option, col);
+            }
+        }
+    }
+
+    #[test]
+    fn test_zero_width_fixed_size_list_of_empty_union_roundtrip() {
+        for mode in [UnionMode::Sparse, UnionMode::Dense] {
+            let union_type = DataType::Union(UnionFields::empty(), mode);
+            for sort_option in all_sort_options() {
+                let col: ArrayRef = Arc::new(
+                    FixedSizeListArray::try_new_with_length(
+                        Arc::new(Field::new("item", union_type.clone(), true)),
+                        0,
+                        new_empty_array(&union_type),
+                        Some(NullBuffer::from(vec![true, false, true])),
+                        3,
                     )
                     .unwrap(),
                 );
@@ -5880,7 +5902,6 @@ mod tests {
 
     #[test]
     fn test_append_codec_dictionary_binary() {
-        use DataType::*;
         // Dictionary RowConverter
         let converter = RowConverter::new(vec![SortField::new(Dictionary(
             Box::new(Int32),

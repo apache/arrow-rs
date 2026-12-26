@@ -9,7 +9,7 @@ use crate::shred_variant::{
 use crate::type_conversion::{
     PrimitiveFromVariant, ShredDecimalVariant, TimestampFromVariant, VariantCastMode,
     shred_variant_to_unscaled_decimal, variant_cast_with_options, variant_to_boolean,
-    variant_to_unscaled_decimal,
+    variant_to_unscaled_decimal, write_variant_to_string,
 };
 use crate::variant_array::ShreddedVariantFieldArray;
 use crate::{VariantArray, VariantValueArrayBuilder};
@@ -578,11 +578,21 @@ pub(crate) fn make_primitive_variant_to_arrow_row_builder<'a>(
                 "DataType {data_type:?} not yet implemented"
             )));
         }
-        DataType::Utf8 => String(VariantToStringArrowBuilder::new(cast_options, capacity)),
-        DataType::LargeUtf8 => {
-            LargeString(VariantToStringArrowBuilder::new(cast_options, capacity))
-        }
-        DataType::Utf8View => StringView(VariantToStringArrowBuilder::new(cast_options, capacity)),
+        DataType::Utf8 => String(VariantToStringArrowBuilder::new(
+            cast_options,
+            capacity,
+            cast_mode,
+        )),
+        DataType::LargeUtf8 => LargeString(VariantToStringArrowBuilder::new(
+            cast_options,
+            capacity,
+            cast_mode,
+        )),
+        DataType::Utf8View => StringView(VariantToStringArrowBuilder::new(
+            cast_options,
+            capacity,
+            cast_mode,
+        )),
         DataType::List(_)
         | DataType::LargeList(_)
         | DataType::ListView(_)
@@ -689,7 +699,7 @@ impl<'a> StructVariantToArrowRowBuilder<'a> {
 
 /// Builder for converting variant values into a [`UnionArray`].
 ///
-/// Each value is dispatched to the union field that most exactly represents its runtime type
+/// Each value is dispatched to the union field that most exactly represents its canonical type
 /// (see [`union_child_rank`]), with ties broken by declaration order. Unions have no top-level
 /// null buffer, so null rows -- and, in safe mode, values no field can represent -- become a
 /// null in the [`DataType::Null`] child if the union declares one, otherwise in the first child.
@@ -768,7 +778,8 @@ impl<'a> UnionVariantToArrowRowBuilder<'a> {
             self.append_null()?;
             return Ok(false);
         }
-        match self.select_child(value) {
+        // Rank by canonical value and let the child convert the original value.
+        match self.select_child(&value.canonical_primitive()) {
             Some(index) => self.append_to_child(index, Some(value)),
             None if self.cast_options.safe => {
                 self.append_null()?;
@@ -846,10 +857,8 @@ impl<'a> UnionVariantToArrowRowBuilder<'a> {
     }
 }
 
-/// Ranks how exactly a union child of type `data_type` can represent a variant value's runtime
-/// type: 0 is the value's natural Arrow type, higher ranks are lossless widenings, and `None`
-/// means the child cannot represent the value losslessly. Every pair admitted here must be
-/// convertible by the corresponding row builder.
+/// Ranks a union child against the value's canonical type. Rank 0 is the natural Arrow type,
+/// followed by widenings and an exact decimal fallback for integers.
 fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8> {
     use DataType::*;
     let rank = match (value, data_type) {
@@ -868,18 +877,23 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
         (Variant::Int32(_), Int32) => 0,
         (Variant::Int32(_), Int64) => 1,
         (Variant::Int64(_), Int64) => 0,
+        (Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_), dt)
+            if dt.is_decimal() =>
+        {
+            4
+        }
         (Variant::Float(_), Float32) => 0,
         (Variant::Float(_), Float64) => 1,
         (Variant::Double(_), Float64) => 0,
-        (Variant::Decimal4(_), Decimal32(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal4(_), Decimal64(..)) if variant_fits_decimal(value, data_type) => 1,
-        (Variant::Decimal4(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 2,
-        (Variant::Decimal4(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 3,
-        (Variant::Decimal8(_), Decimal64(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal8(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 1,
-        (Variant::Decimal8(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 2,
-        (Variant::Decimal16(_), Decimal128(..)) if variant_fits_decimal(value, data_type) => 0,
-        (Variant::Decimal16(_), Decimal256(..)) if variant_fits_decimal(value, data_type) => 1,
+        (Variant::Decimal4(_), Decimal32(..)) => 0,
+        (Variant::Decimal4(_), Decimal64(..)) => 1,
+        (Variant::Decimal4(_), Decimal128(..)) => 2,
+        (Variant::Decimal4(_), Decimal256(..)) => 3,
+        (Variant::Decimal8(_), Decimal64(..)) => 0,
+        (Variant::Decimal8(_), Decimal128(..)) => 1,
+        (Variant::Decimal8(_), Decimal256(..)) => 2,
+        (Variant::Decimal16(_), Decimal128(..)) => 0,
+        (Variant::Decimal16(_), Decimal256(..)) => 1,
         (Variant::Date(_), Date32) => 0,
         (Variant::Date(_), Date64) => 1,
         (Variant::TimestampMicros(_), Timestamp(TimeUnit::Microsecond, Some(_))) => 0,
@@ -902,29 +916,32 @@ fn union_child_rank(value: &Variant<'_, '_>, data_type: &DataType) -> Option<u8>
         (Variant::List(_), LargeListView(_)) => 3,
         _ => return None,
     };
-    Some(rank)
+    match *data_type {
+        Decimal32(precision, scale)
+        | Decimal64(precision, scale)
+        | Decimal128(precision, scale)
+        | Decimal256(precision, scale) => {
+            variant_fits_decimal(value, precision, scale).then_some(rank)
+        }
+        _ => Some(rank),
+    }
 }
 
-fn variant_fits_decimal(value: &Variant<'_, '_>, data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Decimal32(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal32Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal64(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal64Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal128(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal128Type>(value, *precision, *scale)
-                .is_some()
-        }
-        DataType::Decimal256(precision, scale) => {
-            variant_to_unscaled_decimal::<datatypes::Decimal256Type>(value, *precision, *scale)
-                .is_some()
-        }
-        _ => false,
+fn variant_fits_decimal(value: &Variant<'_, '_>, precision: u8, scale: i8) -> bool {
+    let Some(decimal) = value.as_decimal16() else {
+        return false;
+    };
+    let unscaled = decimal.integer();
+    if unscaled == 0 {
+        return true;
     }
+    let shift = i16::from(scale) - i16::from(decimal.scale());
+    let digits = unscaled.unsigned_abs().ilog10() as i16 + 1;
+    digits + shift <= i16::from(precision)
+        && (shift >= 0
+            || 10_i128
+                .checked_pow(u32::from(shift.unsigned_abs()))
+                .is_some_and(|divisor| unscaled % divisor == 0))
 }
 
 /// Builder for converting variant objects into Arrow `MapArray`s.
@@ -1206,9 +1223,7 @@ macro_rules! define_variant_to_primitive_builder {
                 }
             }
 
-            // Add this to silence unused mut warning from macro-generated code
-            // This is mainly for `FakeNullBuilder`
-            #[expect(clippy::allow_attributes)]
+            // Specifically for FakeNullBuilder
             #[allow(unused_mut)]
             fn finish(mut self) -> Result<ArrayRef> {
                 // If the builder produces T: Array, the compiler infers `<Arc<T> as From<T>>::from`
@@ -1219,13 +1234,6 @@ macro_rules! define_variant_to_primitive_builder {
         }
     }
 }
-
-define_variant_to_primitive_builder!(
-    struct VariantToStringArrowBuilder<'a, B: StringLikeArrayBuilder>
-    |capacity| -> B { B::with_capacity(capacity) },
-    |value| value.as_string(),
-    type_name: B::type_name()
-);
 
 define_variant_to_primitive_builder!(
     struct VariantToBooleanArrowRowBuilder<'a>
@@ -1263,6 +1271,76 @@ define_variant_to_primitive_builder!(
     |value| value.as_u8_slice(),
     type_name: B::type_name()
 );
+
+pub(crate) struct VariantToStringArrowBuilder<'a, B: StringLikeArrayBuilder> {
+    builder: B,
+    cast_options: &'a CastOptions<'a>,
+    cast_mode: VariantCastMode,
+    buffer: String,
+}
+
+impl<'a, B: StringLikeArrayBuilder> VariantToStringArrowBuilder<'a, B> {
+    fn new(cast_options: &'a CastOptions<'a>, capacity: usize, cast_mode: VariantCastMode) -> Self {
+        Self {
+            builder: B::with_capacity(capacity),
+            cast_options,
+            cast_mode,
+            buffer: String::new(),
+        }
+    }
+
+    fn append_null(&mut self) -> Result<()> {
+        self.builder.append_null();
+        Ok(())
+    }
+
+    fn append_value(&mut self, value: &Variant<'_, '_>) -> Result<bool> {
+        let value = match value {
+            // short-circuit the common case of string-like variants to avoid the overhead of casting
+            Variant::String(value) => value,
+            Variant::ShortString(value) => value.as_str(),
+            Variant::Null => {
+                self.builder.append_null();
+                return Ok(false);
+            }
+            _ => return self.append_cast_value(value),
+        };
+
+        self.builder.append_value(value);
+        Ok(true)
+    }
+
+    fn append_cast_value(&mut self, value: &Variant<'_, '_>) -> Result<bool> {
+        self.buffer.clear();
+        match variant_cast_with_options(value, self.cast_options, |value| {
+            match self.cast_mode {
+                VariantCastMode::Get => match write_variant_to_string(&mut self.buffer, value) {
+                    true => Some(self.buffer.as_str()),
+                    false => None,
+                },
+                // this function only handle no-string variant, return None here because we don't support shred non-string to string.
+                VariantCastMode::Shred => None,
+            }
+        }) {
+            Ok(Some(value)) => {
+                self.builder.append_value(value);
+                Ok(true)
+            }
+            Ok(None) => {
+                self.builder.append_null();
+                Ok(false)
+            }
+            Err(_) => Err(ArrowError::CastError(format!(
+                "Failed to extract primitive of type {} from variant {value:?}",
+                B::type_name()
+            ))),
+        }
+    }
+
+    fn finish(mut self) -> Result<ArrayRef> {
+        Ok(self.builder.finish())
+    }
+}
 
 /// Builder for converting variant values to arrow Decimal values
 pub(crate) struct VariantToDecimalArrowRowBuilder<'a, T>
@@ -1712,13 +1790,17 @@ mod tests {
         make_primitive_variant_to_arrow_row_builder, make_typed_variant_to_arrow_row_builder,
     };
     use crate::type_conversion::VariantCastMode;
+    use crate::{GetOptions, cast_to_variant, shred_variant, variant_get};
     use arrow::array::{
-        Array, Decimal32Array, FixedSizeBinaryArray, Int32Array, ListArray, StructArray,
+        Array, ArrayRef, BooleanArray, Decimal32Array, FixedSizeBinaryArray, Float32Array,
+        Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, StringArray,
+        StructArray,
     };
-    use arrow::compute::CastOptions;
+    use arrow::compute::{CastOptions, cast_with_options};
     use arrow::datatypes::{DataType, Field, Fields, UnionFields, UnionMode};
     use arrow::error::ArrowError;
-    use parquet_variant::{Variant, VariantDecimal4};
+    use arrow::util::display::FormatOptions;
+    use parquet_variant::{Variant, VariantBuilder, VariantDecimal4};
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -1888,5 +1970,132 @@ mod tests {
         let struct_array = struct_builder.finish().unwrap();
         let struct_array = struct_array.as_any().downcast_ref::<StructArray>().unwrap();
         assert!(struct_array.is_null(0));
+    }
+
+    #[test]
+    fn test_variant_get_string_matches_cast_kernel() {
+        let inputs: Vec<ArrayRef> = vec![
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            Arc::new(Int8Array::from(vec![i8::MIN, i8::MAX])),
+            Arc::new(Int16Array::from(vec![i16::MIN, i16::MAX])),
+            Arc::new(Int32Array::from(vec![i32::MIN, i32::MAX])),
+            Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX])),
+            Arc::new(Float32Array::from(vec![1.23, -0.0, 1e16, f32::NAN])),
+            Arc::new(Float64Array::from(vec![
+                0.1 + 0.2,
+                -0.0,
+                1e16,
+                f64::INFINITY,
+            ])),
+            Arc::new(StringArray::from(vec![
+                "short",
+                "a string longer than the sixty three bytes a short string can hold",
+            ])),
+        ];
+        // Strict mode and non-default format options must not change the result.
+        let options = CastOptions {
+            safe: false,
+            format_options: FormatOptions::new()
+                .with_null("NULL")
+                .with_quoted_strings(true),
+        };
+
+        for input in &inputs {
+            let variants = ArrayRef::from(cast_to_variant(input.as_ref()).unwrap());
+            for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+                let field = Arc::new(Field::new("result", target_type.clone(), true));
+                let get_options = GetOptions::new()
+                    .with_as_type(Some(field))
+                    .with_cast_options(options.clone());
+
+                let actual = variant_get(&variants, get_options).unwrap();
+                let expected = cast_with_options(input, &target_type, &options).unwrap();
+                assert_eq!(
+                    actual.as_ref(),
+                    expected.as_ref(),
+                    "{} -> {target_type}",
+                    input.data_type()
+                );
+            }
+        }
+    }
+
+    /// Equal Exact Numeric values give the same string, whatever the physical or shredded type.
+    #[test]
+    fn test_variant_get_string_exact_numeric_equivalence() {
+        let ints = cast_to_variant(&Int8Array::from(vec![1, 0])).unwrap();
+        let decimals = cast_to_variant(
+            &Decimal32Array::from(vec![100, 0, 150, -150, 5])
+                .with_data_type(DataType::Decimal32(9, 2)),
+        )
+        .unwrap();
+        let shredded = shred_variant(&ints, &DataType::Decimal32(9, 2)).unwrap();
+        let cases = [
+            (shredded, vec!["1", "0"]),
+            (ints, vec!["1", "0"]),
+            (decimals, vec!["1", "0", "1.5", "-1.5", "0.05"]),
+        ];
+
+        let field = Arc::new(Field::new("result", DataType::Utf8, true));
+        for (input, expected) in cases {
+            let options = GetOptions::new().with_as_type(Some(field.clone()));
+            let actual = variant_get(&ArrayRef::from(input), options).unwrap();
+            let expected: ArrayRef = Arc::new(StringArray::from(expected));
+            assert_eq!(actual.as_ref(), expected.as_ref());
+        }
+    }
+
+    /// `Variant::Null` is NULL in both modes, other unsupported values are NULL or an error.
+    #[test]
+    fn test_cast_variant_unsupported_to_string() {
+        let (metadata, value) = {
+            let mut builder = VariantBuilder::new();
+            builder.new_object().with_field("key", 42).finish();
+            builder.finish()
+        };
+        let object = Variant::new(&metadata, &value);
+
+        for safe in [true, false] {
+            let options = CastOptions {
+                safe,
+                ..Default::default()
+            };
+            for target_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+                let mut builder = make_typed_variant_to_arrow_row_builder(
+                    &target_type,
+                    &options,
+                    2,
+                    VariantCastMode::Get,
+                )
+                .unwrap();
+
+                assert!(!builder.append_value(Variant::Null).unwrap());
+                let result = builder.append_value(object.clone());
+                if safe {
+                    assert!(!result.unwrap());
+                    assert_eq!(builder.finish().unwrap().null_count(), 2);
+                } else {
+                    assert!(matches!(result, Err(ArrowError::CastError(_))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cast_variant_uuid_to_string() {
+        let options = CastOptions::default();
+        let mut builder = make_typed_variant_to_arrow_row_builder(
+            &DataType::Utf8,
+            &options,
+            1,
+            VariantCastMode::Get,
+        )
+        .unwrap();
+        let uuid = Uuid::max();
+        assert!(builder.append_value(Variant::Uuid(uuid)).unwrap());
+
+        // Arrow cast has no FixedSizeBinary(16) -> Utf8, so expect the hyphenated form.
+        let expected: ArrayRef = Arc::new(StringArray::from(vec![uuid.to_string()]));
+        assert_eq!(builder.finish().unwrap().as_ref(), expected.as_ref());
     }
 }

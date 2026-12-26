@@ -42,9 +42,10 @@ use crate::cast::dictionary::*;
 use crate::cast::list::*;
 use crate::cast::map::*;
 pub(crate) use crate::cast::numeric::{
-    cast_bool_to_numeric, cast_numeric_arrays, cast_numeric_to_bool, f64_to_f16,
+    cast_bool_to_numeric, cast_f64_to_f16, cast_numeric_arrays, cast_numeric_to_bool,
+    cmp_decimal_to_f16_midpoint, f16_from_nearest_f64, round_to_f16_via_f64,
 };
-pub use crate::cast::numeric::{cast_num_to_bool, num_cast, single_bool_to_numeric};
+pub use crate::cast::numeric::{cast_num_to_bool, f64_to_f16, num_cast, single_bool_to_numeric};
 use crate::cast::run_array::*;
 use crate::cast::string::*;
 use crate::cast::structs::*;
@@ -52,6 +53,7 @@ use crate::cast::temporal::*;
 pub use crate::cast::union::*;
 
 use chrono::{TimeZone, Utc};
+use half::f16;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -113,7 +115,119 @@ where
     }
     match i8::try_from(scale) {
         Ok(scale) => decimal_to_f64_rounded_once::<D>(x, scale, unscaled),
+        // `10^scale` is 0 below scale -323, which would make zero NaN.
+        Err(_) if unscaled == 0.0 => 0.0,
         Err(_) => unscaled / 10_f64.powi(scale),
+    }
+}
+
+/// Lossy conversion from decimal to `f32`.
+///
+/// Returns the `f32` nearest to the decimal's exact value, rounding once, for any
+/// scale that fits in an `i8`, as every Arrow decimal's does. Narrowing
+/// [`single_decimal_to_float_lossy`]'s `f64` instead would round twice.
+///
+/// Conversion is lossy and follows standard floating point semantics. Values
+/// that exceed the representable range become `INFINITY` or `-INFINITY` without
+/// returning an error.
+///
+/// ```
+/// use arrow_array::types::Decimal128Type;
+/// use arrow_cast::single_decimal_to_f32_lossy;
+///
+/// // 1.25 as a decimal with scale 2
+/// let v = single_decimal_to_f32_lossy::<Decimal128Type, _>(&|x| x as f64, 125, 2);
+/// assert_eq!(v, 1.25);
+/// // Just above 1 + 2^-24, the midpoint of 1.0 and the next f32
+/// let x = 1_000_000_059_604_644_775_390_625_000_001;
+/// let v = single_decimal_to_f32_lossy::<Decimal128Type, _>(&|x| x as f64, x, 30);
+/// assert_eq!(v, f32::from_bits(0x3f800001));
+/// ```
+pub fn single_decimal_to_f32_lossy<D, F>(f: &F, x: D::Native, scale: i32) -> f32
+where
+    D: DecimalType,
+    F: Fn(D::Native) -> f64,
+{
+    let unscaled = f(x);
+    // Both operands are exact in `f32` in this range, so this rounds once.
+    if (-10..=10).contains(&scale) && unscaled.abs() < F32_EXACT_INT_LIMIT {
+        let pow = 10_f32.powi(scale.abs());
+        return if scale >= 0 {
+            unscaled as f32 / pow
+        } else {
+            unscaled as f32 * pow
+        };
+    }
+    match i8::try_from(scale) {
+        Ok(scale) => decimal_to_f32_rounded_once::<D>(x, scale, unscaled),
+        // As in `single_decimal_to_float_lossy`.
+        Err(_) if unscaled == 0.0 => 0.0,
+        Err(_) => (unscaled / 10_f64.powi(scale)) as f32,
+    }
+}
+
+/// Lossy conversion from decimal to `f16`.
+///
+/// Returns the `f16` nearest to the decimal's exact value, ties to even, for any
+/// scale that fits in an `i8`, as every Arrow decimal's does. Narrowing
+/// [`single_decimal_to_float_lossy`]'s `f64` instead would round twice.
+///
+/// Conversion is lossy and follows standard floating point semantics. Values
+/// that exceed the representable range become `INFINITY` or `-INFINITY` without
+/// returning an error.
+///
+/// ```
+/// use arrow_array::types::Decimal128Type;
+/// use arrow_cast::single_decimal_to_f16_lossy;
+/// use half::f16;
+///
+/// // 1.25 as a decimal with scale 2
+/// let v = single_decimal_to_f16_lossy::<Decimal128Type, _>(&|x| x as f64, 125, 2);
+/// assert_eq!(v, f16::from_f32(1.25));
+/// // 1.00048829 is just above 1 + 2^-11, the midpoint of 1.0 and the next f16
+/// let v = single_decimal_to_f16_lossy::<Decimal128Type, _>(&|x| x as f64, 100048829, 8);
+/// assert_eq!(v, f16::from_bits(0x3c01));
+/// ```
+pub fn single_decimal_to_f16_lossy<D, F>(f: &F, x: D::Native, scale: i32) -> f16
+where
+    D: DecimalType,
+    F: Fn(D::Native) -> f64,
+{
+    let nearest = single_decimal_to_float_lossy::<D, F>(f, x, scale);
+    match i8::try_from(scale) {
+        Ok(scale) => f16_from_nearest_f64(nearest, || {
+            let pow = 10_f64.powi(scale.unsigned_abs().into());
+            cmp_native_decimal_to_f16_midpoint::<D>(x, scale, pow, nearest)
+        }),
+        Err(_) => f64_to_f16(nearest),
+    }
+}
+
+/// Compares the decimal `x * 10^-scale` with `midpoint`, given `pow = 10^|scale|`.
+/// `midpoint` must be an `f16` midpoint and the `f64` nearest the decimal. While
+/// the unscaled value is below 2^53 and the scale is in `-22..=22`, the nearest
+/// `f64` comes from one exact division or multiplication. The sign of
+/// `midpoint * 10^scale - x`, which `mul_add` computes with one rounding, then says
+/// which way it rounds. The decimal's digits decide the rest, whose nearest `f64`
+/// already came from their text in [`decimal_to_f64_rounded_once`].
+fn cmp_native_decimal_to_f16_midpoint<D: DecimalType>(
+    x: D::Native,
+    scale: i8,
+    pow: f64,
+    midpoint: f64,
+) -> Ordering {
+    let exact = match (-22..=22).contains(&scale) {
+        true => exact_unscaled(x, F64_EXACT_INT_LIMIT),
+        false => None,
+    };
+    match exact {
+        Some(unscaled) if scale >= 0 => {
+            let above = midpoint.mul_add(pow, -unscaled);
+            0.0.partial_cmp(&above).unwrap_or(Ordering::Equal)
+        }
+        // Exact for any product small enough to be a midpoint.
+        Some(_) => Ordering::Equal,
+        None => cmp_decimal_to_f16_midpoint(&D::format_decimal(x, u8::MAX, 0), scale, midpoint),
     }
 }
 
@@ -206,6 +320,56 @@ where
         })
     };
     Ok(Arc::new(values))
+}
+
+/// Casts a decimal array to `Float16`, rounding each value once. `f16` can't hold
+/// `10^scale` from scale 5 up, so the division happens in `f64`, as in
+/// [`cast_decimal_to_f64`]. Narrowing that `f64` rounds a second time, which goes
+/// wrong only where the `f64` is an `f16` midpoint, and [`round_to_f16_via_f64`]
+/// corrects those values with [`cmp_native_decimal_to_f16_midpoint`].
+fn cast_decimal_to_f16<D, F>(
+    array: &dyn Array,
+    as_float: &F,
+    scale: i8,
+) -> Result<ArrayRef, ArrowError>
+where
+    D: DecimalType + ArrowPrimitiveType,
+    F: Fn(D::Native) -> f64,
+{
+    let array = array.as_primitive::<D>();
+    let pow = 10_f64.powi(scale.unsigned_abs().into());
+    let cmp = |x, nearest| cmp_native_decimal_to_f16_midpoint::<D>(x, scale, pow, nearest);
+    let values = array.values();
+    // No power of ten outside this range is exactly representable.
+    let values = if !(-22..=22).contains(&scale) {
+        round_to_f16_via_f64(
+            values,
+            |x| decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            cmp,
+        )
+    } else if scale >= 0 {
+        round_to_f16_via_f64(
+            values,
+            |x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                Some(unscaled) => unscaled / pow,
+                None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            },
+            cmp,
+        )
+    } else {
+        round_to_f16_via_f64(
+            values,
+            |x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
+                Some(unscaled) => unscaled * pow,
+                None => decimal_to_f64_rounded_once::<D>(x, scale, as_float(x)),
+            },
+            cmp,
+        )
+    };
+    Ok(Arc::new(PrimitiveArray::<Float16Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
 }
 
 /// CastOptions provides a way to override the default cast behaviors
@@ -1554,11 +1718,7 @@ pub fn cast_with_options(
         (Float64, Int16) => cast_numeric_arrays::<Float64Type, Int16Type>(array, cast_options),
         (Float64, Int32) => cast_numeric_arrays::<Float64Type, Int32Type>(array, cast_options),
         (Float64, Int64) => cast_numeric_arrays::<Float64Type, Int64Type>(array, cast_options),
-        (Float64, Float16) => Ok(Arc::new(
-            array
-                .as_primitive::<Float64Type>()
-                .unary::<_, Float16Type>(f64_to_f16),
-        )),
+        (Float64, Float16) => Ok(Arc::new(cast_f64_to_f16(array.as_primitive()))),
         (Float64, Float32) => cast_numeric_arrays::<Float64Type, Float32Type>(array, cast_options),
         // end numeric casts
 
