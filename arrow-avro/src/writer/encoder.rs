@@ -1050,7 +1050,10 @@ impl FieldPlan {
                         "logicalType=uuid requires FixedSizeBinary(16)".into(),
                     ));
                 }
-                return Ok(FieldPlan::Uuid);
+                return Ok(match avro_dt.codec() {
+                    Codec::Fixed(16) => FieldPlan::Scalar,
+                    _ => FieldPlan::Uuid,
+                });
             }
         }
         match avro_dt.codec() {

@@ -1352,6 +1352,66 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::fixed(
+        json!({"type": "fixed", "name": "Id", "size": 16, "logicalType": "uuid"}),
+        b"0123456789abcdef"
+    )]
+    #[case::nullable_fixed(
+        json!(["null", {"type": "fixed", "name": "Id", "size": 16, "logicalType": "uuid"}]),
+        b"\x020123456789abcdef"
+    )]
+    #[case::string(
+        json!({"type": "string", "logicalType": "uuid"}),
+        b"\x4830313233-3435-3637-3839-616263646566"
+    )]
+    fn test_uuid_encoding_with_explicit_avro_schema(
+        #[case] avro_type: Value,
+        #[case] expected: &[u8],
+    ) -> Result<(), AvroError> {
+        use crate::reader::DecoderMode;
+        use crate::writer::format::AvroBinaryFormat;
+        use arrow_array::FixedSizeBinaryArray;
+
+        let nullable = avro_type.is_array();
+        let avro_json = json!({
+            "type": "record", "name": "r", "fields": [{"name": "id", "type": avro_type}]
+        });
+        let field = Field::new("id", DataType::FixedSizeBinary(16), nullable)
+            .with_metadata(HashMap::from([("logicalType".into(), "uuid".into())]));
+        let schema = Schema::new_with_metadata(
+            vec![field],
+            HashMap::from([(SCHEMA_METADATA_KEY.into(), avro_json.to_string())]),
+        );
+        let mut values = vec![Some(b"0123456789abcdef")];
+        if nullable {
+            values.push(None);
+        }
+        let ids = FixedSizeBinaryArray::try_from(values)?;
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(ids)])?;
+        let mut encoder = WriterBuilder::new(schema).build_encoder::<AvroBinaryFormat>()?;
+        encoder.encode(&batch)?;
+        let rows = encoder.flush();
+        assert_eq!(rows.row(0)?.as_ref(), expected);
+        if nullable {
+            assert_eq!(rows.row(1)?.as_ref(), &[0]);
+        }
+
+        let mut store = SchemaStore::new();
+        let fp = store.register(AvroSchema::new(avro_json.to_string()))?;
+        let mut decoder = ReaderBuilder::new()
+            .with_writer_schema_store(store)
+            .with_active_fingerprint(fp)
+            .with_decoder_mode(DecoderMode::UnframedDatum)
+            .build_decoder()?;
+        for row in rows.iter() {
+            assert_eq!(decoder.decode(&row)?, row.len());
+        }
+        let decoded = decoder.flush()?.unwrap();
+        assert_eq!(decoded.column(0), batch.column(0));
+        Ok(())
+    }
+
     // Strict equality (schema + values) only when canonical extension types are enabled
     #[test]
     #[cfg(feature = "canonical_extension_types")]
