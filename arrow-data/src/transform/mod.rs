@@ -62,6 +62,66 @@ impl _MutableArrayData<'_> {
             .as_mut()
             .expect("MutableArrayData not nullable")
     }
+
+    fn lengths(&self) -> Lengths {
+        Lengths {
+            len: self.len,
+            null_count: self.null_count,
+            buffer1: self.buffer1.len(),
+            buffer2: self.buffer2.len(),
+        }
+    }
+
+    /// Undoes everything appended to this array, but not its children, since `lengths`.
+    fn restore(&mut self, lengths: Lengths) {
+        if let Some(nulls) = self.null_buffer.as_mut() {
+            truncate_bits(nulls, lengths.len);
+        }
+        // Boolean values are bit packed like the validity bitmap.
+        if self.data_type == DataType::Boolean {
+            truncate_bits(&mut self.buffer1, lengths.len);
+        } else {
+            self.buffer1.truncate(lengths.buffer1);
+        }
+        self.buffer2.truncate(lengths.buffer2);
+        self.len = lengths.len;
+        self.null_count = lengths.null_count;
+    }
+
+    /// Appends the lengths of the children, in preorder.
+    fn checkpoint_children(&self, out: &mut Vec<Lengths>) {
+        for child in &self.child_data {
+            out.push(child.data.lengths());
+            child.data.checkpoint_children(out);
+        }
+    }
+
+    /// Undoes everything appended to the children since [`Self::checkpoint_children`].
+    fn rollback_children(&mut self, checkpoint: &mut impl Iterator<Item = Lengths>) {
+        for child in &mut self.child_data {
+            child
+                .data
+                .restore(checkpoint.next().expect("checkpoint matches the array"));
+            child.data.rollback_children(checkpoint);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Lengths {
+    len: usize,
+    null_count: usize,
+    buffer1: usize,
+    buffer2: usize,
+}
+
+/// Truncates a bitmap to `len` bits. Extending only sets bits, so the ones past
+/// `len` in the last byte must be cleared.
+fn truncate_bits(buffer: &mut MutableBuffer, len: usize) {
+    buffer.truncate(bit_util::ceil(len, 8));
+    let bits = buffer.len() * 8;
+    let slice = buffer.as_slice_mut();
+    (len..bits).for_each(|i| bit_util::unset_bit(slice, i));
 }
 
 fn build_extend_null_bits(array: &ArrayData, use_nulls: bool) -> ExtendNullBits<'_> {
@@ -152,6 +212,10 @@ pub struct MutableArrayData<'a> {
     /// are constant and only needed at the end, when freezing
     /// [_MutableArrayData]
     variadic_data_buffers: Vec<Buffer>,
+
+    /// Scratch space for the lengths [`Self::try_extend`] rolls back to on
+    /// error, kept to avoid an allocation per call.
+    checkpoint: Vec<Lengths>,
 
     /// function used to extend output array with values from input arrays.
     ///
@@ -835,6 +899,7 @@ impl<'a> MutableArrayData<'a> {
             data,
             dictionary,
             variadic_data_buffers,
+            checkpoint: Vec::new(),
             extend_values,
             extend_null_bits,
             extend_nulls,
@@ -854,7 +919,39 @@ impl<'a> MutableArrayData<'a> {
     /// * `index` >= the number of source arrays,
     /// * `start..end` is not a valid range within the `index`th array, or
     /// * offset arithmetic overflows the underlying integer type.
+    ///
+    /// On error the in progress array is left as it was before the call.
     pub fn try_extend(&mut self, index: usize, start: usize, end: usize) -> Result<(), ArrowError> {
+        let lengths = self.data.lengths();
+        if self.data.child_data.is_empty() {
+            let result = self.try_extend_inner(index, start, end);
+            if result.is_err() {
+                self.data.restore(lengths);
+            }
+            return result;
+        }
+
+        // Children may already have been extended when the error happens.
+        let mut checkpoint = mem::take(&mut self.checkpoint);
+        checkpoint.clear();
+        self.data.checkpoint_children(&mut checkpoint);
+        let result = self.try_extend_inner(index, start, end);
+        if result.is_err() {
+            self.data.restore(lengths);
+            self.data.rollback_children(&mut checkpoint.iter().copied());
+        }
+        self.checkpoint = checkpoint;
+        result
+    }
+
+    /// [`Self::try_extend`] without the rollback, for extending children: the
+    /// rollback of the top level array already covers them.
+    fn try_extend_inner(
+        &mut self,
+        index: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<(), ArrowError> {
         let Some(array_len) = self.arrays.get(index).map(|array| array.len()) else {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "Source array index {index} is out of bounds: there are {} source arrays",
@@ -869,17 +966,7 @@ impl<'a> MutableArrayData<'a> {
 
         let len = end - start;
         (self.extend_null_bits[index])(&mut self.data, start, len);
-        // Snapshot buffer lengths before attempting the extend so we can roll
-        // back to a consistent state if it fails.
-        let buf1_len = self.data.buffer1.len();
-        let buf2_len = self.data.buffer2.len();
-        if let Err(e) = (self.extend_values[index])(&mut self.data, index, start, len) {
-            // Restore buffers to their pre-call lengths so the array remains
-            // in a valid state for the caller to inspect or retry.
-            self.data.buffer1.truncate(buf1_len);
-            self.data.buffer2.truncate(buf2_len);
-            return Err(e);
-        }
+        (self.extend_values[index])(&mut self.data, index, start, len)?;
         self.data.len += len;
         Ok(())
     }
@@ -1113,6 +1200,100 @@ mod test {
         )
         .unwrap_err();
         assert!(matches!(err, ArrowError::MemoryError(_)));
+    }
+
+    #[test]
+    fn test_try_extend_error_rolls_back_children() {
+        fn int32(values: Vec<i32>) -> ArrayData {
+            ArrayData::try_new(
+                DataType::Int32,
+                values.len(),
+                None,
+                0,
+                vec![Buffer::from_vec(values)],
+                vec![],
+            )
+            .unwrap()
+        }
+        fn boolean(value: bool, len: usize) -> ArrayData {
+            let bits = MutableBuffer::new_null(len).with_bitset(bit_util::ceil(len, 8), value);
+            ArrayData::try_new(DataType::Boolean, len, None, 0, vec![bits.into()], vec![]).unwrap()
+        }
+        let list_type = DataType::new_list(DataType::Int32, false);
+        // `len` lists of one value each.
+        let list = |value: i32, len: usize| {
+            let offsets = Buffer::from_vec((0..=len as i32).collect::<Vec<_>>());
+            let values = int32(vec![value; len]);
+            ArrayData::try_new(list_type.clone(), len, None, 0, vec![offsets], vec![values])
+                .unwrap()
+        };
+        let ree_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int32, true)),
+        );
+        // A single run of `len` rows, so extending it twice overflows the i16 run ends.
+        let ree = |len: i16| {
+            let run_ends = ArrayData::try_new(
+                DataType::Int16,
+                1,
+                None,
+                0,
+                vec![Buffer::from_vec(vec![len])],
+                vec![],
+            )
+            .unwrap();
+            ArrayData::try_new(
+                ree_type.clone(),
+                len as usize,
+                None,
+                0,
+                vec![],
+                vec![run_ends, int32(vec![9])],
+            )
+            .unwrap()
+        };
+        // `a`, `c` and `l` are extended before `b` overflows.
+        let struct_type = DataType::Struct(
+            vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("c", DataType::Boolean, false),
+                Field::new("l", list_type.clone(), false),
+                Field::new("b", ree_type.clone(), false),
+            ]
+            .into(),
+        );
+        let to_struct = |len: usize, a: i32, c: bool, b: ArrayData, nulls: Buffer| {
+            let children = vec![int32(vec![a; len]), boolean(c, len), list(a, len), b];
+            ArrayData::try_new(struct_type.clone(), len, Some(nulls), 0, vec![], children).unwrap()
+        };
+        // Not a multiple of 8, so the failed extend sets bits in a byte that is kept.
+        // The second row is null.
+        let mut nulls = vec![0xFFu8; bit_util::ceil(30_003, 8)];
+        nulls[0] = 0xFD;
+        *nulls.last_mut().unwrap() = 0x07;
+        let big = to_struct(30_003, 1, true, ree(30_003), Buffer::from_vec(nulls));
+        let small = to_struct(1, 5, false, ree(1), Buffer::from_vec(vec![0u8]));
+
+        let mut mutable = MutableArrayData::new(vec![&big, &small], false, 0);
+        mutable.try_extend(0, 0, 30_003).unwrap();
+        mutable.try_extend(0, 0, 30_003).unwrap_err();
+        mutable.try_extend(1, 0, 1).unwrap();
+
+        let result = mutable.freeze();
+        result.validate_full().unwrap();
+        assert_eq!(result.len(), 30_004);
+        assert_eq!(result.null_count(), 2);
+        assert!(result.nulls().unwrap().is_null(30_003));
+        let a = &result.child_data()[0];
+        assert_eq!(a.len(), 30_004);
+        assert_eq!(a.buffer::<i32>(0)[30_003], 5);
+        let c = &result.child_data()[1];
+        assert!(!bit_util::get_bit(c.buffers()[0].as_slice(), 30_003));
+        let l = &result.child_data()[2];
+        assert_eq!(l.len(), 30_004);
+        assert_eq!(l.child_data()[0].len(), 30_004);
+        assert_eq!(l.child_data()[0].buffer::<i32>(0)[30_003], 5);
+        assert_eq!(result.child_data()[3].len(), 30_004);
     }
 
     #[test]
