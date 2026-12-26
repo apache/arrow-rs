@@ -590,8 +590,8 @@ mod test {
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow::compute::{CastOptions, cast};
     use arrow::datatypes::DataType::{Int16, Int32, Int64};
-    use arrow::datatypes::Int64Type;
     use arrow::datatypes::i256;
+    use arrow::datatypes::{Decimal32Type, Decimal128Type, Int64Type};
     use arrow::util::display::FormatOptions;
     use arrow_schema::ArrowError;
     use arrow_schema::DataType::{Boolean, Float32, Float64, Int8};
@@ -4163,6 +4163,85 @@ mod test {
             assert!(err.to_string().contains(&format!(
                 "Failed to cast to Decimal32(precision=2, scale=2) from variant {kind}"
             )));
+        }
+    }
+
+    #[test]
+    fn get_decimal_from_integer_checks_precision() {
+        for (value, data_type) in [
+            (Variant::Int8(100), DataType::Decimal32(2, 0)),
+            (Variant::Int16(10_000), DataType::Decimal32(4, 0)),
+            (Variant::Int32(1_000_000_000), DataType::Decimal32(9, 0)),
+            (Variant::Int32(i32::MIN), DataType::Decimal128(9, 0)),
+            (Variant::Int64(10_i64.pow(18)), DataType::Decimal64(18, 0)),
+            (Variant::Int64(i64::MIN), DataType::Decimal256(18, 0)),
+            // Scaling up overflows i128
+            (
+                Variant::Int64(4_000_000_000_000_000_000),
+                DataType::Decimal128(38, 20),
+            ),
+        ] {
+            let input = ArrayRef::from(VariantArray::from_iter([value.clone()]));
+            let field = FieldRef::from(Field::new("result", data_type.clone(), true));
+            let options = GetOptions::new().with_as_type(Some(field));
+
+            let result = variant_get(&input, options.clone()).unwrap();
+            assert!(result.is_null(0), "{value:?} as {data_type}");
+
+            let strict = options.with_cast_options(CastOptions {
+                safe: false,
+                ..Default::default()
+            });
+            let err = variant_get(&input, strict).unwrap_err().to_string();
+            assert!(err.contains("Failed to cast to Decimal"), "{err}");
+        }
+    }
+
+    #[test]
+    fn get_decimal_from_integer_at_precision_limit() {
+        let input = ArrayRef::from(VariantArray::from_iter([
+            Variant::Int32(i32::MIN),
+            Variant::Int64(i64::MIN),
+            Variant::Int64(i64::MAX),
+        ]));
+        let field = Field::new("result", DataType::Decimal128(38, 19), true);
+        let options = GetOptions::new().with_as_type(Some(FieldRef::from(field)));
+        let result = variant_get(&input, options).unwrap();
+        let result = result.as_primitive::<Decimal128Type>();
+
+        let scale = 10_i128.pow(19);
+        assert_eq!(
+            result.values(),
+            &[
+                i128::from(i32::MIN) * scale,
+                i128::from(i64::MIN) * scale,
+                i128::from(i64::MAX) * scale,
+            ]
+        );
+    }
+
+    /// Integers and decimals with the same value are equivalent in the Variant spec, so they
+    /// round the same way at a negative scale.
+    #[test]
+    fn get_decimal_negative_scale_rounds_integers_like_decimals() {
+        for (value, scale, expected) in [
+            (194_i64, -1, 19),
+            (199, -1, 20),
+            (-195, -1, -20),
+            (i64::MAX, -19, 1),
+        ] {
+            let decimal = VariantDecimal16::try_new(value.into(), 0).unwrap();
+            let input = ArrayRef::from(VariantArray::from_iter([
+                Variant::Int64(value),
+                Variant::from(decimal),
+            ]));
+            let field = Field::new("result", DataType::Decimal32(3, scale), true);
+            let options = GetOptions::new().with_as_type(Some(FieldRef::from(field)));
+            let result = variant_get(&input, options).unwrap();
+            let result = result.as_primitive::<Decimal32Type>();
+
+            assert_eq!(result.null_count(), 0);
+            assert_eq!(result.values(), &[expected, expected]);
         }
     }
 
