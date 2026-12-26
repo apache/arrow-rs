@@ -65,6 +65,23 @@ pub use self::r#gen::Schema::*;
 pub use self::r#gen::SparseTensor::*;
 pub use self::r#gen::Tensor::*;
 
+/// Verifies that a buffer contains a [`Message`] and returns it, like [`root_as_message`],
+/// but with the flatbuffers verifier's maximum depth set to `max_depth`.
+///
+/// The default depth limit is `64`, which roughly allows a field nested 60 levels deep
+/// through other struct fields. It protects against malicious input with an extremely
+/// deep flatbuffer structure, so only raise it for trusted data.
+pub fn root_as_message_with_max_depth(
+    buf: &[u8],
+    max_depth: usize,
+) -> Result<Message<'_>, flatbuffers::InvalidFlatbuffer> {
+    let opts = flatbuffers::VerifierOptions {
+        max_depth,
+        ..Default::default()
+    };
+    root_as_message_with_opts(&opts, buf)
+}
+
 const ARROW_MAGIC: [u8; 6] = *b"ARROW1";
 const CONTINUATION_MARKER: [u8; 4] = [0xff; 4];
 
