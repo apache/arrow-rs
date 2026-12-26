@@ -29,7 +29,6 @@ use crate::record::reader::RowIter;
 use crate::schema::types::{SchemaDescPtr, Type as SchemaType};
 use bytes::Bytes;
 use std::collections::VecDeque;
-use std::str::FromStr;
 use std::{fs::File, io::Read, path::Path, sync::Arc};
 
 impl TryFrom<File> for SerializedFileReader<File> {
@@ -57,18 +56,11 @@ impl TryFrom<String> for SerializedFileReader<File> {
     }
 }
 
+#[expect(clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for SerializedFileReader<File> {
     type Error = ParquetError;
 
     fn try_from(path: &str) -> Result<Self> {
-        Self::try_from(Path::new(&path))
-    }
-}
-
-impl FromStr for SerializedFileReader<File> {
-    type Err = ParquetError;
-
-    fn from_str(path: &str) -> Result<Self> {
         Self::try_from(Path::new(&path))
     }
 }
