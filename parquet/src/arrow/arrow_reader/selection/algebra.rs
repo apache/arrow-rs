@@ -773,6 +773,63 @@ mod tests {
         }
     }
 
+    /// Runs of set and clear bits with lengths uniform in `1..=2 * mean`.
+    fn runs(rng: &mut StdRng, len: usize, mean: usize) -> Vec<bool> {
+        let mut bits = Vec::with_capacity(len);
+        let mut value = rng.random_bool(0.5);
+        while bits.len() < len {
+            let run = rng.random_range(1..=2 * mean).min(len - bits.len());
+            bits.extend(std::iter::repeat_n(value, run));
+            value = !value;
+        }
+        bits
+    }
+
+    #[test]
+    fn test_dense_mask_and_then_mask_shapes() {
+        let mut rng = StdRng::seed_from_u64(0x2b1f_d3c4_9a07_e615);
+
+        for len in [1, 63, 64, 65, 200, 8192, 8195] {
+            for outer_shape in 0..4 {
+                for inner_shape in 0..3 {
+                    let outer_offset = rng.random_range(0..70);
+                    let mut outer: Vec<bool> = match outer_shape {
+                        0 => (0..len).map(|_| rng.random_bool(0.8)).collect(),
+                        1 => runs(&mut rng, len, 300),
+                        2 => vec![true; len],
+                        _ => (0..len).map(|_| rng.random_bool(0.02)).collect(),
+                    };
+                    outer.splice(0..0, (0..outer_offset).map(|_| rng.random_bool(0.5)));
+                    let outer = BooleanBuffer::from(outer).slice(outer_offset, len);
+
+                    // Bits around the inner slice are random, so a read past either end shows.
+                    let inner_len = outer.count_set_bits();
+                    let inner_offset = rng.random_range(0..70);
+                    let mut inner: Vec<bool> = match inner_shape {
+                        0 => (0..inner_len).map(|_| rng.random_bool(0.5)).collect(),
+                        1 => runs(&mut rng, inner_len, 100),
+                        _ => vec![rng.random_bool(0.5); inner_len],
+                    };
+                    inner.splice(0..0, (0..inner_offset).map(|_| rng.random_bool(0.5)));
+                    inner.extend((0..rng.random_range(0..200)).map(|_| rng.random_bool(0.5)));
+                    let inner = BooleanBuffer::from(inner).slice(inner_offset, inner_len);
+
+                    let mut inner_values = inner.iter();
+                    let expected = BooleanBuffer::from_iter(
+                        outer
+                            .iter()
+                            .map(|selected| selected && inner_values.next().unwrap()),
+                    );
+                    assert_eq!(
+                        and_then_dense_masks(&outer, &inner),
+                        expected,
+                        "len {len} outer shape {outer_shape} inner shape {inner_shape}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_dense_mask_and_then_policy() {
         let len = 8192;
