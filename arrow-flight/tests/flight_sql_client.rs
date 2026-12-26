@@ -9,6 +9,7 @@ use crate::common::server::TestFlightServer;
 use crate::common::utils::make_primitive_batch;
 
 use arrow_array::RecordBatch;
+use arrow_flight::close_session_result::Status as CloseSessionStatus;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -22,8 +23,8 @@ use arrow_flight::sql::{
 };
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus,
-    FlightClient, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
-    RenewFlightEndpointRequest, Ticket,
+    CloseSessionRequest, CloseSessionResult, Empty, FlightClient, FlightData, FlightDescriptor,
+    FlightEndpoint, FlightInfo, RenewFlightEndpointRequest, Ticket,
 };
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
@@ -185,6 +186,131 @@ async fn test_list_actions_appends_custom_actions() {
     for name in ["CancelFlightInfo", "RenewFlightEndpoint"] {
         assert!(builtins.iter().any(|a| a.r#type == name));
     }
+}
+
+#[tokio::test]
+async fn test_close_session_statuses() {
+    let test_server = TestFlightServer::new();
+    let fixture = TestFixture::new(test_server.service()).await;
+    let mut client = FlightSqlServiceClient::new(fixture.channel().await);
+
+    for status in [
+        CloseSessionStatus::Unspecified,
+        CloseSessionStatus::Closed,
+        CloseSessionStatus::Closing,
+        CloseSessionStatus::NotCloseable,
+    ] {
+        let response = CloseSessionResult {
+            status: status as i32,
+        };
+        test_server.set_do_action_response(vec![Ok(arrow_flight::Result::new(
+            response.encode_to_vec(),
+        ))]);
+        assert_eq!(client.close().await.unwrap(), response);
+    }
+
+    let unknown_status = 99;
+    let response = CloseSessionResult {
+        status: unknown_status,
+    };
+    test_server.set_do_action_response(vec![Ok(arrow_flight::Result::new(
+        response.encode_to_vec(),
+    ))]);
+    assert_eq!(client.close().await.unwrap().status, unknown_status);
+    fixture.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn test_close_session_errors() {
+    let test_server = TestFlightServer::new();
+    let fixture = TestFixture::new(test_server.service()).await;
+    let mut client = FlightSqlServiceClient::new(fixture.channel().await);
+
+    test_server.set_do_action_response(vec![]);
+    assert!(matches!(
+        client.close().await,
+        Err(FlightError::ProtocolError(_))
+    ));
+
+    test_server.set_do_action_response(vec![Ok(arrow_flight::Result::new(vec![0xff]))]);
+    assert!(matches!(
+        client.close().await,
+        Err(FlightError::DecodeError(_))
+    ));
+
+    let closed = CloseSessionResult {
+        status: CloseSessionStatus::Closed as i32,
+    };
+    test_server.set_do_action_response(vec![
+        Ok(arrow_flight::Result::new(closed.encode_to_vec())),
+        Err(Status::not_found("Session not found")),
+    ]);
+    let err = client.close().await.unwrap_err();
+    assert!(matches!(err, FlightError::Tonic(status) if status.code() == tonic::Code::NotFound));
+    fixture.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn test_close_session_sql_server() {
+    let test_server = FlightSqlServiceImpl::new();
+    let cookie = "arrow_flight_session_id=test-session";
+    test_server.sessions.lock().await.insert(cookie.into());
+    let fixture = TestFixture::new(test_server.service()).await;
+    let mut client = FlightSqlServiceClient::new(fixture.channel().await);
+    client.set_header("cookie", cookie);
+    client.set_token("test-token".into());
+
+    let actions: Vec<_> = client
+        .inner_mut()
+        .list_actions(Empty {})
+        .await
+        .unwrap()
+        .into_inner()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(actions.iter().any(|action| action.r#type == "CloseSession"));
+
+    let err = client
+        .do_action(Action::new("CloseSession", vec![0xff]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FlightError::Tonic(status) if status.code() == tonic::Code::InvalidArgument)
+    );
+    assert!(test_server.sessions.lock().await.contains(cookie));
+
+    assert_eq!(
+        client.close().await.unwrap().status(),
+        CloseSessionStatus::Closed
+    );
+    assert!(test_server.sessions.lock().await.is_empty());
+
+    let err = client.close().await.unwrap_err();
+    assert!(matches!(err, FlightError::Tonic(status) if status.code() == tonic::Code::NotFound));
+    fixture.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn test_close_session_unimplemented() {
+    struct DefaultService;
+
+    #[tonic::async_trait]
+    impl FlightSqlService for DefaultService {
+        type FlightService = Self;
+    }
+
+    let err = arrow_flight::flight_service_server::FlightService::do_action(
+        &DefaultService,
+        Request::new(Action::new(
+            "CloseSession",
+            CloseSessionRequest {}.encode_to_vec(),
+        )),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
 }
 
 #[tokio::test]
@@ -369,6 +495,7 @@ fn make_ingest_command() -> CommandStatementIngest {
 
 #[derive(Clone)]
 pub struct FlightSqlServiceImpl {
+    sessions: Arc<Mutex<HashSet<String>>>,
     transactions: Arc<Mutex<HashSet<String>>>,
     ingested_batches: Arc<Mutex<Vec<RecordBatch>>>,
 }
@@ -376,6 +503,7 @@ pub struct FlightSqlServiceImpl {
 impl FlightSqlServiceImpl {
     pub fn new() -> Self {
         Self {
+            sessions: Arc::new(Mutex::new(HashSet::new())),
             transactions: Arc::new(Mutex::new(HashSet::new())),
             ingested_batches: Arc::new(Mutex::new(Vec::new())),
         }
@@ -431,6 +559,29 @@ impl FlightSqlService for FlightSqlServiceImpl {
             seconds: 42,
             nanos: 0,
         }))
+    }
+
+    async fn do_action_close_session(
+        &self,
+        _query: CloseSessionRequest,
+        request: Request<Action>,
+    ) -> Result<CloseSessionResult, Status> {
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer test-token"
+        );
+        let cookie = request
+            .metadata()
+            .get("cookie")
+            .ok_or_else(|| Status::invalid_argument("Missing session cookie"))?
+            .to_str()
+            .map_err(|_| Status::invalid_argument("Invalid session cookie"))?;
+        if !self.sessions.lock().await.remove(cookie) {
+            return Err(Status::not_found("Session not found"));
+        }
+        Ok(CloseSessionResult {
+            status: CloseSessionStatus::Closed as i32,
+        })
     }
 
     async fn do_action_begin_transaction(
