@@ -133,16 +133,68 @@ pub type OnCloseRowGroup<'a, W> = Box<
 /// tracking the location of file structures such as row groups and column
 /// chunks, and writing the metadata and file footer.
 ///
-/// Data is written to row groups using  [`SerializedRowGroupWriter`] and
+/// Data is written to row groups using [`SerializedRowGroupWriter`] and
 /// columns using [`SerializedColumnWriter`]. The `SerializedFileWriter` tracks
 /// where all the data is written, and assembles the final file metadata.
 ///
-/// The main workflow should be as following:
+/// The main workflow should be as follows:
 /// - Create file writer, this will open a new file and potentially write some metadata.
 /// - Request a new row group writer by calling `next_row_group`.
-/// - Once finished writing row group, close row group writer by calling `close`
+/// - Once finished writing row group, close row group writer by calling `close`.
 /// - Write subsequent row groups, if necessary.
 /// - After all row groups have been written, close the file writer using `close` method.
+///
+/// # Example
+///
+/// Writing a file with a required `id` column and a mostly-null `score` column:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use parquet::data_type::Int32Type;
+/// # use parquet::file::properties::WriterProperties;
+/// # use parquet::file::reader::{FileReader, SerializedFileReader};
+/// # use parquet::file::writer::SerializedFileWriter;
+/// # use parquet::schema::parser::parse_message_type;
+/// let schema = Arc::new(parse_message_type(
+///     "message example {
+///         REQUIRED INT32 id;
+///         OPTIONAL INT32 score;
+///     }",
+/// )?);
+/// let props = Arc::new(WriterProperties::builder().build());
+///
+/// let mut buffer = Vec::new();
+/// let mut writer = SerializedFileWriter::new(&mut buffer, schema, props)?;
+/// let mut row_group = writer.next_row_group()?;
+///
+/// // Columns are written in schema order. `id` is required, so it has no
+/// // definition levels: one value per row.
+/// let ids: Vec<i32> = (0..1000).collect();
+/// let mut column = row_group.next_column()?.unwrap();
+/// column.typed::<Int32Type>().write_batch(&ids, None, None)?;
+/// column.close()?;
+///
+/// // `score` is optional, so each row has a definition level: 1 if the value
+/// // is present, 0 if it is null. Only present values are passed in `values`.
+/// let mut column = row_group.next_column()?.unwrap();
+/// let scores = column.typed::<Int32Type>();
+/// // Rows 0-2: [10, null, 30]
+/// scores.write_batch(&[10, 30], Some(&[1, 0, 1]), None)?;
+/// // Rows 3-999: all null. A run of rows with the same definition level can
+/// // be written without building a definition level buffer.
+/// scores.write_batch_with_uniform_def_level(&[], 0, 997, None, None, None)?;
+/// column.close()?;
+///
+/// row_group.close()?;
+/// writer.close()?;
+///
+/// let reader = SerializedFileReader::new(bytes::Bytes::from(buffer))?;
+/// let metadata = reader.metadata();
+/// assert_eq!(metadata.file_metadata().num_rows(), 1000);
+/// let score_stats = metadata.row_group(0).column(1).statistics().unwrap();
+/// assert_eq!(score_stats.null_count_opt(), Some(998));
+/// # Ok::<(), parquet::errors::ParquetError>(())
+/// ```
 pub struct SerializedFileWriter<W: Write> {
     buf: TrackedWrite<W>,
     descr: SchemaDescPtr,
