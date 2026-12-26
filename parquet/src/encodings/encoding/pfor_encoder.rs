@@ -92,12 +92,10 @@ pub struct PforEncoder<T: DataType> {
     scratch: VectorScratch<T::T>,
     /// Elements per vector.
     vector_size: usize,
-    /// Whether the planner may difference a vector.
-    delta_enabled: bool,
+    /// Configured delta encoding mode.
+    delta_mode: PforDeltaMode,
     /// Whether every vector is differenced, whatever the cost model says.
     force_delta: bool,
-    /// Whether delta vectors of 1024 four-byte values are stored in FL_ORDER.
-    fastlanes_delta_enabled: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -134,9 +132,8 @@ where
                 exception_values: Vec::new(),
             },
             vector_size: DEFAULT_VECTOR_SIZE,
-            delta_enabled: options.delta_mode() != PforDeltaMode::Disabled,
+            delta_mode: options.delta_mode(),
             force_delta: false,
-            fastlanes_delta_enabled: options.delta_mode() == PforDeltaMode::FastLanes,
             _phantom: PhantomData,
         };
         encoder.packing_mode = encoder.requested_packing_mode();
@@ -159,8 +156,7 @@ where
     /// the same setting, so it cannot change once values have been put.
     pub fn with_delta_mode(mut self, delta_mode: PforDeltaMode) -> Result<Self> {
         self.check_nothing_buffered("delta mode")?;
-        self.delta_enabled = delta_mode != PforDeltaMode::Disabled;
-        self.fastlanes_delta_enabled = delta_mode == PforDeltaMode::FastLanes;
+        self.delta_mode = delta_mode;
         self.packing_mode = self.requested_packing_mode();
         Ok(self)
     }
@@ -196,8 +192,7 @@ where
     /// FastLanes delta is declared only when a vector of the page could be stored in FL_ORDER.
     /// Any other page is declared sequential, so a reader without FastLanes delta can read it.
     fn requested_packing_mode(&self) -> u8 {
-        if self.fastlanes_delta_enabled
-            && self.delta_enabled
+        if self.delta_mode == PforDeltaMode::FastLanes
             && page_can_use_fastlanes(T::T::BYTE_WIDTH, self.vector_size)
         {
             PACKING_MODE_FASTLANES_DELTA
@@ -237,7 +232,7 @@ where
         let plan = choose_vector_plan(
             values,
             deltas,
-            self.delta_enabled,
+            self.delta_mode != PforDeltaMode::Disabled,
             self.force_delta,
             extra_delta_bits,
         );
@@ -246,12 +241,11 @@ where
         // A vector in FL_ORDER holds its differences permuted so that every lane carries a run of
         // 32 consecutive values.
         if use_fl_order {
-            let differences: [u32; BLOCK_SIZE] =
-                std::array::from_fn(|i| deltas[i].to_bits() as u32);
-            let mut grid = [0u32; BLOCK_SIZE];
-            transpose(&differences, &mut grid);
-            fastlanes_grid.clear();
-            fastlanes_grid.extend(grid.iter().map(|&d| T::T::from_bits(u64::from(d))));
+            fastlanes_grid.resize(BLOCK_SIZE, T::T::default());
+            transpose(
+                deltas[..BLOCK_SIZE].try_into().unwrap(),
+                fastlanes_grid.as_mut_slice().try_into().unwrap(),
+            );
         }
         let source: &[T::T] = if use_fl_order {
             &fastlanes_grid[..]

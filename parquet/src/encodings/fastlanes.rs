@@ -97,7 +97,11 @@ fn unpack<const BIT_WIDTH: u32>(packed: &[u8], grid: &mut [u32; BLOCK_SIZE], fra
 
 /// Call `$f::<bit_width>` for a runtime `bit_width`, so that every shift and mask is a constant.
 macro_rules! dispatch {
-    ($bit_width:expr, $f:ident, $args:tt, [$($n:literal)*]) => {
+    ($bit_width:expr, $f:ident, $args:tt) => {
+        dispatch!(@inner $bit_width, $f, $args,
+            [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32])
+    };
+    (@inner $bit_width:expr, $f:ident, $args:tt, [$($n:literal)*]) => {
         match $bit_width {
             $($n => $f::<$n> $args,)*
             _ => unreachable!("bit width {} outside the container", $bit_width),
@@ -109,8 +113,7 @@ macro_rules! dispatch {
 /// payload bytes to `out`.
 pub(crate) fn pack_block(bit_width: u8, input: &[u32; BLOCK_SIZE], out: &mut Vec<u8>) {
     let mut words = [0u32; BLOCK_SIZE];
-    dispatch!(bit_width, pack, (input, &mut words),
-        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32]);
+    dispatch!(bit_width, pack, (input, &mut words));
     for word in &words[..bit_width as usize * LANES] {
         out.extend_from_slice(&word.to_le_bytes());
     }
@@ -119,8 +122,7 @@ pub(crate) fn pack_block(bit_width: u8, input: &[u32; BLOCK_SIZE], out: &mut Vec
 /// Unpack 1024 values of `bit_width` bits, `1 <= bit_width <= 32`, from `packed`, which holds at
 /// least `128 * bit_width` bytes, adding `frame` to each.
 pub(crate) fn unpack_block(bit_width: u8, packed: &[u8], grid: &mut [u32; BLOCK_SIZE], frame: u32) {
-    dispatch!(bit_width, unpack, (packed, grid, frame),
-        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32]);
+    dispatch!(bit_width, unpack, (packed, grid, frame));
 }
 
 /// FastLanes' order table, as the paper gives it.
@@ -166,7 +168,7 @@ const _: () = {
 };
 
 /// File order to FL_ORDER, `grid[p] = input[file_index(p)]`.
-pub(crate) fn transpose(input: &[u32; BLOCK_SIZE], grid: &mut [u32; BLOCK_SIZE]) {
+pub(crate) fn transpose<T: Copy>(input: &[T; BLOCK_SIZE], grid: &mut [T; BLOCK_SIZE]) {
     for (p, slot) in grid.iter_mut().enumerate() {
         *slot = input[file_index(p)];
     }
