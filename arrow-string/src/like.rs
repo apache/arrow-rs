@@ -476,7 +476,7 @@ fn op_scalar<'a, T: StringArrayType<'a>>(
 ) -> Result<BooleanArray, ArrowError> {
     let r = match op {
         Op::Like(neg) => Predicate::like(r)?.evaluate_array(l, neg),
-        Op::ILike(neg) => Predicate::ilike(r, l.is_ascii())?.evaluate_array(l, neg),
+        Op::ILike(neg) => Predicate::ilike(r, || l.is_ascii())?.evaluate_array(l, neg),
         Op::Contains => Predicate::contains(r).evaluate_array(l, false),
         Op::EqIgnoreAsciiCase => Predicate::IEqAscii(r).evaluate_array(l, false),
         Op::StartsWith => Predicate::StartsWith(r).evaluate_array(l, false),
@@ -511,7 +511,7 @@ fn op_binary<'a>(
 ) -> Result<BooleanArray, ArrowError> {
     match op {
         Op::Like(neg) => binary_predicate(l, r, neg, Predicate::like),
-        Op::ILike(neg) => binary_predicate(l, r, neg, |s| Predicate::ilike(s, false)),
+        Op::ILike(neg) => binary_predicate(l, r, neg, |s| Predicate::ilike(s, || false)),
         Op::Contains => Ok(l.zip(r).map(|(l, r)| Some(str_contains(l?, r?))).collect()),
         Op::EqIgnoreAsciiCase => Ok(l
             .zip(r)
@@ -859,6 +859,94 @@ mod tests {
             None,
             None,
             Some(false),
+            Some(true),
+        ]
+    );
+
+    test_utf8_scalar!(
+        test_utf8_array_ilike_scalar_ordered_literals,
+        vec![
+            Some("ABxxB"),
+            Some("aBaBa"),
+            Some("A\na B"),
+            None,
+            Some("B"),
+            Some("AéB"),
+        ],
+        "%a%b",
+        ilike,
+        vec![
+            Some(true),
+            Some(false),
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+        ]
+    );
+
+    test_utf8_scalar!(
+        test_utf8_array_nilike_scalar_ordered_literals,
+        vec![Some("ABAaba"), Some("abABA"), None, Some("aBa\nAbA")],
+        "%aba%aba%",
+        nilike,
+        vec![Some(false), Some(true), None, Some(false)]
+    );
+
+    test_utf8_scalar!(
+        test_utf8_array_ilike_scalar_unicode_case_fold_specials,
+        vec![
+            Some("temp \u{212a} value"),
+            Some("\u{017f}pecial reque\u{017f}ts"),
+            Some("SPECIAL REQUESTS"),
+            Some("plain"),
+            None,
+        ],
+        "%special%requests%",
+        ilike,
+        vec![Some(false), Some(true), Some(true), Some(false), None]
+    );
+
+    test_utf8!(
+        test_utf8_array_ilike_ordered_literals,
+        vec![
+            Some("XXaByY"),
+            Some("ACB"),
+            Some("A--b--C"),
+            Some("AbAbA"),
+            Some("ABaAbA"),
+            Some("A\nb"),
+            Some("abXXB"),
+            None,
+            Some("aB"),
+            Some("temp \u{212a} value"),
+            Some("\u{017f}pecial reque\u{017f}ts"),
+        ],
+        vec![
+            Some("%a%b%"),
+            Some("%a%b%c%"),
+            Some("a%b%c"),
+            Some("%aba%aba%"),
+            Some("%aba%aba%"),
+            Some("a%%b"),
+            Some("%a%b"),
+            Some("%a%b%"),
+            None,
+            Some("%k%"),
+            Some("%special%requests%"),
+        ],
+        ilike,
+        vec![
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            None,
+            Some(true),
             Some(true),
         ]
     );
