@@ -4293,3 +4293,20 @@ fn test_cast_decimal_to_float_keeps_digits_beyond_declared_precision() {
         );
     }
 }
+
+// The longest text a decimal can have. The fallback division gives a different
+// float for it, so this fails if the text doesn't fit its buffer.
+#[test]
+fn test_single_decimal_to_float_lossy_longest_decimal() {
+    let as_float = |x: i256| x.to_f64().unwrap();
+    let (x, scale) = (i256::MIN, i8::MAX);
+    let text = Decimal256Type::format_decimal(x, u8::MAX, scale);
+    assert_eq!(
+        single_decimal_to_float_lossy::<Decimal256Type, _>(&as_float, x, scale.into()),
+        text.parse::<f64>().unwrap()
+    );
+    assert_eq!(
+        single_decimal_to_f32_lossy::<Decimal256Type, _>(&as_float, x, scale.into()),
+        text.parse::<f32>().unwrap()
+    );
+}
