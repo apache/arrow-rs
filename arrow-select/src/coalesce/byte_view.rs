@@ -130,26 +130,27 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
         // `FilterPredicate` yields `selected_count` rows, and capacity was
         // reserved above.
         unsafe {
-            let mut out = self.views.spare_capacity_mut().as_mut_ptr().cast::<u128>();
+            let out = self.views.spare_capacity_mut();
 
             match filter.selection() {
                 FilterSelection::None => {}
                 FilterSelection::All { .. } => {
-                    std::ptr::copy_nonoverlapping(views.as_ptr(), out, selected_count);
+                    out.get_unchecked_mut(..selected_count)
+                        .write_copy_of_slice(views.get_unchecked(..selected_count));
                     written = selected_count;
                 }
                 FilterSelection::Slices(slices) => {
                     slices.for_each(|(start, end)| {
                         let len = end - start;
-                        std::ptr::copy_nonoverlapping(views.as_ptr().add(start), out, len);
-                        out = out.add(len);
+                        out.get_unchecked_mut(written..written + len)
+                            .write_copy_of_slice(views.get_unchecked(start..end));
                         written += len;
                     });
                 }
                 FilterSelection::Indices(indices) => {
                     indices.for_each(|idx| {
-                        out.write(*views.get_unchecked(idx));
-                        out = out.add(1);
+                        out.get_unchecked_mut(written)
+                            .write(*views.get_unchecked(idx));
                         written += 1;
                     });
                 }
