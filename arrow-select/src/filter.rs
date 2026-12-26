@@ -162,6 +162,9 @@ pub fn prep_null_mask_filter(filter: &BooleanArray) -> BooleanArray {
 /// Returns a filtered `values` [`Array`] where the corresponding elements of
 /// `predicate` are `true`.
 ///
+/// If the selected rows form a single contiguous range, the result shares the
+/// input data buffers.
+///
 /// `predicate` may be shorter than `values`. Rows beyond the end of `predicate`
 /// are not selected.
 ///
@@ -210,6 +213,9 @@ pub fn filter(values: &dyn Array, predicate: &BooleanArray) -> Result<ArrayRef, 
 
 /// Returns a filtered [RecordBatch] where the corresponding elements of
 /// `predicate` are true.
+///
+/// If the selected rows form a single contiguous range, the columns in the
+/// result share the input data buffers.
 ///
 /// This is the equivalent of calling [filter] on each column of the [RecordBatch].
 ///
@@ -337,7 +343,7 @@ impl FilterBuilder {
     /// Construct the final `FilterPredicate`
     pub fn build(self) -> FilterPredicate {
         let count = self.count.unwrap_or_else(|| self.filter.true_count());
-        let mut strategy = IterationStrategy::default_strategy(self.filter.len(), count);
+        let mut strategy = IterationStrategy::default_strategy(self.filter.values(), count);
         if self.optimize {
             match strategy {
                 IterationStrategy::SlicesIterator => {
@@ -371,22 +377,28 @@ enum IterationStrategy {
     Indices(Vec<usize>),
     /// A precomputed array of ranges
     Slices(Vec<(usize, usize)>),
-    /// Select all rows
-    All,
+    /// Select a single range `[start, end)` as a zero-copy slice
+    Slice((usize, usize)),
     /// Select no rows
     None,
 }
 
 impl IterationStrategy {
-    /// The default [`IterationStrategy`] for a filter of length `filter_length`
-    /// and selecting `filter_count` rows
-    fn default_strategy(filter_length: usize, filter_count: usize) -> Self {
-        if filter_length == 0 || filter_count == 0 {
+    /// Choose a strategy for a null-free filter with a known selected row count.
+    fn default_strategy(filter: &BooleanBuffer, filter_count: usize) -> Self {
+        if filter_count == 0 {
             return IterationStrategy::None;
         }
 
+        let filter_length = filter.len();
         if filter_count == filter_length {
-            return IterationStrategy::All;
+            return IterationStrategy::Slice((0, filter_length));
+        }
+
+        if let Some((start, end)) = filter.set_slices().next()
+            && end - start == filter_count
+        {
+            return IterationStrategy::Slice((start, end));
         }
 
         // Compute the selectivity of the predicate by dividing the number of true
@@ -544,7 +556,12 @@ impl FilterPredicate {
     pub(crate) fn selection(&self) -> FilterSelection<'_> {
         match &self.strategy {
             IterationStrategy::None => FilterSelection::None,
-            IterationStrategy::All => FilterSelection::All { len: self.count },
+            IterationStrategy::Slice((0, end)) if *end == self.filter.len() => {
+                FilterSelection::All { len: *end }
+            }
+            IterationStrategy::Slice(slice) => FilterSelection::Slices(
+                FilterIterator::Materialized(std::slice::from_ref(slice).iter().copied()),
+            ),
             IterationStrategy::Slices(slices) => {
                 FilterSelection::Slices(FilterIterator::Materialized(slices.iter().copied()))
             }
@@ -598,8 +615,8 @@ impl FilterPredicate {
         assert!(nulls.len() >= self.filter.len());
         match self.strategy {
             IterationStrategy::None => return None,
-            IterationStrategy::All => {
-                let nulls = nulls.slice(0, self.count);
+            IterationStrategy::Slice((start, end)) => {
+                let nulls = nulls.slice(start, end - start);
                 return (nulls.null_count() != 0).then_some(nulls);
             }
             _ => {}
@@ -635,7 +652,7 @@ fn filter_array(values: &dyn Array, predicate: &FilterPredicate) -> Result<Array
 
     match predicate.strategy {
         IterationStrategy::None => Ok(new_empty_array(values.data_type())),
-        IterationStrategy::All => Ok(values.slice(0, predicate.count)),
+        IterationStrategy::Slice((start, end)) => Ok(values.slice(start, end - start)),
         // actually filter
         _ => downcast_primitive_array! {
             values => Ok(Arc::new(filter_primitive(values, predicate))),
@@ -828,7 +845,7 @@ fn filter_bits_strategy(buffer: &BooleanBuffer, predicate: &FilterPredicate) -> 
             }
             builder.into()
         }
-        IterationStrategy::All | IterationStrategy::None => unreachable!(),
+        IterationStrategy::Slice(_) | IterationStrategy::None => unreachable!(),
     }
 }
 
@@ -974,7 +991,7 @@ pub(crate) fn filter_native<T: ArrowNativeType>(
             let iter = indices.iter().map(|x| unsafe { *values.get_unchecked(*x) });
             iter.collect::<Vec<_>>().into()
         }
-        IterationStrategy::All | IterationStrategy::None => unreachable!(),
+        IterationStrategy::Slice(_) | IterationStrategy::None => unreachable!(),
     }
 }
 
@@ -1122,7 +1139,7 @@ where
             filter.extend_offsets_idx(indices.iter().copied());
             filter.extend_idx(indices.iter().copied())
         }
-        IterationStrategy::All | IterationStrategy::None => unreachable!(),
+        IterationStrategy::Slice(_) | IterationStrategy::None => unreachable!(),
     }
 
     // SAFETY: `dst_offsets` starts at `[0]` and only grows by the running
@@ -1230,7 +1247,7 @@ fn filter_fixed_size_binary(
             indices.iter().copied(),
             predicate.count,
         )?,
-        IterationStrategy::All | IterationStrategy::None => unreachable!(),
+        IterationStrategy::Slice(_) | IterationStrategy::None => unreachable!(),
     };
 
     let nulls = predicate.filter_nulls(array.nulls());
@@ -1361,6 +1378,10 @@ mod tests {
             vec![false; 6],
             vec![true, false, false, false, false, false],
             vec![true, true, true, true, true, false],
+            vec![false, true, true, false, false, false],
+            vec![false, false, true, false, false, false],
+            vec![true, false, true, false, true, false],
+            vec![true, true, true, false, true, true],
         ];
         for offset in [0, 3, 9] {
             let mut validity = vec![false; offset];
@@ -1754,8 +1775,8 @@ mod tests {
     const NULLS_LEN: usize = 200;
     // The first row of the first two words, and the last row of the partial one
     const NULL_ROWS: [usize; 3] = [0, 64, 199];
-    // A valid row in the partial trailing word
-    const SPARSE_ROW: usize = 192;
+    // Two separated valid rows in the partial trailing word
+    const SPARSE_ROWS: [usize; 2] = [192, 194];
 
     // Sliced at offset 1 so the null bits start off a byte boundary
     fn nullable_values() -> Int32Array {
@@ -1776,7 +1797,7 @@ mod tests {
                 .map(|i| i % 2 == 1 && nulls.is_valid(i))
                 .collect(),
             // Under one row per word, so the optimized predicate probes its indices
-            (0..NULLS_LEN).map(|i| i == SPARSE_ROW).collect(),
+            (0..NULLS_LEN).map(|i| SPARSE_ROWS.contains(&i)).collect(),
         ]
     }
 
@@ -1895,11 +1916,9 @@ mod tests {
         let actual: &RunArray<Int16Type> = as_run_array(&c);
         assert_eq!(1, actual.len());
 
-        let expected = RunArray::try_new(&Int16Array::from(vec![1]), &Int16Array::from(vec![9]))
-            .expect("Failed to make expected RunArray test is broken");
-
-        assert_eq!(&actual.run_ends().values(), &expected.run_ends().values());
-        assert_eq!(actual.values(), expected.values())
+        assert_eq!(actual.downcast::<Int16Array>().unwrap().value(0), 9);
+        assert!(actual.run_ends().inner().ptr_eq(a.run_ends().inner()));
+        assert!(Arc::ptr_eq(actual.values(), a.values()));
     }
 
     #[test]
@@ -1920,7 +1939,7 @@ mod tests {
         let run_ends = Int64Array::from(vec![2, 3, 8, 10]);
         let values = Int64Array::from(vec![7, -2, 9, -8]);
         let a = RunArray::try_new(&run_ends, &values).expect("Failed to create RunArray");
-        let b = BooleanArray::from(vec![false, true, true]);
+        let b = BooleanArray::from(vec![true, false, true]);
         let c = filter(&a, &b).unwrap();
         let actual: &RunArray<Int64Type> = as_run_array(&c);
         assert_eq!(2, actual.len());
@@ -2091,12 +2110,10 @@ mod tests {
                             let compressed = BooleanBuffer::new(compressed, 0, predicate.count);
                             assert_eq!(compressed, expected, "compress {case}");
 
-                            // `filter_bits` is never reached with the `All` /
-                            // `None` strategies, they are short-circuited by
-                            // the callers
+                            // Contiguous and empty selections bypass the copying kernels.
                             if matches!(
                                 predicate.strategy,
-                                IterationStrategy::All | IterationStrategy::None
+                                IterationStrategy::Slice(_) | IterationStrategy::None
                             ) {
                                 continue;
                             }
@@ -2199,6 +2216,99 @@ mod tests {
         let mask1 = BooleanArray::from(vec![Some(true), Some(true), None]);
         let out = filter(&a, &mask1).unwrap();
         assert_eq!(out.as_ref(), &a.slice(0, 2));
+    }
+
+    #[test]
+    fn test_filter_single_run_exhaustive() {
+        let values = Int32Array::from_iter(0..10).slice(2, 8);
+        for offset in [0, 63] {
+            for len in 0..=6 {
+                let bitmap = |bits| {
+                    std::iter::repeat_n(true, offset)
+                        .chain((0..len).map(move |i| bits & (1 << i) != 0))
+                        .chain([true])
+                        .collect::<BooleanBuffer>()
+                };
+                for keep in 0..1 << len {
+                    for valid in 0..1 << len {
+                        let mask =
+                            BooleanArray::new(bitmap(keep), Some(NullBuffer::new(bitmap(valid))))
+                                .slice(offset, len);
+                        let selected: Vec<_> =
+                            (0..len).filter(|i| keep & valid & (1 << i) != 0).collect();
+                        let expected =
+                            Int32Array::from_iter(selected.iter().map(|&i| values.value(i)));
+                        let is_run = !selected.is_empty()
+                            && selected.windows(2).all(|rows| rows[0] + 1 == rows[1]);
+
+                        for builder in [
+                            FilterBuilder::new(&mask),
+                            FilterBuilder::new(&mask).optimize(),
+                        ] {
+                            let predicate = builder.build();
+                            let result = predicate.filter(&values).unwrap();
+                            let result = result.as_primitive::<Int32Type>();
+                            assert_eq!(result, &expected);
+                            assert_eq!(
+                                matches!(predicate.strategy, IterationStrategy::Slice(_)),
+                                is_run
+                            );
+                            if is_run {
+                                assert!(
+                                    result.values().ptr_eq(
+                                        &values.values().slice(selected[0], selected.len())
+                                    )
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_filter_record_batch_slices_contiguous_run() {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ints",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3), Some(4)])) as ArrayRef,
+            ),
+            (
+                "strings",
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("bb"),
+                    None,
+                    Some("ddd"),
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mask = BooleanArray::from(vec![None, Some(true), Some(true)]);
+        let result = filter_record_batch(&batch, &mask).unwrap();
+        let expected = batch.slice(1, 2);
+        assert_eq!(result, expected);
+        for (result, expected) in result.columns().iter().zip(expected.columns()) {
+            let result = result.to_data();
+            let expected = expected.to_data();
+            for (result, expected) in result.buffers().iter().zip(expected.buffers()) {
+                assert!(result.ptr_eq(expected));
+            }
+            assert!(
+                result
+                    .nulls()
+                    .unwrap()
+                    .inner()
+                    .ptr_eq(expected.nulls().unwrap().inner())
+            );
+        }
+
+        let mask = BooleanArray::from(vec![false, true, true, false, false]);
+        assert!(matches!(
+            filter_record_batch(&batch, &mask),
+            Err(ArrowError::InvalidArgumentError(_))
+        ));
     }
 
     #[test]
