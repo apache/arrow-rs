@@ -30,8 +30,82 @@ use arrow_schema::{ArrowError, DataType, FieldRef, UnionFields, UnionMode};
 
 use crate::take::take;
 
+/// Options that configure [`minify_with_options`].
+///
+/// Use [`MinifyOptions::new`] or [`MinifyOptions::default`] to construct
+/// options with default settings, and chain builder methods to customize
+/// behavior.
+///
+/// # Example
+///
+/// ```
+/// # use arrow_array::{Array, DictionaryArray, Int16Array, StringArray};
+/// # use arrow_select::minify::{MinifyOptions, minify_with_options};
+/// # use std::sync::Arc;
+/// let values = Arc::new(StringArray::from(vec!["a", "b", "c", "d"]));
+/// let keys = Int16Array::from(vec![1, 3]);
+/// let dict = DictionaryArray::try_new(keys, values).unwrap();
+///
+/// let options = MinifyOptions::new().with_compact_dictionaries(false);
+/// let minified = minify_with_options(&dict, &options).unwrap();
+/// let minified = minified.as_any().downcast_ref::<DictionaryArray<arrow_array::types::Int16Type>>().unwrap();
+/// assert_eq!(minified.values().len(), 4);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinifyOptions {
+    compact_dictionaries: bool,
+}
+
+impl Default for MinifyOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MinifyOptions {
+    /// Creates a new [`MinifyOptions`] with default settings.
+    ///
+    /// By default:
+    /// * `compact_dictionaries` is `true` (unused dictionary values are pruned
+    ///   and dictionary keys are remapped).
+    pub fn new() -> Self {
+        Self {
+            compact_dictionaries: true,
+        }
+    }
+
+    /// Sets whether unused dictionary values are pruned and keys are remapped.
+    ///
+    /// When `true` (the default), dictionary values that no valid key
+    /// references are dropped and keys are remapped to the compacted values
+    /// array.
+    ///
+    /// When `false`, dictionary values are not pruned and keys are not
+    /// remapped. `minify_with_options` still minifies the dictionary's values
+    /// array recursively with the same options (reusing its `Arc` if
+    /// unchanged) and minifies the keys buffer if oversized (for example, when
+    /// sliced). This applies at all nesting levels, including dictionaries
+    /// inside structs, lists, maps, unions, and run-end encoded arrays.
+    ///
+    /// Setting this to `false` is useful when consecutive batches share a
+    /// dictionary table, for example during IPC serialization.
+    pub fn with_compact_dictionaries(mut self, compact_dictionaries: bool) -> Self {
+        self.compact_dictionaries = compact_dictionaries;
+        self
+    }
+
+    /// Returns whether unused dictionary values are pruned and keys are
+    /// remapped.
+    pub fn compact_dictionaries(&self) -> bool {
+        self.compact_dictionaries
+    }
+}
+
 /// Returns an array that is logically equal to `array` and whose buffers hold
 /// only the data that its rows reference.
+///
+/// This is equivalent to calling [`minify_with_options`] with
+/// [`MinifyOptions::default`].
 ///
 /// The result has an offset of zero. `minify` applies itself recursively to
 /// child arrays, dictionary values and run-end encoded values.
@@ -103,14 +177,26 @@ use crate::take::take;
 ///
 /// `minify` does not deduplicate dictionary values or merge equal runs.
 pub fn minify(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
-    let minified = minify_inner(array)?;
+    minify_with_options(array, &MinifyOptions::default())
+}
+
+/// Returns an array that is logically equal to `array`, minified according to
+/// `options`.
+///
+/// See [`minify`] for details on the reuse policy, null rows, hidden rows, and
+/// error conditions, and [`MinifyOptions`] for available configuration options.
+pub fn minify_with_options(
+    array: &dyn Array,
+    options: &MinifyOptions,
+) -> Result<ArrayRef, ArrowError> {
+    let minified = minify_inner(array, options)?;
     // The `unsafe` constructors below skip validation. This check covers
     // their preconditions in debug builds.
     debug_assert!(minified.to_data().validate_full().is_ok());
     Ok(minified)
 }
 
-fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
+fn minify_inner(array: &dyn Array, options: &MinifyOptions) -> Result<ArrayRef, ArrowError> {
     downcast_primitive_array! {
         array => Ok(Arc::new(minify_primitive(array))),
         DataType::Null => Ok(Arc::new(NullArray::new(array.len()))),
@@ -142,14 +228,16 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
                 array.len(),
             )?))
         }
-        DataType::List(field) => minify_list(array.as_list::<i32>(), field),
-        DataType::LargeList(field) => minify_list(array.as_list::<i64>(), field),
-        DataType::ListView(field) => minify_list_view(array.as_list_view::<i32>(), field),
-        DataType::LargeListView(field) => minify_list_view(array.as_list_view::<i64>(), field),
+        DataType::List(field) => minify_list(array.as_list::<i32>(), field, options),
+        DataType::LargeList(field) => minify_list(array.as_list::<i64>(), field, options),
+        DataType::ListView(field) => minify_list_view(array.as_list_view::<i32>(), field, options),
+        DataType::LargeListView(field) => {
+            minify_list_view(array.as_list_view::<i64>(), field, options)
+        }
         DataType::FixedSizeList(field, size) => {
             let array = array.as_fixed_size_list();
             // `FixedSizeListArray::slice` already slices the child array
-            let values = minify_inner(array.values().as_ref())?;
+            let values = minify_inner(array.values().as_ref(), options)?;
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(field),
                 *size,
@@ -161,7 +249,7 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
         DataType::Map(field, ordered) => {
             let array = array.as_map();
             let (offsets, entries) =
-                minify_list_child(array.offsets(), array.entries(), array.nulls())?;
+                minify_list_child(array.offsets(), array.entries(), array.nulls(), options)?;
             Ok(Arc::new(MapArray::try_new(
                 Arc::clone(field),
                 offsets,
@@ -173,7 +261,7 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
         DataType::Struct(fields) => {
             let array = array.as_struct();
             // `StructArray::slice` already slices the child arrays
-            let columns = map_distinct_columns(array.columns(), minify_inner)?;
+            let columns = map_distinct_columns(array.columns(), |c| minify_inner(c, options))?;
             Ok(Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
                 columns,
@@ -181,24 +269,24 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
                 array.len(),
             )?))
         }
-        DataType::Union(fields, mode) => minify_union(array.as_union(), fields, *mode),
+        DataType::Union(fields, mode) => minify_union(array.as_union(), fields, *mode, options),
         DataType::Dictionary(key, _) => match key.as_ref() {
-            DataType::Int8 => minify_dictionary(array.as_dictionary::<Int8Type>()),
-            DataType::Int16 => minify_dictionary(array.as_dictionary::<Int16Type>()),
-            DataType::Int32 => minify_dictionary(array.as_dictionary::<Int32Type>()),
-            DataType::Int64 => minify_dictionary(array.as_dictionary::<Int64Type>()),
-            DataType::UInt8 => minify_dictionary(array.as_dictionary::<UInt8Type>()),
-            DataType::UInt16 => minify_dictionary(array.as_dictionary::<UInt16Type>()),
-            DataType::UInt32 => minify_dictionary(array.as_dictionary::<UInt32Type>()),
-            DataType::UInt64 => minify_dictionary(array.as_dictionary::<UInt64Type>()),
+            DataType::Int8 => minify_dictionary(array.as_dictionary::<Int8Type>(), options),
+            DataType::Int16 => minify_dictionary(array.as_dictionary::<Int16Type>(), options),
+            DataType::Int32 => minify_dictionary(array.as_dictionary::<Int32Type>(), options),
+            DataType::Int64 => minify_dictionary(array.as_dictionary::<Int64Type>(), options),
+            DataType::UInt8 => minify_dictionary(array.as_dictionary::<UInt8Type>(), options),
+            DataType::UInt16 => minify_dictionary(array.as_dictionary::<UInt16Type>(), options),
+            DataType::UInt32 => minify_dictionary(array.as_dictionary::<UInt32Type>(), options),
+            DataType::UInt64 => minify_dictionary(array.as_dictionary::<UInt64Type>(), options),
             t => Err(ArrowError::InvalidArgumentError(format!(
                 "invalid dictionary key type {t}"
             ))),
         },
         DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
-            DataType::Int16 => minify_run(array.as_run::<Int16Type>()),
-            DataType::Int32 => minify_run(array.as_run::<Int32Type>()),
-            DataType::Int64 => minify_run(array.as_run::<Int64Type>()),
+            DataType::Int16 => minify_run(array.as_run::<Int16Type>(), options),
+            DataType::Int32 => minify_run(array.as_run::<Int32Type>(), options),
+            DataType::Int64 => minify_run(array.as_run::<Int64Type>(), options),
             t => Err(ArrowError::InvalidArgumentError(format!(
                 "invalid run end type {t}"
             ))),
@@ -373,10 +461,14 @@ fn push_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
 /// See [`gathers_parts`] for the types that `gather_ranges` gathers without
 /// `MutableArrayData`. It selects their rows without a copy of the children,
 /// and `minify` then keeps shared child rows shared.
-fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef, ArrowError> {
+fn gather_ranges(
+    values: &dyn Array,
+    ranges: &[Range<usize>],
+    options: &MinifyOptions,
+) -> Result<ArrayRef, ArrowError> {
     let len = ranges.iter().map(|r| r.len()).sum();
     if !gathers_parts(values.data_type()) {
-        return minify_inner(gather_ranges_copy(values, ranges, len)?.as_ref());
+        return minify_inner(gather_ranges_copy(values, ranges, len)?.as_ref(), options);
     }
     let gathered: ArrayRef = match values.data_type() {
         DataType::Union(fields, UnionMode::Dense) => Arc::new(select_dense_union(
@@ -389,12 +481,12 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
             let indices = ranges.iter().flat_map(|r| r.start as u64..r.end as u64);
             take(values, &UInt64Array::from_iter_values(indices), None)?
         }
-        DataType::List(field) => gather_list(values.as_list::<i32>(), field, ranges)?,
-        DataType::LargeList(field) => gather_list(values.as_list::<i64>(), field, ranges)?,
+        DataType::List(field) => gather_list(values.as_list::<i32>(), field, ranges, options)?,
+        DataType::LargeList(field) => gather_list(values.as_list::<i64>(), field, ranges, options)?,
         DataType::Map(field, ordered) => {
             let array = values.as_map();
             let (offsets, child_ranges) = gather_offsets(array.offsets(), array.nulls(), ranges);
-            let entries = gather_ranges(array.entries(), &child_ranges)?;
+            let entries = gather_ranges(array.entries(), &child_ranges, options)?;
             Arc::new(MapArray::try_new(
                 Arc::clone(field),
                 offsets,
@@ -415,14 +507,15 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
             Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(field),
                 size as i32,
-                gather_ranges(array.values().as_ref(), &child_ranges)?,
+                gather_ranges(array.values().as_ref(), &child_ranges, options)?,
                 gather_nulls(array.nulls(), ranges, len),
                 len,
             )?)
         }
         DataType::Struct(fields) => {
             let array = values.as_struct();
-            let columns = map_distinct_columns(array.columns(), |c| gather_ranges(c, ranges))?;
+            let columns =
+                map_distinct_columns(array.columns(), |c| gather_ranges(c, ranges, options))?;
             Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
                 columns,
@@ -438,7 +531,7 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
                 .collect();
             let children = fields
                 .iter()
-                .map(|(type_id, _)| gather_ranges(array.child(type_id).as_ref(), ranges))
+                .map(|(type_id, _)| gather_ranges(array.child(type_id).as_ref(), ranges, options))
                 .collect::<Result<Vec<_>, _>>()?;
             Arc::new(UnionArray::try_new(
                 fields.clone(),
@@ -448,9 +541,9 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
             )?)
         }
         DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
-            DataType::Int16 => gather_run(values.as_run::<Int16Type>(), ranges)?,
-            DataType::Int32 => gather_run(values.as_run::<Int32Type>(), ranges)?,
-            DataType::Int64 => gather_run(values.as_run::<Int64Type>(), ranges)?,
+            DataType::Int16 => gather_run(values.as_run::<Int16Type>(), ranges, options)?,
+            DataType::Int32 => gather_run(values.as_run::<Int32Type>(), ranges, options)?,
+            DataType::Int64 => gather_run(values.as_run::<Int64Type>(), ranges, options)?,
             t => {
                 return Err(ArrowError::InvalidArgumentError(format!(
                     "invalid run end type {t}"
@@ -458,7 +551,7 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
             }
         },
         // `MutableArrayData` keeps the values of a dictionary, and `minify`
-        // prunes them afterwards.
+        // prunes them afterwards when `compact_dictionaries` is enabled.
         DataType::Dictionary(_, _) => gather_ranges_copy(values, ranges, len)?,
         DataType::Null
         | DataType::Boolean
@@ -494,7 +587,7 @@ fn gather_ranges(values: &dyn Array, ranges: &[Range<usize>]) -> Result<ArrayRef
             unreachable!("gathers_parts returns false for {}", values.data_type())
         }
     };
-    minify_inner(gathered.as_ref())
+    minify_inner(gathered.as_ref(), options)
 }
 
 /// Copies `ranges` of `values` with `MutableArrayData`.
@@ -572,10 +665,11 @@ fn gather_list<O: OffsetSizeTrait>(
     array: &GenericListArray<O>,
     field: &FieldRef,
     ranges: &[Range<usize>],
+    options: &MinifyOptions,
 ) -> Result<ArrayRef, ArrowError> {
     let len = ranges.iter().map(|r| r.len()).sum();
     let (offsets, child_ranges) = gather_offsets(array.offsets(), array.nulls(), ranges);
-    let values = gather_ranges(array.values().as_ref(), &child_ranges)?;
+    let values = gather_ranges(array.values().as_ref(), &child_ranges, options)?;
     let nulls = gather_nulls(array.nulls(), ranges, len);
     Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(field),
@@ -588,6 +682,7 @@ fn gather_list<O: OffsetSizeTrait>(
 fn gather_run<R: RunEndIndexType>(
     array: &RunArray<R>,
     ranges: &[Range<usize>],
+    options: &MinifyOptions,
 ) -> Result<ArrayRef, ArrowError> {
     let mut run_ends = vec![];
     let mut value_ranges = vec![];
@@ -613,7 +708,7 @@ fn gather_run<R: RunEndIndexType>(
         run_ends.extend(sliced.map(R::Native::usize_as));
         len += r.len();
     }
-    let values = gather_ranges(array.values().as_ref(), &value_ranges)?;
+    let values = gather_ranges(array.values().as_ref(), &value_ranges, options)?;
     Ok(new_run_array::<R>(
         array.data_type(),
         run_ends.into(),
@@ -681,13 +776,14 @@ fn minify_list_child<O: OffsetSizeTrait>(
     offsets: &OffsetBuffer<O>,
     values: &dyn Array,
     nulls: Option<&NullBuffer>,
+    options: &MinifyOptions,
 ) -> Result<(OffsetBuffer<O>, ArrayRef), ArrowError> {
     match nulls_with_ranges(offsets, nulls) {
         None => {
             let (offsets, range) = rebase_offsets(offsets);
             Ok((
                 offsets,
-                minify_inner(&values.slice(range.start, range.len()))?,
+                minify_inner(&values.slice(range.start, range.len()), options)?,
             ))
         }
         Some(nulls) => {
@@ -696,7 +792,7 @@ fn minify_list_child<O: OffsetSizeTrait>(
                 Some(nulls),
                 std::slice::from_ref(&(0..offsets.len() - 1)),
             );
-            Ok((offsets, gather_ranges(values, &ranges)?))
+            Ok((offsets, gather_ranges(values, &ranges, options)?))
         }
     }
 }
@@ -962,8 +1058,10 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
 fn minify_list<O: OffsetSizeTrait>(
     array: &GenericListArray<O>,
     field: &FieldRef,
+    options: &MinifyOptions,
 ) -> Result<ArrayRef, ArrowError> {
-    let (offsets, values) = minify_list_child(array.offsets(), array.values(), array.nulls())?;
+    let (offsets, values) =
+        minify_list_child(array.offsets(), array.values(), array.nulls(), options)?;
     Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(field),
         offsets,
@@ -1035,6 +1133,7 @@ fn list_view_child<O: OffsetSizeTrait>(array: &GenericListViewArray<O>) -> ListV
 fn minify_list_view<O: OffsetSizeTrait>(
     array: &GenericListViewArray<O>,
     field: &FieldRef,
+    options: &MinifyOptions,
 ) -> Result<ArrayRef, ArrowError> {
     let nulls = minify_nulls(array.nulls());
 
@@ -1069,7 +1168,7 @@ fn minify_list_view<O: OffsetSizeTrait>(
     let (offsets, sizes, values) = match merged.as_slice() {
         [] | [_] => {
             let range = merged.first().cloned().unwrap_or(0..0);
-            let values = minify_inner(&array.values().slice(range.start, range.len()))?;
+            let values = minify_inner(&array.values().slice(range.start, range.len()), options)?;
             if range.start == 0 && !null_views && empty_end <= range.end {
                 let offsets = minify_scalar_buffer(array.offsets());
                 let sizes = minify_scalar_buffer(array.sizes());
@@ -1080,7 +1179,7 @@ fn minify_list_view<O: OffsetSizeTrait>(
             }
         }
         _ => {
-            let values = gather_ranges(array.values().as_ref(), &merged)?;
+            let values = gather_ranges(array.values().as_ref(), &merged, options)?;
             let (offsets, sizes) = remap(&moved);
             (offsets, sizes, values)
         }
@@ -1101,6 +1200,7 @@ fn minify_union(
     array: &UnionArray,
     fields: &UnionFields,
     mode: UnionMode,
+    options: &MinifyOptions,
 ) -> Result<ArrayRef, ArrowError> {
     let type_ids = minify_scalar_buffer(array.type_ids());
     match mode {
@@ -1108,7 +1208,7 @@ fn minify_union(
         UnionMode::Sparse => {
             let children = fields
                 .iter()
-                .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref()))
+                .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref(), options))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Arc::new(UnionArray::try_new(
                 fields.clone(),
@@ -1131,7 +1231,7 @@ fn minify_union(
             {
                 let children = fields
                     .iter()
-                    .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref()))
+                    .map(|(type_id, _)| minify_inner(array.child(type_id).as_ref(), options))
                     .collect::<Result<Vec<_>, _>>()?;
                 let offsets = Some(minify_scalar_buffer(old_offsets));
                 return Ok(Arc::new(UnionArray::try_new(
@@ -1153,7 +1253,7 @@ fn minify_union(
                     for i in std::mem::take(&mut indices[type_id as usize]) {
                         push_range(&mut ranges, i as usize..i as usize + 1);
                     }
-                    gather_ranges(child, &ranges)
+                    gather_ranges(child, &ranges, options)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let offsets = Some(ScalarBuffer::from(offsets));
@@ -1235,10 +1335,23 @@ fn dense_union_rows(array: &UnionArray, fields: &UnionFields) -> DenseUnionRows 
 
 fn minify_dictionary<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
+    options: &MinifyOptions,
 ) -> Result<ArrayRef, ArrowError> {
-    let array = garbage_collect_values(array)?;
+    let compacted;
+    let array = if options.compact_dictionaries {
+        compacted = garbage_collect_values(array, options)?;
+        &compacted
+    } else {
+        array
+    };
     let keys = minify_primitive(array.keys());
-    let values = minify_inner(array.values().as_ref())?;
+    let orig_values = array.values();
+    let minified_values = minify_inner(orig_values.as_ref(), options)?;
+    let values = if minified_values.to_data().ptr_eq(&orig_values.to_data()) {
+        Arc::clone(orig_values)
+    } else {
+        minified_values
+    };
     Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
 }
 
@@ -1250,6 +1363,7 @@ fn minify_dictionary<K: ArrowDictionaryKeyType>(
 /// [`garbage_collect_dictionary`]: crate::dictionary::garbage_collect_dictionary
 fn garbage_collect_values<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
+    options: &MinifyOptions,
 ) -> Result<DictionaryArray<K>, ArrowError> {
     let (min, mask) = used_values(array.keys());
     if min == 0 && mask.len() == array.values().len() && mask.count_set_bits() == mask.len() {
@@ -1269,7 +1383,7 @@ fn garbage_collect_values<K: ArrowDictionaryKeyType>(
             .unwrap_or(K::Native::ZERO)
     });
     let ranges: Vec<_> = mask.set_slices().map(|(s, e)| s + min..e + min).collect();
-    let values = gather_ranges(array.values().as_ref(), &ranges)?;
+    let values = gather_ranges(array.values().as_ref(), &ranges, options)?;
     DictionaryArray::try_new(keys, values)
 }
 
@@ -1293,7 +1407,10 @@ fn used_values<K: ArrowDictionaryKeyType>(keys: &PrimitiveArray<K>) -> (usize, B
     (min, used.finish())
 }
 
-fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, ArrowError> {
+fn minify_run<R: RunEndIndexType>(
+    array: &RunArray<R>,
+    options: &MinifyOptions,
+) -> Result<ArrayRef, ArrowError> {
     let run_ends = array.run_ends();
     let values = array.values_slice();
     // The run ends are already minimal if the array uses all of them unchanged
@@ -1302,7 +1419,7 @@ fn minify_run<R: RunEndIndexType>(array: &RunArray<R>) -> Result<ArrayRef, Arrow
     } else {
         PrimitiveArray::<R>::from_iter_values(run_ends.sliced_values())
     };
-    let values = minify_inner(values.as_ref())?;
+    let values = minify_inner(values.as_ref(), options)?;
     Ok(new_run_array::<R>(
         array.data_type(),
         run_ends.into_parts().1,
@@ -2797,5 +2914,169 @@ mod tests {
         let values = gathered.as_string::<i32>().values();
         assert_eq!(values.len(), 129);
         assert!(!is_oversized(values));
+    }
+
+    #[test]
+    fn test_minify_options_default_matches_minify() {
+        let default_opts = MinifyOptions::default();
+        assert_eq!(default_opts, MinifyOptions::new());
+        assert!(default_opts.compact_dictionaries());
+        assert!(
+            !MinifyOptions::new()
+                .with_compact_dictionaries(false)
+                .compact_dictionaries()
+        );
+
+        let dict = string_dictionary().slice(1, 5);
+        let direct = minify(dict.as_ref()).unwrap();
+        let with_default = minify_with_options(dict.as_ref(), &default_opts).unwrap();
+        assert_eq!(direct.to_data(), with_default.to_data());
+        assert_eq!(
+            direct.as_dictionary::<Int16Type>().values().len(),
+            with_default.as_dictionary::<Int16Type>().values().len()
+        );
+    }
+
+    #[test]
+    fn test_dictionary_without_compaction_keeps_values_and_minifies_keys() {
+        let options = MinifyOptions::new().with_compact_dictionaries(false);
+
+        // Already-minimal values table with many unused entries after slicing
+        let orig_values: ArrayRef = minify(&StringArray::from_iter_values(
+            (0..50).map(|i| format!("dict-{i}")),
+        ))
+        .unwrap();
+        let keys = Int16Array::from_iter((0..N).map(|i| (i % 7 != 0).then_some((i % 50) as i16)));
+        let dict = DictionaryArray::<Int16Type>::try_new(keys, Arc::clone(&orig_values)).unwrap();
+
+        let sliced = dict.slice(10, 4);
+        let orig_keys_capacity = sliced.keys().values().inner().capacity();
+
+        let minified = minify_with_options(&sliced, &options).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), sliced.to_data());
+
+        let minified = minified.as_dictionary::<Int16Type>();
+        // Dictionary values table is unpruned and its Arc is reused
+        assert_eq!(minified.values().len(), 50);
+        assert!(Arc::ptr_eq(minified.values(), &orig_values));
+        // Keys are not remapped and sliced prefix/suffix are dropped
+        assert_eq!(minified.keys().values(), sliced.keys().values());
+        assert_eq!(minified.keys().offset(), 0);
+        assert!(minified.keys().values().inner().capacity() < orig_keys_capacity);
+
+        // Contrast with compact_dictionaries(true): values are pruned
+        let compacted = minify(&sliced).unwrap();
+        assert!(compacted.as_dictionary::<Int16Type>().values().len() < 50);
+    }
+
+    #[test]
+    fn test_dictionary_without_compaction_minifies_view_values() {
+        let options = MinifyOptions::new().with_compact_dictionaries(false);
+
+        // Dictionary values is a sliced Utf8View holding a much larger data buffer
+        let mut b = StringViewBuilder::new().with_fixed_block_size(1024);
+        for i in 0..N {
+            b.append_value(format!("a string longer than twelve bytes {i}"));
+        }
+        let all_views = b.finish();
+        let sliced_views: ArrayRef = Arc::new(all_views.slice(0, 10));
+        let before_values_mem = allocated(&sliced_views.to_data());
+
+        // Only keys 2 and 7 are referenced out of 10 dictionary entries
+        let keys = Int16Array::from(vec![2, 7]);
+        let dict = DictionaryArray::<Int16Type>::try_new(keys, sliced_views).unwrap();
+
+        let minified = minify_with_options(&dict, &options).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), dict.to_data());
+
+        let minified = minified.as_dictionary::<Int16Type>();
+        // All 10 dictionary entries remain, keys are unremapped
+        assert_eq!(minified.values().len(), 10);
+        assert_eq!(minified.keys().values(), &[2, 7]);
+        // Unused view buffers inside dict.values() were compacted
+        let after_values_mem = allocated(&minified.values().to_data());
+        assert!(after_values_mem < before_values_mem);
+    }
+
+    #[test]
+    fn test_nested_struct_and_list_with_compact_dictionaries_false() {
+        let options = MinifyOptions::new().with_compact_dictionaries(false);
+
+        let orig_values: ArrayRef = minify(&StringArray::from_iter_values(
+            (0..50).map(|i| format!("dict-{i}")),
+        ))
+        .unwrap();
+        let keys = Int16Array::from_iter_values((0..N).map(|i| (i % 50) as i16));
+        let dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int16Type>::try_new(keys, Arc::clone(&orig_values)).unwrap(),
+        );
+
+        // Struct<Dictionary, Utf8View>
+        let views = string_views();
+        let struct_array = StructArray::from(vec![
+            (
+                Arc::new(Field::new("dict", dict.data_type().clone(), true)),
+                Arc::clone(&dict),
+            ),
+            (
+                Arc::new(Field::new("views", views.data_type().clone(), true)),
+                Arc::clone(&views),
+            ),
+        ]);
+        let sliced_struct = struct_array.slice(10, 4);
+        let views_before = allocated(&sliced_struct.column(1).to_data());
+
+        let minified_struct = minify_with_options(&sliced_struct, &options).unwrap();
+        minified_struct.to_data().validate_full().unwrap();
+        assert_eq!(minified_struct.to_data(), sliced_struct.to_data());
+
+        let minified_struct = minified_struct.as_struct();
+        let inner_dict = minified_struct.column(0).as_dictionary::<Int16Type>();
+        assert_eq!(inner_dict.values().len(), 50);
+        assert!(Arc::ptr_eq(inner_dict.values(), &orig_values));
+        assert_eq!(inner_dict.keys().values(), &[10, 11, 12, 13]);
+        // Sibling column is still compacted
+        assert!(allocated(&minified_struct.column(1).to_data()) < views_before);
+
+        // List<Dictionary> without null ranges (sliced)
+        let list_field = Arc::new(Field::new_list_field(dict.data_type().clone(), true));
+        let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(2, N / 2));
+        let list = ListArray::new(Arc::clone(&list_field), offsets, Arc::clone(&dict), None);
+        let sliced_list = list.slice(5, 3);
+        let list_offsets_before = sliced_list.offsets().inner().inner().capacity();
+
+        let minified_list = minify_with_options(&sliced_list, &options).unwrap();
+        minified_list.to_data().validate_full().unwrap();
+        assert_eq!(minified_list.to_data(), sliced_list.to_data());
+
+        let minified_list = minified_list.as_list::<i32>();
+        let list_dict = minified_list.values().as_dictionary::<Int16Type>();
+        assert_eq!(list_dict.values().len(), 50);
+        assert!(Arc::ptr_eq(list_dict.values(), &orig_values));
+        assert_eq!(list_dict.len(), 6);
+        assert!(minified_list.offsets().inner().inner().capacity() < list_offsets_before);
+
+        // List<Dictionary> with null rows that hold non-empty ranges (gather_ranges path)
+        let list_with_nulls = ListArray::new(
+            list_field,
+            OffsetBuffer::from_lengths(std::iter::repeat_n(2, 6)),
+            dict.slice(0, 12),
+            Some(NullBuffer::from(vec![
+                true, false, true, false, false, true,
+            ])),
+        );
+        let minified_null_list = minify_with_options(&list_with_nulls, &options).unwrap();
+        minified_null_list.to_data().validate_full().unwrap();
+        assert_eq!(minified_null_list.to_data(), list_with_nulls.to_data());
+
+        let minified_null_list = minified_null_list.as_list::<i32>();
+        let gathered_dict = minified_null_list.values().as_dictionary::<Int16Type>();
+        // Null list rows were dropped from child keys (3 valid rows * 2 = 6),
+        // while dictionary values remain unpruned and keys unremapped
+        assert_eq!(gathered_dict.len(), 6);
+        assert_eq!(gathered_dict.values().len(), 50);
+        assert_eq!(gathered_dict.keys().values(), &[0, 1, 4, 5, 10, 11]);
     }
 }
