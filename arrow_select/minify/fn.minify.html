@@ -1,0 +1,51 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Returns an array that is logically equal to `array` and whose buffers hold only the data that its rows reference."><title>minify in arrow_select::minify - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-84fdf7ee.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="arrow_select" data-themes="" data-resource-suffix="" data-rustdoc-version="1.103.0-nightly (6f5af70d5 2026-12-25)" data-channel="nightly" data-search-js="search-cb405593.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-b6a7e907.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="sidebar-items.js"></script><script defer src="../../static.files/main-78d45f05.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-101b5a15.css"></noscript><link rel="icon" href="https://arrow.apache.org/img/arrow-logo_chevrons_black-txt_transparent-bg.svg"></head><body class="rustdoc fn"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">minify</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><a class="logo-container" href="../../arrow_select/index.html"><img src="https://arrow.apache.org/img/arrow-logo_chevrons_black-txt_white-bg.svg" alt="logo"></a><h2><a href="../../arrow_select/index.html">arrow_<wbr>select</a><span class="version">60.3.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">minify</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#example" title="Example">Example</a></li><li><a href="#errors" title="Errors">Errors</a></li><li><a href="#reuse-policy" title="Reuse policy">Reuse policy</a></li><li><a href="#null-rows" title="Null rows">Null rows</a></li><li><a href="#hidden-rows" title="Hidden rows">Hidden rows</a></li><li><a href="#limitations" title="Limitations">Limitations</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="index.html">In arrow_<wbr>select::<wbr>minify</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">arrow_select</a>::<wbr><a href="index.html">minify</a></div><h1>Function <span class="fn">minify</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/arrow_select/minify.rs.html#106-112">Source</a> </span></div><pre class="rust item-decl"><code>pub fn minify(array: &amp;dyn Array) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;ArrayRef, ArrowError&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Returns an array that is logically equal to <code>array</code> and whose buffers hold
+only the data that its rows reference.</p>
+<p>The result has an offset of zero. <code>minify</code> applies itself recursively to
+child arrays, dictionary values and run-end encoded values.</p>
+<h2 id="example"><a class="doc-anchor" href="#example">§</a>Example</h2>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">let </span>array = Int32Array::from_iter_values(<span class="number">0</span>..<span class="number">1024</span>);
+<span class="kw">let </span>sliced = array.slice(<span class="number">10</span>, <span class="number">4</span>);
+<span class="comment">// The slice keeps the whole 4 KiB buffer alive
+</span><span class="macro">assert_eq!</span>(sliced.get_buffer_memory_size(), <span class="number">4096</span>);
+
+<span class="kw">let </span>minified = minify(<span class="kw-2">&amp;</span>sliced).unwrap();
+<span class="macro">assert_eq!</span>(minified.as_ref(), <span class="kw-2">&amp;</span>sliced <span class="kw">as </span><span class="kw-2">&amp;</span><span class="kw">dyn </span>Array);
+<span class="macro">assert_eq!</span>(minified.get_buffer_memory_size(), <span class="number">64</span>);</code></pre></div><h2 id="errors"><a class="doc-anchor" href="#errors">§</a>Errors</h2>
+<p><code>minify</code> returns <code>InvalidArgumentError</code> for an array with an invalid data
+type, for example <code>Time32(Microsecond)</code> or a dictionary with <code>Float32</code>
+keys.</p>
+<h2 id="reuse-policy"><a class="doc-anchor" href="#reuse-policy">§</a>Reuse policy</h2>
+<p><code>minify</code> copies a buffer only when its allocation is larger than the
+visible data needs (rounded up to 64 bytes). Otherwise it reuses the buffer
+without a copy. This makes <code>minify</code> cheap on an array that is already
+minimal, and calling it twice copies nothing the second time.</p>
+<p><code>minify</code> also copies the data buffers of a view array that are smaller
+than 8 KiB into one buffer if there are two or more of them. Many small
+buffers cost an allocation each, and some code is quadratic in their
+number.</p>
+<p>A buffer that other arrays share counts as too large when its allocation
+is larger than the visible data. <code>minify</code> copies it, so the total memory in
+use can grow until the other arrays drop the shared buffer.</p>
+<p>A buffer can also appear more than once inside <code>array</code>, for example in
+two struct columns over the same array, or in two dictionaries over the
+same values. Struct columns over the same rows of the same buffers share
+one minified column. In other cases <code>minify</code> can copy the buffer once per
+reference, so the result can use more memory than <code>array</code>. This is the
+same trade-off as for a buffer that other arrays share.</p>
+<h2 id="null-rows"><a class="doc-anchor" href="#null-rows">§</a>Null rows</h2>
+<p><code>minify</code> gives every null row of a byte, list, map or list view array an
+empty value range, and every null row of a byte view array an empty view.
+The child array or value buffers then hold only the data of valid rows.</p>
+<p>An O(rows) check over the offsets and the null bitmap finds out if any null
+row has a non-empty range. If none has, <code>minify</code> copies or slices the
+referenced range in one piece. Otherwise it copies the ranges of each run of
+valid rows.</p>
+<h2 id="hidden-rows"><a class="doc-anchor" href="#hidden-rows">§</a>Hidden rows</h2>
+<p>The child rows under a null struct or fixed size list row, and the rows
+of a sparse union child that the type ids do not select, are not visible
+through the parent. Their values in the result are unspecified. <code>minify</code>
+keeps their data today, and can replace them with empty values in a later
+release.</p>
+<h2 id="limitations"><a class="doc-anchor" href="#limitations">§</a>Limitations</h2>
+<p><code>minify</code> does not deduplicate dictionary values or merge equal runs.</p>
+</div></details></section></div></main></body></html>

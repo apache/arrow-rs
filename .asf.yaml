@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Documentation can be found here:
+# https://github.com/apache/infrastructure-asfyaml/blob/main/README.md
+
+notifications:
+  commits:      commits@arrow.apache.org
+  issues:       github@arrow.apache.org
+  pullrequests: github@arrow.apache.org
+  discussions: github@arrow.apache.org
+  jira_options: link label worklog
+github:
+  description: "Official Rust implementation of Apache Arrow"
+  homepage: https://arrow.apache.org/
+  labels:
+    - arrow
+    - parquet
+  enabled_merge_buttons:
+    squash: true
+    squash_commit_message: PR_TITLE_AND_DESC
+    merge: false
+    rebase: false
+  features:
+    issues: true
+    discussions: true
+  protected_branches:
+    main:
+      required_status_checks:
+        # The merge queue tests each PR against the latest main.
+        strict: false
+        # This job aggregates all suites in .github/workflows/ci.yml.
+        contexts:
+          - "Required Checks"
+      required_pull_request_reviews:
+        required_approving_review_count: 1
+  # Raw GitHub Rulesets API payload, as in apache/datafusion-comet.
+  # Rulesets and classic branch protection apply together.
+  rulesets:
+    - name: Merge Queue
+      target: branch
+      enforcement: active
+      bypass_actors:
+        # apache/root (ASF Infra) can recover a blocked queue.
+        - actor_id: 118420
+          actor_type: Team
+          bypass_mode: always
+      conditions:
+        ref_name:
+          include:
+            - "~DEFAULT_BRANCH"
+          exclude: []
+      rules:
+        - type: merge_queue
+          parameters:
+            merge_method: SQUASH
+            grouping_strategy: ALLGREEN
+            # Limit concurrent CI builds while allowing speculative testing.
+            max_entries_to_build: 2
+            # Merge up to five already-green entries together. Each PR still
+            # gets its own squash commit; this does not batch CI builds.
+            min_entries_to_merge: 1
+            max_entries_to_merge: 5
+            min_entries_to_merge_wait_minutes: 0
+            # Allow for the full test suite and ASF runner scheduling delays.
+            check_response_timeout_minutes: 300
+  pull_requests:
+    # enable updating head branches of pull requests
+    allow_update_branch: true
+    allow_auto_merge: true
+    # Limit open pull requests per user without write access.
+    #
+    # The number of open PRs far exceeds our review capacity. We limit non
+    # committers to 3 open, non draft PRs, to help us curate and focus on a
+    # smaller number of higher quality PRs.
+    creation_cap:
+      enabled: true
+      max_open_pull_requests: 3
+
+# publishes the content of the `asf-site` branch to
+# https://arrow.apache.org/rust/
+publish:
+  whoami: asf-site
+  subdir: rust
+
+# Apache Trusted Releases
+project:
+  metadata:
+    key: arrow-rs
+    committee: arrow
+    name: Apache Arrow Rust
+    description: Official Rust implementation of Apache Arrow
+    homepage: https://arrow.apache.org/
+    download_page: https://downloads.apache.org/arrow/arrow-rs-{{VERSION}}/
+    bug_database: https://github.com/apache/arrow-rs/issues
+    security_contact: security@apache.org
+    threat_model_link: https://github.com/apache/arrow-rs/blob/main/SECURITY.md
+    repositories:
+    - https://github.com/apache/arrow-rs/
+    version_method: semver
+    version_pattern: \d+\.\d+\.\d+.*
+    cycle_match: (\d+)\..*
+  policy:
+    announce_release_template: |-
+      The Apache {{COMMITTEE}} project team is pleased to announce the release of {{PROJECT_NAME}} {{VERSION}}.
+
+      This is a stable release available for production use.
+
+      Downloads are available from the following URL:
+
+      {{DOWNLOAD_URL}}
+
+      And has also been published to crates.io.
+
+      On behalf of the Apache {{COMMITTEE}} project team,
+
+      {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
+    start_vote_subject: '[VOTE][RUST] Release {{PROJECT_NAME}} {{VERSION}}'
+    start_vote_template: |-
+      Hello {{COMMITTEE}},
+
+      I'd like to call a vote on releasing the following artifacts as Apache {{PROJECT_NAME}} {{VERSION}}. This vote is being conducted using the Apache Trusted Releases (ATR) platform.
+
+      The page of the release candidate from ATR revision {{REVISION}}, which includes downloads, can be found at:
+
+        {{REVIEW_URL}}
+
+      The file manifest for ATR revision {{REVISION}}, including file digests, can be found at:
+
+        {{MANIFEST_URL}}
+
+      The release artifacts are signed with one or more OpenPGP keys from:
+
+        {{KEYS_FILE}}
+      {{FIRST_ROUND_THREAD}}
+      Please review the release candidate and vote accordingly.
+
+      [ ] +1 Release this package
+      [ ] +0 Abstain
+      [ ] -1 Do not release this package (please provide specific comments)
+
+      {{VOTE_INSTRUCTIONS}}
+
+      The vote is open for {{DURATION}} hours.
+
+      {{RELEASE_CHECKLIST}}
+      Thanks,
+      {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
+    finish_vote_subject: '[RESULT][VOTE][RUST] Release {{PROJECT_NAME}} {{VERSION}}
+      {{RESOLUTION}}'
+    release_checklist: |-
+      Please download, verify checksums and signatures, run the unit tests, and vote on the release.
+
+      There is a script that automates some of the verification:
+
+        https://github.com/apache/arrow-rs/blob/main/dev/release/verify-release-candidate.sh
+    auto_archive_prior_release: true
+    vote_recipients:
+      to: dev@arrow.apache.org
+    announce_recipients:
+      to: announce@apache.org
+      cc:
+      - user@arrow.apache.org
+  features:
+    atr_sync: true

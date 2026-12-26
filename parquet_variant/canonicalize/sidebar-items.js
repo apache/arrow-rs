@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["append_canonical","collect_field_names"]};
