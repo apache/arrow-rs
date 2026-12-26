@@ -384,11 +384,8 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
             .map(|(index, (name, _))| (name.as_bytes(), index))
             .collect();
         sorted_field_names.sort_unstable();
-        if let Some(pair) = sorted_field_names
-            .windows(2)
-            .find(|pair| pair[0].0 == pair[1].0)
-        {
-            return Err(duplicate_field_name(pair[0].0));
+        if let Some([a, _]) = sorted_field_names.array_windows().find(|[a, b]| a.0 == b.0) {
+            return Err(duplicate_field_name(a.0));
         }
         Ok(Self {
             value_builder: VariantValueArrayBuilder::new(capacity),

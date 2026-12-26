@@ -80,14 +80,14 @@ pub(crate) fn encode_generic_byte_array<T: ByteArrayType>(
     opts: SortOptions,
 ) {
     let bytes = input_array.values().as_slice();
-    let encode_value = |out: &mut [u8], start_end: &[T::Offset]| {
-        let item_range = start_end[0].as_usize()..start_end[1].as_usize();
+    let encode_value = |out: &mut [u8], &[start, end]: &[T::Offset; 2]| {
+        let item_range = start.as_usize()..end.as_usize();
         // SAFETY: the offsets of the input are valid by construction
         // so it is ok to use unsafe here
         let item = unsafe { bytes.get_unchecked(item_range) };
         encode_one(out, Some(item), opts)
     };
-    let input_offsets = input_array.value_offsets().windows(2);
+    let input_offsets = input_array.value_offsets().array_windows();
     let rows = offsets.iter_mut().skip(1).zip(input_offsets);
     match input_array.nulls().filter(|n| n.null_count() > 0) {
         Some(nulls) => {

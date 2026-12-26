@@ -22,12 +22,12 @@ pub(super) fn lengths_equal<T: ArrowNativeType + Integer>(lhs: &[T], rhs: &[T]) 
 
     // The expensive case, e.g.
     // [0, 2, 4, 6, 9] == [4, 6, 8, 10, 13]
-    lhs.windows(2)
-        .zip(rhs.windows(2))
-        .all(|(lhs_offsets, rhs_offsets)| {
+    lhs.array_windows().zip(rhs.array_windows()).all(
+        |([lhs_start, lhs_end], [rhs_start, rhs_end])| {
             // length of left == length of right
-            (lhs_offsets[1] - lhs_offsets[0]) == (rhs_offsets[1] - rhs_offsets[0])
-        })
+            (*lhs_end - *lhs_start) == (*rhs_end - *rhs_start)
+        },
+    )
 }
 
 pub(super) fn list_equal<T: ArrowNativeType + Integer>(

@@ -105,7 +105,7 @@ where
     /// [`RunArray` invariants]: https://docs.rs/arrow/latest/arrow/array/struct.RunArray.html#offset-and-len
     pub fn new(run_ends: ScalarBuffer<E>, logical_offset: usize, logical_length: usize) -> Self {
         assert!(
-            run_ends.windows(2).all(|w| w[0] < w[1]),
+            run_ends.array_windows().all(|[a, b]| a < b),
             "run-ends not strictly increasing"
         );
 

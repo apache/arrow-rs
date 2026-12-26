@@ -146,7 +146,7 @@ impl<OffsetSize: OffsetSizeTrait> ArrayReader for ListArrayReader<OffsetSize> {
             ));
         }
 
-        debug_assert!(list_offsets.windows(2).all(|w| w[0] <= w[1]));
+        debug_assert!(list_offsets.array_windows().all(|[a, b]| a <= b));
 
         let child_data = child_array.to_data();
         let value_offsets = Buffer::from(list_offsets.to_byte_slice());
