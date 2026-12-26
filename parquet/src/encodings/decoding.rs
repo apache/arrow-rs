@@ -17,12 +17,14 @@ pub use crate::encodings::decoding::alp_decoder::AlpDecoder;
 pub use crate::encodings::decoding::byte_stream_split_decoder::{
     ByteStreamSplitDecoder, VariableWidthByteStreamSplitDecoder,
 };
+pub use crate::encodings::decoding::pfor_decoder::PforDecoder;
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::{self, BitPacking, BitReader};
 
 pub(crate) mod alp_decoder;
 mod byte_stream_split_decoder;
+mod pfor_decoder;
 
 pub(crate) mod private {
     use super::*;
@@ -53,7 +55,8 @@ pub(crate) mod private {
             | Encoding::DELTA_BINARY_PACKED
             | Encoding::DELTA_BYTE_ARRAY
             | Encoding::DELTA_LENGTH_BYTE_ARRAY
-            | Encoding::ALP => Err(general_err!(
+            | Encoding::ALP
+            | Encoding::PFOR => Err(general_err!(
                 "Encoding {} is not supported for type",
                 encoding
             )),
@@ -81,6 +84,7 @@ pub(crate) mod private {
             match encoding {
                 Encoding::BYTE_STREAM_SPLIT => Ok(Box::new(ByteStreamSplitDecoder::new())),
                 Encoding::DELTA_BINARY_PACKED => Ok(Box::new(DeltaBitPackDecoder::new())),
+                Encoding::PFOR => Ok(Box::new(PforDecoder::new())),
                 _ => get_decoder_default(descr, encoding),
             }
         }
@@ -94,6 +98,7 @@ pub(crate) mod private {
             match encoding {
                 Encoding::BYTE_STREAM_SPLIT => Ok(Box::new(ByteStreamSplitDecoder::new())),
                 Encoding::DELTA_BINARY_PACKED => Ok(Box::new(DeltaBitPackDecoder::new())),
+                Encoding::PFOR => Ok(Box::new(PforDecoder::new())),
                 _ => get_decoder_default(descr, encoding),
             }
         }
@@ -1366,6 +1371,8 @@ mod tests {
         create_and_check_decoder::<BoolType>(Encoding::RLE, None);
         create_and_check_decoder::<FloatType>(Encoding::ALP, None);
         create_and_check_decoder::<DoubleType>(Encoding::ALP, None);
+        create_and_check_decoder::<Int32Type>(Encoding::PFOR, None);
+        create_and_check_decoder::<Int64Type>(Encoding::PFOR, None);
 
         // error when initializing
         create_and_check_decoder::<Int32Type>(
@@ -1391,6 +1398,11 @@ mod tests {
             Some(general_err!(
                 "Encoding DELTA_BYTE_ARRAY is not supported for type"
             )),
+        );
+
+        create_and_check_decoder::<DoubleType>(
+            Encoding::PFOR,
+            Some(general_err!("Encoding PFOR is not supported for type")),
         );
 
         // unsupported
