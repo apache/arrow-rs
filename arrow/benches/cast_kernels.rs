@@ -13,10 +13,131 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use std::sync::Arc;
 
 use arrow::array::*;
+use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow::compute::{CastOptions, cast, cast_with_options};
 use arrow::datatypes::*;
 use arrow::util::bench_util::*;
 use arrow::util::test_util::seedable_rng;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallibleIntWorkload {
+    ValidNoNulls,
+    ValidNulls,
+    NullSlotOverflow,
+    OnePercentValidOverflow,
+    AllNull,
+}
+
+impl FallibleIntWorkload {
+    fn name(self) -> &'static str {
+        match self {
+            Self::ValidNoNulls => "valid no nulls",
+            Self::ValidNulls => "valid nulls",
+            Self::NullSlotOverflow => "null slot overflow",
+            Self::OnePercentValidOverflow => "one percent valid overflow",
+            Self::AllNull => "all null",
+        }
+    }
+}
+
+fn build_i64_for_fallible_cast(size: usize, workload: FallibleIntWorkload) -> ArrayRef {
+    let mut rng = seedable_rng();
+    let valid = match workload {
+        FallibleIntWorkload::ValidNoNulls | FallibleIntWorkload::OnePercentValidOverflow => None,
+        FallibleIntWorkload::ValidNulls
+        | FallibleIntWorkload::NullSlotOverflow
+        | FallibleIntWorkload::AllNull => Some(
+            (0..size)
+                .map(|_| rng.random::<f32>() >= 0.1)
+                .collect::<Vec<_>>(),
+        )
+        .map(|mut valid| {
+            if workload == FallibleIntWorkload::AllNull {
+                valid.fill(false);
+            } else if size > 0 && valid.iter().all(|&v| v) {
+                valid[0] = false;
+            }
+            valid
+        }),
+    };
+
+    let mut values: Vec<i64> = (0..size).map(|i| (i as i64 * 37) % 1_000_000).collect();
+    match workload {
+        FallibleIntWorkload::ValidNoNulls | FallibleIntWorkload::ValidNulls => {}
+        FallibleIntWorkload::NullSlotOverflow => {
+            if let Some(valid) = &valid {
+                for (value, &valid) in values.iter_mut().zip(valid) {
+                    if !valid {
+                        *value = 3_000_000_000;
+                    }
+                }
+            }
+        }
+        FallibleIntWorkload::OnePercentValidOverflow => {
+            let count = (size / 100).max(1).min(size);
+            let mut chosen = vec![false; size];
+            let mut selected = 0;
+            while selected < count {
+                let i = rng.random_range(0..size);
+                if !chosen[i] {
+                    chosen[i] = true;
+                    selected += 1;
+                }
+            }
+            for (value, chosen) in values.iter_mut().zip(chosen) {
+                if chosen {
+                    *value = 3_000_000_000;
+                }
+            }
+        }
+        FallibleIntWorkload::AllNull => {
+            values.fill(3_000_000_000);
+        }
+    }
+
+    let values = ScalarBuffer::from(values);
+    let nulls = valid.map(|valid| NullBuffer::new(BooleanBuffer::from(valid.as_slice())));
+    Arc::new(Int64Array::new(values, nulls))
+}
+
+fn add_fallible_integer_cast_benchmarks(c: &mut Criterion) {
+    let safe = CastOptions::default();
+    let strict = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    let target = DataType::Int32;
+
+    for size in [512, 65_536] {
+        let workloads: &[FallibleIntWorkload] = if size == 512 {
+            &[
+                FallibleIntWorkload::ValidNoNulls,
+                FallibleIntWorkload::ValidNulls,
+                FallibleIntWorkload::NullSlotOverflow,
+                FallibleIntWorkload::OnePercentValidOverflow,
+                FallibleIntWorkload::AllNull,
+            ]
+        } else {
+            &[FallibleIntWorkload::ValidNoNulls]
+        };
+        for workload in workloads {
+            let input = build_i64_for_fallible_cast(size, *workload);
+            for (mode, options) in [("safe", &safe), ("strict", &strict)] {
+                let name = format!("cast int64 to int32 {size} {} {mode}", workload.name());
+                c.bench_function(&name, |b| {
+                    b.iter(|| {
+                        let result = cast_with_options(
+                            hint::black_box(&input),
+                            hint::black_box(&target),
+                            hint::black_box(options),
+                        );
+                        let _ = hint::black_box(result);
+                    })
+                });
+            }
+        }
+    }
+}
 
 fn build_utf8_date_array(size: usize, with_nulls: bool) -> ArrayRef {
     use chrono::NaiveDate;
@@ -219,6 +340,8 @@ fn cast_array(array: &ArrayRef, to_type: DataType) {
 }
 
 fn add_benchmark(c: &mut Criterion) {
+    add_fallible_integer_cast_benchmarks(c);
+
     let i32_array: ArrayRef = Arc::new(create_primitive_array::<Int32Type>(512, 0.1));
     let i32_array_8192: ArrayRef = Arc::new(create_primitive_array::<Int32Type>(8192, 0.1));
     let bool_array: ArrayRef = Arc::new(create_boolean_array(8192, 0.1, 0.5));
