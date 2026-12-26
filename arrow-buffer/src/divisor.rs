@@ -853,10 +853,27 @@ impl AddIndicatorDivisorI256 {
         // fix and `|divisor|`, which saves negating `q` before the multiply. `divisor` is never
         // `MIN`, whose magnitude is a power of two
         let magnitude = (self.divisor ^ divisor_sign).wrapping_sub(divisor_sign);
-        (
-            (q ^ divisor_sign).wrapping_sub(divisor_sign),
-            n.wrapping_sub(q.wrapping_mul(magnitude)),
-        )
+        // `shift = ceil(log2(|divisor|)) - 1` and `|divisor|` isn't a power of two, so
+        // `shift < 63` implies `|divisor| < 2^63` and `|rem| <= 2^63 - 2` (fits in `i64`),
+        // and `shift < 127` implies `|rem| <= 2^127 - 2` (fits in `i128`). In both cases the
+        // remainder is determined by the low 64 or 128 bits of `n - q * |divisor|`, avoiding
+        // the full 256-bit multiply.
+        let rem = if self.shift < 63 {
+            let r = (n.to_parts().0 as u64)
+                .wrapping_sub((q.to_parts().0 as u64).wrapping_mul(magnitude.to_parts().0 as u64))
+                as i64;
+            i256::from_i128(r as i128)
+        } else if self.shift < 127 {
+            let r = n
+                .to_parts()
+                .0
+                .wrapping_sub(q.to_parts().0.wrapping_mul(magnitude.to_parts().0))
+                as i128;
+            i256::from_i128(r)
+        } else {
+            n.wrapping_sub(q.wrapping_mul(magnitude))
+        };
+        ((q ^ divisor_sign).wrapping_sub(divisor_sign), rem)
     }
 }
 
@@ -1246,6 +1263,50 @@ mod tests {
                 matches!(DivisorI256::new(d).unwrap(), DivisorI256::AddIndicator(_)),
                 "{d}"
             );
+        }
+    }
+
+    #[test]
+    fn test_divisor_i256_narrow_remainder_boundaries() {
+        let one = i256::ONE;
+        let p63 = one << 63;
+        let p127 = one << 127;
+        // Divisors on each side of the 64-bit (`shift < 63`) and 128-bit (`shift < 127`)
+        // narrow-remainder cutoffs, paired with dividends that produce the largest possible
+        // positive and negative remainders.
+        let cases = [
+            (p63 - one, 62u8),
+            (-(p63 - one), 62),
+            (p63 + one, 63),
+            (-(p63 + one), 63),
+            (p127 - one, 126),
+            (-(p127 - one), 126),
+            (p127 + one, 127),
+            (-(p127 + one), 127),
+        ];
+        for (d, expected_shift) in cases {
+            let DivisorI256::AddIndicator(divisor) = DivisorI256::new(d).unwrap() else {
+                panic!("expected AddIndicator for {d}");
+            };
+            assert_eq!(divisor.shift, expected_shift, "{d}");
+            let ad = d.wrapping_abs();
+            let max_rem = ad - one;
+            let k = i256::from_i128(5);
+            let dividends = [
+                max_rem,
+                -max_rem,
+                k.wrapping_mul(ad).wrapping_add(max_rem),
+                k.wrapping_mul(ad).wrapping_add(max_rem).wrapping_neg(),
+                i256::MAX,
+                i256::MIN,
+            ];
+            for n in dividends {
+                assert_eq!(
+                    divisor.wrapping_div_rem(n),
+                    n.wrapping_div_rem(d),
+                    "{n} / {d}"
+                );
+            }
         }
     }
 
