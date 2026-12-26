@@ -152,6 +152,7 @@ use crate::reader::binary_array::{
 };
 use crate::reader::boolean_array::BooleanArrayDecoder;
 use crate::reader::decimal_array::DecimalArrayDecoder;
+use crate::reader::dictionary_array::DictionaryArrayDecoder;
 use crate::reader::list_array::{
     FixedSizeListArrayDecoder, ListArrayDecoder, ListViewArrayDecoder,
 };
@@ -174,6 +175,7 @@ pub use value_iter::ValueIter;
 mod binary_array;
 mod boolean_array;
 mod decimal_array;
+mod dictionary_array;
 mod list_array;
 mod map_array;
 mod null_array;
@@ -1206,6 +1208,17 @@ fn make_builtin_decoder(
             DataType::Int64 => Ok(Box::new(RunEndEncodedArrayDecoder::<Int64Type>::new(ctx, data_type, is_nullable)?)),
             d => unreachable!("unsupported run end index type: {d}"),
         },
+        DataType::Dictionary(ref k, _) => match k.as_ref() {
+            DataType::Int8 => Ok(Box::new(DictionaryArrayDecoder::<Int8Type>::new(ctx, field, is_nullable)?)),
+            DataType::Int16 => Ok(Box::new(DictionaryArrayDecoder::<Int16Type>::new(ctx, field, is_nullable)?)),
+            DataType::Int32 => Ok(Box::new(DictionaryArrayDecoder::<Int32Type>::new(ctx, field, is_nullable)?)),
+            DataType::Int64 => Ok(Box::new(DictionaryArrayDecoder::<Int64Type>::new(ctx, field, is_nullable)?)),
+            DataType::UInt8 => Ok(Box::new(DictionaryArrayDecoder::<UInt8Type>::new(ctx, field, is_nullable)?)),
+            DataType::UInt16 => Ok(Box::new(DictionaryArrayDecoder::<UInt16Type>::new(ctx, field, is_nullable)?)),
+            DataType::UInt32 => Ok(Box::new(DictionaryArrayDecoder::<UInt32Type>::new(ctx, field, is_nullable)?)),
+            DataType::UInt64 => Ok(Box::new(DictionaryArrayDecoder::<UInt64Type>::new(ctx, field, is_nullable)?)),
+            _ => Err(ArrowError::JsonError(format!("Unsupported dictionary key type in {data_type}"))),
+        },
         _ => Err(ArrowError::NotYetImplemented(format!("Support for {data_type} in JSON reader")))
     }
 }
@@ -1222,6 +1235,7 @@ mod tests {
     use arrow_schema::{Field, Fields};
     use rstest::rstest;
     use serde_json::json;
+    use std::fmt::Write;
     use std::fs::File;
     use std::io::{BufReader, Cursor, Seek};
     use std::sync::Mutex;
@@ -4237,6 +4251,281 @@ mod tests {
         // No compression: 3 unique values → 3 runs
         assert_eq!(run_array.len(), 3);
         assert_eq!(run_array.run_ends().values(), &[1, 2, 3]);
+    }
+
+    fn dict_type(key: DataType, value: DataType) -> DataType {
+        DataType::Dictionary(Box::new(key), Box::new(value))
+    }
+
+    #[test]
+    fn test_dictionary_string() {
+        let buf = r#"
+        {"a": "x"}
+        {"a": "y"}
+        {"a": null}
+        {}
+        {"a": "x"}
+        "#;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::UInt8, DataType::Utf8),
+            true,
+        )]));
+        let batches = do_read(buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let dict = batches[0].column(0).as_dictionary::<UInt8Type>();
+        assert_eq!(dict.len(), 5);
+
+        assert_eq!(
+            dict.keys(),
+            &arrow_array::UInt8Array::from(vec![Some(0), Some(1), None, None, Some(0)])
+        );
+        let values = dict.values().as_string::<i32>();
+        assert_eq!(values, &StringArray::from(vec!["x", "y"]));
+    }
+
+    #[test]
+    fn test_read_dictionary_int64_values() {
+        let buf = r#"
+        {"a": 7}
+        {"a": 9}
+        {"a": 7}
+        {"a": null}
+        "#;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int32, DataType::Int64),
+            true,
+        )]));
+        let batches = do_read(buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let dict = batches[0].column(0).as_dictionary::<Int32Type>();
+        assert_eq!(
+            dict.keys(),
+            &Int32Array::from(vec![Some(0), Some(1), Some(0), None])
+        );
+        assert_eq!(
+            dict.values().as_primitive::<Int64Type>(),
+            &arrow_array::Int64Array::from(vec![7, 9])
+        );
+    }
+
+    #[test]
+    fn test_read_dictionary_non_nullable() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int32, DataType::Utf8),
+            false,
+        )]));
+        let mut decoder = ReaderBuilder::new(schema).build_decoder().unwrap();
+        decoder.decode(br#"{"a": "x"} {"a": null}"#).unwrap();
+        let err = decoder.flush().unwrap_err();
+        assert!(
+            err.to_string().contains("non-nullable"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[rstest]
+    #[case::int8(DataType::Int8)]
+    #[case::int16(DataType::Int16)]
+    #[case::int32(DataType::Int32)]
+    #[case::int64(DataType::Int64)]
+    #[case::uint8(DataType::UInt8)]
+    #[case::uint16(DataType::UInt16)]
+    #[case::uint32(DataType::UInt32)]
+    #[case::uint64(DataType::UInt64)]
+    fn test_read_dictionary_key_types(#[case] key: DataType) {
+        let buf = r#"
+        {"a": "x"}
+        {"a": "y"}
+        {"a": "x"}
+        "#;
+
+        let data_type = dict_type(key, DataType::Utf8);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", data_type.clone(), true)]));
+
+        let batches = do_read(buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let col = batches[0].column(0);
+        assert_eq!(col.data_type(), &data_type);
+        let dict = col.as_any_dictionary();
+        assert_eq!(dict.values().len(), 2);
+        let decoded = arrow_cast::cast(col, &DataType::Utf8).unwrap();
+        assert_eq!(
+            decoded.as_string::<i32>(),
+            &StringArray::from(vec!["x", "y", "x"])
+        );
+    }
+
+    #[test]
+    fn test_read_dictionary_key_overflow() {
+        let buf = (0..300).fold(String::new(), |mut buf, i| {
+            writeln!(buf, r#"{{"a": "v{i}"}}"#).unwrap();
+            buf
+        });
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int8, DataType::Utf8),
+            true,
+        )]));
+        let mut decoder = ReaderBuilder::new(schema).build_decoder().unwrap();
+        decoder.decode(buf.as_bytes()).unwrap();
+        let err = decoder.flush().unwrap_err();
+        assert!(
+            matches!(err, ArrowError::DictionaryKeyOverflowError),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_read_dictionary_writer_round_trip() {
+        let data_type = dict_type(DataType::UInt16, DataType::Utf8);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", data_type, true)]));
+        let array: arrow_array::DictionaryArray<UInt16Type> =
+            vec![Some("x"), None, Some("y"), Some("x")]
+                .into_iter()
+                .collect();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+
+        let mut writer = crate::LineDelimitedWriter::new(Vec::new());
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let json = String::from_utf8(writer.into_inner()).unwrap();
+
+        let batches = do_read(&json, 1024, false, false, schema);
+        assert_eq!(batches, vec![batch]);
+    }
+
+    #[test]
+    fn test_read_dictionary_coerce_primitive() {
+        let buf = r#"
+        {"a": 1}
+        {"a": true}
+        {"a": "1"}
+        "#;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int32, DataType::Utf8),
+            true,
+        )]));
+        let batches = do_read(buf, 1024, true, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let dict = batches[0].column(0).as_dictionary::<Int32Type>();
+        assert_eq!(dict.keys(), &Int32Array::from(vec![0, 1, 0]));
+        assert_eq!(
+            dict.values().as_string::<i32>(),
+            &StringArray::from(vec!["1", "true"])
+        );
+    }
+
+    #[test]
+    fn test_read_dictionary_nested() {
+        let buf = r#"
+        {"l": ["x", "y", "x"], "s": {"d": "p"}}
+        {"l": [null, "y"], "s": {"d": "q"}}
+        {"l": null, "s": {"d": "p"}}
+        "#;
+
+        let dict = dict_type(DataType::Int32, DataType::Utf8);
+        let list_type = DataType::List(Arc::new(Field::new_list_field(dict.clone(), true)));
+        let struct_type = DataType::Struct(Fields::from(vec![Field::new("d", dict.clone(), true)]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l", list_type, true),
+            Field::new("s", struct_type, true),
+        ]));
+        let batches = do_read(buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let list = batches[0].column(0).as_list::<i32>();
+        assert_eq!(list.value_offsets(), &[0, 3, 5, 5]);
+        assert!(list.is_null(2));
+        let items = list.values().as_dictionary::<Int32Type>();
+        assert_eq!(
+            items.keys(),
+            &Int32Array::from(vec![Some(0), Some(1), Some(0), None, Some(1)])
+        );
+        assert_eq!(
+            items.values().as_string::<i32>(),
+            &StringArray::from(vec!["x", "y"])
+        );
+
+        let s = batches[0].column(1).as_struct();
+        let d = s.column(0).as_dictionary::<Int32Type>();
+        assert_eq!(d.keys(), &Int32Array::from(vec![0, 1, 0]));
+        assert_eq!(
+            d.values().as_string::<i32>(),
+            &StringArray::from(vec!["p", "q"])
+        );
+    }
+
+    #[rstest]
+    #[case::float16(DataType::Float16, "1.5", "2.5")]
+    #[case::float64(DataType::Float64, "1.5", "2.5")]
+    #[case::decimal128(DataType::Decimal128(10, 2), "1.25", "2.5")]
+    #[case::date32(DataType::Date32, r#""2024-01-01""#, r#""2024-01-02""#)]
+    #[case::time64(
+        DataType::Time64(TimeUnit::Microsecond),
+        r#""12:00:00""#,
+        r#""13:00:00""#
+    )]
+    #[case::timestamp(
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        r#""2024-01-01T00:00:00""#,
+        r#""2024-01-02T00:00:00""#
+    )]
+    #[case::large_utf8(DataType::LargeUtf8, r#""x""#, r#""y""#)]
+    #[case::utf8_view(DataType::Utf8View, r#""x""#, r#""y""#)]
+    #[case::binary(DataType::Binary, r#""6869""#, r#""6a6b""#)]
+    #[case::large_binary(DataType::LargeBinary, r#""6869""#, r#""6a6b""#)]
+    #[case::binary_view(DataType::BinaryView, r#""6869""#, r#""6a6b""#)]
+    #[case::fixed_size_binary(DataType::FixedSizeBinary(2), r#""6869""#, r#""6a6b""#)]
+    fn test_read_dictionary_value_types(
+        #[case] value_type: DataType,
+        #[case] first: &str,
+        #[case] second: &str,
+    ) {
+        let buf = format!("{{\"a\": {first}}}\n{{\"a\": {second}}}\n{{\"a\": {first}}}\n");
+
+        let data_type = dict_type(DataType::Int32, value_type.clone());
+        let schema = Arc::new(Schema::new(vec![Field::new("a", data_type.clone(), true)]));
+        let batches = do_read(&buf, 1024, false, false, schema);
+        assert_eq!(batches.len(), 1);
+
+        let col = batches[0].column(0);
+        assert_eq!(col.data_type(), &data_type);
+        let dict = col.as_dictionary::<Int32Type>();
+        assert_eq!(dict.keys(), &Int32Array::from(vec![0, 1, 0]));
+        assert_eq!(dict.values().data_type(), &value_type);
+        assert_eq!(dict.values().len(), 2);
+    }
+
+    #[rstest]
+    #[case::boolean(DataType::Boolean)]
+    #[case::null(DataType::Null)]
+    #[case::duration(DataType::Duration(TimeUnit::Second))]
+    #[case::list(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))))]
+    #[case::struct_(DataType::Struct(Fields::from(vec![Field::new("d", DataType::Utf8, true)])))]
+    #[case::dictionary(dict_type(DataType::Int32, DataType::Utf8))]
+    fn test_read_dictionary_unsupported_value_type(#[case] value_type: DataType) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            dict_type(DataType::Int32, value_type),
+            true,
+        )]));
+        let err = ReaderBuilder::new(schema).build_decoder().unwrap_err();
+        assert!(
+            matches!(err, ArrowError::NotYetImplemented(_)),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
