@@ -240,6 +240,15 @@ impl GeographyType {
     }
 }
 
+thrift_struct!(
+/// A fixed-length vector of finite, non-null elements.
+pub struct FiniteVectorType {
+  /// The number of elements in each non-null vector, which must be
+  /// greater than 0.
+  1: required i32 num_elements
+}
+);
+
 thrift_union_with_unknown!(
 /// Logical types used by version 2.4.0+ of the Parquet format.
 ///
@@ -284,6 +293,8 @@ union LogicalType {
    18: (GeographyType) Geography
    /// A reference to a range of bytes, stored inline or in an external file.
    19: File
+   /// A fixed-length vector of finite, non-null elements.
+   20: (FiniteVectorType) FiniteVector
 }
 );
 
@@ -332,6 +343,11 @@ impl LogicalType {
     /// Create a [`LogicalType::Geography`] variant with the given `crs` and `algorithm`
     pub fn geography(crs: Option<String>, algorithm: Option<EdgeInterpolationAlgorithm>) -> Self {
         Self::Geography(GeographyType { crs, algorithm })
+    }
+
+    /// Create a [`LogicalType::FiniteVector`] variant with the given `num_elements`
+    pub fn finite_vector(num_elements: i32) -> Self {
+        Self::FiniteVector(FiniteVectorType { num_elements })
     }
 }
 
@@ -1092,7 +1108,9 @@ impl ColumnOrder {
                     true => SortOrder::SIGNED,
                     false => SortOrder::UNSIGNED,
                 },
-                LogicalType::Map | LogicalType::List => SortOrder::UNDEFINED,
+                LogicalType::Map | LogicalType::List | LogicalType::FiniteVector(_) => {
+                    SortOrder::UNDEFINED
+                }
                 LogicalType::Decimal(_) => SortOrder::SIGNED,
                 LogicalType::Date => SortOrder::SIGNED,
                 LogicalType::Time(_) => SortOrder::SIGNED,
@@ -1303,7 +1321,7 @@ impl From<Option<LogicalType>> for ConvertedType {
             Some(value) => match value {
                 LogicalType::String => ConvertedType::UTF8,
                 LogicalType::Map => ConvertedType::MAP,
-                LogicalType::List => ConvertedType::LIST,
+                LogicalType::List | LogicalType::FiniteVector(_) => ConvertedType::LIST,
                 LogicalType::Enum => ConvertedType::ENUM,
                 LogicalType::Decimal { .. } => ConvertedType::DECIMAL,
                 LogicalType::Date => ConvertedType::DATE,
@@ -1438,6 +1456,7 @@ impl str::FromStr for LogicalType {
             "FLOAT16" => Ok(LogicalType::Float16),
             "VARIANT" => Ok(LogicalType::variant(None)),
             "FILE" => Ok(LogicalType::File),
+            "FINITE_VECTOR" => Ok(LogicalType::finite_vector(-1)),
             "GEOMETRY" => Ok(LogicalType::geometry(None)),
             "GEOGRAPHY" => Ok(LogicalType::geography(
                 None,
@@ -2482,5 +2501,29 @@ mod tests {
         let mask =
             EncodingMask::new_from_encodings([Encoding::PLAIN, Encoding::PLAIN_DICTIONARY].iter());
         assert!(!mask.is_only(Encoding::PLAIN));
+    }
+
+    #[test]
+    fn test_finite_vector_thrift_and_mapping() {
+        let logical = LogicalType::finite_vector(768);
+        test_roundtrip(FiniteVectorType { num_elements: 768 });
+        test_roundtrip(logical.clone());
+        assert_eq!(
+            ConvertedType::from(Some(logical.clone())),
+            ConvertedType::LIST
+        );
+        assert_eq!(
+            ColumnOrder::get_sort_order_for_type(
+                Some(&logical),
+                ConvertedType::LIST,
+                Type::FLOAT,
+                true
+            ),
+            SortOrder::UNDEFINED
+        );
+        assert_eq!(
+            "FINITE_VECTOR".parse::<LogicalType>().unwrap(),
+            LogicalType::finite_vector(-1)
+        );
     }
 }
