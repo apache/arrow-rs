@@ -1368,6 +1368,10 @@ impl ReaderBuilder {
 /// * [`Iterator<Item = Result<RecordBatch, ArrowError>>`], and
 /// * `RecordBatchReader`, guaranteeing a consistent schema across all produced batches.
 ///
+/// Once the iterator returns an error it is finished, and later calls to `next` return `None`.
+/// While iterating, an [`std::io::ErrorKind::Interrupted`] error from the source is retried;
+/// any other I/O error, including [`std::io::ErrorKind::WouldBlock`], ends the reader.
+///
 #[derive(Debug)]
 pub struct Reader<R: BufRead> {
     reader: R,
@@ -1398,8 +1402,14 @@ impl<R: BufRead> Reader<R> {
     /// and a batch may also span multiple blocks.
     fn read(&mut self) -> Result<Option<RecordBatch>, AvroError> {
         'outer: while !self.finished && !self.decoder.batch_is_full() {
-            while self.block_cursor == self.block_data.len() {
-                let buf = self.reader.fill_buf()?;
+            // Bytes left in a block after its last record are not decoded.
+            while self.block_count == 0 {
+                let buf = match self.reader.fill_buf() {
+                    Ok(buf) => buf,
+                    // `Interrupted` is not fatal for `std::io::Read`, so read again.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 if buf.is_empty() {
                     self.finished = true;
                     break 'outer;
@@ -1430,13 +1440,11 @@ impl<R: BufRead> Reader<R> {
                 }
             }
             // Decode as many rows as will fit in the current batch
-            if self.block_cursor < self.block_data.len() {
-                let (consumed, records_decoded) = self
-                    .decoder
-                    .decode_block(&self.block_data[self.block_cursor..], self.block_count)?;
-                self.block_cursor += consumed;
-                self.block_count -= records_decoded;
-            }
+            let (consumed, records_decoded) = self
+                .decoder
+                .decode_block(&self.block_data[self.block_cursor..], self.block_count)?;
+            self.block_cursor += consumed;
+            self.block_count -= records_decoded;
         }
         self.decoder.flush_block()
     }
@@ -1446,7 +1454,14 @@ impl<R: BufRead> Iterator for Reader<R> {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.read().map_err(ArrowError::from).transpose()
+        if self.finished {
+            return None;
+        }
+        let result = self.read();
+        if result.is_err() {
+            self.finished = true;
+        }
+        result.map_err(ArrowError::from).transpose()
     }
 }
 
@@ -1581,6 +1596,100 @@ mod test {
             .collect::<Result<Vec<_>, _>>()
             .expect_err("corrupted block sync marker should fail the read");
         assert!(err.to_string().contains("sync marker"), "{err}");
+    }
+
+    /// An OCF for `schema` with one block per `(count, payload)`: `count` records encoded in
+    /// `payload`.
+    fn ocf_with_blocks(schema: &Schema, blocks: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut bytes = write_ocf(schema, &[]);
+        let sync = bytes[bytes.len() - 16..].to_vec();
+        for (count, payload) in blocks {
+            // Zig-zag encoding of the small block count and size longs.
+            bytes.push(count * 2);
+            bytes.push(payload.len() as u8 * 2);
+            bytes.extend_from_slice(payload);
+            bytes.extend_from_slice(&sync);
+        }
+        bytes
+    }
+
+    #[test]
+    fn test_block_trailing_bytes_are_ignored() {
+        // A block declaring one record but holding two (the ints 1 and 2), then a valid block.
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let bytes = ocf_with_blocks(&schema, &[(1, &[0x02, 0x04]), (2, &[0x06, 0x08])]);
+        let reader = ReaderBuilder::new()
+            .with_batch_size(2)
+            .build(Cursor::new(bytes))
+            .unwrap();
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(batches.len(), 2);
+        let first = batches[0].column(0).as_primitive::<Int32Type>();
+        assert_eq!(first, &Int32Array::from(vec![1, 3]));
+        let second = batches[1].column(0).as_primitive::<Int32Type>();
+        assert_eq!(second, &Int32Array::from(vec![4]));
+    }
+
+    /// Reads `inner`, failing once with `ErrorKind::Interrupted` when it reaches `interrupt_at`.
+    struct InterruptOnce {
+        inner: Cursor<Vec<u8>>,
+        interrupt_at: u64,
+        interrupted: bool,
+    }
+
+    impl std::io::Read for InterruptOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let position = self.inner.position();
+            if self.interrupted {
+                return self.inner.read(buf);
+            }
+            if position == self.interrupt_at {
+                self.interrupted = true;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let until_interrupt = (self.interrupt_at - position) as usize;
+            let limit = buf.len().min(until_interrupt);
+            self.inner.read(&mut buf[..limit])
+        }
+    }
+
+    #[test]
+    fn test_interrupted_read_is_retried() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let first_block: (u8, &[u8]) = (2, &[0x02, 0x04]);
+        let interrupt_at = ocf_with_blocks(&schema, &[first_block]).len() as u64;
+        let bytes = ocf_with_blocks(&schema, &[first_block, (3, &[0x06, 0x08, 0x0A])]);
+        let source = InterruptOnce {
+            inner: Cursor::new(bytes),
+            interrupt_at,
+            interrupted: false,
+        };
+        let reader = ReaderBuilder::new().build(BufReader::new(source)).unwrap();
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(batches.len(), 1);
+        let col = batches[0].column(0).as_primitive::<Int32Type>();
+        assert_eq!(col, &Int32Array::from(vec![1, 2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn test_block_decode_error_ends_reader() {
+        // Two records declared, only one present.
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let bytes = ocf_with_blocks(&schema, &[(2, &[0x02])]);
+        let mut reader = ReaderBuilder::new().build(Cursor::new(bytes)).unwrap();
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(matches!(err, ArrowError::AvroError(_)), "{err}");
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn test_block_of_zero_byte_records() {
+        let schema = Schema::new(vec![Field::new("n", DataType::Null, false)]);
+        let bytes = ocf_with_blocks(&schema, &[(2, &[])]);
+        let reader = ReaderBuilder::new().build(Cursor::new(bytes)).unwrap();
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 2);
     }
 
     fn read_file_strict(
