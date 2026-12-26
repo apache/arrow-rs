@@ -328,6 +328,11 @@ harness = false
 # Cargo cannot require one of several features. To measure jiff, run with `chrono-tz,jiff`.
 required-features = ["chrono-tz"]
 
+[[bench]]
+name = "memory_accounting"
+harness = false
+required-features = ["pool", "csv", "json", "ipc", "ffi"]
+
 [[test]]
 name = "csv"
 required-features = ["csv", "chrono-tz"]

@@ -363,6 +363,11 @@ required-features = ["arrow", "test_common", "experimental"]
 harness = false
 
 [[bench]]
+name = "memory_accounting"
+required-features = ["arrow", "async", "snap", "zstd"]
+harness = false
+
+[[bench]]
 name = "arrow_writer_peak_memory"
 required-features = ["arrow"]
 harness = false
