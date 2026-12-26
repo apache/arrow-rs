@@ -385,22 +385,52 @@ impl<R: 'static + ChunkReader> RowGroupReader for SerializedRowGroupReader<'_, R
     }
 }
 
-/// Decodes a [`Page`] from the provided `buffer`
+/// Verifies the optional 32-bit IEEE CRC checksum in `page_header.crc` against
+/// the raw on-disk page payload bytes (before decryption and decompression, per
+/// the Parquet specification).
+///
+/// When `require_page_crc` is `true`, returns an error if `page_header.crc` is
+/// `None` or if the `crc` feature is not enabled.
+pub(crate) fn verify_page_crc(
+    page_header: &PageHeader,
+    buffer: &[u8],
+    require_page_crc: bool,
+) -> Result<()> {
+    #[cfg(feature = "crc")]
+    match page_header.crc {
+        Some(expected_crc) => {
+            let crc = crc32fast::hash(buffer);
+            if crc != expected_crc as u32 {
+                return Err(general_err!("Page CRC checksum mismatch"));
+            }
+        }
+        None if require_page_crc => {
+            return Err(general_err!("Missing required page CRC checksum"));
+        }
+        None => {}
+    }
+    #[cfg(not(feature = "crc"))]
+    {
+        let _ = (page_header, buffer);
+        if require_page_crc {
+            return Err(general_err!(
+                "Cannot enforce required page CRC: `crc` feature is not enabled"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a [`Page`] from the provided decrypted `buffer`.
+///
+/// Callers must verify `page_header.crc` on the raw on-disk bytes before decryption
+/// (see [`SerializedPageReaderContext::verify_and_decrypt_page_data`]).
 pub(crate) fn decode_page(
     page_header: PageHeader,
     buffer: Bytes,
     physical_type: Type,
     decompressor: Option<&mut Box<dyn Codec>>,
 ) -> Result<Page> {
-    // Verify the 32-bit CRC checksum of the page
-    #[cfg(feature = "crc")]
-    if let Some(expected_crc) = page_header.crc {
-        let crc = crc32fast::hash(&buffer);
-        if crc != expected_crc as u32 {
-            return Err(general_err!("Page CRC checksum mismatch"));
-        }
-    }
-
     // When processing data page v2, depending on enabled compression for the
     // page, we should account for uncompressed data ('offset') of
     // repetition and definition levels.
@@ -588,6 +618,8 @@ enum SerializedPageReaderState {
 pub(crate) struct SerializedPageReaderContext {
     /// Controls decoding of page-level statistics
     pub(crate) read_stats: bool,
+    /// When true, fails closed if a decoded page has no `PageHeader.crc`
+    pub(crate) require_page_crc: bool,
     /// Crypto context carrying objects required for decryption
     #[cfg(feature = "encryption")]
     pub(crate) crypto_context: Option<Arc<CryptoContext>>,
@@ -707,6 +739,7 @@ impl<R: ChunkReader> SerializedPageReader<R> {
         if props.read_page_stats() {
             context.read_stats = true;
         }
+        context.require_page_crc = props.require_page_crc();
         Ok(Self {
             reader,
             deferred_dictionary: None,
@@ -715,6 +748,13 @@ impl<R: ChunkReader> SerializedPageReader<R> {
             physical_type: meta.column_type(),
             context,
         })
+    }
+
+    /// Configures whether every decoded page must carry a valid `PageHeader.crc` checksum.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn with_require_page_crc(mut self, require_page_crc: bool) -> Self {
+        self.context.require_page_crc = require_page_crc;
+        self
     }
 
     /// Similar to `peek_next_page`, but returns the offset of the next page instead of the page metadata.
@@ -829,6 +869,26 @@ pub(crate) fn read_page_header_len_from_bytes(
     Ok((header_len, header))
 }
 
+impl SerializedPageReaderContext {
+    /// Verifies `page_header.crc` against the raw on-disk page payload bytes
+    /// (before decryption, per the Parquet specification) and then decrypts the
+    /// payload if modular encryption is enabled for this column.
+    pub(crate) fn verify_and_decrypt_page_data<T>(
+        &self,
+        page_header: &PageHeader,
+        buffer: T,
+        page_index: usize,
+        dictionary_page: bool,
+    ) -> Result<T>
+    where
+        T: AsRef<[u8]>,
+        T: From<Vec<u8>>,
+    {
+        verify_page_crc(page_header, buffer.as_ref(), self.require_page_crc)?;
+        self.decrypt_page_data(buffer, page_index, dictionary_page)
+    }
+}
+
 #[cfg(not(feature = "encryption"))]
 impl SerializedPageReaderContext {
     pub(crate) fn read_page_header<T: Read>(
@@ -845,7 +905,7 @@ impl SerializedPageReaderContext {
         }
     }
 
-    pub(crate) fn decrypt_page_data<T>(
+    fn decrypt_page_data<T>(
         &self,
         buffer: T,
         _page_index: usize,
@@ -895,12 +955,7 @@ impl SerializedPageReaderContext {
         }
     }
 
-    pub(crate) fn decrypt_page_data<T>(
-        &self,
-        buffer: T,
-        page_index: usize,
-        dictionary_page: bool,
-    ) -> Result<T>
+    fn decrypt_page_data<T>(&self, buffer: T, page_index: usize, dictionary_page: bool) -> Result<T>
     where
         T: AsRef<[u8]>,
         T: From<Vec<u8>>,
@@ -1006,9 +1061,12 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
 
                     let buffer = self.reader.get_bytes(data_start, data_len)?;
 
-                    let buffer =
-                        self.context
-                            .decrypt_page_data(buffer, *page_index, *require_dictionary)?;
+                    let buffer = self.context.verify_and_decrypt_page_data(
+                        &header,
+                        buffer,
+                        *page_index,
+                        *require_dictionary,
+                    )?;
 
                     let page = decode_page(
                         header,
@@ -1047,9 +1105,12 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         is_dictionary_page,
                     )?;
                     let bytes = buffer.slice(offset..);
-                    let bytes =
-                        self.context
-                            .decrypt_page_data(bytes, *page_index, is_dictionary_page)?;
+                    let bytes = self.context.verify_and_decrypt_page_data(
+                        &header,
+                        bytes,
+                        *page_index,
+                        is_dictionary_page,
+                    )?;
 
                     if !is_dictionary_page {
                         *page_index += 1;
@@ -1246,7 +1307,9 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
             DeferredDictionaryPage::Header { data_start, header } => {
                 let data_len = header.compressed_page_size as usize;
                 let buffer = self.reader.get_bytes(data_start, data_len)?;
-                let buffer = self.context.decrypt_page_data(buffer, 0, true)?;
+                let buffer = self
+                    .context
+                    .verify_and_decrypt_page_data(&header, buffer, 0, true)?;
                 decode_page(
                     *header,
                     buffer,
@@ -1260,7 +1323,9 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                 let (offset, header) =
                     read_page_header_len_from_bytes(&self.context, buffer.as_ref(), 0, true)?;
                 let bytes = buffer.slice(offset..);
-                let bytes = self.context.decrypt_page_data(bytes, 0, true)?;
+                let bytes = self
+                    .context
+                    .verify_and_decrypt_page_data(&header, bytes, 0, true)?;
                 decode_page(
                     header,
                     bytes,
@@ -1375,6 +1440,241 @@ mod tests {
             err.to_string()
                 .contains("DataPage v2 header contains implausible values")
         );
+    }
+
+    #[test]
+    fn test_verify_page_crc_require_page_crc() {
+        let payload = [1u8, 2, 3, 4];
+        let make_header = |crc: Option<i32>| PageHeader {
+            r#type: PageType::DICTIONARY_PAGE,
+            uncompressed_page_size: payload.len() as i32,
+            compressed_page_size: payload.len() as i32,
+            crc,
+            data_page_header: None,
+            index_page_header: None,
+            dictionary_page_header: Some(crate::file::metadata::thrift::DictionaryPageHeader {
+                num_values: 1,
+                encoding: Encoding::PLAIN,
+                is_sorted: Some(false),
+            }),
+            data_page_header_v2: None,
+        };
+
+        // Missing CRC is accepted when require_page_crc is false.
+        assert!(verify_page_crc(&make_header(None), &payload, false).is_ok());
+
+        // Missing CRC fails closed when require_page_crc is true.
+        let err = verify_page_crc(&make_header(None), &payload, true)
+            .unwrap_err()
+            .to_string();
+        #[cfg(feature = "crc")]
+        {
+            assert!(
+                err.contains("Missing required page CRC checksum"),
+                "unexpected error: {err}"
+            );
+
+            let valid_crc = crc32fast::hash(&payload) as i32;
+            assert!(verify_page_crc(&make_header(Some(valid_crc)), &payload, true).is_ok());
+
+            let bad_crc = valid_crc ^ 1;
+            let err = verify_page_crc(&make_header(Some(bad_crc)), &payload, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Page CRC checksum mismatch"),
+                "unexpected error: {err}"
+            );
+        }
+        #[cfg(not(feature = "crc"))]
+        assert!(
+            err.contains("Cannot enforce required page CRC: `crc` feature is not enabled"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(feature = "crc")]
+    #[test]
+    fn test_page_crc_datapage_v2_level_prefix_corruption() {
+        use crate::file::properties::WriterVersion;
+
+        let schema = Arc::new(
+            parse_message_type(
+                "message schema {
+                    OPTIONAL group items (LIST) {
+                        REPEATED group list {
+                            OPTIONAL INT32 element;
+                        }
+                    }
+                }",
+            )
+            .unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_writer_version(WriterVersion::PARQUET_2_0)
+                .set_compression(Compression::UNCOMPRESSED)
+                .set_dictionary_enabled(false)
+                .set_write_page_crc(true)
+                .build(),
+        );
+
+        let mut buf = Vec::new();
+        {
+            let mut file_writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+            let mut rg_writer = file_writer.next_row_group().unwrap();
+            if let Some(mut col_writer) = rg_writer.next_column().unwrap() {
+                let typed = col_writer.typed::<Int32Type>();
+                // Mix null lists, empty lists, null elements, and multi-element lists
+                // so both repetition_levels_byte_length and definition_levels_byte_length > 0.
+                let values = [10, 20, 30, 40, 50, 60];
+                let def_levels = [0, 1, 3, 2, 3, 3, 3, 2, 3, 3];
+                let rep_levels = [0, 0, 0, 1, 1, 0, 1, 0, 0, 1];
+                typed
+                    .write_batch(&values, Some(&def_levels), Some(&rep_levels))
+                    .unwrap();
+                col_writer.close().unwrap();
+            }
+            rg_writer.close().unwrap();
+            file_writer.close().unwrap();
+        }
+        let bytes = Bytes::from(buf);
+
+        let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+        let col_meta = reader.metadata().row_group(0).column(0);
+        let (col_start, col_len) = col_meta.byte_range();
+        let chunk_bytes = bytes.slice(col_start as usize..(col_start + col_len) as usize);
+
+        let context = SerializedPageReaderContext::default();
+        let (header_len, header) =
+            read_page_header_len_from_bytes(&context, &chunk_bytes, 0, false).unwrap();
+        assert_eq!(header.r#type, PageType::DATA_PAGE_V2);
+        let v2 = header.data_page_header_v2.as_ref().unwrap();
+        let rep_len = v2.repetition_levels_byte_length as usize;
+        let def_len = v2.definition_levels_byte_length as usize;
+        assert!(rep_len > 0, "expected non-empty DataPageV2 rep levels");
+        assert!(def_len > 0, "expected non-empty DataPageV2 def levels");
+        let payload = &chunk_bytes[header_len..header_len + header.compressed_page_size as usize];
+        assert_eq!(header.crc, Some(crc32fast::hash(payload) as i32));
+
+        // Flip 1 bit inside the uncompressed repetition-level prefix.
+        let mut rep_corrupt = bytes.to_vec();
+        rep_corrupt[col_start as usize + header_len] ^= 0x01;
+        let rep_err = SerializedFileReader::new(Bytes::from(rep_corrupt))
+            .unwrap()
+            .get_row_group(0)
+            .unwrap()
+            .get_column_page_reader(0)
+            .unwrap()
+            .get_next_page()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rep_err.contains("Page CRC checksum mismatch"),
+            "expected CRC mismatch on DataPageV2 rep-level flip, got: {rep_err}"
+        );
+
+        // Flip 1 bit inside the uncompressed definition-level prefix.
+        let mut def_corrupt = bytes.to_vec();
+        def_corrupt[col_start as usize + header_len + rep_len] ^= 0x01;
+        let def_err = SerializedFileReader::new(Bytes::from(def_corrupt))
+            .unwrap()
+            .get_row_group(0)
+            .unwrap()
+            .get_column_page_reader(0)
+            .unwrap()
+            .get_next_page()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            def_err.contains("Page CRC checksum mismatch"),
+            "expected CRC mismatch on DataPageV2 def-level flip, got: {def_err}"
+        );
+    }
+
+    #[cfg(all(feature = "crc", feature = "encryption"))]
+    #[test]
+    fn test_page_crc_encrypted_hashes_on_disk_ciphertext() {
+        use crate::encryption::decrypt::FileDecryptionProperties;
+        use crate::encryption::encrypt::{FileEncryptionProperties, ParquetCipher};
+
+        let schema = Arc::new(parse_message_type("message schema { REQUIRED INT32 x; }").unwrap());
+        let key = b"0123456789012345".to_vec();
+
+        for cipher in [ParquetCipher::AesGcmV1, ParquetCipher::AesGcmCtrV1] {
+            let enc = FileEncryptionProperties::builder(key.clone())
+                .with_algorithm(cipher)
+                .build()
+                .unwrap();
+            let props = Arc::new(
+                WriterProperties::builder()
+                    .set_compression(Compression::UNCOMPRESSED)
+                    .set_dictionary_enabled(false)
+                    .set_write_page_crc(true)
+                    .with_file_encryption_properties(enc)
+                    .build(),
+            );
+
+            let mut buf = Vec::new();
+            {
+                let mut file_writer =
+                    SerializedFileWriter::new(&mut buf, schema.clone(), props).unwrap();
+                let mut rg_writer = file_writer.next_row_group().unwrap();
+                if let Some(mut col_writer) = rg_writer.next_column().unwrap() {
+                    col_writer
+                        .typed::<Int32Type>()
+                        .write_batch(&[1, 2, 3, 4, 5, 6, 7, 8], None, None)
+                        .unwrap();
+                    col_writer.close().unwrap();
+                }
+                rg_writer.close().unwrap();
+                file_writer.close().unwrap();
+            }
+            let bytes = Bytes::from(buf);
+
+            let dec = FileDecryptionProperties::builder(key.clone())
+                .build()
+                .unwrap();
+            let metadata = ParquetMetaDataReader::new()
+                .with_decryption_properties(Some(dec))
+                .parse_and_finish(&bytes)
+                .unwrap();
+            let col_meta = metadata.row_group(0).column(0);
+            let (col_start, col_len) = col_meta.byte_range();
+            let chunk_bytes = bytes.slice(col_start as usize..(col_start + col_len) as usize);
+
+            let crypto_context = CryptoContext::for_column(
+                metadata.file_decryptor().unwrap(),
+                col_meta.crypto_metadata().unwrap(),
+                0,
+                0,
+            )
+            .unwrap();
+            let context = SerializedPageReaderContext {
+                read_stats: false,
+                require_page_crc: true,
+                crypto_context: Some(Arc::new(crypto_context)),
+            };
+            let (header_len, header) =
+                read_page_header_len_from_bytes(&context, &chunk_bytes, 0, false).unwrap();
+            let raw_ciphertext =
+                chunk_bytes.slice(header_len..header_len + header.compressed_page_size as usize);
+            let expected_ciphertext_crc = crc32fast::hash(&raw_ciphertext) as i32;
+            assert_eq!(
+                header.crc,
+                Some(expected_ciphertext_crc),
+                "PageHeader.crc must match on-disk encrypted bytes for {cipher:?}"
+            );
+
+            let decrypted = context
+                .verify_and_decrypt_page_data(&header, raw_ciphertext.clone(), 0, false)
+                .unwrap();
+            assert_ne!(
+                crc32fast::hash(&decrypted) as i32,
+                expected_ciphertext_crc,
+                "ciphertext CRC must differ from plaintext CRC for {cipher:?}"
+            );
+        }
     }
 
     #[test]

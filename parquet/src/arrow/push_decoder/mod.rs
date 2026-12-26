@@ -312,6 +312,7 @@ impl ParquetPushDecoderBuilder {
             metrics,
             row_selection_policy,
             max_predicate_cache_size,
+            require_page_crc,
         } = self;
 
         // Evaluate eligible same-projection predicates as one predicate.
@@ -336,6 +337,7 @@ impl ParquetPushDecoderBuilder {
             max_predicate_cache_size,
             buffers,
             row_selection_policy,
+            require_page_crc,
         );
 
         // Initialize the decoder with the configured options
@@ -382,6 +384,7 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
         metrics,
         row_selection_policy,
         buffers,
+        require_page_crc,
     } = reader_builder;
 
     ArrowReaderBuilder {
@@ -398,6 +401,7 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
         offset,
         metrics,
         max_predicate_cache_size,
+        require_page_crc,
     }
     // Carry the decoder's already-fetched bytes across the rebuild so the new
     // decoder does not re-request them.

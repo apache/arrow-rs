@@ -905,6 +905,10 @@ impl ParquetMetaDataReader {
     /// dictionary-encoded (i.e. that the dictionary contains every value in
     /// the chunk) -- callers that need that guarantee should check
     /// [`crate::file::metadata::ColumnChunkMetaData::page_encoding_stats_mask`].
+    ///
+    /// When the `crc` feature is enabled, a present `PageHeader.crc` on the
+    /// dictionary page is verified; a missing CRC is ignored (this helper does
+    /// not enforce `require_page_crc`).
     #[cfg(feature = "arrow")]
     pub fn read_column_dictionary<R: ChunkReader>(
         reader: &R,
@@ -917,22 +921,47 @@ impl ParquetMetaDataReader {
         };
         let length = usize::try_from(range.end - range.start)?;
         let buffer = reader.get_bytes(range.start, length)?;
-        decode_dictionary_page(buffer, metadata, row_group_idx, column_idx).map(Some)
+        decode_dictionary_page(buffer, metadata, row_group_idx, column_idx, false).map(Some)
     }
 
     /// Asynchronous version of [`Self::read_column_dictionary`].
     #[cfg(all(feature = "async", feature = "arrow"))]
     pub async fn read_column_dictionary_async<F: MetadataFetch>(
+        fetch: F,
+        metadata: &ParquetMetaData,
+        row_group_idx: usize,
+        column_idx: usize,
+    ) -> Result<Option<ArrayRef>> {
+        Self::read_column_dictionary_async_with_crc(
+            fetch,
+            metadata,
+            row_group_idx,
+            column_idx,
+            false,
+        )
+        .await
+    }
+
+    #[cfg(all(feature = "async", feature = "arrow"))]
+    pub(crate) async fn read_column_dictionary_async_with_crc<F: MetadataFetch>(
         mut fetch: F,
         metadata: &ParquetMetaData,
         row_group_idx: usize,
         column_idx: usize,
+        require_page_crc: bool,
     ) -> Result<Option<ArrayRef>> {
         let Some(range) = dictionary_page_byte_range(metadata, row_group_idx, column_idx)? else {
             return Ok(None);
         };
         let buffer = fetch.fetch(range).await?;
-        decode_dictionary_page(buffer, metadata, row_group_idx, column_idx).map(Some)
+        decode_dictionary_page(
+            buffer,
+            metadata,
+            row_group_idx,
+            column_idx,
+            require_page_crc,
+        )
+        .map(Some)
     }
 
     #[cfg(all(feature = "async", feature = "arrow"))]

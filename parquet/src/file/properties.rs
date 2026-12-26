@@ -32,6 +32,8 @@ pub const DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT: usize = 20_000;
 pub const DEFAULT_STATISTICS_ENABLED: EnabledStatistics = EnabledStatistics::Page;
 /// Default value for [`WriterProperties::write_page_header_statistics`]
 pub const DEFAULT_WRITE_PAGE_HEADER_STATISTICS: bool = false;
+/// Default value for [`WriterProperties::write_page_crc`]
+pub const DEFAULT_WRITE_PAGE_CRC: bool = false;
 /// Default value for [`WriterProperties::max_row_group_row_count`]
 pub const DEFAULT_MAX_ROW_GROUP_ROW_COUNT: usize = 1024 * 1024;
 /// Default value for [`WriterProperties::bloom_filter_for_dictionary_encoded_chunks`]
@@ -607,6 +609,13 @@ impl WriterProperties {
         )
     }
 
+    /// Returns `true` if a 32-bit IEEE CRC checksum is written to each page header for a column.
+    ///
+    /// For more details see [`WriterPropertiesBuilder::set_write_page_crc`]
+    pub fn write_page_crc(&self, col: &ColumnPath) -> bool {
+        resolve_write_page_crc(self.column_override(col), &self.default_column_properties)
+    }
+
     /// Returns the [`BloomFilterProperties`] for the given column
     ///
     /// Returns `None` if bloom filter is disabled
@@ -642,6 +651,7 @@ impl WriterProperties {
             dictionary_enabled: resolve_dictionary_enabled(column, default),
             statistics_enabled: resolve_statistics_enabled(column, default),
             write_page_header_statistics: resolve_write_page_header_statistics(column, default),
+            write_page_crc: resolve_write_page_crc(column, default),
             data_page_size_limit: resolve_data_page_size_limit(column, default),
             data_page_row_count_limit: resolve_data_page_row_count_limit(column, default),
             dictionary_page_size_limit: resolve_dictionary_page_size_limit(column, default),
@@ -1277,6 +1287,16 @@ impl WriterPropertiesBuilder {
         self
     }
 
+    /// Sets whether to write a 32-bit IEEE CRC checksum (`PageHeader.crc`) for every page
+    /// across all columns (defaults to `false`).
+    ///
+    /// Computing page CRCs requires the `crc` Cargo feature to be enabled; otherwise constructing
+    /// a writer (or writing a page) with this option enabled returns a configuration error.
+    pub fn set_write_page_crc(mut self, value: bool) -> Self {
+        self.default_column_properties.set_write_page_crc(value);
+        self
+    }
+
     /// Sets if bloom filter should be written for all columns (defaults to `false`).
     ///
     /// # Notes
@@ -1421,6 +1441,14 @@ impl WriterPropertiesBuilder {
     pub fn set_column_write_page_header_statistics(mut self, col: ColumnPath, value: bool) -> Self {
         self.get_mut_props(col)
             .set_write_page_header_statistics(value);
+        self
+    }
+
+    /// Sets whether to write a 32-bit IEEE CRC checksum (`PageHeader.crc`) for a specific column.
+    ///
+    /// Takes precedence over [`Self::set_write_page_crc`].
+    pub fn set_column_write_page_crc(mut self, col: ColumnPath, value: bool) -> Self {
+        self.get_mut_props(col).set_write_page_crc(value);
         self
     }
 
@@ -1799,6 +1827,7 @@ struct ColumnProperties {
     dictionary_enabled: Option<bool>,
     statistics_enabled: Option<EnabledStatistics>,
     write_page_header_statistics: Option<bool>,
+    write_page_crc: Option<bool>,
     /// bloom filter related properties
     bloom_filter_properties: Option<BloomFilterProperties>,
     /// Whether the bloom filter NDV was explicitly set by the user
@@ -1859,6 +1888,11 @@ impl ColumnProperties {
     /// Sets whether to write statistics in the page header for this column.
     fn set_write_page_header_statistics(&mut self, enabled: bool) {
         self.write_page_header_statistics = Some(enabled);
+    }
+
+    /// Sets whether to write a 32-bit CRC checksum in the page header for this column.
+    fn set_write_page_crc(&mut self, enabled: bool) {
+        self.write_page_crc = Some(enabled);
     }
 
     /// If `value` is `true`, sets bloom filter properties to default values if not previously set,
@@ -1973,6 +2007,11 @@ impl ColumnProperties {
         self.write_page_header_statistics
     }
 
+    /// Returns whether a 32-bit CRC checksum is configured for this column.
+    fn write_page_crc(&self) -> Option<bool> {
+        self.write_page_crc
+    }
+
     /// Returns the bloom filter properties, or `None` if not enabled
     fn bloom_filter_properties(&self) -> Option<&BloomFilterProperties> {
         self.bloom_filter_properties.as_ref()
@@ -2019,6 +2058,8 @@ pub(crate) struct ResolvedColumnProperties {
     pub(crate) statistics_enabled: EnabledStatistics,
     /// See [`WriterProperties::write_page_header_statistics`].
     pub(crate) write_page_header_statistics: bool,
+    /// See [`WriterProperties::write_page_crc`].
+    pub(crate) write_page_crc: bool,
     /// See [`WriterProperties::column_data_page_size_limit`].
     pub(crate) data_page_size_limit: usize,
     /// See [`WriterProperties::column_data_page_row_count_limit`].
@@ -2088,6 +2129,11 @@ fn resolve_write_page_header_statistics(
         ColumnProperties::write_page_header_statistics,
     )
     .unwrap_or(DEFAULT_WRITE_PAGE_HEADER_STATISTICS)
+}
+
+fn resolve_write_page_crc(column: Option<&ColumnProperties>, default: &ColumnProperties) -> bool {
+    column_or_default(column, default, ColumnProperties::write_page_crc)
+        .unwrap_or(DEFAULT_WRITE_PAGE_CRC)
 }
 
 fn resolve_data_page_size_limit(
@@ -2162,6 +2208,7 @@ pub type ReaderPropertiesPtr = Arc<ReaderProperties>;
 
 const DEFAULT_READ_BLOOM_FILTER: bool = false;
 const DEFAULT_READ_PAGE_STATS: bool = false;
+const DEFAULT_REQUIRE_PAGE_CRC: bool = false;
 
 /// Configuration settings for reading parquet files.
 ///
@@ -2185,6 +2232,7 @@ pub struct ReaderProperties {
     codec_options: CodecOptions,
     read_bloom_filter: bool,
     read_page_stats: bool,
+    require_page_crc: bool,
 }
 
 impl ReaderProperties {
@@ -2207,6 +2255,11 @@ impl ReaderProperties {
     pub(crate) fn read_page_stats(&self) -> bool {
         self.read_page_stats
     }
+
+    /// Returns whether every decoded page must carry a valid CRC checksum.
+    pub(crate) fn require_page_crc(&self) -> bool {
+        self.require_page_crc
+    }
 }
 
 /// Builder for parquet file reader configuration. See example on
@@ -2215,6 +2268,7 @@ pub struct ReaderPropertiesBuilder {
     codec_options_builder: CodecOptionsBuilder,
     read_bloom_filter: Option<bool>,
     read_page_stats: Option<bool>,
+    require_page_crc: Option<bool>,
 }
 
 /// Reader properties builder.
@@ -2225,6 +2279,7 @@ impl ReaderPropertiesBuilder {
             codec_options_builder: CodecOptionsBuilder::default(),
             read_bloom_filter: None,
             read_page_stats: None,
+            require_page_crc: None,
         }
     }
 
@@ -2234,6 +2289,7 @@ impl ReaderPropertiesBuilder {
             codec_options: self.codec_options_builder.build(),
             read_bloom_filter: self.read_bloom_filter.unwrap_or(DEFAULT_READ_BLOOM_FILTER),
             read_page_stats: self.read_page_stats.unwrap_or(DEFAULT_READ_PAGE_STATS),
+            require_page_crc: self.require_page_crc.unwrap_or(DEFAULT_REQUIRE_PAGE_CRC),
         }
     }
 
@@ -2276,6 +2332,21 @@ impl ReaderPropertiesBuilder {
         self.read_page_stats = Some(value);
         self
     }
+
+    /// Require every decoded page to carry a valid `PageHeader.crc` checksum (defaults to `false`).
+    ///
+    /// When set to `true`, decoding a page whose `PageHeader.crc` is absent returns an error
+    /// instead of skipping CRC verification. Requires the `crc` Cargo feature to be enabled;
+    /// without `crc`, enabling this option causes reads to fail with a configuration error (and
+    /// when disabled, present `PageHeader.crc` values are not verified).
+    ///
+    /// Note that some older writers emit CRCs only on a subset of page types (for example, older
+    /// `parquet-mr` / `parquet-java` writers that write CRCs on dictionary pages but omit them on
+    /// `DATA_PAGE_V2` pages); such files will fail closed when this option is enabled.
+    pub fn set_require_page_crc(mut self, value: bool) -> Self {
+        self.require_page_crc = Some(value);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -2302,6 +2373,7 @@ mod tests {
             .set_dictionary_enabled(false)
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_write_page_header_statistics(false)
+            .set_write_page_crc(true)
             .set_data_page_size_limit(1111)
             .set_dictionary_page_size_limit(2222)
             .set_data_page_v2_compression_ratio_threshold(0.25)
@@ -2311,6 +2383,7 @@ mod tests {
             .set_column_dictionary_enabled(overridden.clone(), true)
             .set_column_statistics_enabled(overridden.clone(), EnabledStatistics::Page)
             .set_column_write_page_header_statistics(overridden.clone(), true)
+            .set_column_write_page_crc(overridden.clone(), false)
             .set_column_data_page_size_limit(overridden.clone(), 3333)
             .set_column_dictionary_page_size_limit(overridden.clone(), 4444)
             .set_column_data_page_v2_compression_ratio_threshold(overridden.clone(), 0.75)
@@ -2342,6 +2415,11 @@ mod tests {
             assert_eq!(
                 resolved.write_page_header_statistics,
                 props.write_page_header_statistics(col),
+                "{col:?}"
+            );
+            assert_eq!(
+                resolved.write_page_crc,
+                props.write_page_crc(col),
                 "{col:?}"
             );
             assert_eq!(
@@ -2397,6 +2475,10 @@ mod tests {
         assert_eq!(
             props.statistics_enabled(&ColumnPath::from("col")),
             DEFAULT_STATISTICS_ENABLED
+        );
+        assert_eq!(
+            props.write_page_crc(&ColumnPath::from("col")),
+            DEFAULT_WRITE_PAGE_CRC
         );
         assert!(
             props

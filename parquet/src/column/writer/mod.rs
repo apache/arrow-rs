@@ -1646,6 +1646,12 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             }
         };
 
+        let compressed_page = if self.column_props.write_page_crc {
+            compressed_page.with_write_crc()?
+        } else {
+            compressed_page
+        };
+
         // Check if we need to buffer data page or flush it to the sink directly.
         //
         // For dictionary-encoded columns the dictionary page must be written
@@ -1801,6 +1807,12 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                 is_sorted: page.is_sorted,
             };
             CompressedPage::new(dict_page, uncompressed_size)
+        };
+
+        let compressed_page = if self.column_props.write_page_crc {
+            compressed_page.with_write_crc()?
+        } else {
+            compressed_page
         };
 
         self.encodings.insert(compressed_page.encoding());
