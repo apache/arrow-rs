@@ -150,6 +150,11 @@ mod encoder;
 /// Logic for different Avro container file formats.
 pub mod format;
 
+#[cfg(feature = "async")]
+pub mod async_writer;
+#[cfg(feature = "async")]
+pub use async_writer::AsyncArrowWriter;
+
 /// A contiguous set of Avro encoded rows.
 ///
 /// `EncodedRows` stores:
@@ -4572,6 +4577,60 @@ mod tests {
         let roundtrip = arrow::compute::concat_batches(&rt_schema, &rt_batches)?;
         assert_eq!(roundtrip.column(0).as_ref(), &ts_ns as &dyn Array);
         assert_eq!(roundtrip.num_rows(), 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn test_async_ocf_roundtrip() -> Result<(), AvroError> {
+        use crate::reader::AsyncAvroFileReader;
+        use futures::TryStreamExt;
+
+        const BATCH_SIZE: usize = 2;
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/data/comprehensive_e2e.avro");
+        let reader = ReaderBuilder::new()
+            .with_batch_size(BATCH_SIZE)
+            .build(BufReader::new(File::open(path)?))?;
+        let file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        let mut writer = AsyncArrowWriter::try_new(file, reader.schema()).await?;
+        let expected = reader.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(expected.len(), 2);
+        for batch in &expected {
+            writer.write(batch).await?;
+        }
+        writer.finish().await?;
+
+        let size = writer.bytes_written();
+        let file = writer.into_inner();
+        assert_eq!(file.metadata().await?.len(), size);
+        let reader = AsyncAvroFileReader::builder(file, size, BATCH_SIZE)
+            .try_build()
+            .await?;
+        assert_eq!(reader.try_collect::<Vec<_>>().await?, expected);
+        Ok(())
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn test_async_soe_roundtrip() -> Result<(), AvroError> {
+        let batch = make_batch();
+        let schema = make_schema();
+        let mut store = SchemaStore::new();
+        store.register(AvroSchema::try_from(&schema)?)?;
+
+        let mut bytes = Vec::new();
+        let mut writer = WriterBuilder::new(schema)
+            .build_async::<_, AvroSoeFormat>(&mut bytes)
+            .await?;
+        writer.write(&batch).await?;
+        writer.close().await?;
+
+        let mut decoder = ReaderBuilder::new()
+            .with_writer_schema_store(store)
+            .build_decoder()?;
+        assert_eq!(decoder.decode(&bytes)?, bytes.len());
+        assert_eq!(decoder.flush()?, Some(batch));
         Ok(())
     }
 }
