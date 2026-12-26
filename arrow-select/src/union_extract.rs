@@ -358,21 +358,87 @@ fn eq_scalar_inner(
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?
         .with_bitset(set_bits / 8, val);
 
-    buffer.extend(type_ids[set_bits..].chunks(64).map(|chunk| {
-        chunk
-            .iter()
-            .copied()
-            .enumerate()
-            .fold(0, |packed, (bit_idx, v)| {
-                packed | (((v == target) as u64) << bit_idx)
-            })
-    }));
+    let (chunks, remainder) = type_ids[set_bits..].as_chunks::<64>();
+    buffer.extend(chunks.iter().map(|chunk| pack_eq_mask_64(chunk, target)));
+    if !remainder.is_empty() {
+        buffer.push(pack_eq_mask_scalar(remainder, target));
+    }
 
     Ok(BoolValue::Buffer(BooleanBuffer::new(
         buffer.into(),
         0,
         type_ids.len(),
     )))
+}
+
+#[inline]
+fn pack_eq_mask_scalar(chunk: &[i8], target: i8) -> u64 {
+    chunk
+        .iter()
+        .copied()
+        .enumerate()
+        .fold(0, |packed, (bit_idx, v)| {
+            packed | (((v == target) as u64) << bit_idx)
+        })
+}
+
+#[inline]
+fn pack_eq_mask_64(chunk: &[i8; 64], target: i8) -> u64 {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    {
+        pack_eq_mask_64_neon(chunk, target)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    {
+        pack_eq_mask_scalar(chunk, target)
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[inline]
+fn pack_eq_mask_64_neon(chunk: &[i8; 64], target: i8) -> u64 {
+    use std::arch::aarch64::{
+        vandq_u8, vceqq_s8, vcombine_u8, vcreate_u8, vdupq_n_s8, vgetq_lane_u64, vld1q_s8,
+        vpaddq_u8, vreinterpretq_u64_u8,
+    };
+
+    let ptr = chunk.as_ptr();
+    // SAFETY:
+    // - `chunk` is `&[i8; 64]`, so `ptr` is valid for reading 64 initialized bytes
+    //   (`ptr`, `ptr.add(16)`, `ptr.add(32)`, and `ptr.add(48)` each read 16 bytes).
+    // - NEON is statically guaranteed by `#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]`.
+    // - `target_endian = "little"` ensures lanes 0..8 of the reduced vector match
+    //   bits 0..64 of the returned `u64` in little-endian order.
+    unsafe {
+        let target_vec = vdupq_n_s8(target);
+        let bit_weights = vcreate_u8(0x8040_2010_0804_0201);
+        let bit_mask = vcombine_u8(bit_weights, bit_weights);
+
+        let b0 = vandq_u8(vceqq_s8(vld1q_s8(ptr), target_vec), bit_mask);
+        let b1 = vandq_u8(vceqq_s8(vld1q_s8(ptr.add(16)), target_vec), bit_mask);
+        let b2 = vandq_u8(vceqq_s8(vld1q_s8(ptr.add(32)), target_vec), bit_mask);
+        let b3 = vandq_u8(vceqq_s8(vld1q_s8(ptr.add(48)), target_vec), bit_mask);
+
+        // Pairwise-add tree collapses each 8-byte group (disjoint bit weights) into 1 byte.
+        let p0 = vpaddq_u8(b0, b1);
+        let p1 = vpaddq_u8(b2, b3);
+        let p2 = vpaddq_u8(p0, p1);
+        let p3 = vpaddq_u8(p2, p2);
+
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(p3))
+    }
 }
 
 const IS_SEQUENTIAL_CHUNK_SIZE: usize = 64;
@@ -422,7 +488,8 @@ fn is_sequential_generic<const N: usize>(offsets: &[i32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoolValue, eq_scalar_inner, is_sequential_generic, union_extract, union_extract_by_id,
+        BoolValue, eq_scalar_inner, is_sequential_generic, pack_eq_mask_64, union_extract,
+        union_extract_by_id,
     };
     use arrow_array::{Array, Int32Array, NullArray, StringArray, UnionArray, new_null_array};
     use arrow_buffer::{BooleanBuffer, ScalarBuffer};
@@ -477,6 +544,148 @@ mod tests {
             );
 
             values[i] = 1;
+        }
+    }
+
+    #[test]
+    fn test_eq_scalar_boundaries_and_offsets() {
+        const LENGTHS: &[usize] = &[
+            0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 300,
+        ];
+        const TARGETS: &[i8] = &[i8::MIN, -1, 0, 1, i8::MAX];
+        const CHUNK_SIZES: &[usize] = &[3, 32, 64, 512];
+        const LEADING_RUNS: &[usize] = &[0, 32, 64, 100];
+
+        fn ref_eq_scalar(type_ids: &[i8], target: i8) -> BooleanBuffer {
+            BooleanBuffer::collect_bool(type_ids.len(), |i| type_ids[i] == target)
+        }
+
+        fn assert_matches_ref(actual: BoolValue, type_ids: &[i8], target: i8) {
+            let expected = ref_eq_scalar(type_ids, target);
+            let actual_buf = match actual {
+                BoolValue::Scalar(v) => {
+                    assert!(
+                        type_ids.iter().all(|&id| (id == target) == v),
+                        "scalar fast path {v} disagrees with input for target {target}"
+                    );
+                    if v {
+                        BooleanBuffer::new_set(type_ids.len())
+                    } else {
+                        BooleanBuffer::new_unset(type_ids.len())
+                    }
+                }
+                BoolValue::Buffer(buf) => buf,
+            };
+            assert_eq!(
+                actual_buf,
+                expected,
+                "mismatch for target={target}, len={}",
+                type_ids.len()
+            );
+        }
+
+        // Direct 64-byte packer checks: all-equal, none-equal, and every single bit position.
+        for &target in TARGETS {
+            let other = target.wrapping_add(1);
+            let all_match = [target; 64];
+            assert_eq!(pack_eq_mask_64(&all_match, target), u64::MAX);
+
+            let none_match = [other; 64];
+            assert_eq!(pack_eq_mask_64(&none_match, target), 0);
+
+            for bit in 0..64 {
+                let mut single = [other; 64];
+                single[bit] = target;
+                assert_eq!(
+                    pack_eq_mask_64(&single, target),
+                    1u64 << bit,
+                    "single bit mismatch at bit={bit}, target={target}"
+                );
+            }
+        }
+
+        // Unaligned load + 1-byte remainder check.
+        {
+            let mut src = [0i8; 66];
+            for (i, slot) in src.iter_mut().enumerate() {
+                if (i * 13 + 7) % 3 == 0 {
+                    *slot = 1;
+                }
+            }
+            let unaligned = &src[1..66];
+            assert_matches_ref(eq_scalar_inner(64, unaligned, 1).unwrap(), unaligned, 1);
+        }
+
+        for &len in LENGTHS {
+            for &target in TARGETS {
+                let other = target.wrapping_add(1);
+                for &leading in LEADING_RUNS {
+                    if leading > len {
+                        continue;
+                    }
+                    let mut mixed = vec![target; len];
+                    for (i, slot) in mixed.iter_mut().enumerate().skip(leading) {
+                        if (i.wrapping_mul(37).wrapping_add(13) ^ (i >> 2)) & 1 == 0 {
+                            *slot = other;
+                        }
+                    }
+
+                    for &chunk_size in CHUNK_SIZES {
+                        let actual = eq_scalar_inner(chunk_size, &mixed, target).unwrap();
+                        assert_matches_ref(actual, &mixed, target);
+
+                        let actual_other = eq_scalar_inner(chunk_size, &mixed, other).unwrap();
+                        assert_matches_ref(actual_other, &mixed, other);
+                    }
+                }
+            }
+        }
+
+        // End-to-end union_extract check across unaligned lengths and valid boundary type_ids.
+        for &len in &[1usize, 63, 64, 65, 129, 256, 300] {
+            let fields = UnionFields::try_new(
+                [0, i8::MAX],
+                [
+                    Field::new("min", DataType::Int32, true),
+                    Field::new("max", DataType::Int32, true),
+                ],
+            )
+            .unwrap();
+            let type_ids: Vec<i8> = (0..len)
+                .map(|i| if (i * 13 + 7) % 3 == 0 { 0 } else { i8::MAX })
+                .collect();
+            let min_vals: Vec<i32> = (0..len as i32).collect();
+            let max_vals: Vec<i32> = (0..len as i32).map(|v| -v).collect();
+            let union_arr = UnionArray::try_new(
+                fields,
+                type_ids.clone().into(),
+                None,
+                vec![
+                    Arc::new(Int32Array::from(min_vals.clone())),
+                    Arc::new(Int32Array::from(max_vals.clone())),
+                ],
+            )
+            .unwrap();
+
+            let expected_min = Int32Array::from(
+                type_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (t == 0).then_some(min_vals[i]))
+                    .collect::<Vec<_>>(),
+            );
+            let actual_min = union_extract(&union_arr, "min").unwrap();
+            assert_eq!(actual_min.as_ref(), &expected_min);
+
+            let expected_max = Int32Array::from(
+                type_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (t == i8::MAX).then_some(max_vals[i]))
+                    .collect::<Vec<_>>(),
+            );
+            let actual_max = union_extract(&union_arr, "max").unwrap();
+            assert_eq!(actual_max.as_ref(), &expected_max);
         }
     }
 
