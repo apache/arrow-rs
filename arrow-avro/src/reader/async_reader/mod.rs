@@ -12,9 +12,10 @@ use crate::reader::Decoder;
 use crate::reader::block::{BlockDecoder, BlockDecoderState};
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, SchemaRef};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream};
+use std::fmt;
 use std::mem;
 use std::ops::Range;
 use std::pin::Pin;
@@ -36,11 +37,58 @@ use crate::errors::AvroError;
 #[cfg(feature = "object_store")]
 pub use store::AvroObjectReader;
 
+const SYNC_MARKER_LEN: usize = 16;
+
+/// The part of a block a file ends in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockPart {
+    /// The varint holding the block's object count
+    Count,
+    /// The varint holding the block's size in bytes
+    Size,
+    /// The block's serialized objects
+    Data,
+    /// The sync marker after the block
+    Sync,
+}
+
+/// A file that ends inside a block. The reader returns it after the rows of the blocks before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TruncatedBlock {
+    /// Where in the block the file ends
+    pub part: BlockPart,
+    /// The block's object count, once its varint is read
+    pub count: Option<usize>,
+    /// Whether this reader read a whole block before this one
+    pub after_block: bool,
+}
+
+impl fmt::Display for TruncatedBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Avro file ends in a block's {:?}", self.part)
+    }
+}
+
+impl std::error::Error for TruncatedBlock {}
+
+/// A block followed by a marker other than the file's sync marker. The reader returns it after
+/// the rows of the blocks before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncMismatch;
+
+impl fmt::Display for SyncMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Avro block sync marker does not match file header")
+    }
+}
+
+impl std::error::Error for SyncMismatch {}
+
 enum FetchNextBehaviour {
-    /// Initial read: scan for sync marker, then move to decoding blocks
-    ReadSyncMarker,
-    /// Parse VLQ header bytes one at a time until Data state, then continue decoding
-    DecodeVLQHeader,
+    /// Initial read: scan for sync marker, then move to decoding blocks.
+    /// `prefix` holds the trailing bytes of a previous fetch that may hold the start
+    /// of a sync marker cut by the end of the range.
+    ReadSyncMarker { prefix: Bytes },
     /// Continue decoding the current block with the fetched data
     ContinueDecoding,
 }
@@ -62,11 +110,15 @@ enum ReaderState<R> {
         data: Bytes,
         block_data: Bytes,
         remaining_in_block: usize,
+        /// Whether the sync marker after this block starts past the end of the requested range,
+        /// so the next block belongs to the following range
+        last_block: bool,
         reader: R,
     },
-    /// Successfully finished reading file contents; drain any remaining buffered records
-    /// from the decoder into (possibly partial) output batches.
-    Flushing,
+    /// Successfully finished reading file contents, or stopped at `error`; drain any remaining
+    /// buffered records from the decoder into (possibly partial) output batches, then return
+    /// `error` if set.
+    Flushing { error: Option<AvroError> },
     /// Done, flush decoder and return
     Finished,
 }
@@ -78,9 +130,12 @@ enum ReaderState<R> {
 /// 2. Searching from `range.start` for the first sync marker, and starting with the following block.
 ///    (If `range.start` is less than the header length, we start at the header length minus the sync marker bytes)
 /// 3. Reading blocks sequentially, decoding them into RecordBatches.
-/// 4. If a block is incomplete (due to range ending mid-block), fetching the remaining bytes from the [`AsyncFileReader`].
+///    A block belongs to the range holding the start of the sync marker before it, as in
+///    Hadoop's Avro input format, so ranges covering a file read each block exactly once.
+/// 4. If a block or the sync marker before it is incomplete (due to range ending mid-block),
+///    fetching the remaining bytes from the [`AsyncFileReader`].
 /// 5. If no range was originally provided, reads the full file.
-/// 6. If the range is 0, file_size is 0, or `range.end` is less than the header length, finish immediately.
+/// 6. If the range is 0, file_size is 0, or no sync marker starts in the range, finish immediately.
 ///
 /// # Example
 ///
@@ -126,7 +181,10 @@ enum ReaderState<R> {
 /// ```
 pub struct AsyncAvroFileReader<R> {
     // Members required to fetch data
+    /// The bytes fetched so far; `range.end` grows past the requested end to complete a block
     range: Range<u64>,
+    /// The end of the requested range
+    requested_end: u64,
     file_size: u64,
 
     // Members required to actually decode and read data
@@ -137,7 +195,7 @@ pub struct AsyncAvroFileReader<R> {
 
     // Members keeping the current state of the reader
     reader_state: ReaderState<R>,
-    finishing_partial_block: bool,
+    read_whole_block: bool,
 }
 
 impl<R> AsyncAvroFileReader<R> {
@@ -155,6 +213,7 @@ impl<R> AsyncAvroFileReader<R> {
         reader_state: ReaderState<R>,
     ) -> Self {
         Self {
+            requested_end: range.end,
             range,
             file_size,
 
@@ -164,7 +223,7 @@ impl<R> AsyncAvroFileReader<R> {
             sync_marker,
 
             reader_state,
-            finishing_partial_block: false,
+            read_whole_block: false,
         }
     }
 
@@ -175,10 +234,9 @@ impl<R> AsyncAvroFileReader<R> {
         self.decoder.schema()
     }
 
-    /// Calculate the byte range needed to complete the current block.
-    /// Only valid when block_decoder is in Data or Sync state.
-    /// Returns the range to fetch, or an error if EOF would be reached.
-    fn remaining_block_range(&self) -> Result<Range<u64>, AvroError> {
+    /// Calculate the byte range needed to complete the current block, or `None` if the file
+    /// ends first. Only valid when block_decoder is in Data or Sync state.
+    fn remaining_block_range(&self) -> Result<Option<Range<u64>>, AvroError> {
         let remaining = self.block_decoder.bytes_remaining() as u64
             + match self.block_decoder.state() {
                 BlockDecoderState::Data => 16, // Include sync marker
@@ -192,12 +250,10 @@ impl<R> AsyncAvroFileReader<R> {
 
         let fetch_end = self.range.end + remaining;
         if fetch_end > self.file_size {
-            return Err(AvroError::EOF(
-                "Avro block requires more bytes than what exists in the file".into(),
-            ));
+            return Ok(None);
         }
 
-        Ok(self.range.end..fetch_end)
+        Ok(Some(self.range.end..fetch_end))
     }
 
     /// Terminate the stream after returning this error once.
@@ -212,21 +268,35 @@ impl<R> AsyncAvroFileReader<R> {
 
     #[inline]
     fn start_flushing(&mut self) {
-        self.reader_state = ReaderState::Flushing;
+        self.reader_state = ReaderState::Flushing { error: None };
     }
 
-    /// Drain any remaining buffered records from the decoder.
+    /// Return the rows of the whole blocks before a corrupt one, then `error`.
     #[inline]
-    fn poll_flush(&mut self) -> Poll<Option<Result<RecordBatch, AvroError>>> {
+    fn flush_then_fail(&mut self, error: impl std::error::Error + Send + Sync + 'static) {
+        self.reader_state = ReaderState::Flushing {
+            error: Some(AvroError::External(Box::new(error))),
+        };
+    }
+
+    /// Drain any remaining buffered records from the decoder, then return `error` if set.
+    #[inline]
+    fn poll_flush(
+        &mut self,
+        error: Option<AvroError>,
+    ) -> Poll<Option<Result<RecordBatch, AvroError>>> {
         match self.decoder.flush_block() {
             Ok(Some(batch)) => {
-                self.reader_state = ReaderState::Flushing;
+                self.reader_state = ReaderState::Flushing { error };
                 Poll::Ready(Some(Ok(batch)))
             }
-            Ok(None) => {
-                self.reader_state = ReaderState::Finished;
-                Poll::Ready(None)
-            }
+            Ok(None) => match error {
+                Some(e) => self.finish_with_error(e),
+                None => {
+                    self.reader_state = ReaderState::Finished;
+                    Poll::Ready(None)
+                }
+            },
             Err(e) => self.finish_with_error(e),
         }
     }
@@ -236,7 +306,14 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
     // The forbid question mark thing shouldn't apply here, as it is within the future,
     // so exported this to a separate function.
     async fn fetch_bytes(mut reader: R, range: Range<u64>) -> Result<(R, Bytes), AvroError> {
-        let data = reader.get_bytes(range).await?;
+        let data = reader.get_bytes(range.clone()).await?;
+        // A short response is a failed read, not the end of the file
+        if data.len() as u64 != range.end - range.start {
+            return Err(AvroError::IoError(
+                format!("Avro read of {range:?} returned {} bytes", data.len()),
+                std::io::ErrorKind::UnexpectedEof.into(),
+            ));
+        }
         Ok((reader, data))
     }
 
@@ -256,7 +333,9 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                     let future = Self::fetch_bytes(reader, range).boxed();
                     self.reader_state = ReaderState::FetchingData {
                         future,
-                        next_behaviour: FetchNextBehaviour::ReadSyncMarker,
+                        next_behaviour: FetchNextBehaviour::ReadSyncMarker {
+                            prefix: Bytes::new(),
+                        },
                     };
                 }
                 ReaderState::FetchingData {
@@ -276,79 +355,53 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                     };
 
                     match next_behaviour {
-                        FetchNextBehaviour::ReadSyncMarker => {
-                            let sync_marker_pos = data_chunk
-                                .windows(16)
+                        FetchNextBehaviour::ReadSyncMarker { prefix } => {
+                            let data = if prefix.is_empty() {
+                                data_chunk
+                            } else {
+                                let mut joined =
+                                    BytesMut::with_capacity(prefix.len() + data_chunk.len());
+                                joined.extend_from_slice(&prefix);
+                                joined.extend_from_slice(&data_chunk);
+                                joined.freeze()
+                            };
+                            let sync_marker_pos = data
+                                .windows(SYNC_MARKER_LEN)
                                 .position(|slice| slice == self.sync_marker);
                             let block_start = match sync_marker_pos {
-                                Some(pos) => pos + 16, // Move past the sync marker
+                                Some(pos) => pos + SYNC_MARKER_LEN, // Move past the sync marker
                                 None => {
-                                    // Sync marker not found, valid if we arbitrarily split the file at its end.
-                                    self.reader_state = ReaderState::Finished;
-                                    return Poll::Ready(None);
+                                    // No whole marker yet. One starting before the requested end,
+                                    // which the end cuts, is completed by the next 15 bytes.
+                                    // Only the last 15 bytes are kept, so a marker found then
+                                    // starts before the requested end.
+                                    let fetch_end = (self.requested_end + SYNC_MARKER_LEN as u64
+                                        - 1)
+                                    .min(self.file_size);
+                                    if data.is_empty() || fetch_end <= self.range.end {
+                                        // No sync marker starts in this range, valid if we
+                                        // arbitrarily split the file near its end.
+                                        self.reader_state = ReaderState::Finished;
+                                        return Poll::Ready(None);
+                                    }
+                                    let prefix = data
+                                        .slice(data.len().saturating_sub(SYNC_MARKER_LEN - 1)..);
+                                    let range_to_fetch = self.range.end..fetch_end;
+                                    self.range.end = fetch_end;
+                                    let future = Self::fetch_bytes(reader, range_to_fetch).boxed();
+                                    self.reader_state = ReaderState::FetchingData {
+                                        future,
+                                        next_behaviour: FetchNextBehaviour::ReadSyncMarker {
+                                            prefix,
+                                        },
+                                    };
+                                    continue;
                                 }
                             };
 
                             self.reader_state = ReaderState::DecodingBlock {
                                 reader,
-                                data: data_chunk.slice(block_start..),
-                            };
-                        }
-                        FetchNextBehaviour::DecodeVLQHeader => {
-                            let mut data = data_chunk;
-
-                            // Feed bytes one at a time until we reach Data state (VLQ header complete)
-                            while !matches!(self.block_decoder.state(), BlockDecoderState::Data) {
-                                if data.is_empty() {
-                                    return self.finish_with_error(AvroError::EOF(
-                                        "Unexpected EOF while reading Avro block header".into(),
-                                    ));
-                                }
-                                let consumed = match self.block_decoder.decode(&data[..1]) {
-                                    Ok(consumed) => consumed,
-                                    Err(e) => return self.finish_with_error(e),
-                                };
-                                if consumed == 0 {
-                                    return self.finish_with_error(AvroError::General(
-                                        "BlockDecoder failed to consume byte during VLQ header parsing"
-                                            .into(),
-                                    ));
-                                }
-                                data = data.slice(consumed..);
-                            }
-
-                            // Now we know the block size. Slice remaining data to what we need.
-                            let bytes_remaining = self.block_decoder.bytes_remaining();
-                            let data_to_use = data.slice(..data.len().min(bytes_remaining));
-                            let consumed = match self.block_decoder.decode(&data_to_use) {
-                                Ok(consumed) => consumed,
-                                Err(e) => return self.finish_with_error(e),
-                            };
-                            if consumed != data_to_use.len() {
-                                return self.finish_with_error(AvroError::General(
-                                    "BlockDecoder failed to consume all bytes after VLQ header parsing"
-                                        .into(),
-                                ));
-                            }
-
-                            // May need more data to finish the block.
-                            let range_to_fetch = match self.remaining_block_range() {
-                                Ok(range) if range.is_empty() => {
-                                    // All bytes fetched, move to decoding block directly
-                                    self.reader_state = ReaderState::DecodingBlock {
-                                        reader,
-                                        data: Bytes::new(),
-                                    };
-                                    continue;
-                                }
-                                Ok(range) => range,
-                                Err(e) => return self.finish_with_error(e),
-                            };
-
-                            let future = Self::fetch_bytes(reader, range_to_fetch).boxed();
-                            self.reader_state = ReaderState::FetchingData {
-                                future,
-                                next_behaviour: FetchNextBehaviour::ContinueDecoding,
+                                data: data.slice(block_start..),
                             };
                         }
                         FetchNextBehaviour::ContinueDecoding => {
@@ -376,10 +429,10 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                     if let Some(block) = self.block_decoder.flush() {
                         // Successfully decoded a block.
                         if block.sync != self.sync_marker {
-                            return self.finish_with_error(AvroError::ParseError(
-                                "Avro block sync marker does not match file header".to_string(),
-                            ));
+                            self.flush_then_fail(SyncMismatch);
+                            continue;
                         }
+                        self.read_whole_block = true;
                         let block_count = block.count;
                         let block_data = Bytes::from_owner(if let Some(ref codec) = self.codec {
                             match codec.decompress(&block.data) {
@@ -390,12 +443,20 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                             block.data
                         });
 
+                        // The unconsumed data ends at `range.end` and starts just past this
+                        // block's sync marker, which precedes the next block: that block belongs
+                        // to this range only if the marker starts within the requested range.
+                        let marker_start =
+                            self.range.end - data.len() as u64 - SYNC_MARKER_LEN as u64;
+                        let last_block = marker_start >= self.requested_end;
+
                         // Since we have an active block, move to reading batches
                         self.reader_state = ReaderState::ReadingBatches {
                             reader,
                             data,
                             block_data,
                             remaining_in_block: block_count,
+                            last_block,
                         };
                         continue;
                     }
@@ -409,59 +470,61 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
 
                     if matches!(self.block_decoder.state(), BlockDecoderState::Finished) {
                         // We've already flushed, so if no batch was produced, we are simply done.
-                        self.finishing_partial_block = false;
                         self.start_flushing();
                         continue;
                     }
 
-                    // If we've tried the following stage before, and still can't decode,
-                    // this means the file is truncated or corrupted.
-                    if self.finishing_partial_block {
-                        return self.finish_with_error(AvroError::EOF(
-                            "Unexpected EOF while reading last Avro block".into(),
-                        ));
-                    }
-
-                    // Avro splitting case: block is incomplete, we need to:
+                    // Avro splitting case: the data ran out in a block this range owns, we need to:
                     // 1. Parse the length so we know how much to read
                     // 2. Fetch more data from the reader
-                    // 3. Create a new block data from the remaining slice and the newly fetched data
-                    // 4. Continue decoding until end of block
-                    self.finishing_partial_block = true;
+                    // 3. Continue decoding until end of block
+                    // Every fetch extends `range.end`, so this terminates at the end of the file.
+                    let range_to_fetch = match self.block_decoder.state() {
+                        // Mid-block, but we don't know how many bytes are missing yet
+                        BlockDecoderState::Count | BlockDecoderState::Size => {
+                            // Max VLQ header is 20 bytes (10 bytes each for count and size).
+                            // Fetch just enough to complete it.
+                            const MAX_VLQ_HEADER_SIZE: u64 = 20;
+                            let fetch_end =
+                                (self.range.end + MAX_VLQ_HEADER_SIZE).min(self.file_size);
 
-                    // Mid-block, but we don't know how many bytes are missing yet
-                    if matches!(
-                        self.block_decoder.state(),
-                        BlockDecoderState::Count | BlockDecoderState::Size
-                    ) {
-                        // Max VLQ header is 20 bytes (10 bytes each for count and size).
-                        // Fetch just enough to complete it.
-                        const MAX_VLQ_HEADER_SIZE: u64 = 20;
-                        let fetch_end = (self.range.end + MAX_VLQ_HEADER_SIZE).min(self.file_size);
-
-                        // If there is nothing more to fetch, error out
-                        if fetch_end == self.range.end {
-                            return self.finish_with_error(AvroError::EOF(
-                                "Unexpected EOF while reading Avro block header".into(),
-                            ));
+                            if fetch_end == self.range.end {
+                                if self.block_decoder.is_between_blocks() {
+                                    // The file ends after the last sync marker
+                                    self.start_flushing();
+                                    continue;
+                                }
+                                None
+                            } else {
+                                Some(self.range.end..fetch_end)
+                            }
                         }
-
-                        let range_to_fetch = self.range.end..fetch_end;
-                        self.range.end = fetch_end; // Track that we've fetched these bytes
-
-                        let future = Self::fetch_bytes(reader, range_to_fetch).boxed();
-                        self.reader_state = ReaderState::FetchingData {
-                            future,
-                            next_behaviour: FetchNextBehaviour::DecodeVLQHeader,
-                        };
-                        continue;
-                    }
-
-                    // Otherwise, we're mid-block but know how many bytes are remaining to fetch.
-                    let range_to_fetch = match self.remaining_block_range() {
-                        Ok(range) => range,
-                        Err(e) => return self.finish_with_error(e),
+                        // Otherwise, we're mid-block but know how many bytes are remaining to fetch.
+                        _ => match self.remaining_block_range() {
+                            Ok(range) => range,
+                            Err(e) => return self.finish_with_error(e),
+                        },
                     };
+                    let Some(range_to_fetch) = range_to_fetch else {
+                        let part = match self.block_decoder.state() {
+                            BlockDecoderState::Count => BlockPart::Count,
+                            BlockDecoderState::Size => BlockPart::Size,
+                            BlockDecoderState::Data
+                                if self.block_decoder.bytes_remaining() as u64
+                                    > self.file_size - self.range.end =>
+                            {
+                                BlockPart::Data
+                            }
+                            _ => BlockPart::Sync,
+                        };
+                        self.flush_then_fail(TruncatedBlock {
+                            part,
+                            count: self.block_decoder.count(),
+                            after_block: self.read_whole_block,
+                        });
+                        continue;
+                    };
+                    self.range.end = range_to_fetch.end; // Track that we've fetched these bytes
 
                     let future = Self::fetch_bytes(reader, range_to_fetch).boxed();
                     self.reader_state = ReaderState::FetchingData {
@@ -474,6 +537,7 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                     data,
                     mut block_data,
                     mut remaining_in_block,
+                    last_block,
                 } => {
                     let (consumed, records_decoded) =
                         match self.decoder.decode_block(&block_data, remaining_in_block) {
@@ -484,8 +548,8 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                     remaining_in_block -= records_decoded;
 
                     if remaining_in_block == 0 {
-                        if data.is_empty() {
-                            // No more data to read, drain remaining buffered records
+                        if last_block {
+                            // The next block belongs to the following range, drain remaining buffered records
                             self.start_flushing();
                         } else {
                             // Finished this block, move to decode next block in the next iteration
@@ -499,6 +563,7 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                             data,
                             block_data,
                             remaining_in_block,
+                            last_block,
                         };
                     }
 
@@ -514,8 +579,8 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                         };
                     }
                 }
-                ReaderState::Flushing => {
-                    return self.poll_flush();
+                ReaderState::Flushing { error } => {
+                    return self.poll_flush(error);
                 }
                 ReaderState::Finished => {
                     // Terminal: once finished (including after an error), always yield None
@@ -2001,5 +2066,583 @@ mod tests {
         let f1_struct = f1_col.as_struct();
         let f1_1_field = f1_struct.column_by_name("f1_1").unwrap();
         assert_eq!(f1_1_field.data_type(), &DataType::Utf8View);
+    }
+
+    /// A range boundary inside a sync marker must not lose the block that follows the marker.
+    ///
+    /// Splitting a file into byte ranges is only correct if every block is read by exactly one
+    /// range. Hadoop's Avro input format (and Iceberg's `AvroRangeIterator`) give a block to the
+    /// range holding the start of the sync marker before it, we should do the same.
+    #[tokio::test]
+    async fn test_range_boundary_inside_sync_marker_reads_every_block_once() {
+        use crate::writer::AvroWriter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+
+        // One row per batch, so blocks 0..4 hold ids 0..4
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut writer = AvroWriter::new(&mut buffer, schema.as_ref().clone()).unwrap();
+        for i in 0..4_i32 {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![i])) as _],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.finish().unwrap();
+        let bytes = bytes::Bytes::from(buffer);
+        let file_size = bytes.len() as u64;
+
+        // Every occurrence of the sync marker: the one closing the header, then one after
+        // each block. The marker before block 2 is the one after block 1.
+        let sync = crate::reader::read_header_info(std::io::Cursor::new(bytes.as_ref()))
+            .unwrap()
+            .sync();
+        let markers: Vec<u64> = bytes
+            .windows(16)
+            .enumerate()
+            .filter(|(_, w)| *w == sync)
+            .map(|(pos, _)| pos as u64)
+            .collect();
+        assert_eq!(markers.len(), 5, "a header marker and one per block");
+        let split = markers[2] + 8;
+
+        let mut ids = Vec::new();
+        for range in [0..split, split..file_size] {
+            let batches: Vec<RecordBatch> =
+                AsyncAvroFileReader::builder(std::io::Cursor::new(bytes.clone()), file_size, 1024)
+                    .with_range(range)
+                    .try_build()
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+            ids.extend(
+                batches
+                    .iter()
+                    .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().to_vec()),
+            );
+        }
+
+        assert_eq!(
+            ids,
+            vec![0, 1, 2, 3],
+            "every block is read by exactly one range"
+        );
+    }
+
+    /// A range that ends inside the sync marker before its first block reads that block, since
+    /// the marker starts in the range, even though the range holds no whole marker. This covers
+    /// the header's own marker and a marker after a block the range does not read.
+    #[tokio::test]
+    async fn test_range_ending_inside_first_sync_marker_reads_the_block_after_it() {
+        use crate::writer::AvroWriter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut writer = AvroWriter::new(&mut buffer, schema.as_ref().clone()).unwrap();
+        for i in 0..4_i32 {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![i])) as _],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.finish().unwrap();
+        let bytes = bytes::Bytes::from(buffer);
+        let file_size = bytes.len() as u64;
+
+        // markers[i] precedes block i; markers[0] closes the header
+        let sync = crate::reader::read_header_info(std::io::Cursor::new(bytes.as_ref()))
+            .unwrap()
+            .sync();
+        let markers: Vec<u64> = bytes
+            .windows(16)
+            .enumerate()
+            .filter(|(_, w)| *w == sync)
+            .map(|(pos, _)| pos as u64)
+            .collect();
+        assert_eq!(markers.len(), 5, "a header marker and one per block");
+
+        // Inside the header's marker, at a marker's start (its block belongs to the next range),
+        // and inside that marker with no whole marker in the range
+        let boundaries = [0, markers[0] + 8, markers[2], markers[2] + 8, file_size];
+        let mut ids_per_range = Vec::new();
+        for range in boundaries.windows(2).map(|w| w[0]..w[1]) {
+            let batches: Vec<RecordBatch> =
+                AsyncAvroFileReader::builder(std::io::Cursor::new(bytes.clone()), file_size, 1024)
+                    .with_range(range)
+                    .try_build()
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+            ids_per_range.push(
+                batches
+                    .iter()
+                    .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().to_vec())
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        assert_eq!(
+            ids_per_range,
+            vec![vec![0], vec![1], vec![2], vec![3]],
+            "each block is read by the range holding the start of the marker before it"
+        );
+    }
+
+    /// Splitting a file of short blocks at every byte, two ranges always read each row once:
+    /// covers boundaries inside headers, data and every byte of a sync marker.
+    #[tokio::test]
+    async fn test_every_split_point_reads_every_row_once() {
+        use crate::writer::AvroWriter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut writer = AvroWriter::new(&mut buffer, schema.as_ref().clone()).unwrap();
+        for i in 0..6_i32 {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![i])) as _],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.finish().unwrap();
+        let bytes = bytes::Bytes::from(buffer);
+        let file_size = bytes.len() as u64;
+
+        for split in 1..file_size {
+            let mut ids = Vec::new();
+            for range in [0..split, split..file_size] {
+                let batches: Vec<RecordBatch> = AsyncAvroFileReader::builder(
+                    std::io::Cursor::new(bytes.clone()),
+                    file_size,
+                    1024,
+                )
+                .with_range(range)
+                .try_build()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+                ids.extend(
+                    batches
+                        .iter()
+                        .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().to_vec()),
+                );
+            }
+            assert_eq!(ids, (0..6).collect::<Vec<_>>(), "split at byte {split}");
+        }
+    }
+
+    /// Regression test: after completing a block that the range end cuts through,
+    /// the reader must stop — no further blocks beyond the assigned range should be read.
+    ///
+    /// Uses 4 blocks and a range ending mid-block-2.  Blocks 1 and 2 must be returned;
+    /// blocks 3 and 4 must be skipped (they belong to the next Spark task's range).
+    #[tokio::test]
+    async fn test_range_ends_mid_block_no_further_blocks_read() {
+        use crate::writer::AvroWriter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        const ROWS_PER_BLOCK: i32 = 500;
+        const NUM_BLOCKS: i32 = 4;
+
+        // Write 4 separate batches → 4 separate Avro blocks.
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut writer = AvroWriter::new(&mut buffer, schema.as_ref().clone()).unwrap();
+        for block in 0..NUM_BLOCKS {
+            let start = block * ROWS_PER_BLOCK;
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(
+                    (start..start + ROWS_PER_BLOCK).collect::<Vec<i32>>(),
+                )) as _],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let bytes = bytes::Bytes::from(buffer);
+        let file_size = bytes.len() as u64;
+
+        // file_size/2 falls in the middle of block 2 (blocks 1+2 occupy roughly half the
+        // file after the small header; each block is ~1 KB of zigzag-encoded ints).
+        // Block 2 needs a partial-block fetch; blocks 3 and 4 must NOT be read.
+        let range = 0..(file_size / 2);
+
+        let reader = std::io::Cursor::new(bytes.clone());
+        let batches: Vec<RecordBatch> = AsyncAvroFileReader::builder(reader, file_size, 1024)
+            .with_range(range)
+            .try_build()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        // Exactly blocks 1 and 2 should be returned (1000 rows total).
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            total_rows,
+            (ROWS_PER_BLOCK * 2) as usize,
+            "expected blocks 1+2 only; got {total_rows} rows (file_size={file_size})"
+        );
+    }
+
+    /// Verifies that when a range ends mid-block, the reader completes that block via a
+    /// partial-block fetch and returns exactly its rows — the following block is not read.
+    #[tokio::test]
+    async fn test_range_ending_mid_block_returns_correct_rows() {
+        use crate::writer::AvroWriter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        const ROWS_PER_BLOCK: i32 = 500;
+
+        // Two blocks: block 1 will be completed via a partial-block fetch; block 2 must
+        // not be touched (it belongs to the next Spark range).
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut writer = AvroWriter::new(&mut buffer, schema.as_ref().clone()).unwrap();
+        for block in 0..2_i32 {
+            let start = block * ROWS_PER_BLOCK;
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(
+                    (start..start + ROWS_PER_BLOCK).collect::<Vec<i32>>(),
+                )) as _],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let bytes = bytes::Bytes::from(buffer);
+        let file_size = bytes.len() as u64;
+
+        // file_size/4 lands in the middle of block 1 (the header is small relative to
+        // the ~1 KB blocks), so a partial-block fetch is required to complete it.
+        let range = 0..(file_size / 4);
+
+        let reader = std::io::Cursor::new(bytes.clone());
+        let batches: Vec<RecordBatch> = AsyncAvroFileReader::builder(reader, file_size, 1024)
+            .with_range(range)
+            .try_build()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            total_rows, ROWS_PER_BLOCK as usize,
+            "expected block 1 only; got {total_rows} rows (file_size={file_size})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_truncated_block_count_errors() {
+        use crate::writer::AvroWriter;
+
+        let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = AvroWriter::new(&mut bytes, schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+
+        // Start the next block's count varint without its terminating byte.
+        bytes.push(0x80);
+        let file_size = bytes.len() as u64;
+        let reader = AsyncAvroFileReader::builder(std::io::Cursor::new(bytes), file_size, 1024)
+            .try_build()
+            .await
+            .unwrap();
+        let err = reader
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("truncated block count should fail the read");
+        let expected = TruncatedBlock {
+            part: BlockPart::Count,
+            count: None,
+            after_block: true,
+        };
+        assert_eq!(truncated_block(Some(err)), expected);
+    }
+
+    #[tokio::test]
+    async fn test_truncated_block_size_errors() {
+        use crate::writer::AvroWriter;
+
+        let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = AvroWriter::new(&mut bytes, schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+
+        // A complete count of 1, then the size varint without its terminating byte.
+        bytes.extend_from_slice(&[0x02, 0x80]);
+        let file_size = bytes.len() as u64;
+        let reader = AsyncAvroFileReader::builder(std::io::Cursor::new(bytes), file_size, 1024)
+            .try_build()
+            .await
+            .unwrap();
+        let err = reader
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("truncated block size should fail the read");
+        let expected = TruncatedBlock {
+            part: BlockPart::Size,
+            count: Some(1),
+            after_block: true,
+        };
+        assert_eq!(truncated_block(Some(err)), expected);
+    }
+
+    fn truncated_block(error: Option<ArrowError>) -> TruncatedBlock {
+        match error {
+            Some(ArrowError::ExternalError(e)) => *e.downcast::<TruncatedBlock>().unwrap(),
+            other => panic!("expected a truncated block, got {other:?}"),
+        }
+    }
+
+    /// A file of two blocks, ids 0 to 2 then 3 to 82, and where its second block starts
+    fn two_block_file() -> (Bytes, usize) {
+        use crate::writer::AvroWriter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut writer = AvroWriter::new(&mut buffer, schema.as_ref().clone()).unwrap();
+        for ids in [0..3, 3..83] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from_iter_values(ids)) as _],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.finish().unwrap();
+        // The sync marker ends the header and each block
+        let sync = buffer[buffer.len() - 16..].to_vec();
+        let markers: Vec<usize> = buffer
+            .windows(16)
+            .enumerate()
+            .filter(|(_, w)| *w == sync.as_slice())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(markers.len(), 3);
+        (Bytes::from(buffer), markers[1] + 16)
+    }
+
+    /// The ids read from `range` of `file`, and the error the read ends with
+    async fn read_ids(
+        file: Bytes,
+        range: Option<Range<u64>>,
+        batch_size: usize,
+    ) -> (Vec<i32>, Option<ArrowError>) {
+        let file_size = file.len() as u64;
+        let mut builder =
+            AsyncAvroFileReader::builder(std::io::Cursor::new(file), file_size, batch_size);
+        if let Some(range) = range {
+            builder = builder.with_range(range);
+        }
+        let mut stream = builder.try_build().await.unwrap();
+        let mut ids = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(batch) => ids.extend(batch.column(0).as_primitive::<Int32Type>().values()),
+                Err(e) => {
+                    assert!(stream.next().await.is_none());
+                    return (ids, Some(e));
+                }
+            }
+        }
+        (ids, None)
+    }
+
+    #[tokio::test]
+    async fn test_cut_second_block_returns_first_block_rows_then_where_it_ends() {
+        let (file, second) = two_block_file();
+        // count 80 and its size each take two varint bytes
+        let cuts = [
+            (second + 1, BlockPart::Count, None),
+            (second + 2, BlockPart::Size, Some(80)),
+            (second + 3, BlockPart::Size, Some(80)),
+            (second + 4, BlockPart::Data, Some(80)),
+            (file.len() - 17, BlockPart::Data, Some(80)),
+            (file.len() - 16, BlockPart::Sync, Some(80)),
+            (file.len() - 1, BlockPart::Sync, Some(80)),
+        ];
+        for (len, part, count) in cuts {
+            for batch_size in [2, 1024] {
+                let (ids, error) = read_ids(file.slice(..len), None, batch_size).await;
+                assert_eq!(ids, vec![0, 1, 2], "cut at {len}, batch size {batch_size}");
+                let expected = TruncatedBlock {
+                    part,
+                    count,
+                    after_block: true,
+                };
+                assert_eq!(truncated_block(error), expected, "cut at {len}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cut_first_block_returns_no_rows_then_where_it_ends() {
+        let (file, second) = two_block_file();
+        let (ids, error) = read_ids(file.slice(..second - 1), None, 1024).await;
+        assert!(ids.is_empty());
+        let expected = TruncatedBlock {
+            part: BlockPart::Sync,
+            count: Some(3),
+            after_block: false,
+        };
+        assert_eq!(truncated_block(error), expected);
+    }
+
+    #[tokio::test]
+    async fn test_file_ending_after_a_block_reads_every_row() {
+        let (file, second) = two_block_file();
+        let (ids, error) = read_ids(file.slice(..second), None, 1024).await;
+        assert_eq!(ids, vec![0, 1, 2]);
+        assert!(error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_split_read_reports_the_part_of_the_block_the_file_ends_in() {
+        let (file, second) = two_block_file();
+        for len in [
+            second + 1,
+            second + 2,
+            second + 3,
+            second + 4,
+            file.len() - 17,
+            file.len() - 16,
+            file.len() - 1,
+        ] {
+            let prefix = file.slice(..len);
+            let (_, error) = read_ids(prefix.clone(), None, 1024).await;
+            let whole = truncated_block(error);
+            // Ranges ending anywhere from the second block's marker to the file's end
+            for start in [0, second - 16] {
+                for end in (second - 15)..=len {
+                    let range = start as u64..end as u64;
+                    let (ids, error) = read_ids(prefix.clone(), Some(range), 1024).await;
+                    let expected_ids: &[i32] = if start == 0 { &[0, 1, 2] } else { &[] };
+                    assert_eq!(ids, expected_ids, "range {start}..{end} of {len}");
+                    let expected = TruncatedBlock {
+                        after_block: start == 0,
+                        ..whole
+                    };
+                    assert_eq!(
+                        truncated_block(error),
+                        expected,
+                        "range {start}..{end} of {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sync_mismatch_returns_earlier_rows_then_the_mismatch() {
+        let (file, _) = two_block_file();
+        let mut corrupt = file.to_vec();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        for batch_size in [2, 1024] {
+            let (ids, error) = read_ids(Bytes::from(corrupt.clone()), None, batch_size).await;
+            assert_eq!(ids, vec![0, 1, 2]);
+            match error {
+                Some(ArrowError::ExternalError(e)) => assert!(e.is::<SyncMismatch>()),
+                other => panic!("expected a sync mismatch, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sync_marker_bytes_in_header_metadata_do_not_start_a_block() {
+        fn put_long(buf: &mut Vec<u8>, v: i64) {
+            let mut n = ((v << 1) ^ (v >> 63)) as u64;
+            while n >= 0x80 {
+                buf.push(n as u8 | 0x80);
+                n >>= 7;
+            }
+            buf.push(n as u8);
+        }
+        fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
+            put_long(buf, b.len() as i64);
+            buf.extend_from_slice(b);
+        }
+
+        let sync = *b"Xb95YJ8B31qf7sbw";
+        // The marker, a block holding the row 42, the marker again, then the start of a block
+        let decoy = [&sync[..], &[0x02, 0x02, 0x54], &sync, &[0x02, 0x7e]].concat();
+        let mut file = b"Obj\x01".to_vec();
+        put_long(&mut file, 2);
+        put_bytes(&mut file, b"avro.schema");
+        put_bytes(
+            &mut file,
+            br#"{"type":"record","name":"r","fields":[{"name":"id","type":"int"}]}"#,
+        );
+        put_bytes(&mut file, b"decoy");
+        put_bytes(&mut file, &decoy);
+        put_long(&mut file, 0);
+        file.extend_from_slice(&sync);
+        file.extend_from_slice(&[0x02, 0x02, 0x0e]);
+        file.extend_from_slice(&sync);
+        let file = Bytes::from(file);
+        let size = file.len() as u64;
+        for range in [None, Some(0..size)] {
+            let (ids, error) = read_ids(file.clone(), range.clone(), 1024).await;
+            assert_eq!(ids, vec![7], "{range:?}");
+            assert!(error.is_none(), "{range:?}: {error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_short_response_is_an_io_error() {
+        /// Serves each range one byte short after the header
+        struct ShortRead(Bytes);
+        impl AsyncFileReader for ShortRead {
+            fn get_bytes(&mut self, r: Range<u64>) -> BoxFuture<'_, Result<Bytes, AvroError>> {
+                let end = if r.start == 0 { r.end } else { r.end - 1 };
+                let b = self.0.slice(r.start as usize..end as usize);
+                async move { Ok(b) }.boxed()
+            }
+        }
+
+        let (file, second) = two_block_file();
+        let size = file.len() as u64;
+        // Starting at the first block's marker skips the header in the first fetch
+        let range = (second - 16) as u64..size;
+        let mut stream = AsyncAvroFileReader::builder(ShortRead(file), size, 1024)
+            .with_range(range)
+            .try_build()
+            .await
+            .unwrap();
+        match stream.next().await {
+            Some(Err(ArrowError::IoError(_, e))) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof)
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
     }
 }
