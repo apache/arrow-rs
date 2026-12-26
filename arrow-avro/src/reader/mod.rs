@@ -722,7 +722,10 @@ impl Decoder {
 
     fn decode_framed(&mut self, data: &[u8]) -> Result<usize, AvroError> {
         let mut total_consumed = 0usize;
-        while total_consumed < data.len() && self.remaining_capacity > 0 {
+        while self.remaining_capacity > 0
+            && (total_consumed < data.len()
+                || (self.awaiting_body && self.active_decoder.is_zero_width()))
+        {
             if self.awaiting_body {
                 match self.active_decoder.decode(&data[total_consumed..], 1) {
                     Ok(n) => {
@@ -885,7 +888,14 @@ impl Decoder {
     /// If a schema change was detected while decoding rows for the current batch, the
     /// schema switch is applied **after** flushing this batch, so the **next** batch
     /// (if any) may have a different schema.
+    ///
+    /// At EOF, call `flush()` repeatedly until it returns `Ok(None)` to retrieve
+    /// all complete records, including zero-width records after a schema change.
+    /// No additional `decode(&[])` call is needed.
     pub fn flush(&mut self) -> Result<Option<RecordBatch>, AvroError> {
+        if self.awaiting_body && self.active_decoder.is_zero_width() {
+            self.decode_framed(&[])?;
+        }
         // We must flush the active decoder before switching to the pending one.
         let batch = self.flush_and_reset();
         self.apply_pending_schema();
@@ -2729,6 +2739,139 @@ mod test {
             .unwrap();
         assert_eq!(col.value(0), 42);
         assert_eq!(col.value(1), 11);
+    }
+
+    #[rstest]
+    #[case(1, 8, false)]
+    #[case(2, 8, false)]
+    #[case(2, 1, false)]
+    #[case::nullable_reader(2, 8, true)]
+    fn test_framed_zero_width_records(
+        #[case] count: usize,
+        #[case] batch_size: usize,
+        #[case] nullable_reader: bool,
+    ) -> Result<(), AvroError> {
+        let writer = make_value_schema(PrimitiveType::Null);
+        let mut builder = ReaderBuilder::new();
+        if nullable_reader {
+            let reader = AvroSchema::new(format!(r#"["null",{}]"#, writer.json_string));
+            builder = builder.with_reader_schema(reader);
+        }
+        let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id);
+        store.set(Fingerprint::Id(7), writer)?;
+        let mut decoder = builder
+            .with_writer_schema_store(store)
+            .with_batch_size(batch_size)
+            .build_decoder()?;
+        let prefix = make_id_prefix(7, 0);
+        let input = prefix.repeat(count);
+        let rows = count.min(batch_size);
+        assert_eq!(decoder.decode(&input)?, rows * prefix.len());
+        let remaining = decoder.capacity();
+        let batch = decoder.flush()?.unwrap();
+        assert_eq!(batch.num_rows(), rows);
+        assert_eq!(batch.column(0).len(), rows);
+        assert_eq!(remaining, batch_size - rows);
+        assert_eq!(decoder.decode(&[])?, 0);
+        assert!(decoder.flush()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_framed_nullable_writer_needs_union_tag() -> Result<(), AvroError> {
+        let writer = AvroSchema::new(
+            r#"{"type":"record","name":"S","fields":[{"name":"v","type":["null",{"type":"record","name":"Empty","fields":[]}]}]}"#
+                .to_string(),
+        );
+        let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id);
+        store.set(Fingerprint::Id(7), writer.clone())?;
+        let mut decoder = ReaderBuilder::new()
+            .with_writer_schema_store(store)
+            .with_reader_schema(writer)
+            .build_decoder()?;
+        let prefix = make_id_prefix(7, 0);
+        assert_eq!(decoder.decode(&prefix)?, prefix.len());
+        assert!(decoder.flush()?.is_none());
+        assert_eq!(decoder.decode(&[2])?, 1);
+        assert_eq!(decoder.flush()?.unwrap().num_rows(), 1);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::all(ReaderBuilder::new())]
+    #[case::projected(ReaderBuilder::new().with_projection(vec![0]))]
+    fn test_framed_split_after_prefix_with_leading_null(
+        #[case] builder: ReaderBuilder,
+    ) -> Result<(), AvroError> {
+        let writer = AvroSchema::new(
+            r#"{"type":"record","name":"S","fields":[{"name":"n","type":"null"},{"name":"v","type":"int"}]}"#
+                .to_string(),
+        );
+        let mut store = SchemaStore::new();
+        let fp = store.register(writer)?;
+        let mut decoder = builder.with_writer_schema_store(store).build_decoder()?;
+        let prefix = make_prefix(fp);
+        let body = encode_zigzag(42);
+        assert_eq!(decoder.decode(&prefix)?, prefix.len());
+        assert_eq!(decoder.decode(&[])?, 0);
+        assert!(decoder.batch_is_empty());
+        assert_eq!(decoder.decode(&body)?, body.len());
+        let batch = decoder.flush()?.unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.column(0).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_framed_zero_width_after_schema_switch() -> Result<(), AvroError> {
+        let mut store = SchemaStore::new();
+        let first = store.register(make_value_schema(PrimitiveType::Int))?;
+        let second = store.register(AvroSchema::new(
+            r#"{"type":"record","name":"S","fields":[{"name":"nested","type":{"type":"record","name":"Empty","fields":[]}}]}"#
+                .to_string(),
+        ))?;
+        let reader = AvroSchema::new(
+            r#"{"type":"record","name":"S","fields":[{"name":"v","type":"int","default":9}]}"#
+                .to_string(),
+        );
+        let mut decoder = ReaderBuilder::new()
+            .with_writer_schema_store(store)
+            .with_reader_schema(reader)
+            .with_active_fingerprint(first)
+            .build_decoder()?;
+        let input = [make_message(first, 42), make_prefix(second)].concat();
+        assert_eq!(decoder.decode(&input)?, input.len());
+        let batch = decoder.flush()?.unwrap();
+        assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 42);
+        let batch = decoder.flush()?.unwrap();
+        assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 9);
+        assert!(decoder.flush()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_width_schema_switch_at_eof() -> Result<(), AvroError> {
+        let mut store = SchemaStore::new();
+        let first = store.register(make_value_schema(PrimitiveType::Int))?;
+        let second = store.register(AvroSchema::new(
+            r#"{"type":"record","name":"Empty","fields":[]}"#.to_string(),
+        ))?;
+        let mut decoder = ReaderBuilder::new()
+            .with_writer_schema_store(store)
+            .with_active_fingerprint(first)
+            .build_decoder()?;
+        let capacity = decoder.capacity();
+        let input = [make_message(first, 42), make_prefix(second)].concat();
+        assert_eq!(decoder.decode(&input)?, input.len());
+        let batch = decoder.flush()?.unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 42);
+        let batch = decoder.flush()?.unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.num_columns(), 0);
+        assert!(decoder.flush()?.is_none());
+        assert_eq!(decoder.capacity(), capacity);
+        Ok(())
     }
 
     #[test]
