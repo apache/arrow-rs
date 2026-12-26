@@ -15,8 +15,8 @@ fn length_impl<P: ArrowPrimitiveType>(
     nulls: Option<&NullBuffer>,
 ) -> ArrayRef {
     let v: Vec<_> = offsets
-        .windows(2)
-        .map(|w| w[1].sub_wrapping(w[0]))
+        .array_windows()
+        .map(|[start, end]| end.sub_wrapping(*start))
         .collect();
     Arc::new(PrimitiveArray::<P>::new(v.into(), nulls.cloned()))
 }
@@ -26,8 +26,8 @@ fn bit_length_impl<P: ArrowPrimitiveType>(
     nulls: Option<&NullBuffer>,
 ) -> ArrayRef {
     let bits = P::Native::usize_as(8);
-    let c = |w: &[P::Native]| w[1].sub_wrapping(w[0]).mul_wrapping(bits);
-    let v: Vec<_> = offsets.windows(2).map(c).collect();
+    let c = |[start, end]: &[P::Native; 2]| end.sub_wrapping(*start).mul_wrapping(bits);
+    let v: Vec<_> = offsets.array_windows().map(c).collect();
     Arc::new(PrimitiveArray::<P>::new(v.into(), nulls.cloned()))
 }
 

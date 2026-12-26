@@ -1144,8 +1144,8 @@ impl RowConverter {
         if cfg!(debug_assertions) {
             assert_eq!(*rows.offsets.last().unwrap(), rows.buffer.len());
             rows.offsets
-                .windows(2)
-                .for_each(|w| assert!(w[0] <= w[1], "offsets should be monotonic"));
+                .array_windows()
+                .for_each(|[a, b]| assert!(a <= b, "offsets should be monotonic"));
         }
 
         Ok(())
@@ -5425,11 +5425,11 @@ mod tests {
         let mut new_bytes = Vec::<u8>::with_capacity(new_offsets[new_offsets.len() - 1].as_usize());
 
         offsets
-            .windows(2)
+            .array_windows()
             .zip(nulls.as_ref().unwrap().iter())
-            .for_each(|(start_and_end, is_valid)| {
-                let start = start_and_end[0].as_usize();
-                let end = start_and_end[1].as_usize();
+            .for_each(|([start, end], is_valid)| {
+                let start = start.as_usize();
+                let end = end.as_usize();
                 new_bytes.extend_from_slice(&values.as_slice()[start..end]);
 
                 // add an extra byte
@@ -5448,11 +5448,11 @@ mod tests {
 
         let (new_values, new_offsets) = {
             let concat_values = offsets
-                .windows(2)
+                .array_windows()
                 .zip(nulls.as_ref().unwrap().iter())
-                .map(|(start_and_end, is_valid)| {
-                    let start = start_and_end[0].as_usize();
-                    let end = start_and_end[1].as_usize();
+                .map(|([start, end], is_valid)| {
+                    let start = start.as_usize();
+                    let end = end.as_usize();
                     if is_valid {
                         return (start, end - start);
                     }
@@ -5490,11 +5490,11 @@ mod tests {
 
         let (new_entries, new_offsets) = {
             let concat_values = offsets
-                .windows(2)
+                .array_windows()
                 .zip(nulls.as_ref().unwrap().iter())
-                .map(|(start_and_end, is_valid)| {
-                    let start = start_and_end[0].as_usize();
-                    let end = start_and_end[1].as_usize();
+                .map(|([start, end], is_valid)| {
+                    let start = start.as_usize();
+                    let end = end.as_usize();
                     if is_valid {
                         return (start, end - start);
                     }

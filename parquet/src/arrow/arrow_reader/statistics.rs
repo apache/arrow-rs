@@ -2216,8 +2216,8 @@ impl<'a> StatisticsConverter<'a> {
             let page_locations = offset_index.page_locations();
 
             let row_count_per_page = page_locations
-                .windows(2)
-                .map(|loc| Some(loc[1].first_row_index as u64 - loc[0].first_row_index as u64));
+                .array_windows()
+                .map(|[a, b]| Some(b.first_row_index as u64 - a.first_row_index as u64));
 
             // append the last page row count
             let num_rows_in_row_group = &row_group_metadatas[*rg_idx].num_rows();

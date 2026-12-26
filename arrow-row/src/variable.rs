@@ -104,27 +104,25 @@ pub(crate) fn encode_generic_byte_array<T: ByteArrayType>(
     let bytes = input_array.values().as_slice();
 
     if let Some(null_buffer) = input_array.nulls().filter(|x| x.null_count() > 0) {
-        let input_iter =
-            input_offsets
-                .windows(2)
-                .zip(null_buffer.iter())
-                .map(|(start_end, is_valid)| {
-                    if is_valid {
-                        let item_range = start_end[0].as_usize()..start_end[1].as_usize();
-                        // SAFETY: the offsets of the input are valid by construction
-                        // so it is ok to use unsafe here
-                        let item = unsafe { bytes.get_unchecked(item_range) };
-                        Some(item)
-                    } else {
-                        None
-                    }
-                });
+        let input_iter = input_offsets.array_windows().zip(null_buffer.iter()).map(
+            |([start, end], is_valid)| {
+                if is_valid {
+                    let item_range = start.as_usize()..end.as_usize();
+                    // SAFETY: the offsets of the input are valid by construction
+                    // so it is ok to use unsafe here
+                    let item = unsafe { bytes.get_unchecked(item_range) };
+                    Some(item)
+                } else {
+                    None
+                }
+            },
+        );
 
         encode(data, offsets, input_iter, opts);
     } else {
         // Skip null checks
-        let input_iter = input_offsets.windows(2).map(|start_end| {
-            let item_range = start_end[0].as_usize()..start_end[1].as_usize();
+        let input_iter = input_offsets.array_windows().map(|[start, end]| {
+            let item_range = start.as_usize()..end.as_usize();
             // SAFETY: the offsets of the input are valid by construction
             // so it is ok to use unsafe here
             let item = unsafe { bytes.get_unchecked(item_range) };

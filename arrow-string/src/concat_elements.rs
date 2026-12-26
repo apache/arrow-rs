@@ -47,11 +47,13 @@ pub fn concat_elements_bytes<T: ByteArrayType>(
 
     let mut output_offsets = Vec::with_capacity(left_offsets.len());
     output_offsets.push(T::Offset::usize_as(0));
-    for (left_idx, right_idx) in left_offsets.windows(2).zip(right_offsets.windows(2)) {
+    for ([left_start, left_end], [right_start, right_end]) in left_offsets
+        .array_windows()
+        .zip(right_offsets.array_windows())
+    {
+        output_values.extend_from_slice(&left_values[left_start.as_usize()..left_end.as_usize()]);
         output_values
-            .extend_from_slice(&left_values[left_idx[0].as_usize()..left_idx[1].as_usize()]);
-        output_values
-            .extend_from_slice(&right_values[right_idx[0].as_usize()..right_idx[1].as_usize()]);
+            .extend_from_slice(&right_values[right_start.as_usize()..right_end.as_usize()]);
         let output_len = output_values.len();
         let offset =
             T::Offset::from_usize(output_len).ok_or(ArrowError::OffsetOverflowError(output_len))?;
