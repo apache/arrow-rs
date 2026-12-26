@@ -29,11 +29,13 @@ use crate::arrow::arrow_writer::byte_array::ByteArrayEncoder;
 use crate::basic::PageType;
 use crate::column::page::{CompressedPage, PageWriteSpec, PageWriter};
 use crate::column::page_encryption::PageEncryptor;
-use crate::column::writer::encoder::ColumnValueEncoder;
+use crate::column::writer::encoder::{ColumnValueEncoder, DictionaryValues};
 use crate::column::writer::{
     ColumnCloseResult, ColumnWriter, ColumnWriterImpl, GenericColumnWriter, get_column_writer,
 };
-use crate::data_type::{ByteArray, FixedLenByteArray, FixedLenByteArrayType};
+use crate::data_type::{
+    ByteArray, DataType as ParquetDataType, FixedLenByteArray, FixedLenByteArrayType,
+};
 use std::collections::HashSet;
 type DistinctValuesSet = HashSet<u64>;
 #[cfg(feature = "encryption")]
@@ -1159,13 +1161,11 @@ impl ArrowColumnWriter {
         match &mut self.writer {
             ArrowColumnWriterImpl::Column(c) => {
                 let leaf = levels.array();
-                match leaf.as_any_dictionary_opt() {
-                    Some(dictionary) => {
-                        let materialized =
-                            arrow_select::take::take(dictionary.values(), dictionary.keys(), None)?;
-                        write_leaf(c, &materialized, levels)?
+                match leaf.data_type() {
+                    ArrowDataType::Dictionary(key_type, _) => {
+                        write_dictionary_leaf(c, key_type, leaf.as_ref(), levels)?
                     }
-                    None => write_leaf(c, leaf, levels)?,
+                    _ => write_leaf(c, leaf, levels)?,
                 };
             }
             ArrowColumnWriterImpl::ByteArray(c) => {
@@ -2055,6 +2055,297 @@ fn write_primitive<E: ColumnValueEncoder>(
         None,
         None,
     )
+}
+
+fn write_dictionary_leaf(
+    writer: &mut ColumnWriter<'_>,
+    key_type: &ArrowDataType,
+    column: &dyn arrow_array::Array,
+    levels: &ArrayLevels,
+) -> Result<usize> {
+    macro_rules! dispatch_key {
+        ($key:ty) => {{
+            let dict = column
+                .as_any()
+                .downcast_ref::<arrow_array::DictionaryArray<$key>>()
+                .unwrap();
+            write_typed_dictionary_leaf(writer, dict.values(), dict.keys().values(), levels)
+        }};
+    }
+
+    match key_type {
+        ArrowDataType::UInt8 => dispatch_key!(UInt8Type),
+        ArrowDataType::UInt16 => dispatch_key!(UInt16Type),
+        ArrowDataType::UInt32 => dispatch_key!(UInt32Type),
+        ArrowDataType::UInt64 => dispatch_key!(UInt64Type),
+        ArrowDataType::Int8 => dispatch_key!(Int8Type),
+        ArrowDataType::Int16 => dispatch_key!(Int16Type),
+        ArrowDataType::Int32 => dispatch_key!(Int32Type),
+        ArrowDataType::Int64 => dispatch_key!(Int64Type),
+        _ => unreachable!("unsupported dictionary key type: {key_type}"),
+    }
+}
+
+fn write_typed_dictionary_leaf<K: arrow_buffer::ArrowNativeType>(
+    writer: &mut ColumnWriter<'_>,
+    dictionary: &ArrayRef,
+    keys: &[K],
+    levels: &ArrayLevels,
+) -> Result<usize> {
+    match writer {
+        ColumnWriter::Int32ColumnWriter(typed) => visit_i32(
+            dictionary.as_ref(),
+            WriteDictionaryPrimitive {
+                writer: typed,
+                dictionary,
+                keys,
+                levels,
+            },
+        ),
+        ColumnWriter::BoolColumnWriter(typed) => {
+            let values = dictionary.as_boolean();
+            write_dictionary_values(
+                typed,
+                dictionary,
+                keys,
+                &BoolDictionaryValues(values),
+                levels,
+            )
+        }
+        ColumnWriter::Int64ColumnWriter(typed) => visit_i64(
+            dictionary.as_ref(),
+            WriteDictionaryPrimitive {
+                writer: typed,
+                dictionary,
+                keys,
+                levels,
+            },
+        ),
+        ColumnWriter::Int96ColumnWriter(_) => {
+            unreachable!("Currently unreachable because data type not supported")
+        }
+        ColumnWriter::FloatColumnWriter(typed) => {
+            let values = dictionary.as_primitive::<Float32Type>().values();
+            write_dictionary_values(
+                typed,
+                dictionary,
+                keys,
+                &SliceDictionaryValues(values),
+                levels,
+            )
+        }
+        ColumnWriter::DoubleColumnWriter(typed) => {
+            let values = dictionary.as_primitive::<Float64Type>().values();
+            write_dictionary_values(
+                typed,
+                dictionary,
+                keys,
+                &SliceDictionaryValues(values),
+                levels,
+            )
+        }
+        ColumnWriter::ByteArrayColumnWriter(_) => {
+            unreachable!("should use ByteArrayWriter")
+        }
+        ColumnWriter::FixedLenByteArrayColumnWriter(typed) => visit_fixed_len_byte_array(
+            dictionary.as_ref(),
+            WriteDictionaryFixedLenByteArray {
+                writer: typed,
+                dictionary,
+                keys,
+                levels,
+            },
+        ),
+    }
+}
+
+fn write_dictionary_values<T, K, V>(
+    writer: &mut ColumnWriterImpl<'_, T>,
+    dictionary: &ArrayRef,
+    keys: &[K],
+    values: &V,
+    levels: &ArrayLevels,
+) -> Result<usize>
+where
+    T: ParquetDataType,
+    K: arrow_buffer::ArrowNativeType,
+    V: DictionaryValues<T>,
+{
+    let all_indices = levels.non_null_indices();
+    let mut scratch = Vec::new();
+    writer.write_batch_with_encoder(
+        all_indices.len(),
+        levels.def_level_data().as_ref(),
+        levels.rep_level_data().as_ref(),
+        &mut |encoder, values_offset, values_to_write| {
+            let indices = &all_indices[values_offset..values_offset + values_to_write];
+            encoder.write_dictionary_gather(
+                dictionary,
+                keys,
+                values,
+                indices,
+                all_indices.len(),
+                &mut scratch,
+            )
+        },
+    )
+}
+
+struct SliceDictionaryValues<'a, T>(&'a [T]);
+
+impl<T: ParquetDataType> DictionaryValues<T> for SliceDictionaryValues<'_, T::T>
+where
+    T::T: Copy,
+{
+    #[inline(always)]
+    fn value(&self, key: usize) -> T::T {
+        self.0[key]
+    }
+}
+
+struct MapDictionaryValues<'a, S, F> {
+    values: &'a [S],
+    convert: F,
+}
+
+impl<T, S, F> DictionaryValues<T> for MapDictionaryValues<'_, S, F>
+where
+    T: ParquetDataType,
+    S: Copy,
+    F: Fn(S) -> T::T,
+{
+    #[inline(always)]
+    fn value(&self, key: usize) -> T::T {
+        (self.convert)(self.values[key])
+    }
+}
+
+struct BoolDictionaryValues<'a>(&'a arrow_array::BooleanArray);
+
+impl DictionaryValues<crate::data_type::BoolType> for BoolDictionaryValues<'_> {
+    #[inline(always)]
+    fn value(&self, key: usize) -> bool {
+        self.0.value(key)
+    }
+
+    fn gather_into<K: arrow_buffer::ArrowNativeType>(
+        &self,
+        keys: &[K],
+        indices: &[usize],
+        out: &mut Vec<bool>,
+    ) {
+        let bits = self.0.values();
+        out.clear();
+        out.extend(indices.iter().map(|&idx| bits.value(keys[idx].as_usize())));
+    }
+}
+
+struct FlbaDictionaryValues<F> {
+    length: usize,
+    fill: F,
+}
+
+impl<F: Fn(usize, &mut [u8])> DictionaryValues<FixedLenByteArrayType> for FlbaDictionaryValues<F> {
+    #[inline]
+    fn value(&self, key: usize) -> FixedLenByteArray {
+        if self.length == 0 {
+            return FixedLenByteArray::from(ByteArray::from(Bytes::new()));
+        }
+        let mut buf = vec![0u8; self.length];
+        (self.fill)(key, &mut buf);
+        FixedLenByteArray::from(buf)
+    }
+
+    fn gather_into<K: arrow_buffer::ArrowNativeType>(
+        &self,
+        keys: &[K],
+        indices: &[usize],
+        out: &mut Vec<FixedLenByteArray>,
+    ) {
+        out.clear();
+        if self.length == 0 {
+            out.resize(
+                indices.len(),
+                FixedLenByteArray::from(ByteArray::from(Bytes::new())),
+            );
+            return;
+        }
+        let mut arena = vec![0u8; indices.len() * self.length];
+        for (&idx, chunk) in indices.iter().zip(arena.chunks_exact_mut(self.length)) {
+            (self.fill)(keys[idx].as_usize(), chunk);
+        }
+        out.reserve(indices.len());
+        let mut arena = Bytes::from(arena);
+        while arena.len() >= self.length {
+            let slice = arena.split_to(self.length);
+            out.push(FixedLenByteArray::from(ByteArray::from(slice)));
+        }
+    }
+}
+
+struct WriteDictionaryPrimitive<'a, 'b, T: ParquetDataType, K> {
+    writer: &'a mut ColumnWriterImpl<'b, T>,
+    dictionary: &'a ArrayRef,
+    keys: &'a [K],
+    levels: &'a ArrayLevels,
+}
+
+impl<T, K> PrimitiveVisitor<T::T> for WriteDictionaryPrimitive<'_, '_, T, K>
+where
+    T: ParquetDataType,
+    T::T: Copy,
+    K: arrow_buffer::ArrowNativeType,
+{
+    type Output = usize;
+
+    fn slice(self, values: &[T::T]) -> Result<usize> {
+        write_dictionary_values(
+            self.writer,
+            self.dictionary,
+            self.keys,
+            &SliceDictionaryValues(values),
+            self.levels,
+        )
+    }
+
+    fn map<S: Copy>(self, values: &[S], convert: impl Fn(S) -> T::T) -> Result<usize> {
+        write_dictionary_values(
+            self.writer,
+            self.dictionary,
+            self.keys,
+            &MapDictionaryValues { values, convert },
+            self.levels,
+        )
+    }
+}
+
+struct WriteDictionaryFixedLenByteArray<'a, 'b, K> {
+    writer: &'a mut ColumnWriterImpl<'b, FixedLenByteArrayType>,
+    dictionary: &'a ArrayRef,
+    keys: &'a [K],
+    levels: &'a ArrayLevels,
+}
+
+impl<K: arrow_buffer::ArrowNativeType> FixedLenByteArrayVisitor
+    for WriteDictionaryFixedLenByteArray<'_, '_, K>
+{
+    type Output = usize;
+
+    fn decimal_length(&self, precision: u8, native_length: usize) -> usize {
+        let length = decimal_length_from_precision(precision);
+        assert!(length <= native_length);
+        length
+    }
+
+    fn values(self, length: usize, fill: impl Fn(usize, &mut [u8])) -> Result<usize> {
+        write_dictionary_values(
+            self.writer,
+            self.dictionary,
+            self.keys,
+            &FlbaDictionaryValues { length, fill },
+            self.levels,
+        )
+    }
 }
 
 fn get_bool_array_slice(
@@ -4976,6 +5267,557 @@ mod tests {
                 write(&dictionaries),
                 write(&plain),
                 "dictionary of {dict_len} values"
+            );
+        }
+    }
+
+    #[test]
+    fn test_primitive_dictionary_array_writes_same_file_as_its_values() {
+        use arrow_array::{
+            Date32Array, Date64Array, Decimal32Array, Decimal64Array, Decimal128Array,
+            Decimal256Array, DurationMillisecondArray, FixedSizeBinaryArray, Float16Array,
+            Float32Array, Float64Array, Int8Array, Int16Array, Int64Array, IntervalDayTimeArray,
+            IntervalYearMonthArray, ListViewArray, NullArray, Time32MillisecondArray,
+            Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+            TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        };
+        use arrow_buffer::{IntervalDayTime, OffsetBuffer, ScalarBuffer, i256};
+        use half::f16;
+
+        let write_arrays = |arrays: &[ArrayRef], props: WriterProperties| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "c",
+                arrays[0].data_type().clone(),
+                true,
+            )]));
+            let options = ArrowWriterOptions::new()
+                .with_properties(props)
+                .with_skip_arrow_metadata(true);
+            let mut buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new_with_options(&mut buf, schema.clone(), options).unwrap();
+            for array in arrays {
+                let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()]).unwrap();
+                writer.write(&batch).unwrap();
+            }
+            writer.close().unwrap();
+            buf
+        };
+
+        let materialize = |dict: &ArrayRef| -> ArrayRef {
+            let any_dict = dict.as_any_dictionary();
+            arrow_select::take::take(any_dict.values(), any_dict.keys(), None).unwrap()
+        };
+
+        let assert_dict_eq = |label: &str, dicts: &[ArrayRef], props: WriterProperties| {
+            let plain: Vec<ArrayRef> = dicts.iter().map(&materialize).collect();
+            assert_eq!(
+                write_arrays(dicts, props.clone()),
+                write_arrays(&plain, props),
+                "byte-for-byte mismatch for {label}"
+            );
+        };
+
+        let make_dict_i32 = |rng: &mut StdRng, values: ArrayRef, rows: usize| -> ArrayRef {
+            let dict_len = values.len();
+            let keys: Int32Array = (0..rows)
+                .map(|_| {
+                    (dict_len > 0 && rng.random_bool(0.85))
+                        .then(|| rng.random_range(0..dict_len as i32))
+                })
+                .collect();
+            Arc::new(DictionaryArray::new(keys, values))
+        };
+
+        let mut rng = StdRng::seed_from_u64(10465);
+
+        // 1. All 8 dictionary key types
+        {
+            let vals: ArrayRef = Arc::new(Int64Array::from(vec![
+                Some(-100),
+                None,
+                Some(0),
+                Some(42),
+                Some(i64::MAX),
+            ]));
+            let props = WriterProperties::builder()
+                .set_write_batch_size(32)
+                .set_data_page_size_limit(256)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_bloom_filter_enabled(true)
+                .build();
+            macro_rules! check_key_type {
+                ($key_ty:ty, $prim:ty, $name:expr) => {{
+                    let keys: PrimitiveArray<$key_ty> = (0..300)
+                        .map(|_| {
+                            rng.random_bool(0.85)
+                                .then(|| rng.random_range(0usize..5) as $prim)
+                        })
+                        .collect();
+                    let dict: ArrayRef = Arc::new(DictionaryArray::new(keys, vals.clone()));
+                    let sliced = dict.slice(17, 250);
+                    assert_dict_eq($name, &[dict.clone(), sliced, dict], props.clone());
+                }};
+            }
+            check_key_type!(Int8Type, i8, "key=Int8");
+            check_key_type!(Int16Type, i16, "key=Int16");
+            check_key_type!(Int32Type, i32, "key=Int32");
+            check_key_type!(Int64Type, i64, "key=Int64");
+            check_key_type!(UInt8Type, u8, "key=UInt8");
+            check_key_type!(UInt16Type, u16, "key=UInt16");
+            check_key_type!(UInt32Type, u32, "key=UInt32");
+            check_key_type!(UInt64Type, u64, "key=UInt64");
+        }
+
+        // 2. All primitive, decimal, FLBA, temporal, interval, bool, null value types
+        type ValueGen = fn(&mut StdRng, usize) -> ArrayRef;
+        let value_generators: Vec<(&str, ValueGen)> = vec![
+            ("Int8", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<i8>()))
+                        .collect::<Int8Array>(),
+                )
+            }),
+            ("Int16", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<i16>()))
+                        .collect::<Int16Array>(),
+                )
+            }),
+            ("Int32", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<i32>()))
+                        .collect::<Int32Array>(),
+                )
+            }),
+            ("Int64", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<i64>()))
+                        .collect::<Int64Array>(),
+                )
+            }),
+            ("UInt8", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<u8>()))
+                        .collect::<UInt8Array>(),
+                )
+            }),
+            ("UInt16", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<u16>()))
+                        .collect::<UInt16Array>(),
+                )
+            }),
+            ("UInt32", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<u32>()))
+                        .collect::<UInt32Array>(),
+                )
+            }),
+            ("UInt64", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<u64>()))
+                        .collect::<UInt64Array>(),
+                )
+            }),
+            ("Float32_specials", |r, n| {
+                let specials = [
+                    f32::NAN,
+                    -f32::NAN,
+                    f32::from_bits(0x7fc0_0001),
+                    -0.0_f32,
+                    0.0_f32,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                ];
+                Arc::new(
+                    (0..n)
+                        .map(|i| {
+                            (i % 9 != 4).then(|| {
+                                if i < specials.len() {
+                                    specials[i]
+                                } else {
+                                    r.random::<f32>() * 100.0 - 50.0
+                                }
+                            })
+                        })
+                        .collect::<Float32Array>(),
+                )
+            }),
+            ("Float64_specials", |r, n| {
+                let specials = [
+                    f64::NAN,
+                    -f64::NAN,
+                    f64::from_bits(0x7ff8_0000_0000_0001),
+                    -0.0_f64,
+                    0.0_f64,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                ];
+                Arc::new(
+                    (0..n)
+                        .map(|i| {
+                            (i % 9 != 4).then(|| {
+                                if i < specials.len() {
+                                    specials[i]
+                                } else {
+                                    r.random::<f64>() * 100.0 - 50.0
+                                }
+                            })
+                        })
+                        .collect::<Float64Array>(),
+                )
+            }),
+            ("Float16_specials", |r, n| {
+                let specials = [
+                    f16::NAN,
+                    -f16::NAN,
+                    f16::NEG_ZERO,
+                    f16::ZERO,
+                    f16::NEG_INFINITY,
+                    f16::INFINITY,
+                ];
+                Arc::new(
+                    (0..n)
+                        .map(|i| {
+                            (i % 9 != 4).then(|| {
+                                if i < specials.len() {
+                                    specials[i]
+                                } else {
+                                    f16::from_f32(r.random::<f32>() * 20.0 - 10.0)
+                                }
+                            })
+                        })
+                        .collect::<Float16Array>(),
+                )
+            }),
+            ("Decimal32", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 1).then(|| r.random_range(-999_999..999_999)))
+                        .collect::<Decimal32Array>()
+                        .with_precision_and_scale(7, 2)
+                        .unwrap(),
+                )
+            }),
+            ("Decimal64", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 1).then_some(r.random::<i64>() / 1000))
+                        .collect::<Decimal64Array>()
+                        .with_precision_and_scale(15, 2)
+                        .unwrap(),
+                )
+            }),
+            ("Decimal128_int32_phys", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 1).then(|| r.random_range(-99_999..99_999) as i128))
+                        .collect::<Decimal128Array>()
+                        .with_precision_and_scale(5, 2)
+                        .unwrap(),
+                )
+            }),
+            ("Decimal128_int64_phys", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 1).then_some((r.random::<i64>() / 1000) as i128))
+                        .collect::<Decimal128Array>()
+                        .with_precision_and_scale(15, 2)
+                        .unwrap(),
+                )
+            }),
+            ("Decimal128_flba", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 1).then(|| r.random::<i128>()))
+                        .collect::<Decimal128Array>()
+                        .with_precision_and_scale(38, 10)
+                        .unwrap(),
+                )
+            }),
+            ("Decimal256_flba", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| {
+                            (i % 7 != 1)
+                                .then(|| i256::from_parts(r.random::<u128>(), r.random::<i128>()))
+                        })
+                        .collect::<Decimal256Array>()
+                        .with_precision_and_scale(76, 10)
+                        .unwrap(),
+                )
+            }),
+            ("FixedSizeBinary_0", |_r, n| {
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        (0..n).map(|i| (i % 5 != 2).then_some([])),
+                        0,
+                    )
+                    .unwrap(),
+                )
+            }),
+            ("FixedSizeBinary_16", |r, n| {
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        (0..n).map(|i| (i % 7 != 2).then(|| r.random::<[u8; 16]>())),
+                        16,
+                    )
+                    .unwrap(),
+                )
+            }),
+            ("FixedSizeBinary_256", |r, n| {
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        (0..n).map(|i| {
+                            (i % 7 != 2).then(|| {
+                                let mut v = vec![0u8; 256];
+                                r.fill(&mut v[..]);
+                                v
+                            })
+                        }),
+                        256,
+                    )
+                    .unwrap(),
+                )
+            }),
+            ("Date32", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random_range(-50_000..50_000)))
+                        .collect::<Date32Array>(),
+                )
+            }),
+            ("Date64", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| {
+                            (i % 7 != 2).then(|| r.random_range(-50_000i64..50_000) * 86_400_000)
+                        })
+                        .collect::<Date64Array>(),
+                )
+            }),
+            ("Time32Second", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random_range(0..86_400)))
+                        .collect::<Time32SecondArray>(),
+                )
+            }),
+            ("Time32Millisecond", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random_range(0..86_400_000)))
+                        .collect::<Time32MillisecondArray>(),
+                )
+            }),
+            ("Time64Microsecond", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random_range(0..86_400_000_000i64)))
+                        .collect::<Time64MicrosecondArray>(),
+                )
+            }),
+            ("Time64Nanosecond", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random_range(0..86_400_000_000_000i64)))
+                        .collect::<Time64NanosecondArray>(),
+                )
+            }),
+            ("TimestampMicrosecond", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<i64>()))
+                        .collect::<TimestampMicrosecondArray>(),
+                )
+            }),
+            ("DurationMillisecond", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<i64>()))
+                        .collect::<DurationMillisecondArray>(),
+                )
+            }),
+            ("IntervalYearMonth", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random::<i32>()))
+                        .collect::<IntervalYearMonthArray>(),
+                )
+            }),
+            ("IntervalDayTime", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| IntervalDayTime::new(r.random(), r.random())))
+                        .collect::<IntervalDayTimeArray>(),
+                )
+            }),
+            ("Boolean", |r, n| {
+                Arc::new(
+                    (0..n)
+                        .map(|i| (i % 7 != 2).then(|| r.random_bool(0.5)))
+                        .collect::<BooleanArray>(),
+                )
+            }),
+            ("Null", |_r, n| Arc::new(NullArray::new(n))),
+        ];
+
+        let configs = [
+            (
+                "v1_page_stats_bf",
+                WriterProperties::builder()
+                    .set_writer_version(WriterVersion::PARQUET_1_0)
+                    .set_write_batch_size(32)
+                    .set_data_page_size_limit(256)
+                    .set_statistics_enabled(EnabledStatistics::Page)
+                    .set_bloom_filter_enabled(true)
+                    .build(),
+            ),
+            (
+                "v2_chunk_stats_tiny_dict_fallback",
+                WriterProperties::builder()
+                    .set_writer_version(WriterVersion::PARQUET_2_0)
+                    .set_write_batch_size(32)
+                    .set_data_page_size_limit(256)
+                    .set_dictionary_page_size_limit(128)
+                    .set_statistics_enabled(EnabledStatistics::Chunk)
+                    .set_bloom_filter_enabled(true)
+                    .build(),
+            ),
+            (
+                "v1_no_stats_no_dict",
+                WriterProperties::builder()
+                    .set_write_batch_size(32)
+                    .set_data_page_size_limit(256)
+                    .set_dictionary_enabled(false)
+                    .set_statistics_enabled(EnabledStatistics::None)
+                    .build(),
+            ),
+        ];
+
+        for (type_name, gen_values) in &value_generators {
+            // Test both low-cardinality (cached), high-cardinality (uncached -> cached), and switched dict
+            for dict_len in [1usize, 12, 180] {
+                let first_vals = gen_values(&mut rng, dict_len);
+                let first_a = make_dict_i32(&mut rng, first_vals.clone(), 120);
+                let first_b = make_dict_i32(&mut rng, first_vals, 120).slice(13, 95);
+                let second_vals = gen_values(&mut rng, dict_len);
+                let second = make_dict_i32(&mut rng, second_vals, 100);
+                let batches = [first_a, first_b, second];
+                for (cfg_name, props) in &configs {
+                    assert_dict_eq(
+                        &format!("{type_name}/d={dict_len}/{cfg_name}"),
+                        &batches,
+                        props.clone(),
+                    );
+                }
+            }
+        }
+
+        // 3. Dedicated floating-point NaN stress: NaN-free page -> NaN page -> all-NaN page -> repeated NaN keys
+        {
+            let vals: ArrayRef = Arc::new(Float64Array::from(vec![
+                1.0,
+                -0.0,
+                0.0,
+                f64::NAN,
+                -f64::NAN,
+                f64::from_bits(0x7ff8_0000_0000_0007),
+                42.0,
+            ]));
+            // Batch 0: no NaNs; Batch 1: mix with repeated NaN keys; Batch 2: all-NaN with distinct payloads
+            let b0: ArrayRef = Arc::new(DictionaryArray::new(
+                Int32Array::from_iter_values((0i32..200).map(|i| i % 3)),
+                vals.clone(),
+            ));
+            let b1: ArrayRef = Arc::new(DictionaryArray::new(
+                Int32Array::from_iter_values((0i32..200).map(|i| i % 7)),
+                vals.clone(),
+            ));
+            let b2: ArrayRef = Arc::new(DictionaryArray::new(
+                Int32Array::from_iter_values((0i32..200).map(|i| 3 + (i % 3))),
+                vals,
+            ));
+            let props = WriterProperties::builder()
+                .set_write_batch_size(32)
+                .set_data_page_row_count_limit(64)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .build();
+            assert_dict_eq("Float64_nan_transitions", &[b0, b1, b2], props);
+        }
+
+        // 4. Nested List<Dictionary<Int32, Int64>> and ListView<Dictionary<Int32, Float64>>
+        {
+            let props = WriterProperties::builder()
+                .set_write_batch_size(32)
+                .set_data_page_size_limit(256)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .build();
+
+            let dict_vals: ArrayRef =
+                Arc::new(Int64Array::from(vec![Some(10), None, Some(-20), Some(30)]));
+            let child_dict = make_dict_i32(&mut rng, dict_vals, 200);
+            let child_plain = materialize(&child_dict);
+            let offsets = OffsetBuffer::from_lengths([3, 0, 5, 2, 10, 0, 4, 6, 170]);
+            let list_dict: ArrayRef = Arc::new(ListArray::new(
+                Arc::new(Field::new_list_field(child_dict.data_type().clone(), true)),
+                offsets.clone(),
+                child_dict,
+                None,
+            ));
+            let list_plain: ArrayRef = Arc::new(ListArray::new(
+                Arc::new(Field::new_list_field(child_plain.data_type().clone(), true)),
+                offsets,
+                child_plain,
+                None,
+            ));
+            assert_eq!(
+                write_arrays(&[list_dict], props.clone()),
+                write_arrays(&[list_plain], props.clone()),
+                "List<Dictionary<Int32, Int64>> mismatch"
+            );
+
+            // ListView with out-of-order / duplicate indices and Float64 NaNs
+            let fvals: ArrayRef = Arc::new(Float64Array::from(vec![
+                Some(1.5),
+                Some(f64::NAN),
+                None,
+                Some(-0.0),
+            ]));
+            let fchild_dict = make_dict_i32(&mut rng, fvals, 60);
+            let fchild_plain = materialize(&fchild_dict);
+            let lv_offsets = ScalarBuffer::from(vec![40i32, 0, 10, 5, 0, 30]);
+            let lv_sizes = ScalarBuffer::from(vec![15i32, 12, 0, 20, 10, 25]);
+            let lv_dict: ArrayRef = Arc::new(ListViewArray::new(
+                Arc::new(Field::new_list_field(fchild_dict.data_type().clone(), true)),
+                lv_offsets.clone(),
+                lv_sizes.clone(),
+                fchild_dict,
+                None,
+            ));
+            let lv_plain: ArrayRef = Arc::new(ListViewArray::new(
+                Arc::new(Field::new_list_field(
+                    fchild_plain.data_type().clone(),
+                    true,
+                )),
+                lv_offsets,
+                lv_sizes,
+                fchild_plain,
+                None,
+            ));
+            assert_eq!(
+                write_arrays(&[lv_dict], props.clone()),
+                write_arrays(&[lv_plain], props),
+                "ListView<Dictionary<Int32, Float64>> mismatch"
             );
         }
     }

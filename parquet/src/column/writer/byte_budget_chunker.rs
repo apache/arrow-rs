@@ -292,6 +292,83 @@ impl ByteBudgetChunker {
             }
         })
     }
+
+    #[cfg(feature = "arrow")]
+    #[inline]
+    pub(crate) fn pick_fixed_width_sub_batch<E: ColumnValueEncoder>(
+        &self,
+        encoder: &E,
+        descr: &ColumnDescriptor,
+        chunk_def: LevelDataRef<'_>,
+        chunk_size: usize,
+    ) -> Option<SubBatchStrategy> {
+        if chunk_size == 0 {
+            return None;
+        }
+        let (budget, value_exact) = if encoder.has_dictionary() {
+            if self.static_dict_always_fits {
+                return None;
+            }
+            let used = encoder.estimated_dict_page_size()?;
+            (self.dict_page_byte_limit.saturating_sub(used), false)
+        } else {
+            if self.static_always_fits {
+                return None;
+            }
+            (
+                self.page_byte_limit,
+                encoder.compresses_against_previous_value(),
+            )
+        };
+        self.fixed_width_sub_batch::<E>(descr, chunk_def, chunk_size, budget, value_exact)
+    }
+
+    #[cfg(feature = "arrow")]
+    #[inline(never)]
+    fn fixed_width_sub_batch<E: ColumnValueEncoder>(
+        &self,
+        descr: &ColumnDescriptor,
+        chunk_def: LevelDataRef<'_>,
+        chunk_size: usize,
+        budget: usize,
+        value_exact: bool,
+    ) -> Option<SubBatchStrategy> {
+        let vals_in_chunk = chunk_def.value_count(chunk_size, self.max_def_level);
+        if vals_in_chunk == 0 {
+            return None;
+        }
+        let fit = match descr.physical_type() {
+            Type::FIXED_LEN_BYTE_ARRAY => {
+                let len = descr.type_length().max(0) as usize;
+                budget
+                    .checked_div(len)
+                    .map_or(vals_in_chunk, |q| q.saturating_add(1).min(vals_in_chunk))
+            }
+            _ => {
+                let per = std::mem::size_of::<E::T>().max(1);
+                (budget / per).max(1).min(vals_in_chunk)
+            }
+        };
+        if fit >= vals_in_chunk {
+            return None;
+        }
+        let values_per_subbatch = fit.max(1);
+        Some(if value_exact {
+            SubBatchStrategy::Values(values_per_subbatch)
+        } else {
+            let levels_per_subbatch = if vals_in_chunk == chunk_size {
+                values_per_subbatch
+            } else {
+                (values_per_subbatch * chunk_size)
+                    .div_ceil(vals_in_chunk)
+                    .max(1)
+            };
+            SubBatchStrategy::Levels {
+                levels: chunk_size.min(levels_per_subbatch),
+                max_values: values_per_subbatch.saturating_mul(2),
+            }
+        })
+    }
 }
 
 #[cfg(test)]

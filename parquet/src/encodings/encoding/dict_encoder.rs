@@ -153,6 +153,52 @@ impl<T: DataType> DictEncoder<T> {
     fn bit_width(&self) -> u8 {
         num_required_bits(self.num_entries().saturating_sub(1) as u64)
     }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn put_dictionary<K, F>(
+        &mut self,
+        keys: &[K],
+        indices: &[usize],
+        cache: &mut [u32],
+        not_interned: u32,
+        mut value_at: F,
+    ) where
+        K: arrow_buffer::ArrowNativeType,
+        F: FnMut(usize) -> T::T,
+    {
+        #[cold]
+        #[inline(never)]
+        fn intern_miss<T: DataType, F: FnMut(usize) -> T::T>(
+            interner: &mut Interner<KeyStorage<T>>,
+            cache: &mut [u32],
+            key: usize,
+            not_interned: u32,
+            value_at: &mut F,
+        ) -> u64 {
+            let value = value_at(key);
+            let interned = interner.intern(&value);
+            if interned < not_interned as u64 {
+                cache[key] = interned as u32;
+            }
+            interned
+        }
+
+        if indices.is_empty() {
+            return;
+        }
+        let interner = self
+            .interner
+            .get_or_insert_with(|| Interner::new(KeyStorage::new(self.type_length)));
+        self.indices.extend(indices.iter().map(|&idx| {
+            let key = keys[idx].as_usize();
+            let cached = cache[key];
+            if cached != not_interned {
+                cached as u64
+            } else {
+                intern_miss(interner, cache, key, not_interned, &mut value_at)
+            }
+        }));
+    }
 }
 
 impl<T: DataType> Encoder<T> for DictEncoder<T> {
