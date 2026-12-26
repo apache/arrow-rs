@@ -7,7 +7,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::interleave::interleave;
-use crate::minify::gather_ranges;
+use crate::minify::{MinifyOptions, gather_ranges};
 use ahash::RandomState;
 use arrow_array::builder::BooleanBufferBuilder;
 use arrow_array::types::{
@@ -32,6 +32,14 @@ use arrow_schema::{ArrowError, DataType};
 pub fn garbage_collect_dictionary<K: ArrowDictionaryKeyType>(
     dictionary: &DictionaryArray<K>,
 ) -> Result<DictionaryArray<K>, ArrowError> {
+    garbage_collect_dictionary_with_options(dictionary, &MinifyOptions::default())
+}
+
+/// Like [`garbage_collect_dictionary`], but minifies the kept values with `options`.
+pub(crate) fn garbage_collect_dictionary_with_options<K: ArrowDictionaryKeyType>(
+    dictionary: &DictionaryArray<K>,
+    options: &MinifyOptions,
+) -> Result<DictionaryArray<K>, ArrowError> {
     let (min, mask) = used_values(dictionary.keys());
     if min == 0 && mask.len() == dictionary.values().len() && mask.count_set_bits() == mask.len() {
         return Ok(dictionary.clone());
@@ -53,7 +61,7 @@ pub fn garbage_collect_dictionary<K: ArrowDictionaryKeyType>(
     });
 
     let ranges: Vec<_> = mask.set_slices().map(|(s, e)| s + min..e + min).collect();
-    let values = gather_ranges(dictionary.values().as_ref(), &ranges)?;
+    let values = gather_ranges(dictionary.values().as_ref(), &ranges, options)?;
 
     DictionaryArray::try_new(keys, values)
 }
