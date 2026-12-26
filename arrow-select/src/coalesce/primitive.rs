@@ -102,15 +102,12 @@ impl<T: ArrowPrimitiveType> InProgressPrimitiveArray<T> {
         // exactly `selected_count` values are written. Capacity was reserved
         // above.
         unsafe {
-            let mut out = current
-                .spare_capacity_mut()
-                .as_mut_ptr()
-                .cast::<T::Native>();
+            let out = current.spare_capacity_mut();
 
             slices.for_each(|(start, end)| {
                 let len = end - start;
-                std::ptr::copy_nonoverlapping(values.as_ptr().add(start), out, len);
-                out = out.add(len);
+                out.get_unchecked_mut(written..written + len)
+                    .write_copy_of_slice(values.get_unchecked(start..end));
                 written += len;
             });
 

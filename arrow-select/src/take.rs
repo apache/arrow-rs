@@ -1189,11 +1189,8 @@ fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_IN
                 // dst asserted above to include the required capacity.
                 unsafe {
                     let data: &[u8] = array.value_unchecked(index.as_usize()).as_ref();
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        dst.get_unchecked_mut(offset..).as_mut_ptr().cast::<u8>(),
-                        data.len(),
-                    );
+                    dst.get_unchecked_mut(offset..offset + data.len())
+                        .write_copy_of_slice(data);
                     offset += data.len();
                 }
             }
@@ -1245,7 +1242,6 @@ fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_IN
             );
 
             let src = array.value_data();
-            let src = src.as_ptr();
             let dst = values.spare_capacity_mut();
             debug_assert!(dst.len() >= capacity);
 
@@ -1255,13 +1251,9 @@ fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_IN
                 let value_len = end - start;
                 // SAFETY: caller guarantees each (start, end) is in-bounds of `src`.
                 // `dst` asserted above to include the required capacity.
-                // The regions don't overlap (src is input, dst is a fresh allocation).
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.add(start),
-                        dst.get_unchecked_mut(offset..).as_mut_ptr().cast::<u8>(),
-                        value_len,
-                    );
+                    dst.get_unchecked_mut(offset..offset + value_len)
+                        .write_copy_of_slice(src.get_unchecked(start..end));
                     offset += value_len;
                 }
             }
