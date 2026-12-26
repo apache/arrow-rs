@@ -2840,7 +2840,6 @@ mod tests {
     use rstest::rstest;
 
     use crate::MetadataVersion;
-    use crate::convert::try_fb_to_schema;
     use crate::reader::*;
     use crate::root_as_footer;
 
@@ -4944,12 +4943,12 @@ mod tests {
             let footer =
                 root_as_footer(&buffer[trailer_start - footer_len..trailer_start]).unwrap();
 
-            let schema = try_fb_to_schema(footer.schema().unwrap()).unwrap();
+            let ipc_schema = IpcSchema::try_from_fb(footer.schema().unwrap()).unwrap();
 
             // Importantly we set `require_alignment`, checking that 16-byte alignment is sufficient
             // for `read_record_batch` later on to read the data in a zero-copy manner.
-            let decoder =
-                FileDecoder::new(Arc::new(schema), footer.version()).with_require_alignment(true);
+            let decoder = FileDecoder::new_with_ipc_schema(ipc_schema, footer.version())
+                .with_require_alignment(true);
 
             let batches = footer.recordBatches().unwrap();
 
@@ -4998,12 +4997,12 @@ mod tests {
         let trailer_start = buffer.len() - 10;
         let footer_len = read_footer_length(buffer[trailer_start..].try_into().unwrap()).unwrap();
         let footer = root_as_footer(&buffer[trailer_start - footer_len..trailer_start]).unwrap();
-        let schema = try_fb_to_schema(footer.schema().unwrap()).unwrap();
+        let ipc_schema = IpcSchema::try_from_fb(footer.schema().unwrap()).unwrap();
 
         // Importantly we set `require_alignment`, otherwise the error later is suppressed due to copying
         // to an aligned buffer in `ArrayDataBuilder.build_aligned`.
-        let decoder =
-            FileDecoder::new(Arc::new(schema), footer.version()).with_require_alignment(true);
+        let decoder = FileDecoder::new_with_ipc_schema(ipc_schema, footer.version())
+            .with_require_alignment(true);
 
         let batches = footer.recordBatches().unwrap();
 

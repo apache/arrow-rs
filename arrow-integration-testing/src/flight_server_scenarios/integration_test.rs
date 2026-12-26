@@ -13,8 +13,7 @@ use arrow::{
     array::ArrayRef,
     buffer::Buffer,
     datatypes::Schema,
-    datatypes::SchemaRef,
-    ipc::{self, reader, writer},
+    ipc::{self, IpcSchema, reader, writer},
     record_batch::RecordBatch,
 };
 use arrow_flight::{
@@ -255,9 +254,12 @@ impl FlightService for FlightServiceImpl {
 
         let key = descriptor.path[0].clone();
 
-        let schema = Schema::try_from(&flight_data)
+        let ipc_schema = arrow::ipc::root_as_message(&flight_data.data_header[..])
+            .map_err(|e| Status::invalid_argument(format!("Could not parse message: {e:?}")))?
+            .header_as_schema()
+            .ok_or_else(|| Status::invalid_argument("Expected a schema message"))?;
+        let ipc_schema = IpcSchema::try_from_fb(ipc_schema)
             .map_err(|e| Status::invalid_argument(format!("Invalid schema: {e:?}")))?;
-        let schema_ref = Arc::new(schema.clone());
 
         let (response_tx, response_rx) = mpsc::channel(10);
 
@@ -265,15 +267,9 @@ impl FlightService for FlightServiceImpl {
 
         tokio::spawn(async {
             let mut error_tx = response_tx.clone();
-            if let Err(e) = save_uploaded_chunks(
-                uploaded_chunks,
-                schema_ref,
-                input_stream,
-                response_tx,
-                schema,
-                key,
-            )
-            .await
+            if let Err(e) =
+                save_uploaded_chunks(uploaded_chunks, ipc_schema, input_stream, response_tx, key)
+                    .await
             {
                 error_tx.send(Err(e)).await.expect("Error sending error")
             }
@@ -318,17 +314,17 @@ async fn send_app_metadata(
 fn record_batch_from_message(
     message: ipc::Message<'_>,
     data_body: &Buffer,
-    schema_ref: SchemaRef,
+    ipc_schema: &IpcSchema,
     dictionaries_by_id: &HashMap<i64, ArrayRef>,
 ) -> Result<RecordBatch, Status> {
     let ipc_batch = message
         .header_as_record_batch()
         .ok_or_else(|| Status::internal("Could not parse message header as record batch"))?;
 
-    let arrow_batch_result = reader::read_record_batch(
+    let arrow_batch_result = reader::read_record_batch_with_ipc_schema(
         data_body,
         ipc_batch,
-        schema_ref,
+        ipc_schema,
         dictionaries_by_id,
         None,
         &message.version(),
@@ -341,17 +337,17 @@ fn record_batch_from_message(
 fn dictionary_from_message(
     message: ipc::Message<'_>,
     data_body: &Buffer,
-    schema_ref: SchemaRef,
+    ipc_schema: &IpcSchema,
     dictionaries_by_id: &mut HashMap<i64, ArrayRef>,
 ) -> Result<(), Status> {
     let ipc_batch = message
         .header_as_dictionary_batch()
         .ok_or_else(|| Status::internal("Could not parse message header as dictionary batch"))?;
 
-    let dictionary_batch_result = reader::read_dictionary(
+    let dictionary_batch_result = reader::read_dictionary_with_ipc_schema(
         data_body,
         ipc_batch,
-        &schema_ref,
+        ipc_schema,
         dictionaries_by_id,
         &message.version(),
     );
@@ -361,10 +357,9 @@ fn dictionary_from_message(
 
 async fn save_uploaded_chunks(
     uploaded_chunks: Arc<Mutex<HashMap<String, IntegrationDataset>>>,
-    schema_ref: Arc<Schema>,
+    ipc_schema: IpcSchema,
     mut input_stream: Streaming<FlightData>,
     mut response_tx: mpsc::Sender<Result<PutResult, Status>>,
-    schema: Schema,
     key: String,
 ) -> Result<(), Status> {
     let mut chunks = vec![];
@@ -388,7 +383,7 @@ async fn save_uploaded_chunks(
                 let batch = record_batch_from_message(
                     message,
                     &Buffer::from(data.data_body.as_ref()),
-                    schema_ref.clone(),
+                    &ipc_schema,
                     &dictionaries_by_id,
                 )?;
 
@@ -398,7 +393,7 @@ async fn save_uploaded_chunks(
                 dictionary_from_message(
                     message,
                     &Buffer::from(data.data_body.as_ref()),
-                    schema_ref.clone(),
+                    &ipc_schema,
                     &mut dictionaries_by_id,
                 )?;
             }
@@ -411,7 +406,10 @@ async fn save_uploaded_chunks(
         }
     }
 
-    let dataset = IntegrationDataset { schema, chunks };
+    let dataset = IntegrationDataset {
+        schema: ipc_schema.schema().as_ref().clone(),
+        chunks,
+    };
     uploaded_chunks.insert(key, dataset);
 
     Ok(())

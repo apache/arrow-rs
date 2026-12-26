@@ -12,19 +12,18 @@ use arrow::{
     buffer::Buffer,
     datatypes::SchemaRef,
     ipc::{
-        self, reader,
+        self, IpcSchema, reader,
         writer::{self, IpcWriteContext},
     },
     record_batch::RecordBatch,
 };
 use arrow_flight::{
     FlightData, FlightDescriptor, IpcMessage, Location, Ticket, flight_descriptor::DescriptorType,
-    flight_service_client::FlightServiceClient, utils::flight_data_to_arrow_batch,
+    flight_service_client::FlightServiceClient, utils::flight_data_to_arrow_batch_with_ipc_schema,
 };
 use futures::{StreamExt, channel::mpsc, sink::SinkExt, stream};
 use tonic::{Request, Streaming, transport::Endpoint};
 
-use arrow::datatypes::Schema;
 use std::sync::Arc;
 
 type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -214,33 +213,31 @@ async fn consume_flight_location(
     let resp = client.do_get(ticket).await?;
     let mut resp = resp.into_inner();
 
-    let flight_schema = receive_schema_flight_data(&mut resp)
+    let ipc_schema = receive_schema_flight_data(&mut resp)
         .await
         .unwrap_or_else(|| panic!("Failed to receive flight schema"));
-    let actual_schema = Arc::new(flight_schema);
 
     let mut dictionaries_by_id = HashMap::new();
 
     for (counter, expected_batch) in expected_data.iter().enumerate() {
-        let data =
-            receive_batch_flight_data(&mut resp, actual_schema.clone(), &mut dictionaries_by_id)
-                .await
-                .unwrap_or_else(|| {
-                    panic!(
-                        "Got fewer batches than expected, received so far: {} expected: {}",
-                        counter,
-                        expected_data.len(),
-                    )
-                });
+        let data = receive_batch_flight_data(&mut resp, &ipc_schema, &mut dictionaries_by_id)
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "Got fewer batches than expected, received so far: {} expected: {}",
+                    counter,
+                    expected_data.len(),
+                )
+            });
 
         let metadata = counter.to_string().into_bytes();
         assert_eq!(metadata, data.app_metadata);
 
         let actual_batch =
-            flight_data_to_arrow_batch(&data, actual_schema.clone(), &dictionaries_by_id)
+            flight_data_to_arrow_batch_with_ipc_schema(&data, &ipc_schema, &dictionaries_by_id)
                 .expect("Unable to convert flight data to Arrow batch");
 
-        assert_eq!(actual_schema, actual_batch.schema());
+        assert_eq!(ipc_schema.schema(), actual_batch.schema_ref());
         assert_eq!(expected_batch.num_columns(), actual_batch.num_columns());
         assert_eq!(expected_batch.num_rows(), actual_batch.num_rows());
         let schema = expected_batch.schema();
@@ -264,23 +261,22 @@ async fn consume_flight_location(
     Ok(())
 }
 
-async fn receive_schema_flight_data(resp: &mut Streaming<FlightData>) -> Option<Schema> {
+async fn receive_schema_flight_data(resp: &mut Streaming<FlightData>) -> Option<IpcSchema> {
     let data = resp.next().await?.ok()?;
     let message =
         arrow::ipc::root_as_message(&data.data_header[..]).expect("Error parsing message");
 
     // message header is a Schema, so read it
-    let ipc_schema: ipc::Schema = message
+    let schema: ipc::Schema = message
         .header_as_schema()
         .expect("Unable to read IPC message as schema");
-    let schema = ipc::convert::try_fb_to_schema(ipc_schema).unwrap();
 
-    Some(schema)
+    Some(IpcSchema::try_from_fb(schema).unwrap())
 }
 
 async fn receive_batch_flight_data(
     resp: &mut Streaming<FlightData>,
-    schema: SchemaRef,
+    ipc_schema: &IpcSchema,
     dictionaries_by_id: &mut HashMap<i64, ArrayRef>,
 ) -> Option<FlightData> {
     let mut data = resp.next().await?.ok()?;
@@ -288,12 +284,12 @@ async fn receive_batch_flight_data(
         arrow::ipc::root_as_message(&data.data_header[..]).expect("Error parsing first message");
 
     while message.header_type() == ipc::MessageHeader::DictionaryBatch {
-        reader::read_dictionary(
+        reader::read_dictionary_with_ipc_schema(
             &Buffer::from(data.data_body.as_ref()),
             message
                 .header_as_dictionary_batch()
                 .expect("Error parsing dictionary"),
-            &schema,
+            ipc_schema,
             dictionaries_by_id,
             &message.version(),
         )
