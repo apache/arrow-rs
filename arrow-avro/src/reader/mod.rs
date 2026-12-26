@@ -455,6 +455,31 @@
 //! `Reader` (OCF) has a single writer schema for the entire file and therefore implements
 //! `RecordBatchReader`.
 //!
+//! ## Record field metadata
+//!
+//! Non-spec JSON attributes on Avro record fields (any keys other than Avro's reserved
+//! `name`, `doc`, `type`, `default`, `order`, and `aliases`, such as Apache Iceberg's
+//! `field-id`) are preserved as metadata entries on the corresponding Arrow `Field`:
+//!
+//! * **JSON encoding**: Each attribute value is stored as its compact JSON string
+//!   (`serde_json::Value::to_string()`), matching how extra attributes on Avro types are
+//!   encoded. For example, `500` is stored as `"500"`, `true` as `"true"`, `"primary"`
+//!   as `"\"primary\""`, and objects/arrays as compact JSON.
+//! * **Collision precedence and reserved keys**: Metadata entries produced by the field's
+//!   Avro type (such as `avro.name`, `avro.namespace`, `avro.enum.symbols`, `logicalType`,
+//!   or custom type attributes) take precedence over field-level attributes with the same
+//!   key. Keys that `arrow-avro` or Arrow interprets internally or as writer type hints
+//!   are never populated from record field attributes: `avro.name`, `avro.namespace`,
+//!   `avro.doc`, `avro.field.default`, `avro.enum.symbols`, `avro.schema`, keys starting
+//!   with `ARROW:`, `logicalType`, and `size` on decimal fields.
+//! * **Schema resolution**: When a reader schema is supplied via
+//!   [`ReaderBuilder::with_reader_schema`](crate::reader::ReaderBuilder::with_reader_schema),
+//!   field attributes are taken exclusively from the **reader schema** for both matched
+//!   fields (including alias matches) and defaulted fields; writer-side field attributes
+//!   are not copied. Named types (such as nested records) referenced multiple times reuse
+//!   the resolved reader definition and its reader-side field attributes across every
+//!   reference path.
+//!
 //! ## Performance & memory
 //!
 //! * `batch_size` controls the maximum number of rows per `RecordBatch`. Larger batches
@@ -1231,6 +1256,9 @@ impl ReaderBuilder {
     /// schema looked up from the fingerprint (for `Decoder`) is used directly.
     ///
     /// A reader schema can be used for **schema evolution** or **projection**.
+    /// During schema resolution, extra record field attributes on the output Arrow
+    /// fields come from the reader schema rather than the writer schema (see the
+    /// [module-level record field metadata notes](crate::reader#record-field-metadata)).
     pub fn with_reader_schema(mut self, schema: AvroSchema) -> Self {
         self.reader_schema = Some(schema);
         self
