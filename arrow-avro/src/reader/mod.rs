@@ -3140,6 +3140,41 @@ mod test {
     }
 
     #[test]
+    fn test_bytes_to_string_promotion_respects_utf8view() {
+        for use_utf8view in [false, true] {
+            let writer = make_value_schema(PrimitiveType::Bytes);
+            let reader = make_value_schema(PrimitiveType::String);
+            let mut store = SchemaStore::new();
+            let fp = store.register(writer).unwrap();
+            let mut decoder = ReaderBuilder::new()
+                .with_writer_schema_store(store)
+                .with_active_fingerprint(fp)
+                .with_decoder_mode(DecoderMode::UnframedDatum)
+                .with_reader_schema(reader)
+                .with_utf8_view(use_utf8view)
+                .build_decoder()
+                .unwrap();
+
+            assert_eq!(decoder.decode(b"\x06abc").unwrap(), 4);
+            let batch = decoder.flush().unwrap().expect("batch");
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(
+                batch.column(0).data_type(),
+                if use_utf8view {
+                    &DataType::Utf8View
+                } else {
+                    &DataType::Utf8
+                }
+            );
+
+            // Avro length 1 followed by invalid UTF-8.
+            assert_eq!(decoder.decode(b"\x02\xff").unwrap(), 2);
+            let err = decoder.flush().unwrap_err();
+            assert!(err.to_string().contains("non UTF-8 data"), "{err}");
+        }
+    }
+
+    #[test]
     fn test_utf8view_support() {
         struct TestHelper;
         impl TestHelper {
