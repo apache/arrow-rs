@@ -3166,6 +3166,11 @@ mod test {
                     &DataType::Utf8
                 }
             );
+
+            // Avro length 1 followed by invalid UTF-8.
+            assert_eq!(decoder.decode(b"\x02\xff").unwrap(), 2);
+            let err = decoder.flush().unwrap_err();
+            assert!(err.to_string().contains("non UTF-8 data"), "{err}");
         }
     }
 
