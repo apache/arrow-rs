@@ -35,36 +35,41 @@ pub(crate) struct PackedDecoder {
 
 impl PackedDecoder {
     fn next_rle_block(&mut self) -> Result<()> {
-        let indicator_value = self.decode_header()?;
+        let (indicator_value, payload_offset) = self.decode_header()?;
         let num_values = run_len(indicator_value as u64)? as usize;
         if indicator_value & 1 == 1 {
             let packed_bytes = num_values / 8;
             // For a bit width of 1, each group of 8 levels occupies one byte.
             // Validate the whole run before either read() or skip() accesses it.
-            let remaining = self.data.len().saturating_sub(self.data_offset);
+            let remaining = self.data.len() - payload_offset;
             if packed_bytes > remaining {
                 return Err(ParquetError::EOF(format!(
-                    "unexpected end of file whilst decoding definition levels bit-packed run: expected {packed_bytes} bytes, found {remaining}"
+                    "unexpected end of file whilst decoding bit-packed run: expected {packed_bytes} bytes, found {remaining}"
                 )));
             }
             self.packed_count = num_values;
             self.packed_offset = 0;
+            self.data_offset = payload_offset;
         } else {
-            self.rle_left = num_values;
-            let byte = *self.data.as_ref().get(self.data_offset).ok_or_else(|| {
-                ParquetError::EOF(
-                    "unexpected end of file whilst decoding definition levels rle value".into(),
-                )
+            let byte = *self.data.as_ref().get(payload_offset).ok_or_else(|| {
+                ParquetError::EOF("unexpected end of file whilst decoding rle value".into())
             })?;
 
-            self.data_offset += 1;
-            self.rle_value = byte != 0;
+            if byte > 1 {
+                return Err(general_err!(
+                    "Invalid or corrupted RLE value {byte} exceeds bit width 1"
+                ));
+            }
+            self.data_offset = payload_offset + 1;
+            self.rle_left = num_values;
+            self.rle_value = byte == 1;
         }
         Ok(())
     }
 
-    /// Decodes a VLQ encoded little endian integer and returns it
-    fn decode_header(&mut self) -> Result<i64> {
+    /// Decodes a VLQ encoded little endian integer and returns it with the offset
+    /// after it. Doesn't advance, so that a corrupt run errors again on retry.
+    fn decode_header(&self) -> Result<(i64, usize)> {
         let mut offset = 0;
         let mut v: i64 = 0;
         while offset < 10 {
@@ -73,17 +78,13 @@ impl PackedDecoder {
                 .as_ref()
                 .get(self.data_offset + offset)
                 .ok_or_else(|| {
-                    ParquetError::EOF(
-                        "unexpected end of file whilst decoding definition levels rle header"
-                            .into(),
-                    )
+                    ParquetError::EOF("unexpected end of file whilst decoding rle header".into())
                 })?;
 
             v |= ((byte & 0x7F) as i64) << (offset * 7);
             offset += 1;
             if byte & 0x80 == 0 {
-                self.data_offset += offset;
-                return Ok(v);
+                return Ok((v, self.data_offset + offset));
             }
         }
         Err(general_err!("too many bytes for VLQ"))
@@ -176,8 +177,12 @@ impl PackedDecoder {
 
     /// Skips `level_num` definition levels
     ///
-    /// Returns the number of values skipped and the number of levels skipped
-    pub(crate) fn skip(&mut self, level_num: usize) -> Result<(usize, usize)> {
+    /// Returns the number of values skipped and the number of levels skipped.
+    /// The number of values is only counted if `COUNT_VALUES`, otherwise it is 0
+    pub(crate) fn skip<const COUNT_VALUES: bool>(
+        &mut self,
+        level_num: usize,
+    ) -> Result<(usize, usize)> {
         let mut skipped_value = 0;
         let mut skipped_level = 0;
         while skipped_level != level_num {
@@ -185,15 +190,17 @@ impl PackedDecoder {
                 let to_skip = self.rle_left.min(level_num - skipped_level);
                 self.rle_left -= to_skip;
                 skipped_level += to_skip;
-                if self.rle_value {
+                if COUNT_VALUES && self.rle_value {
                     skipped_value += to_skip;
                 }
             } else if self.packed_count != self.packed_offset {
                 let to_skip =
                     (self.packed_count - self.packed_offset).min(level_num - skipped_level);
-                let offset = self.data_offset * 8 + self.packed_offset;
-                let bit_chunk = UnalignedBitChunk::new(self.data.as_ref(), offset, to_skip);
-                skipped_value += bit_chunk.count_ones();
+                if COUNT_VALUES {
+                    let offset = self.data_offset * 8 + self.packed_offset;
+                    let bit_chunk = UnalignedBitChunk::new(self.data.as_ref(), offset, to_skip);
+                    skipped_value += bit_chunk.count_ones();
+                }
                 self.packed_offset += to_skip;
                 skipped_level += to_skip;
                 if self.packed_offset == self.packed_count {
@@ -287,7 +294,8 @@ mod tests {
             }
             let to_read_or_skip_level = rng.random_range(1..=remaining_levels);
             if rng.random_bool(0.5) {
-                let (skip_val_num, skip_level_num) = decoder.skip(to_read_or_skip_level).unwrap();
+                let (skip_val_num, skip_level_num) =
+                    decoder.skip::<true>(to_read_or_skip_level).unwrap();
                 skip_value += skip_val_num;
                 skip_level += skip_level_num
             } else {
@@ -328,9 +336,35 @@ mod tests {
         let mut decoder = PackedDecoder::new();
         decoder.set_data(Encoding::RLE, Bytes::from_static(&[0x7F, 0x55, 0x55, 0x55]));
 
-        let result = decoder.skip(504);
+        let result = decoder.skip::<true>(504);
 
         assert!(matches!(result, Err(ParquetError::EOF(_))));
+    }
+
+    #[test]
+    fn test_packed_decoder_corrupt_run_returns_error_on_retry() {
+        // The trailing [2, 1] is a valid run if a retry takes it for a header
+        let corrupt_runs: [(&[u8], &str); 3] = [
+            (&[8 << 1, 2, 1], "RLE value 2 exceeds bit width 1"),
+            (&[8 << 1], "decoding rle value"),
+            (&[0x7F, 2, 1], "decoding bit-packed run"),
+        ];
+        for (corrupt_run, expected) in corrupt_runs {
+            // A valid run of 8 comes first, so there is an old value to repeat
+            let data = [&[8 << 1, 1], corrupt_run].concat();
+            let mut decoder = PackedDecoder::new();
+            decoder.set_data(Encoding::RLE, data.into());
+            let mut decoded = BooleanBufferBuilder::new(8);
+            assert_eq!(decoder.read(&mut decoded, 8).unwrap(), 8);
+
+            for err in [
+                decoder.read(&mut decoded, 1).unwrap_err(),
+                decoder.read(&mut decoded, 1).unwrap_err(),
+                decoder.skip::<true>(1).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+        }
     }
 
     #[test]

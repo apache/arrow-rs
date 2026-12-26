@@ -1115,4 +1115,37 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn test_boolean_reader_rle_page_with_fewer_values_than_levels_returns_error() {
+        let schema = parse_message_type("message m { OPTIONAL BOOLEAN leaf; }").unwrap();
+        let column_desc = SchemaDescriptor::new(Arc::new(schema)).column(0);
+        // Reading or skipping one value at a time checks the count left carries across calls
+        for (batch_size, skip) in [(4, false), (1, false), (1, true)] {
+            let mut page = DataPageBuilderImpl::new(column_desc.clone(), 4, true);
+            page.add_def_levels(1, &[1, 1, 1, 1]);
+            page.add_values::<BoolType>(Encoding::RLE, &[true, false, true, true]);
+            let mut page = page.consume();
+            // The header says two of the four levels are null, so the page has 2 values.
+            // A skip that finishes the page doesn't reach the value decoder, so the
+            // values must run out before the last level.
+            let Page::DataPageV2 { num_nulls, .. } = &mut page else {
+                unreachable!()
+            };
+            *num_nulls = 2;
+
+            let mut reader = bool_reader(column_desc.clone(), vec![page]);
+            let err = (0..4)
+                .find_map(|_| match skip {
+                    true => reader.skip_records(batch_size).err(),
+                    false => reader.read_records(batch_size).err(),
+                })
+                .unwrap();
+            let expected = match skip {
+                true => "skipped 0 values, expected 1",
+                false => "insufficient values read from column",
+            };
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
 }
