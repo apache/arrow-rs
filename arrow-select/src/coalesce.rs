@@ -1111,15 +1111,15 @@ mod tests {
     use crate::concat::concat_batches;
     use crate::filter::filter_record_batch;
     use crate::take::take_record_batch;
-    use arrow_array::builder::StringViewBuilder;
+    use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Int32Type, UInt8Type};
+    use arrow_array::types::{ByteViewType, Int32Type, UInt8Type};
     use arrow_array::{
-        BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
-        RecordBatchOptions, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array,
-        UInt32Array, UInt64Array, make_array, record_batch,
+        BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, GenericByteViewArray, Int32Array,
+        Int64Array, RecordBatchOptions, StringArray, StringViewArray, TimestampNanosecondArray,
+        UInt8Array, UInt32Array, UInt64Array, make_array, record_batch,
     };
-    use arrow_buffer::BooleanBufferBuilder;
+    use arrow_buffer::{BooleanBufferBuilder, Buffer};
     use arrow_schema::{DataType, Field, Schema};
     use rand::{RngExt, SeedableRng};
     use std::ops::Range;
@@ -1219,6 +1219,121 @@ mod tests {
         assert!(should_use_byte_view_indexed_copy(8192, 512));
         assert!(!should_use_byte_view_indexed_copy(8192, 513));
         assert!(!should_use_byte_view_indexed_copy(8192, 819));
+    }
+
+    #[test]
+    fn test_sparse_filter_compacts_view_buffers() {
+        fn check<B: ByteViewType>(input: GenericByteViewArray<B>) {
+            for offset in [0, 3] {
+                let input = input.slice(offset, 1600);
+                let input_capacity: usize = input.data_buffers().iter().map(Buffer::capacity).sum();
+                let batch = RecordBatch::try_from_iter(vec![(
+                    "value",
+                    Arc::new(input.clone()) as ArrayRef,
+                )])
+                .unwrap();
+                let filter =
+                    BooleanArray::from((0..1600).map(|i| i % 100 == 0).collect::<Vec<_>>());
+                let expected = filter_record_batch(&batch, &filter).unwrap();
+                let mut reference = BatchCoalescer::new(batch.schema(), 1024);
+                reference.push_batch(expected.clone()).unwrap();
+                reference.finish_buffered_batch().unwrap();
+                let reference = reference.next_completed_batch().unwrap();
+
+                let mut coalescer = BatchCoalescer::new(batch.schema(), 1024);
+                coalescer.push_batch_with_filter(batch, &filter).unwrap();
+                coalescer.finish_buffered_batch().unwrap();
+                let output = coalescer.next_completed_batch().unwrap();
+                assert_eq!(output, expected);
+                let output = output.column(0).as_byte_view::<B>();
+                let capacity: usize = output.data_buffers().iter().map(Buffer::capacity).sum();
+                let reference_capacity: usize = reference
+                    .column(0)
+                    .as_byte_view::<B>()
+                    .data_buffers()
+                    .iter()
+                    .map(Buffer::capacity)
+                    .sum();
+                assert_eq!(
+                    capacity, reference_capacity,
+                    "offset={offset}, input_capacity={input_capacity}"
+                );
+                assert!(capacity < input_capacity / 2);
+                assert!(output.data_buffers().iter().all(|buffer| {
+                    input
+                        .data_buffers()
+                        .iter()
+                        .all(|source| !std::ptr::addr_eq(buffer.as_ptr(), source.as_ptr()))
+                }));
+            }
+        }
+
+        let values = (0..1603)
+            .map(|i| {
+                if i % 500 == 0 {
+                    None
+                } else if i % 300 == 100 {
+                    Some("short".to_string())
+                } else {
+                    Some(format!("{i:04}: a value longer than twelve bytes"))
+                }
+            })
+            .collect::<Vec<_>>();
+        let input = StringViewArray::from_iter(values.iter().map(|value| value.as_deref()));
+        check(input.clone());
+        check(input.to_binary_view());
+    }
+
+    #[test]
+    fn test_sparse_filter_shared_view_buffers() {
+        const INPUT_ROWS: usize = 256;
+        const SELECTED: usize = 16;
+        const LEN: u32 = 256;
+
+        for (dead_size, compact) in [(4096, false), (16384, true)] {
+            let mut builder = BinaryViewBuilder::new();
+            let live = builder.append_block(Buffer::from(vec![b'x'; LEN as usize]));
+            let dead = builder.append_block(Buffer::from(vec![b'y'; dead_size]));
+            for i in 0..INPUT_ROWS {
+                let block = if i % (INPUT_ROWS / SELECTED) == 0 {
+                    live
+                } else {
+                    dead
+                };
+                builder.try_append_view(block, 0, LEN).unwrap();
+            }
+            let input = builder.finish();
+            let source = input.data_buffers()[0].as_ptr();
+            let input_capacity: usize = input.data_buffers().iter().map(Buffer::capacity).sum();
+            let batch =
+                RecordBatch::try_from_iter([("value", Arc::new(input.clone()) as ArrayRef)])
+                    .unwrap();
+            let filter = BooleanArray::from_iter(
+                (0..INPUT_ROWS).map(|i| Some(i % (INPUT_ROWS / SELECTED) == 0)),
+            );
+            assert!(should_use_sparse_filter_copy(INPUT_ROWS, SELECTED));
+            let expected = filter_record_batch(&batch, &filter).unwrap();
+            let mut coalescer = BatchCoalescer::new(batch.schema(), SELECTED + 1);
+            coalescer.push_batch_with_filter(batch, &filter).unwrap();
+            coalescer.finish_buffered_batch().unwrap();
+            let output = coalescer.next_completed_batch().unwrap();
+            assert_eq!(output, expected);
+            let output = output.column(0).as_binary_view();
+            let output_capacity: usize = output.data_buffers().iter().map(Buffer::capacity).sum();
+            if compact {
+                assert!(output_capacity < input_capacity);
+                assert!(
+                    output
+                        .data_buffers()
+                        .iter()
+                        .all(|b| !std::ptr::addr_eq(b.as_ptr(), source))
+                );
+            } else {
+                assert_eq!(output_capacity, input_capacity);
+                assert!(std::ptr::addr_eq(output.data_buffers()[0].as_ptr(), source));
+                assert!(output.views().iter().all(|view| *view == output.views()[0]));
+            }
+        }
     }
 
     #[test]
