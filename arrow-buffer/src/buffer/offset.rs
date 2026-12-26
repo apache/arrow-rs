@@ -59,7 +59,7 @@ impl<O: ArrowNativeType> OffsetBuffer<O> {
             "offsets must be greater than 0"
         );
         assert!(
-            buffer.windows(2).all(|w| w[0] <= w[1]),
+            buffer.array_windows().all(|[a, b]| a <= b),
             "offsets must be monotonically increasing"
         );
         Self(buffer)
@@ -304,7 +304,9 @@ impl<O: ArrowNativeType> OffsetBuffer<O> {
     /// assert_eq!(merged.lengths().collect::<Vec<_>>(), &[2, 6, 3, 7, 2, 1, 3, 5, 7, 9]);
     /// ```
     pub fn lengths(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
-        self.0.windows(2).map(|x| x[1].as_usize() - x[0].as_usize())
+        self.0
+            .array_windows()
+            .map(|[a, b]| b.as_usize() - a.as_usize())
     }
 
     /// Free up unused memory.

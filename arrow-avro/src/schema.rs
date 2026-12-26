@@ -1768,36 +1768,35 @@ fn datatype_to_avro(
             }
             Value::Object(obj)
         }
-        DataType::Dictionary(_, value) => {
-            if let Some(j) = metadata.get(AVRO_ENUM_SYMBOLS_METADATA_KEY) {
-                let symbols: Vec<&str> =
-                    serde_json::from_str(j).map_err(|e| ArrowError::ParseError(e.to_string()))?;
-                // Prefer avro.name/namespace when provided for enums
-                let chosen_name = metadata
-                    .get(AVRO_NAME_METADATA_KEY)
-                    .map(|s| sanitise_avro_name(s))
-                    .unwrap_or_else(|| name_gen.make_unique(field_name));
-                let mut obj = JsonMap::from_iter([
-                    ("type".into(), json!("enum")),
-                    ("name".into(), json!(chosen_name)),
-                    ("symbols".into(), json!(symbols)),
-                ]);
-                if let Some(ns) = metadata.get(AVRO_NAMESPACE_METADATA_KEY) {
-                    obj.insert("namespace".into(), json!(ns));
-                }
-                Value::Object(obj)
-            } else {
-                process_datatype(
-                    value.as_ref(),
-                    field_name,
-                    metadata,
-                    name_gen,
-                    null_order,
-                    false,
-                    strip,
-                )?
+        DataType::Dictionary(_, _)
+            if let Some(j) = metadata.get(AVRO_ENUM_SYMBOLS_METADATA_KEY) =>
+        {
+            let symbols: Vec<&str> =
+                serde_json::from_str(j).map_err(|e| ArrowError::ParseError(e.to_string()))?;
+            // Prefer avro.name/namespace when provided for enums
+            let chosen_name = metadata
+                .get(AVRO_NAME_METADATA_KEY)
+                .map(|s| sanitise_avro_name(s))
+                .unwrap_or_else(|| name_gen.make_unique(field_name));
+            let mut obj = JsonMap::from_iter([
+                ("type".into(), json!("enum")),
+                ("name".into(), json!(chosen_name)),
+                ("symbols".into(), json!(symbols)),
+            ]);
+            if let Some(ns) = metadata.get(AVRO_NAMESPACE_METADATA_KEY) {
+                obj.insert("namespace".into(), json!(ns));
             }
+            Value::Object(obj)
         }
+        DataType::Dictionary(_, value) => process_datatype(
+            value.as_ref(),
+            field_name,
+            metadata,
+            name_gen,
+            null_order,
+            false,
+            strip,
+        )?,
         #[cfg(feature = "avro_custom_types")]
         DataType::RunEndEncoded(run_ends, values) => {
             let bits = match run_ends.data_type() {

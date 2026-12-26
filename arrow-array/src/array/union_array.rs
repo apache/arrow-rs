@@ -848,7 +848,7 @@ unsafe impl Array for UnionArray {
                 // so it's cost is the number of selection masks computed per chunk
                 // Since computing the selection mask gets auto-vectorized, it's performance depends on which simd feature is enabled
                 // For gather, the cost is the threshold where masking becomes slower than gather, which is determined with benchmarks
-                // TODO: bench on avx512f(feature is still unstable)
+                // TODO: bench on avx512f
                 let gather_relative_cost = if cfg!(target_feature = "avx2") {
                     10
                 } else if cfg!(target_feature = "sse4.1") {

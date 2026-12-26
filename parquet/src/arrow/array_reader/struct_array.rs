@@ -97,7 +97,10 @@ impl ArrayReader for StructArrayReader {
 
         let item_count = children_arrays.first().map(|a| a.len()).unwrap_or(0);
 
-        if !children_arrays.windows(2).all(|w| w[0].len() == w[1].len()) {
+        if !children_arrays
+            .array_windows()
+            .all(|[a, b]| a.len() == b.len())
+        {
             return Err(general_err!("Not all children array length are the same!"));
         }
 

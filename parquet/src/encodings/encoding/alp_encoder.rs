@@ -1089,7 +1089,7 @@ mod tests {
             .iter()
             .map(|&params| estimate_size_bits(&sample, params, false))
             .collect();
-        assert!(candidate_costs.windows(2).all(|costs| costs[0] == costs[1]));
+        assert!(candidate_costs.array_windows().all(|[a, b]| a == b));
 
         // Encoding the NaN vector prices all five candidates at the same
         // all-exception size, so the per-vector search stops early after

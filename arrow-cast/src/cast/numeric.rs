@@ -448,18 +448,18 @@ mod tests {
     fn test_is_f16_midpoint() {
         let finite = (0..0x7c00u16).map(|b| f16::from_bits(b).to_f64());
         let values: Vec<f64> = finite.chain([65536.0]).collect();
-        for pair in values.windows(2) {
-            let midpoint = f64::midpoint(pair[0], pair[1]);
+        for &[a, b] in values.array_windows() {
+            let midpoint = f64::midpoint(a, b);
             for v in [midpoint, -midpoint] {
                 assert!(is_f16_midpoint(v), "{v:e}");
                 assert!(may_be_f16_midpoint(v), "{v:e}");
                 assert!(!is_f16_midpoint(v.next_up()), "{v:e}");
                 assert!(!is_f16_midpoint(v.next_down()), "{v:e}");
             }
-            assert!(!is_f16_midpoint(pair[0]), "{:e}", pair[0]);
+            assert!(!is_f16_midpoint(a), "{a:e}");
             // Values f16 holds exactly are rejected from 2^-14 up, and so is zero.
-            if pair[0] == 0.0 || pair[0] >= 2f64.powi(-14) {
-                assert!(!may_be_f16_midpoint(pair[0]), "{:e}", pair[0]);
+            if a == 0.0 || a >= 2f64.powi(-14) {
+                assert!(!may_be_f16_midpoint(a), "{a:e}");
             }
         }
         for v in [65536.0, 1e300, 5e-324, 0.0, f64::INFINITY, f64::NAN] {

@@ -409,8 +409,8 @@ impl Iterator for BitIndexU32Iterator<'_> {
 /// let mut counter = valid.set_bit_counter();
 /// // Each pair of adjacent offsets is the start and end of a row
 /// let valid_per_row: Vec<usize> = offsets
-///     .windows(2)
-///     .map(|w| counter.count_range(w[0] as usize..w[1] as usize))
+///     .array_windows()
+///     .map(|&[start, end]| counter.count_range(start as usize..end as usize))
 ///     .collect();
 /// assert_eq!(valid_per_row, [2, 0, 2]);
 /// ```

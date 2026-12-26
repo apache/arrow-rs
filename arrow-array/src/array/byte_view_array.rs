@@ -1036,9 +1036,9 @@ where
             let mut views_builder = GenericByteViewBuilder::<V>::with_capacity(len);
             let str_values_buf = byte_array.values().clone();
             let block = views_builder.append_block(str_values_buf);
-            for (i, w) in offsets.windows(2).enumerate() {
-                let offset = w[0].as_usize();
-                let end = w[1].as_usize();
+            for (i, [start, end]) in offsets.array_windows().enumerate() {
+                let offset = start.as_usize();
+                let end = end.as_usize();
                 let length = end - offset;
 
                 if byte_array.is_null(i) {

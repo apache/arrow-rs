@@ -257,8 +257,8 @@ impl FusedPredicate {
         debug_assert!(predicates.len() > 1);
         debug_assert!(
             predicates
-                .windows(2)
-                .all(|pair| pair[0].projection() == pair[1].projection())
+                .array_windows()
+                .all(|[a, b]| a.projection() == b.projection())
         );
         Self {
             predicates,

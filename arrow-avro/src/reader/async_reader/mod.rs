@@ -299,8 +299,8 @@ impl<R: AsyncFileReader + Unpin + 'static> AsyncAvroFileReader<R> {
                                 joined.freeze()
                             };
                             let sync_marker_pos = data
-                                .windows(SYNC_MARKER_LEN)
-                                .position(|slice| slice == self.sync_marker);
+                                .array_windows::<SYNC_MARKER_LEN>()
+                                .position(|slice| slice == &self.sync_marker);
                             let block_start = match sync_marker_pos {
                                 Some(pos) => pos + SYNC_MARKER_LEN, // Move past the sync marker
                                 None => {
@@ -2015,9 +2015,9 @@ mod tests {
             .unwrap()
             .sync();
         let markers: Vec<u64> = bytes
-            .windows(16)
+            .array_windows::<16>()
             .enumerate()
-            .filter(|(_, w)| *w == sync)
+            .filter(|(_, w)| *w == &sync)
             .map(|(pos, _)| pos as u64)
             .collect();
         assert_eq!(markers.len(), 5, "a header marker and one per block");
@@ -2075,9 +2075,9 @@ mod tests {
             .unwrap()
             .sync();
         let markers: Vec<u64> = bytes
-            .windows(16)
+            .array_windows::<16>()
             .enumerate()
-            .filter(|(_, w)| *w == sync)
+            .filter(|(_, w)| *w == &sync)
             .map(|(pos, _)| pos as u64)
             .collect();
         assert_eq!(markers.len(), 5, "a header marker and one per block");
@@ -2086,7 +2086,7 @@ mod tests {
         // and inside that marker with no whole marker in the range
         let boundaries = [0, markers[0] + 8, markers[2], markers[2] + 8, file_size];
         let mut ids_per_range = Vec::new();
-        for range in boundaries.windows(2).map(|w| w[0]..w[1]) {
+        for range in boundaries.array_windows().map(|&[start, end]| start..end) {
             let batches: Vec<RecordBatch> =
                 AsyncAvroFileReader::builder(std::io::Cursor::new(bytes.clone()), file_size, 1024)
                     .with_range(range)

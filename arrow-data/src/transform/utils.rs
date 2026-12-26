@@ -39,8 +39,8 @@ pub(super) fn try_extend_offsets<T: ArrowNativeType + Integer + CheckedAdd>(
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     // Snapshot the length so we can roll back partial writes on overflow.
     let original_len = buffer.len();
-    for window in offsets.windows(2) {
-        let length = window[1] - window[0];
+    for [start, end] in offsets.array_windows() {
+        let length = *end - *start;
         match last_offset.checked_add(&length) {
             Some(new_offset) => {
                 last_offset = new_offset;

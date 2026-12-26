@@ -399,9 +399,7 @@ async fn test_mask_nested_projection_with_different_page_boundaries() {
     let selected_pages = [0, 6, 13]
         .map(|row| variable_width_pages.partition_point(|first_row| *first_row <= row) - 1);
     assert!(
-        selected_pages
-            .windows(2)
-            .all(|pages| pages[1] > pages[0] + 1),
+        selected_pages.array_windows().all(|[a, b]| *b > a + 1),
         "selected rows must leave unloaded pages between them: {page_first_rows:?}"
     );
 
