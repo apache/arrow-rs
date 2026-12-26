@@ -9,16 +9,21 @@ use arrow_array::builder::{
     GenericBinaryBuilder, PrimitiveBuilder, PrimitiveDictionaryBuilder, StringDictionaryBuilder,
 };
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int8Type, Int32Type, Int64Type, UInt16Type, UInt32Type};
-use arrow_array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, Date32Array, DictionaryArray,
-    FixedSizeBinaryArray, Int8Array, Int32Array, LargeStringArray, StringArray, StringViewArray,
-    StructArray, TimestampSecondArray,
+use arrow_array::types::{
+    Int8Type, Int32Type, Int64Type, TimestampMillisecondType, UInt8Type, UInt16Type, UInt32Type,
 };
-use arrow_buffer::NullBuffer;
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BinaryViewArray, Date32Array, Date64Array, DictionaryArray,
+    DurationSecondArray, FixedSizeBinaryArray, Int8Array, Int32Array, IntervalDayTimeArray,
+    IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeStringArray, StringArray,
+    StringViewArray, StructArray, Time32SecondArray, Time64MicrosecondArray, TimestampSecondArray,
+    UInt8Array,
+};
+use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano, NullBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{can_cast_types, cast};
-use arrow_schema::{ArrowError, DataType, Field, TimeUnit};
+use arrow_schema::{ArrowError, DataType, Field, IntervalUnit, TimeUnit};
+
 #[test]
 fn test_fixed_size_binary_to_dictionary() {
     let bytes_1 = b"Hiiii".as_slice();
@@ -789,6 +794,142 @@ fn test_cast_string_array_to_dict() {
     let cast_array = cast(&array, &cast_type).expect("cast failed");
     assert_eq!(cast_array.data_type(), &cast_type);
     assert_eq!(array_to_strings(&cast_array), expected);
+}
+
+fn assert_cast_to_dict_roundtrip(source: &dyn Array, value_type: DataType, distinct_len: usize) {
+    let dict_type = Dictionary(Box::new(UInt8), Box::new(value_type.clone()));
+    assert!(can_cast_types(source.data_type(), &dict_type));
+
+    let cast_array = cast(source, &dict_type).unwrap();
+    assert_eq!(cast_array.data_type(), &dict_type);
+
+    let dict = cast_array.as_dictionary::<UInt8Type>();
+    assert_eq!(dict.values().len(), distinct_len);
+
+    let expected = cast(source, &value_type).unwrap();
+    let roundtrip = cast(&cast_array, &value_type).unwrap();
+    assert_eq!(roundtrip.as_ref(), expected.as_ref());
+}
+
+#[test]
+fn test_cast_numeric_types_to_dict() {
+    let source = Int8Array::from(vec![Some(1), Some(2), Some(1), None]);
+    for target in [
+        Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64,
+    ] {
+        assert_cast_to_dict_roundtrip(&source, target, 2);
+    }
+}
+
+#[test]
+fn test_cast_decimal_types_to_dict() {
+    let source = StringArray::from(vec![Some("1.23"), Some("4.56"), Some("1.23"), None]);
+    let expected = vec!["1.23", "4.56", "1.23", "null"];
+    for target in [
+        Decimal32(6, 2),
+        Decimal64(6, 2),
+        Decimal128(6, 2),
+        Decimal256(6, 2),
+    ] {
+        assert_cast_to_dict_roundtrip(&source, target.clone(), 2);
+        let cast_array = cast(&source, &Dictionary(Box::new(UInt8), Box::new(target))).unwrap();
+        assert_eq!(array_to_strings(&cast_array), expected);
+    }
+}
+
+#[test]
+fn test_cast_temporal_types_to_dict() {
+    let date_strings = StringArray::from(vec![
+        Some("2024-01-01"),
+        Some("2024-01-02"),
+        Some("2024-01-01"),
+        None,
+    ]);
+    assert_cast_to_dict_roundtrip(&date_strings, Date32, 2);
+
+    let date64 = Date64Array::from(vec![
+        Some(86_400_000),
+        Some(172_800_000),
+        Some(86_400_000),
+        None,
+    ]);
+    assert_cast_to_dict_roundtrip(&date64, Date64, 2);
+
+    let time32 = Time32SecondArray::from(vec![Some(10), Some(20), Some(10), None]);
+    for target in [
+        Time32(TimeUnit::Second),
+        Time32(TimeUnit::Millisecond),
+        Time64(TimeUnit::Microsecond),
+        Time64(TimeUnit::Nanosecond),
+    ] {
+        assert_cast_to_dict_roundtrip(&time32, target, 2);
+    }
+
+    let time64 = Time64MicrosecondArray::from(vec![Some(10), Some(20), Some(10), None]);
+    assert_cast_to_dict_roundtrip(&time64, Time64(TimeUnit::Microsecond), 2);
+    assert_cast_to_dict_roundtrip(&time64, Time64(TimeUnit::Nanosecond), 2);
+}
+
+#[test]
+fn test_cast_timestamp_tz_and_units_to_dict() {
+    let source = TimestampSecondArray::from(vec![Some(1000), Some(2000), Some(1000), None])
+        .with_timezone("+00:00");
+    let tz: Arc<str> = Arc::from("+02:00");
+
+    for unit in [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ] {
+        assert_cast_to_dict_roundtrip(&source, Timestamp(unit, Some(Arc::clone(&tz))), 2);
+    }
+
+    let ms_type = Dictionary(
+        Box::new(UInt8),
+        Box::new(Timestamp(TimeUnit::Millisecond, Some(Arc::clone(&tz)))),
+    );
+    let cast_array = cast(&source, &ms_type).unwrap();
+    let dict = cast_array.as_dictionary::<UInt8Type>();
+    assert_eq!(
+        dict.keys(),
+        &UInt8Array::from(vec![Some(0), Some(1), Some(0), None])
+    );
+    let values = dict.values().as_primitive::<TimestampMillisecondType>();
+    assert_eq!(values.timezone(), Some("+02:00"));
+    assert_eq!(values.values(), &[1_000_000, 2_000_000]);
+}
+
+#[test]
+fn test_cast_duration_and_interval_to_dict() {
+    let duration = DurationSecondArray::from(vec![Some(1), Some(2), Some(1), None]);
+    for unit in [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ] {
+        assert_cast_to_dict_roundtrip(&duration, Duration(unit), 2);
+    }
+
+    let ym = IntervalYearMonthArray::from(vec![Some(1), Some(2), Some(1), None]);
+    assert_cast_to_dict_roundtrip(&ym, Interval(IntervalUnit::YearMonth), 2);
+
+    let dt = IntervalDayTimeArray::from(vec![
+        Some(IntervalDayTime::new(1, 2)),
+        Some(IntervalDayTime::new(3, 4)),
+        Some(IntervalDayTime::new(1, 2)),
+        None,
+    ]);
+    assert_cast_to_dict_roundtrip(&dt, Interval(IntervalUnit::DayTime), 2);
+
+    let mdn = IntervalMonthDayNanoArray::from(vec![
+        Some(IntervalMonthDayNano::new(1, 2, 3)),
+        Some(IntervalMonthDayNano::new(4, 5, 6)),
+        Some(IntervalMonthDayNano::new(1, 2, 3)),
+        None,
+    ]);
+    assert_cast_to_dict_roundtrip(&mdn, Interval(IntervalUnit::MonthDayNano), 2);
 }
 
 /// Print the `DictionaryArray` `array` as a vector of strings
