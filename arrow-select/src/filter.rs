@@ -216,6 +216,10 @@ pub fn filter(values: &dyn Array, predicate: &BooleanArray) -> Result<ArrayRef, 
 /// `predicate` may be shorter than the batch. Rows beyond the end of `predicate`
 /// are not selected.
 ///
+/// Filtering can retain input buffers even for a small result. See
+/// [the memory usage of `take_record_batch`](crate::take::take_record_batch#memory-usage)
+/// for details and how to compact byte view arrays, including nested children.
+///
 /// If multiple record batches (or arrays) need to be filtered using the same predicate array,
 /// consider using [FilterBuilder] to create a single [FilterPredicate] and then
 /// calling [FilterPredicate::filter_record_batch].
