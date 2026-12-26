@@ -609,7 +609,7 @@ impl<'a> TryFrom<&Schema<'a>> for AvroField {
         match schema {
             Schema::Complex(ComplexType::Record(r)) => {
                 let mut resolver = Maker::new(false, false, Tz::default());
-                let data_type = resolver.make_data_type(schema, None, None)?;
+                let data_type = resolver.make_data_type(schema, None, None, None)?;
                 Ok(AvroField {
                     data_type,
                     name: r.name.to_string(),
@@ -678,7 +678,7 @@ impl<'a> AvroFieldBuilder<'a> {
             Schema::Complex(ComplexType::Record(r)) => {
                 let mut resolver = Maker::new(self.use_utf8view, self.strict_mode, self.tz);
                 let data_type =
-                    resolver.make_data_type(self.writer_schema, self.reader_schema, None)?;
+                    resolver.make_data_type(self.writer_schema, self.reader_schema, None, None)?;
                 Ok(AvroField {
                     name: r.name.to_string(),
                     data_type,
@@ -1216,7 +1216,7 @@ fn build_union_fields(encodings: &[AvroDataType]) -> Result<UnionFields, ArrowEr
 /// Resolves Avro type names to [`AvroDataType`]
 ///
 /// See <https://avro.apache.org/docs/1.11.1/specification/#names>
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Resolver<'a> {
     map: HashMap<(&'a str, &'a str), AvroDataType>,
 }
@@ -1273,6 +1273,10 @@ fn full_name_set(name: &str, ns: Option<&str>, aliases: &[&str]) -> HashSet<Stri
     out
 }
 
+fn short_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
 fn names_match(
     writer_name: &str,
     writer_namespace: Option<&str>,
@@ -1281,10 +1285,70 @@ fn names_match(
     reader_namespace: Option<&str>,
     reader_aliases: &[&str],
 ) -> bool {
+    // Schema resolution matches named types by their unqualified names.
+    if short_name(writer_name) == short_name(reader_name) {
+        return true;
+    }
+    // Otherwise accept an alias (reader aliases are the spec mechanism; writer
+    // aliases are accepted as well for robustness).
     let writer_set = full_name_set(writer_name, writer_namespace, writer_aliases);
     let reader_set = full_name_set(reader_name, reader_namespace, reader_aliases);
-    // If the canonical full names match, or any alias matches cross-wise.
     !writer_set.is_disjoint(&reader_set)
+}
+
+/// Returns the name, namespace and aliases of a named schema, if it is one.
+fn named_type_parts<'s, 'a>(
+    schema: &'s Schema<'a>,
+) -> Option<(&'a str, Option<&'a str>, &'s [&'a str])> {
+    match schema {
+        Schema::Complex(ComplexType::Record(r)) => Some((r.name, r.namespace, &r.aliases)),
+        Schema::Complex(ComplexType::Enum(e)) => Some((e.name, e.namespace, &e.aliases)),
+        Schema::Complex(ComplexType::Fixed(f)) => Some((f.name, f.namespace, &f.aliases)),
+        _ => None,
+    }
+}
+
+/// Rank of a union branch match between two named schemas.
+///
+/// A declared full name match is preferred over matching only on the
+/// unqualified name, so distinct types that share a short name do not displace
+/// the exact type. A match that relies on a writer alias is the weakest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BranchNameMatch {
+    WriterAlias,
+    Unqualified,
+    ReaderAlias,
+    FullName,
+}
+
+fn branch_name_match<'s, 'a>(
+    writer: &'s Schema<'a>,
+    writer_ns: Option<&'a str>,
+    reader: &'s Schema<'a>,
+    reader_ns: Option<&'a str>,
+) -> BranchNameMatch {
+    let (
+        Some((writer_name, writer_attr_ns, _)),
+        Some((reader_name, reader_attr_ns, reader_aliases)),
+    ) = (named_type_parts(writer), named_type_parts(reader))
+    else {
+        return BranchNameMatch::FullName;
+    };
+    let writer_ns = named_type_namespace(writer_name, writer_attr_ns, writer_ns);
+    let reader_ns = named_type_namespace(reader_name, reader_attr_ns, reader_ns);
+    let (writer_full, _) = make_full_name(writer_name, writer_ns, None);
+    let (reader_full, _) = make_full_name(reader_name, reader_ns, None);
+    if writer_full == reader_full {
+        return BranchNameMatch::FullName;
+    }
+    let reader_names = full_name_set(reader_name, reader_ns, reader_aliases);
+    if reader_names.contains(&writer_full) {
+        return BranchNameMatch::ReaderAlias;
+    }
+    if short_name(writer_name) == short_name(reader_name) {
+        return BranchNameMatch::Unqualified;
+    }
+    BranchNameMatch::WriterAlias
 }
 
 fn ensure_names_match(
@@ -1398,7 +1462,13 @@ fn union_first_duplicate<'a>(
 ///
 /// See <https://avro.apache.org/docs/1.11.1/specification/#names>
 struct Maker<'a> {
+    /// Resolved reader types and reader-side definitions, keyed by reader name.
     resolver: Resolver<'a>,
+    /// Raw writer definitions, keyed by writer name. Kept separate so parsing
+    /// writer fields for skipping can never overwrite a resolved reader type.
+    writer_resolver: Resolver<'a>,
+    /// The writer schema is registered in `writer_resolver` on first resolution.
+    writer_prepared: bool,
     use_utf8view: bool,
     strict_mode: bool,
     tz: Tz,
@@ -1408,6 +1478,8 @@ impl<'a> Maker<'a> {
     fn new(use_utf8view: bool, strict_mode: bool, tz: Tz) -> Self {
         Self {
             resolver: Default::default(),
+            writer_resolver: Default::default(),
+            writer_prepared: false,
             use_utf8view,
             strict_mode,
             tz,
@@ -1428,11 +1500,18 @@ impl<'a> Maker<'a> {
         &mut self,
         writer_schema: &'s Schema<'a>,
         reader_schema: Option<&'s Schema<'a>>,
-        namespace: Option<&'a str>,
+        writer_ns: Option<&'a str>,
+        reader_ns: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
         match reader_schema {
-            Some(reader_schema) => self.resolve_type(writer_schema, reader_schema, namespace),
-            None => self.parse_type(writer_schema, namespace),
+            Some(reader_schema) => {
+                if !self.writer_prepared {
+                    self.writer_prepared = true;
+                    self.parse_writer_type(writer_schema, writer_ns)?;
+                }
+                self.resolve_type(writer_schema, reader_schema, writer_ns, reader_ns)
+            }
+            None => self.parse_writer_type(writer_schema, writer_ns),
         }
     }
 
@@ -1453,20 +1532,66 @@ impl<'a> Maker<'a> {
         schema: &'s Schema<'a>,
         namespace: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
+        self.parse_type_side(schema, namespace, false)
+    }
+
+    /// Parses a writer schema, resolving references and registering definitions
+    /// in the writer-only resolver.
+    fn parse_writer_type<'s>(
+        &mut self,
+        schema: &'s Schema<'a>,
+        namespace: Option<&'a str>,
+    ) -> Result<AvroDataType, ArrowError> {
+        self.parse_type_side(schema, namespace, true)
+    }
+
+    fn resolve_ref(
+        &self,
+        name: &str,
+        namespace: Option<&'a str>,
+        writer: bool,
+    ) -> Result<AvroDataType, ArrowError> {
+        if writer {
+            self.writer_resolver.resolve(name, namespace)
+        } else {
+            self.resolver.resolve(name, namespace)
+        }
+    }
+
+    fn register_parsed_type(
+        &mut self,
+        name: &'a str,
+        namespace: Option<&'a str>,
+        data_type: AvroDataType,
+        writer: bool,
+    ) {
+        if writer {
+            self.writer_resolver.register(name, namespace, data_type);
+        } else {
+            self.resolver.register(name, namespace, data_type);
+        }
+    }
+
+    fn parse_type_side<'s>(
+        &mut self,
+        schema: &'s Schema<'a>,
+        namespace: Option<&'a str>,
+        writer: bool,
+    ) -> Result<AvroDataType, ArrowError> {
         match schema {
             Schema::TypeName(TypeName::Primitive(p)) => Ok(AvroDataType::new(
                 Codec::from(*p).with_utf8view(self.use_utf8view),
                 Default::default(),
                 None,
             )),
-            Schema::TypeName(TypeName::Ref(name)) => self.resolver.resolve(name, namespace),
+            Schema::TypeName(TypeName::Ref(name)) => self.resolve_ref(name, namespace, writer),
             Schema::Union(f) => {
                 let null = f
                     .iter()
                     .position(|x| x == &Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)));
                 match (f.len() == 2, null) {
                     (true, Some(0)) => {
-                        let mut field = self.parse_type(&f[1], namespace)?;
+                        let mut field = self.parse_type_side(&f[1], namespace, writer)?;
                         field.nullability = Some(Nullability::NullFirst);
                         #[cfg(feature = "avro_custom_types")]
                         Self::propagate_nullability_into_ree(&mut field, Nullability::NullFirst);
@@ -1479,7 +1604,7 @@ impl<'a> Maker<'a> {
                                     .to_string(),
                             ));
                         }
-                        let mut field = self.parse_type(&f[0], namespace)?;
+                        let mut field = self.parse_type_side(&f[0], namespace, writer)?;
                         field.nullability = Some(Nullability::NullSecond);
                         #[cfg(feature = "avro_custom_types")]
                         Self::propagate_nullability_into_ree(&mut field, Nullability::NullSecond);
@@ -1502,7 +1627,7 @@ impl<'a> Maker<'a> {
                 // Parse all branches
                 let children: Vec<AvroDataType> = f
                     .iter()
-                    .map(|s| self.parse_type(s, namespace))
+                    .map(|s| self.parse_type_side(s, namespace, writer))
                     .collect::<Result<_, _>>()?;
                 // Build Arrow layout once here
                 let union_fields = build_union_fields(&children)?;
@@ -1522,7 +1647,11 @@ impl<'a> Maker<'a> {
                         .map(|field| {
                             Ok(AvroField {
                                 name: field.name.to_string(),
-                                data_type: self.parse_type(&field.r#type, namespace)?,
+                                data_type: self.parse_type_side(
+                                    &field.r#type,
+                                    namespace,
+                                    writer,
+                                )?,
                             })
                         })
                         .collect::<Result<_, ArrowError>>()?;
@@ -1536,11 +1665,11 @@ impl<'a> Maker<'a> {
                         metadata,
                         resolution: None,
                     };
-                    self.resolver.register(r.name, namespace, field.clone());
+                    self.register_parsed_type(r.name, namespace, field.clone(), writer);
                     Ok(field)
                 }
                 ComplexType::Array(a) => {
-                    let field = self.parse_type(a.items.as_ref(), namespace)?;
+                    let field = self.parse_type_side(a.items.as_ref(), namespace, writer)?;
                     Ok(AvroDataType {
                         nullability: None,
                         metadata: a.attributes.field_metadata(),
@@ -1638,7 +1767,7 @@ impl<'a> Maker<'a> {
                             resolution: None,
                         },
                     };
-                    self.resolver.register(f.name, namespace, field.clone());
+                    self.register_parsed_type(f.name, namespace, field.clone(), writer);
                     Ok(field)
                 }
                 ComplexType::Enum(e) => {
@@ -1663,11 +1792,11 @@ impl<'a> Maker<'a> {
                         codec: Codec::Enum(symbols),
                         resolution: None,
                     };
-                    self.resolver.register(e.name, namespace, field.clone());
+                    self.register_parsed_type(e.name, namespace, field.clone(), writer);
                     Ok(field)
                 }
                 ComplexType::Map(m) => {
-                    let val = self.parse_type(&m.values, namespace)?;
+                    let val = self.parse_type_side(&m.values, namespace, writer)?;
                     Ok(AvroDataType {
                         nullability: None,
                         metadata: m.attributes.field_metadata(),
@@ -1677,7 +1806,8 @@ impl<'a> Maker<'a> {
                 }
             },
             Schema::Type(t) => {
-                let mut field = self.parse_type(&Schema::TypeName(t.r#type.clone()), namespace)?;
+                let mut field =
+                    self.parse_type_side(&Schema::TypeName(t.r#type.clone()), namespace, writer)?;
                 // https://avro.apache.org/docs/1.11.1/specification/#logical-types
                 match (t.attributes.logical_type, &mut field.codec) {
                     (Some("decimal"), c @ Codec::Binary) => {
@@ -1818,7 +1948,8 @@ impl<'a> Maker<'a> {
         &mut self,
         writer_schema: &'s Schema<'a>,
         reader_schema: &'s Schema<'a>,
-        namespace: Option<&'a str>,
+        writer_ns: Option<&'a str>,
+        reader_ns: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
         if let (Some(write_primitive), Some(read_primitive)) =
             (primitive_of(writer_schema), primitive_of(reader_schema))
@@ -1834,7 +1965,8 @@ impl<'a> Maker<'a> {
                     nullable_union_variants(reader_variants),
                 ) {
                     (Some((w_nb, w_nonnull)), Some((r_nb, r_nonnull))) => {
-                        let mut dt = self.resolve_type(w_nonnull, r_nonnull, namespace)?;
+                        let mut dt =
+                            self.resolve_type(w_nonnull, r_nonnull, writer_ns, reader_ns)?;
                         let mut writer_to_reader = vec![None, None];
                         writer_to_reader[w_nb.non_null_index()] = Some((
                             r_nb.non_null_index(),
@@ -1852,14 +1984,16 @@ impl<'a> Maker<'a> {
                         Self::propagate_nullability_into_ree(&mut dt, w_nb);
                         Ok(dt)
                     }
-                    _ => self.resolve_unions(writer_variants, reader_variants, namespace),
+                    _ => {
+                        self.resolve_unions(writer_variants, reader_variants, writer_ns, reader_ns)
+                    }
                 }
             }
             (Schema::Union(writer_variants), reader_non_union) => {
                 let writer_to_reader: Vec<Option<(usize, ResolutionInfo)>> = writer_variants
                     .iter()
                     .map(|writer| {
-                        self.resolve_type(writer, reader_non_union, namespace)
+                        self.resolve_type(writer, reader_non_union, writer_ns, reader_ns)
                             .ok()
                             .map(|tmp| {
                                 let resolution = tmp
@@ -1869,7 +2003,7 @@ impl<'a> Maker<'a> {
                             })
                     })
                     .collect();
-                let mut dt = self.parse_type(reader_non_union, namespace)?;
+                let mut dt = self.parse_type(reader_non_union, reader_ns)?;
                 dt.resolution = Some(ResolutionInfo::Union(ResolvedUnion {
                     writer_to_reader: Arc::from(writer_to_reader),
                     writer_is_union: true,
@@ -1881,7 +2015,8 @@ impl<'a> Maker<'a> {
                 if let Some((nullability, non_null_branch)) =
                     nullable_union_variants(reader_variants)
                 {
-                    let mut dt = self.resolve_type(writer_non_union, non_null_branch, namespace)?;
+                    let mut dt =
+                        self.resolve_type(writer_non_union, non_null_branch, writer_ns, reader_ns)?;
                     #[cfg(feature = "avro_custom_types")]
                     Self::propagate_nullability_into_ree(&mut dt, nullability);
                     dt.nullability = Some(nullability);
@@ -1892,9 +2027,12 @@ impl<'a> Maker<'a> {
                     }
                     Ok(dt)
                 } else {
-                    let Some((match_idx, mut match_dt)) =
-                        self.find_best_union_match(writer_non_union, reader_variants, namespace)
-                    else {
+                    let Some((match_idx, mut match_dt)) = self.find_best_union_match(
+                        writer_non_union,
+                        reader_variants,
+                        writer_ns,
+                        reader_ns,
+                    ) else {
                         return Err(ArrowError::SchemaError(
                             "Writer schema does not match any reader union branch".to_string(),
                         ));
@@ -1916,7 +2054,7 @@ impl<'a> Maker<'a> {
                             if idx == match_idx {
                                 Ok(match_dt.take().unwrap())
                             } else {
-                                self.parse_type(variant, namespace)
+                                self.parse_type(variant, reader_ns)
                             }
                         })
                         .collect::<Result<Vec<_>, _>>()?;
@@ -1937,25 +2075,37 @@ impl<'a> Maker<'a> {
             (
                 Schema::Complex(ComplexType::Array(writer_array)),
                 Schema::Complex(ComplexType::Array(reader_array)),
-            ) => self.resolve_array(writer_array, reader_array, namespace),
+            ) => self.resolve_array(writer_array, reader_array, writer_ns, reader_ns),
             (
                 Schema::Complex(ComplexType::Map(writer_map)),
                 Schema::Complex(ComplexType::Map(reader_map)),
-            ) => self.resolve_map(writer_map, reader_map, namespace),
+            ) => self.resolve_map(writer_map, reader_map, writer_ns, reader_ns),
             (
                 Schema::Complex(ComplexType::Fixed(writer_fixed)),
                 Schema::Complex(ComplexType::Fixed(reader_fixed)),
-            ) => self.resolve_fixed(writer_fixed, reader_fixed, reader_schema, namespace),
+            ) => self.resolve_fixed(
+                writer_fixed,
+                reader_fixed,
+                reader_schema,
+                writer_ns,
+                reader_ns,
+            ),
             (
                 Schema::Complex(ComplexType::Record(writer_record)),
                 Schema::Complex(ComplexType::Record(reader_record)),
-            ) => self.resolve_records(writer_record, reader_record, namespace),
+            ) => self.resolve_records(writer_record, reader_record, writer_ns, reader_ns),
             (
                 Schema::Complex(ComplexType::Enum(writer_enum)),
                 Schema::Complex(ComplexType::Enum(reader_enum)),
-            ) => self.resolve_enums(writer_enum, reader_enum, reader_schema, namespace),
-            (Schema::TypeName(TypeName::Ref(_)), _) => self.parse_type(reader_schema, namespace),
-            (_, Schema::TypeName(TypeName::Ref(_))) => self.parse_type(reader_schema, namespace),
+            ) => self.resolve_enums(
+                writer_enum,
+                reader_enum,
+                reader_schema,
+                writer_ns,
+                reader_ns,
+            ),
+            (Schema::TypeName(TypeName::Ref(_)), _) => self.parse_type(reader_schema, reader_ns),
+            (_, Schema::TypeName(TypeName::Ref(_))) => self.parse_type(reader_schema, reader_ns),
             _ => Err(ArrowError::NotYetImplemented(
                 "Other resolutions not yet implemented".to_string(),
             )),
@@ -1966,39 +2116,59 @@ impl<'a> Maker<'a> {
         &mut self,
         writer: &Schema<'a>,
         reader_variants: &[Schema<'a>],
-        namespace: Option<&'a str>,
+        writer_ns: Option<&'a str>,
+        reader_ns: Option<&'a str>,
     ) -> Option<(usize, AvroDataType)> {
-        let mut first_resolution = None;
+        // Resolving a candidate can register named reader types (for example an
+        // enum mapping) in the resolver. Evaluate each candidate from the same
+        // state and keep only the selected candidate's registrations, so a
+        // rejected candidate cannot affect later reference lookups.
+        let base_resolver = self.resolver.clone();
+        let mut best: Option<(BranchNameMatch, bool, usize, AvroDataType)> = None;
+        let mut best_resolver: Option<Resolver<'a>> = None;
         for (reader_index, reader) in reader_variants.iter().enumerate() {
-            if let Ok(dt) = self.resolve_type(writer, reader, namespace) {
-                match &dt.resolution {
-                    None | Some(ResolutionInfo::Promotion(Promotion::Direct)) => {
-                        // An exact match is best, return immediately.
-                        return Some((reader_index, dt));
-                    }
-                    Some(_) => {
-                        if first_resolution.is_none() {
-                            // Store the first valid promotion but keep searching for a direct match.
-                            first_resolution = Some((reader_index, dt));
-                        }
-                    }
+            self.resolver = base_resolver.clone();
+            let Ok(dt) = self.resolve_type(writer, reader, writer_ns, reader_ns) else {
+                continue;
+            };
+            let rank = branch_name_match(writer, writer_ns, reader, reader_ns);
+            let direct = matches!(
+                &dt.resolution,
+                None | Some(ResolutionInfo::Promotion(Promotion::Direct))
+            );
+            let is_better = match &best {
+                None => true,
+                Some((best_rank, best_direct, _, _)) => {
+                    rank > *best_rank || (rank == *best_rank && direct && !*best_direct)
                 }
+            };
+            if !is_better {
+                continue;
             }
+            if rank == BranchNameMatch::FullName && direct {
+                // Nothing can beat an exact full-name direct match, and earlier
+                // branches have already been considered.
+                return Some((reader_index, dt));
+            }
+            best = Some((rank, direct, reader_index, dt));
+            best_resolver = Some(self.resolver.clone());
         }
-        first_resolution
+        self.resolver = best_resolver.unwrap_or(base_resolver);
+        best.map(|(_, _, reader_index, dt)| (reader_index, dt))
     }
 
     fn resolve_unions<'s>(
         &mut self,
         writer_variants: &'s [Schema<'a>],
         reader_variants: &'s [Schema<'a>],
-        namespace: Option<&'a str>,
+        writer_ns: Option<&'a str>,
+        reader_ns: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
         let mut resolved_reader_encodings = HashMap::new();
         let writer_to_reader: Vec<Option<(usize, ResolutionInfo)>> = writer_variants
             .iter()
             .map(|writer| {
-                self.find_best_union_match(writer, reader_variants, namespace)
+                self.find_best_union_match(writer, reader_variants, writer_ns, reader_ns)
                     .map(|(match_idx, mut match_dt)| {
                         let resolution = match_dt
                             .resolution
@@ -2018,7 +2188,7 @@ impl<'a> Maker<'a> {
                 if let Some(resolved) = resolved_reader_encodings.remove(&reader_idx) {
                     Ok(resolved)
                 } else {
-                    self.parse_type(reader_schema, namespace)
+                    self.parse_type(reader_schema, reader_ns)
                 }
             })
             .collect::<Result<_, _>>()?;
@@ -2040,7 +2210,8 @@ impl<'a> Maker<'a> {
         &mut self,
         writer_array: &Array<'a>,
         reader_array: &Array<'a>,
-        namespace: Option<&'a str>,
+        writer_ns: Option<&'a str>,
+        reader_ns: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
         Ok(AvroDataType {
             nullability: None,
@@ -2048,7 +2219,8 @@ impl<'a> Maker<'a> {
             codec: Codec::List(Arc::new(self.make_data_type(
                 writer_array.items.as_ref(),
                 Some(reader_array.items.as_ref()),
-                namespace,
+                writer_ns,
+                reader_ns,
             )?)),
             resolution: None,
         })
@@ -2058,7 +2230,8 @@ impl<'a> Maker<'a> {
         &mut self,
         writer_map: &Map<'a>,
         reader_map: &Map<'a>,
-        namespace: Option<&'a str>,
+        writer_ns: Option<&'a str>,
+        reader_ns: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
         Ok(AvroDataType {
             nullability: None,
@@ -2066,7 +2239,8 @@ impl<'a> Maker<'a> {
             codec: Codec::Map(Arc::new(self.make_data_type(
                 &writer_map.values,
                 Some(&reader_map.values),
-                namespace,
+                writer_ns,
+                reader_ns,
             )?)),
             resolution: None,
         })
@@ -2077,15 +2251,20 @@ impl<'a> Maker<'a> {
         writer_fixed: &Fixed<'a>,
         reader_fixed: &Fixed<'a>,
         reader_schema: &'s Schema<'a>,
-        namespace: Option<&'a str>,
+        writer_parent_ns: Option<&'a str>,
+        reader_parent_ns: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
+        let writer_ns =
+            named_type_namespace(writer_fixed.name, writer_fixed.namespace, writer_parent_ns);
+        let reader_ns =
+            named_type_namespace(reader_fixed.name, reader_fixed.namespace, reader_parent_ns);
         ensure_names_match(
             "Fixed",
             writer_fixed.name,
-            writer_fixed.namespace,
+            writer_ns,
             &writer_fixed.aliases,
             reader_fixed.name,
-            reader_fixed.namespace,
+            reader_ns,
             &reader_fixed.aliases,
         )?;
         if writer_fixed.size != reader_fixed.size {
@@ -2094,7 +2273,7 @@ impl<'a> Maker<'a> {
                 reader_fixed.name, writer_fixed.size, reader_fixed.size
             )));
         }
-        self.parse_type(reader_schema, namespace)
+        self.parse_type(reader_schema, reader_ns)
     }
 
     fn resolve_primitives(
@@ -2186,19 +2365,24 @@ impl<'a> Maker<'a> {
         writer_enum: &Enum<'a>,
         reader_enum: &Enum<'a>,
         reader_schema: &Schema<'a>,
-        namespace: Option<&'a str>,
+        writer_parent_ns: Option<&'a str>,
+        reader_parent_ns: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
+        let writer_ns =
+            named_type_namespace(writer_enum.name, writer_enum.namespace, writer_parent_ns);
+        let reader_ns =
+            named_type_namespace(reader_enum.name, reader_enum.namespace, reader_parent_ns);
         ensure_names_match(
             "Enum",
             writer_enum.name,
-            writer_enum.namespace,
+            writer_ns,
             &writer_enum.aliases,
             reader_enum.name,
-            reader_enum.namespace,
+            reader_ns,
             &reader_enum.aliases,
         )?;
         if writer_enum.symbols == reader_enum.symbols {
-            return self.parse_type(reader_schema, namespace);
+            return self.parse_type(reader_schema, reader_ns);
         }
         let reader_index: HashMap<&str, i32> = reader_enum
             .symbols
@@ -2231,12 +2415,11 @@ impl<'a> Maker<'a> {
                 reader_enum.name
             )));
         }
-        let mut dt = self.parse_type(reader_schema, namespace)?;
+        let mut dt = self.parse_type(reader_schema, reader_ns)?;
         dt.resolution = Some(ResolutionInfo::EnumMapping(EnumMapping {
             mapping: Arc::from(mapping),
             default_index,
         }));
-        let reader_ns = named_type_namespace(reader_enum.name, reader_enum.namespace, namespace);
         self.resolver
             .register(reader_enum.name, reader_ns, dt.clone());
         Ok(dt)
@@ -2273,21 +2456,28 @@ impl<'a> Maker<'a> {
         &mut self,
         writer_record: &Record<'a>,
         reader_record: &Record<'a>,
-        namespace: Option<&'a str>,
+        writer_parent_ns: Option<&'a str>,
+        reader_parent_ns: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
+        let writer_ns = named_type_namespace(
+            writer_record.name,
+            writer_record.namespace,
+            writer_parent_ns,
+        );
+        let reader_ns = named_type_namespace(
+            reader_record.name,
+            reader_record.namespace,
+            reader_parent_ns,
+        );
         ensure_names_match(
             "Record",
             writer_record.name,
-            writer_record.namespace,
+            writer_ns,
             &writer_record.aliases,
             reader_record.name,
-            reader_record.namespace,
+            reader_ns,
             &reader_record.aliases,
         )?;
-        let writer_ns =
-            named_type_namespace(writer_record.name, writer_record.namespace, namespace);
-        let reader_ns =
-            named_type_namespace(reader_record.name, reader_record.namespace, namespace);
         let mut reader_md = reader_record.attributes.field_metadata();
         reader_md.insert(
             AVRO_NAME_METADATA_KEY.to_string(),
@@ -2324,7 +2514,8 @@ impl<'a> Maker<'a> {
             if let Some(wi) = match_idx {
                 if writer_to_reader[wi].is_none() {
                     let w_schema = &writer_record.fields[wi].r#type;
-                    let dt = self.make_data_type(w_schema, Some(&r_field.r#type), reader_ns)?;
+                    let dt =
+                        self.make_data_type(w_schema, Some(&r_field.r#type), writer_ns, reader_ns)?;
                     writer_to_reader[wi] = Some(reader_idx);
                     reader_fields.push(AvroField {
                         name: r_field.name.to_owned(),
@@ -2374,7 +2565,7 @@ impl<'a> Maker<'a> {
             .iter()
             .enumerate()
             .map(|(writer_index, writer_field)| {
-                let dt = self.parse_type(&writer_field.r#type, writer_ns)?;
+                let dt = self.parse_writer_type(&writer_field.r#type, writer_ns)?;
                 if let Some(reader_index) = writer_to_reader[writer_index] {
                     Ok(ResolvedField::ToReader(reader_index, dt))
                 } else {
@@ -2429,7 +2620,7 @@ mod tests {
         let reader_schema = Schema::TypeName(TypeName::Primitive(reader));
         let mut maker = Maker::new(false, false, Tz::default());
         maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .expect("promotion should resolve")
     }
 
@@ -2440,12 +2631,160 @@ mod tests {
         Schema::Union(branches)
     }
 
+    fn mk_schema(s: &'static str) -> Schema<'static> {
+        serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn test_resolve_nested_record_with_inherited_namespace() {
+        // The writer spells out the namespace that the nested record inherits from
+        // its enclosing record; the reader leaves it implicit. Both nested records
+        // have the full name "ns.Bw", so the schemas resolve against each other.
+        let writer = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "ns",
+                "fields": [{
+                    "name": "nested",
+                    "type": {"type": "record", "name": "Bw", "namespace": "ns",
+                             "fields": [{"name": "x", "type": "int"}]}
+                }]
+            }"#,
+        );
+        let reader = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "ns",
+                "fields": [{
+                    "name": "nested",
+                    "type": {"type": "record", "name": "Bw",
+                             "fields": [{"name": "x", "type": "int"}]}
+                }]
+            }"#,
+        );
+        let mut maker = Maker::new(false, false, Tz::default());
+        let result = maker.make_data_type(&writer, Some(&reader), None, None);
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+    }
+
+    #[test]
+    fn test_resolve_nested_record_with_writer_namespace_through_alias() {
+        // The reader matches the writer's `writer_ns.B` through an alias, so its
+        // own namespace is `reader_ns`. The nested writer record inherits
+        // `writer_ns` while the reader spells that full name out, so both nested
+        // records are `writer_ns.Bw` and must resolve.
+        let writer = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "writer_ns",
+                "fields": [{
+                    "name": "nested",
+                    "type": {"type": "record", "name": "Bw",
+                             "fields": [{"name": "x", "type": "int"}]}
+                }]
+            }"#,
+        );
+        let reader = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "reader_ns",
+                "aliases": ["writer_ns.B"],
+                "fields": [{
+                    "name": "nested",
+                    "type": {"type": "record", "name": "Bw", "namespace": "writer_ns",
+                             "fields": [{"name": "x", "type": "int"}]}
+                }]
+            }"#,
+        );
+        let mut maker = Maker::new(false, false, Tz::default());
+        let result = maker.make_data_type(&writer, Some(&reader), None, None);
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+    }
+
+    #[test]
+    fn test_resolve_multi_branch_union_with_writer_namespace_through_alias() {
+        // A union with more than two branches goes through `resolve_unions` and
+        // `find_best_union_match` rather than the nullable-union shortcut, so
+        // every writer branch has to be mapped to a reader branch, and the
+        // nested record still has to keep the writer namespace.
+        let writer = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "writer_ns",
+                "fields": [{
+                    "name": "nested",
+                    "type": ["null", "string",
+                             {"type": "record", "name": "Bw",
+                              "fields": [{"name": "x", "type": "int"}]}]
+                }]
+            }"#,
+        );
+        let reader = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "reader_ns",
+                "aliases": ["writer_ns.B"],
+                "fields": [{
+                    "name": "nested",
+                    "type": ["null", "string",
+                             {"type": "record", "name": "Bw", "namespace": "writer_ns",
+                              "fields": [{"name": "x", "type": "int"}]}]
+                }]
+            }"#,
+        );
+        let mut maker = Maker::new(false, false, Tz::default());
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .expect("multi-branch union should resolve");
+
+        let Codec::Struct(fields) = &dt.codec else {
+            panic!("expected a struct, got {:?}", dt.codec);
+        };
+        let nested = fields
+            .iter()
+            .find(|field| field.name == "nested")
+            .expect("nested field");
+        let Some(ResolutionInfo::Union(union)) = &nested.data_type.resolution else {
+            panic!(
+                "expected a union resolution, got {:?}",
+                nested.data_type.resolution
+            );
+        };
+        assert_eq!(union.writer_to_reader.len(), 3);
+        assert!(
+            union.writer_to_reader.iter().all(Option::is_some),
+            "every writer branch must map to a reader branch: {:?}",
+            union.writer_to_reader
+        );
+    }
+
+    #[test]
+    fn test_resolve_union_branch_with_inherited_namespace() {
+        let writer = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "ns",
+                "fields": [{
+                    "name": "nested",
+                    "type": ["null", {"type": "record", "name": "Bw", "namespace": "ns",
+                                      "fields": [{"name": "x", "type": "int"}]}]
+                }]
+            }"#,
+        );
+        let reader = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "ns",
+                "fields": [{
+                    "name": "nested",
+                    "type": ["null", {"type": "record", "name": "Bw",
+                                      "fields": [{"name": "x", "type": "int"}]}]
+                }]
+            }"#,
+        );
+        let mut maker = Maker::new(false, false, Tz::default());
+        let result = maker.make_data_type(&writer, Some(&reader), None, None);
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+    }
+
     #[test]
     fn test_date_logical_type() {
         let schema = create_schema_with_logical_type(PrimitiveType::Int, "date");
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(matches!(result.codec, Codec::Date32));
     }
@@ -2455,7 +2794,7 @@ mod tests {
         let schema = create_schema_with_logical_type(PrimitiveType::Int, "time-millis");
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(matches!(result.codec, Codec::TimeMillis));
     }
@@ -2465,7 +2804,7 @@ mod tests {
         let schema = create_schema_with_logical_type(PrimitiveType::Long, "time-micros");
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(matches!(result.codec, Codec::TimeMicros));
     }
@@ -2481,7 +2820,7 @@ mod tests {
     ) {
         let schema = create_schema_with_logical_type(PrimitiveType::Long, logical_type);
         let mut maker = Maker::new(false, false, tz);
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
         assert_eq!(result.codec, expected_codec(Some(tz)));
     }
 
@@ -2490,7 +2829,7 @@ mod tests {
         let schema = create_schema_with_logical_type(PrimitiveType::Long, "local-timestamp-millis");
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(matches!(result.codec, Codec::TimestampMillis(None)));
     }
@@ -2500,7 +2839,7 @@ mod tests {
         let schema = create_schema_with_logical_type(PrimitiveType::Long, "local-timestamp-micros");
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(matches!(result.codec, Codec::TimestampMicros(None)));
     }
@@ -2510,7 +2849,7 @@ mod tests {
         let schema = create_schema_with_logical_type(PrimitiveType::Long, "local-timestamp-nanos");
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(matches!(result.codec, Codec::TimestampNanos(None)));
     }
@@ -2541,7 +2880,7 @@ mod tests {
         }));
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(
             matches!(result.codec, Codec::Fixed(16)),
@@ -2593,7 +2932,7 @@ mod tests {
         let schema = create_schema_with_logical_type(PrimitiveType::Int, "custom-type");
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert_eq!(
             result.metadata.get("logicalType"),
@@ -2606,7 +2945,7 @@ mod tests {
         let schema = Schema::TypeName(TypeName::Primitive(PrimitiveType::String));
 
         let mut maker = Maker::new(true, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(matches!(result.codec, Codec::Utf8View));
     }
@@ -2616,7 +2955,7 @@ mod tests {
         let schema = Schema::TypeName(TypeName::Primitive(PrimitiveType::String));
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         assert!(matches!(result.codec, Codec::Utf8));
     }
@@ -2645,7 +2984,7 @@ mod tests {
         let schema = Schema::Complex(ComplexType::Record(record));
 
         let mut maker = Maker::new(true, false, Tz::default());
-        let result = maker.make_data_type(&schema, None, None).unwrap();
+        let result = maker.make_data_type(&schema, None, None, None).unwrap();
 
         if let Codec::Struct(fields) = &result.codec {
             let first_field_codec = &fields[0].data_type().codec;
@@ -2663,7 +3002,7 @@ mod tests {
         ]);
 
         let mut maker = Maker::new(false, true, Tz::default());
-        let result = maker.make_data_type(&schema, None, None);
+        let result = maker.make_data_type(&schema, None, None, None);
 
         assert!(result.is_err());
         match result {
@@ -2751,7 +3090,7 @@ mod tests {
         let writer_schema = Schema::TypeName(TypeName::Primitive(PrimitiveType::Double));
         let reader_schema = Schema::TypeName(TypeName::Primitive(PrimitiveType::Float));
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&writer_schema, Some(&reader_schema), None);
+        let result = maker.make_data_type(&writer_schema, Some(&reader_schema), None, None);
         assert!(result.is_err());
         match result {
             Err(ArrowError::ParseError(msg)) => {
@@ -2772,7 +3111,9 @@ mod tests {
             Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)),
         ]);
         let mut maker = Maker::new(false, false, Tz::default());
-        let result = maker.make_data_type(&writer, Some(&reader), None).unwrap();
+        let result = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .unwrap();
         assert!(matches!(result.codec, Codec::Float64));
         assert_eq!(
             result.resolution,
@@ -2797,7 +3138,9 @@ mod tests {
         ]);
         let reader = mk_primitive(PrimitiveType::Bytes);
         let mut maker = Maker::new(false, false, Tz::default());
-        let dt = maker.make_data_type(&writer, Some(&reader), None).unwrap();
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .unwrap();
         assert!(matches!(dt.codec(), Codec::Binary));
         let resolved = match dt.resolution {
             Some(ResolutionInfo::Union(u)) => u,
@@ -2821,7 +3164,9 @@ mod tests {
             mk_primitive(PrimitiveType::Double),
         ]);
         let mut maker = Maker::new(false, false, Tz::default());
-        let dt = maker.make_data_type(&writer, Some(&reader), None).unwrap();
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .unwrap();
         let resolved = match dt.resolution {
             Some(ResolutionInfo::Union(u)) => u,
             other => panic!("expected union resolution info, got {other:?}"),
@@ -2842,7 +3187,9 @@ mod tests {
             mk_primitive(PrimitiveType::String),
         ]);
         let mut maker = Maker::new(false, false, Tz::default());
-        let dt = maker.make_data_type(&writer, Some(&reader), None).unwrap();
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .unwrap();
         let resolved = match dt.resolution {
             Some(ResolutionInfo::Union(u)) => u,
             other => panic!("expected union resolution info, got {other:?}"),
@@ -2900,7 +3247,7 @@ mod tests {
         ]);
         let mut maker = Maker::new(false, false, Default::default());
         let dt = maker
-            .make_data_type(&writer, Some(&reader), None)
+            .make_data_type(&writer, Some(&reader), None, None)
             .expect("resolution should succeed");
         // Verify the union resolution structure
         let resolved = match dt.resolution.as_ref() {
@@ -2997,7 +3344,7 @@ mod tests {
         ]);
         let mut maker = Maker::new(false, false, Default::default());
         let dt = maker
-            .make_data_type(&writer, Some(&reader), None)
+            .make_data_type(&writer, Some(&reader), None, None)
             .expect("resolution should succeed");
         // Verify the union resolution structure
         let resolved = match dt.resolution.as_ref() {
@@ -3051,7 +3398,9 @@ mod tests {
             mk_primitive(PrimitiveType::Null),
         ]);
         let mut maker = Maker::new(false, false, Tz::default());
-        let dt = maker.make_data_type(&writer, Some(&reader), None).unwrap();
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .unwrap();
         assert!(matches!(dt.codec(), Codec::Utf8));
         assert_eq!(dt.nullability, Some(Nullability::NullFirst));
         assert_eq!(
@@ -3079,7 +3428,9 @@ mod tests {
             mk_primitive(PrimitiveType::Null),
         ]);
         let mut maker = Maker::new(false, false, Tz::default());
-        let dt = maker.make_data_type(&writer, Some(&reader), None).unwrap();
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .unwrap();
         assert!(matches!(dt.codec(), Codec::Float64));
         assert_eq!(dt.nullability, Some(Nullability::NullFirst));
         assert_eq!(
@@ -3102,7 +3453,7 @@ mod tests {
         let reader_schema = Schema::TypeName(TypeName::Primitive(PrimitiveType::Long));
         let mut maker = Maker::new(false, false, Tz::default());
         let result = maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .unwrap();
         assert!(matches!(result.codec, Codec::Int64));
         assert_eq!(
@@ -3138,7 +3489,7 @@ mod tests {
         let schema: Schema = serde_json::from_str(schema_str).unwrap();
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let avro_data_type = maker.make_data_type(&schema, None, None).unwrap();
+        let avro_data_type = maker.make_data_type(&schema, None, None, None).unwrap();
 
         if let Codec::Struct(fields) = avro_data_type.codec() {
             assert_eq!(fields.len(), 4);
@@ -3218,7 +3569,7 @@ mod tests {
         let schema: Schema = serde_json::from_str(schema_str).unwrap();
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let avro_data_type = maker.make_data_type(&schema, None, None).unwrap();
+        let avro_data_type = maker.make_data_type(&schema, None, None, None).unwrap();
 
         if let Codec::Struct(fields) = avro_data_type.codec() {
             assert_eq!(fields.len(), 4);
@@ -3303,7 +3654,7 @@ mod tests {
         let schema: Schema = serde_json::from_str(schema_str).unwrap();
 
         let mut maker = Maker::new(false, false, Tz::default());
-        let avro_data_type = maker.make_data_type(&schema, None, None).unwrap();
+        let avro_data_type = maker.make_data_type(&schema, None, None, None).unwrap();
 
         let Codec::Struct(fields) = avro_data_type.codec() else {
             panic!("Top-level schema is not a struct");
@@ -3327,7 +3678,7 @@ mod tests {
         let reader_schema = Schema::TypeName(TypeName::Primitive(PrimitiveType::String));
         let mut maker = Maker::new(false, false, Tz::default());
         let data_type = maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .expect("resolution should succeed");
         let field = AvroField {
             name: AVRO_ROOT_RECORD_DEFAULT_NAME.to_string(),
@@ -3705,7 +4056,7 @@ mod tests {
         }));
         let mut maker = Maker::new(false, false, Tz::default());
         let dt = maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .unwrap();
         assert_eq!(dt.metadata.get("who"), Some(&"\"reader\"".to_string()));
         if let Codec::List(inner) = dt.codec() {
@@ -3734,7 +4085,7 @@ mod tests {
         }));
         let mut maker = Maker::new(false, false, Tz::default());
         let dt = maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .unwrap();
         if let Codec::List(inner) = dt.codec() {
             assert_eq!(inner.nullability(), Some(Nullability::NullFirst));
@@ -3766,7 +4117,7 @@ mod tests {
         }));
         let mut maker = Maker::new(false, false, Tz::default());
         let dt = maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .unwrap();
         assert!(matches!(dt.codec(), Codec::Fixed(16)));
     }
@@ -3785,7 +4136,7 @@ mod tests {
             },
         }));
         let mut maker = Maker::new(false, false, Default::default());
-        let dt = maker.make_data_type(&schema, None, None).unwrap();
+        let dt = maker.make_data_type(&schema, None, None, None).unwrap();
         assert!(matches!(dt.codec(), Codec::IntervalMonthDayNano));
         assert_eq!(
             dt.codec.data_type(),
@@ -3867,7 +4218,7 @@ mod tests {
         }));
         let mut maker = Maker::new(false, false, Tz::default());
         let dt = maker
-            .make_data_type(&writer, Some(&reader), None)
+            .make_data_type(&writer, Some(&reader), None, None)
             .expect("record resolution");
         let fields = match dt.codec() {
             Codec::Struct(f) => f,
@@ -3948,7 +4299,7 @@ mod tests {
         let reader_schema = Schema::Complex(ComplexType::Record(reader_record));
         let mut maker = Maker::new(false, false, Tz::default());
         let result = maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .expect("record alias resolution should succeed");
         match result.codec {
             Codec::Struct(ref fields) => assert_eq!(fields.len(), 2),
@@ -3980,7 +4331,7 @@ mod tests {
         let reader_schema = Schema::Complex(ComplexType::Enum(reader_enum));
         let mut maker = Maker::new(false, false, Tz::default());
         maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .expect("enum alias resolution should succeed");
     }
 
@@ -4004,7 +4355,317 @@ mod tests {
         let reader_schema = Schema::Complex(ComplexType::Fixed(reader_fixed));
         let mut maker = Maker::new(false, false, Tz::default());
         maker
-            .make_data_type(&writer_schema, Some(&reader_schema), None)
+            .make_data_type(&writer_schema, Some(&reader_schema), None, None)
             .expect("fixed alias resolution should succeed");
+    }
+
+    #[test]
+    fn test_resolve_nested_named_types_match_by_unqualified_name() {
+        // The nested named types are identical except that the namespace each one
+        // inherits comes from a different root, so their full names differ. Avro
+        // schema resolution compares records, enums and fixed types by their
+        // unqualified names, so all three pairs must resolve.
+        let cases = [
+            (
+                r#"{
+                    "type": "record", "name": "B", "namespace": "writer_ns",
+                    "fields": [{
+                        "name": "nested",
+                        "type": {"type": "record", "name": "Bw",
+                                 "fields": [{"name": "x", "type": "int"}]}
+                    }]
+                }"#,
+                r#"{
+                    "type": "record", "name": "B", "namespace": "reader_ns",
+                    "aliases": ["writer_ns.B"],
+                    "fields": [{
+                        "name": "nested",
+                        "type": {"type": "record", "name": "Bw",
+                                 "fields": [{"name": "x", "type": "int"}]}
+                    }]
+                }"#,
+            ),
+            (
+                r#"{
+                    "type": "record", "name": "B", "namespace": "writer_ns",
+                    "fields": [{
+                        "name": "nested",
+                        "type": {"type": "enum", "name": "Sw",
+                                 "symbols": ["A", "B"]}
+                    }]
+                }"#,
+                r#"{
+                    "type": "record", "name": "B", "namespace": "reader_ns",
+                    "aliases": ["writer_ns.B"],
+                    "fields": [{
+                        "name": "nested",
+                        "type": {"type": "enum", "name": "Sw",
+                                 "symbols": ["A", "B"]}
+                    }]
+                }"#,
+            ),
+            (
+                r#"{
+                    "type": "record", "name": "B", "namespace": "writer_ns",
+                    "fields": [{
+                        "name": "nested",
+                        "type": {"type": "fixed", "name": "Fw", "size": 4}
+                    }]
+                }"#,
+                r#"{
+                    "type": "record", "name": "B", "namespace": "reader_ns",
+                    "aliases": ["writer_ns.B"],
+                    "fields": [{
+                        "name": "nested",
+                        "type": {"type": "fixed", "name": "Fw", "size": 4}
+                    }]
+                }"#,
+            ),
+        ];
+        for (writer_json, reader_json) in cases {
+            let writer = mk_schema(writer_json);
+            let reader = mk_schema(reader_json);
+            let mut maker = Maker::new(false, false, Tz::default());
+            let result = maker.make_data_type(&writer, Some(&reader), None, None);
+            assert!(result.is_ok(), "unexpected error: {result:?}");
+        }
+    }
+
+    #[test]
+    fn test_resolve_union_prefers_declared_name_over_writer_alias() {
+        // `Bw` has alias `Old` and the first reader branch `Bar` has the same
+        // alias, so the alias sets intersect. The second reader branch matches
+        // the writer's declared name and must win.
+        let writer = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "ns",
+                "fields": [{
+                    "name": "nested",
+                    "type": {"type": "record", "name": "Bw", "aliases": ["Old"],
+                             "fields": [{"name": "x", "type": "int"}]}
+                }]
+            }"#,
+        );
+        let reader = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "ns",
+                "fields": [{
+                    "name": "nested",
+                    "type": [
+                        {"type": "record", "name": "Bar", "namespace": "ns",
+                         "aliases": ["Old"],
+                         "fields": [{"name": "y", "type": "int", "default": 0}]},
+                        {"type": "record", "name": "Bw",
+                         "fields": [{"name": "x", "type": "int"}]}
+                    ]
+                }]
+            }"#,
+        );
+        let mut maker = Maker::new(false, false, Tz::default());
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .expect("union should resolve");
+        let Codec::Struct(fields) = &dt.codec else {
+            panic!("expected a struct, got {:?}", dt.codec);
+        };
+        let nested = fields
+            .iter()
+            .find(|field| field.name == "nested")
+            .expect("nested field");
+        let Codec::Union(branches, _, _) = &nested.data_type.codec else {
+            panic!("expected a union, got {:?}", nested.data_type.codec);
+        };
+        let Some(ResolutionInfo::Union(union)) = &nested.data_type.resolution else {
+            panic!(
+                "expected a union resolution, got {:?}",
+                nested.data_type.resolution
+            );
+        };
+        let Some(Some((index, _))) = union.writer_to_reader.first() else {
+            panic!("writer branch must be mapped");
+        };
+        assert_eq!(*index, 1, "declared-name branch (index 1) must be selected");
+        let Codec::Struct(selected) = &branches[1].codec else {
+            panic!("expected the declared-name branch to be a struct");
+        };
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "x");
+    }
+
+    #[test]
+    fn test_resolve_record_reference_keeps_reader_defaults() {
+        // The writer defines `X` inside `C` and references it again from `again`.
+        // The reader's alias match adds a defaulted field to `X`, so the second
+        // reference must resolve to the reader's definition too.
+        let writer = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "w",
+                "fields": [
+                    {
+                        "name": "nested",
+                        "type": {"type": "record", "name": "C",
+                                 "fields": [{
+                                     "name": "inner",
+                                     "type": {"type": "record", "name": "X",
+                                              "fields": [{"name": "x", "type": "int"}]}
+                                 }]}
+                    },
+                    {"name": "again", "type": "X"}
+                ]
+            }"#,
+        );
+        let reader = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "r",
+                "aliases": ["w.B"],
+                "fields": [
+                    {
+                        "name": "nested",
+                        "type": {"type": "record", "name": "D", "namespace": "w",
+                                 "aliases": ["w.C"],
+                                 "fields": [{
+                                     "name": "inner",
+                                     "type": {"type": "record", "name": "X",
+                                              "namespace": "w",
+                                              "fields": [
+                                                  {"name": "x", "type": "int"},
+                                                  {"name": "y", "type": "int", "default": 1}
+                                              ]}
+                                 }]}
+                    },
+                    {"name": "again", "type": "w.X"}
+                ]
+            }"#,
+        );
+        let mut maker = Maker::new(false, false, Tz::default());
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .expect("record should resolve");
+        let Codec::Struct(fields) = &dt.codec else {
+            panic!("expected a struct, got {:?}", dt.codec);
+        };
+        let nested = fields
+            .iter()
+            .find(|field| field.name == "nested")
+            .expect("nested field");
+        let Codec::Struct(nested_fields) = &nested.data_type.codec else {
+            panic!("expected a struct, got {:?}", nested.data_type.codec);
+        };
+        let inner = nested_fields
+            .iter()
+            .find(|field| field.name == "inner")
+            .expect("inner field");
+        let Codec::Struct(inner_fields) = &inner.data_type.codec else {
+            panic!("expected a struct, got {:?}", inner.data_type.codec);
+        };
+        assert_eq!(inner_fields.len(), 2);
+        assert_eq!(inner_fields[1].name, "y");
+
+        let again = fields
+            .iter()
+            .find(|field| field.name == "again")
+            .expect("again field");
+        let Codec::Struct(again_fields) = &again.data_type.codec else {
+            panic!("expected a struct, got {:?}", again.data_type.codec);
+        };
+        assert_eq!(again_fields.len(), 2);
+        assert_eq!(again_fields[0].name, "x");
+        assert_eq!(again_fields[1].name, "y");
+    }
+
+    #[test]
+    fn test_resolve_writer_named_type_defined_before_reference() {
+        // The writer defines `X` in field `a` and references it from `C.inner` in
+        // field `b`. The reader moves all three types into namespace `r` and
+        // matches the writer names through aliases.
+        let writer = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "w",
+                "fields": [
+                    {"name": "a", "type": {"type": "record", "name": "X",
+                                           "fields": [{"name": "x", "type": "int"}]}},
+                    {"name": "b", "type": {"type": "record", "name": "C",
+                                           "fields": [{"name": "inner", "type": "X"}]}}
+                ]
+            }"#,
+        );
+        let reader = mk_schema(
+            r#"{
+                "type": "record", "name": "B", "namespace": "r",
+                "aliases": ["w.B"],
+                "fields": [
+                    {"name": "a", "type": {"type": "record", "name": "X",
+                                           "aliases": ["w.X"],
+                                           "fields": [{"name": "x", "type": "int"}]}},
+                    {"name": "b", "type": {"type": "record", "name": "C",
+                                           "aliases": ["w.C"],
+                                           "fields": [{"name": "inner", "type": "X"}]}}
+                ]
+            }"#,
+        );
+        let mut maker = Maker::new(false, false, Tz::default());
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .expect("writer named type must be available to a later reference");
+        let Codec::Struct(fields) = &dt.codec else {
+            panic!("expected a struct, got {:?}", dt.codec);
+        };
+        let b = fields
+            .iter()
+            .find(|field| field.name == "b")
+            .expect("b field");
+        let Codec::Struct(b_fields) = &b.data_type.codec else {
+            panic!("expected a struct, got {:?}", b.data_type.codec);
+        };
+        let inner = b_fields
+            .iter()
+            .find(|field| field.name == "inner")
+            .expect("inner field");
+        let Codec::Struct(inner_fields) = &inner.data_type.codec else {
+            panic!("expected a struct, got {:?}", inner.data_type.codec);
+        };
+        assert_eq!(inner_fields.len(), 1);
+        assert_eq!(inner_fields[0].name, "x");
+    }
+
+    #[test]
+    fn test_resolve_union_prefers_full_name_over_shared_short_name() {
+        // Both reader branches have the short name `Bw`, so matching only on
+        // the unqualified name would map both writer branches to branch 0.
+        // Each writer branch must resolve to the reader branch with its full name.
+        let schema = r#"{
+            "type": "record", "name": "Root", "namespace": "ns",
+            "fields": [{
+                "name": "v",
+                "type": [
+                    {"type": "record", "name": "a.Bw",
+                     "fields": [{"name": "y", "type": "int", "default": 0}]},
+                    {"type": "record", "name": "b.Bw",
+                     "fields": [{"name": "x", "type": "int"}]}
+                ]
+            }]
+        }"#;
+        let writer = mk_schema(schema);
+        let reader = mk_schema(schema);
+        let mut maker = Maker::new(false, false, Tz::default());
+        let dt = maker
+            .make_data_type(&writer, Some(&reader), None, None)
+            .expect("identical schema should resolve");
+        let Codec::Struct(fields) = &dt.codec else {
+            panic!("expected a struct, got {:?}", dt.codec);
+        };
+        let v = fields.iter().find(|field| field.name == "v").expect("v");
+        let Some(ResolutionInfo::Union(union)) = &v.data_type.resolution else {
+            panic!(
+                "expected a union resolution, got {:?}",
+                v.data_type.resolution
+            );
+        };
+        let indices: Vec<Option<usize>> = union
+            .writer_to_reader
+            .iter()
+            .map(|mapping| mapping.as_ref().map(|(index, _)| *index))
+            .collect();
+        assert_eq!(indices, vec![Some(0), Some(1)]);
     }
 }
