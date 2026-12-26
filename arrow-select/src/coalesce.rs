@@ -256,11 +256,7 @@ impl BatchCoalescer {
             .fields()
             .iter()
             .any(|field| matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView));
-        let in_progress_arrays = schema
-            .fields()
-            .iter()
-            .map(|field| create_in_progress_array(field.data_type(), target_batch_size))
-            .collect::<Vec<_>>();
+        let in_progress_arrays = create_in_progress_arrays(&schema, target_batch_size);
         let supports_dense_indexed_copy = in_progress_arrays
             .iter()
             .all(|array| array.supports_dense_indexed_copy());
@@ -501,12 +497,16 @@ impl BatchCoalescer {
                 sliced = indices.slice(offset, take_n);
                 &sliced
             };
-            for (in_progress, column) in self.in_progress_arrays.iter_mut().zip(columns) {
-                // SAFETY: `push_batch_with_indices` validated every index against
-                // `batch.num_rows()`, which equals `column.len()`, and slicing the
-                // validated indices preserves both bounds and validity.
-                unsafe { in_progress.copy_rows_by_indices(column, chunk)? };
-            }
+            self.in_progress_arrays
+                .iter_mut()
+                .zip(columns)
+                .try_for_each(|(in_progress, column)| {
+                    // SAFETY: `push_batch_with_indices` validated every index against
+                    // `batch.num_rows()`, which equals `column.len()`, and slicing the
+                    // validated indices preserves both bounds and validity.
+                    unsafe { in_progress.copy_rows_by_indices(column, chunk) }
+                })
+                .inspect_err(|_| self.discard_buffered_rows())?;
             self.buffered_rows += take_n;
             offset += take_n;
             if self.buffered_rows >= self.target_batch_size {
@@ -763,9 +763,10 @@ impl BatchCoalescer {
             debug_assert!(remaining_rows > 0);
 
             // Copy remaining_rows from each array
-            for in_progress in &mut self.in_progress_arrays {
-                in_progress.copy_rows(offset, remaining_rows)?;
-            }
+            self.in_progress_arrays
+                .iter_mut()
+                .try_for_each(|in_progress| in_progress.copy_rows(offset, remaining_rows))
+                .inspect_err(|_| self.discard_buffered_rows())?;
 
             self.buffered_rows += remaining_rows;
             offset += remaining_rows;
@@ -777,9 +778,10 @@ impl BatchCoalescer {
         // Add any the remaining rows to the buffer
         self.buffered_rows += num_rows;
         if num_rows > 0 {
-            for in_progress in &mut self.in_progress_arrays {
-                in_progress.copy_rows(offset, num_rows)?;
-            }
+            self.in_progress_arrays
+                .iter_mut()
+                .try_for_each(|in_progress| in_progress.copy_rows(offset, num_rows))
+                .inspect_err(|_| self.discard_buffered_rows())?;
         }
 
         // If we have reached the target batch size, finalize the buffered batch
@@ -807,6 +809,12 @@ impl BatchCoalescer {
     /// we want to finalize the last batch of rows.
     ///
     /// See [`Self::next_completed_batch()`] for the completed batches.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a column cannot hold its rows together. The buffered rows are then
+    /// lost, as they are when a push fails after copying rows. Completed batches are
+    /// kept.
     pub fn finish_buffered_batch(&mut self) -> Result<(), ArrowError> {
         if self.buffered_rows == 0 {
             return Ok(());
@@ -823,7 +831,8 @@ impl BatchCoalescer {
                     ))
                 })
             })
-            .collect::<Result<Vec<_>, ArrowError>>()?;
+            .collect::<Result<Vec<_>, ArrowError>>()
+            .inspect_err(|_| self.discard_buffered_rows())?;
 
         for (array, field) in new_arrays.iter().zip(self.schema.fields().iter()) {
             debug_assert_eq!(array.data_type(), field.data_type());
@@ -873,6 +882,13 @@ impl BatchCoalescer {
 }
 
 impl BatchCoalescer {
+    /// After an error in one column, the others can hold more or fewer rows than
+    /// `buffered_rows`, so all of them start again
+    fn discard_buffered_rows(&mut self) {
+        self.in_progress_arrays = create_in_progress_arrays(&self.schema, self.target_batch_size);
+        self.buffered_rows = 0;
+    }
+
     fn filter_predicate_for_batch(
         batch: &RecordBatch,
         mut filter_builder: FilterBuilder,
@@ -937,9 +953,13 @@ impl BatchCoalescer {
 
         let (_schema, arrays, _num_rows) = batch.into_parts();
 
-        for (in_progress, array) in self.in_progress_arrays.iter_mut().zip(arrays) {
-            in_progress.copy_rows_by_filter_from(array, predicate)?;
-        }
+        self.in_progress_arrays
+            .iter_mut()
+            .zip(arrays)
+            .try_for_each(|(in_progress, array)| {
+                in_progress.copy_rows_by_filter_from(array, predicate)
+            })
+            .inspect_err(|_| self.discard_buffered_rows())?;
 
         self.buffered_rows += selected_count;
         if self.buffered_rows >= self.target_batch_size {
@@ -948,6 +968,17 @@ impl BatchCoalescer {
 
         Ok(())
     }
+}
+
+fn create_in_progress_arrays(
+    schema: &SchemaRef,
+    batch_size: usize,
+) -> Vec<Box<dyn InProgressArray>> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| create_in_progress_array(field.data_type(), batch_size))
+        .collect()
 }
 
 /// Return a new `InProgressArray` for the given data type
@@ -1115,7 +1146,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int32Type, UInt8Type};
     use arrow_array::{
-        BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
+        BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, Int8Array, Int32Array, Int64Array,
         RecordBatchOptions, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array,
         UInt32Array, UInt64Array, make_array, record_batch,
     };
@@ -3650,5 +3681,91 @@ mod tests {
         let output = coalescer.next_completed_batch().expect("one batch");
         assert_eq!(output.num_rows(), 500);
         assert!(coalescer.next_completed_batch().is_none());
+    }
+
+    /// Completed batches survive a failed push or finish, and later rows are coalesced as usual
+    fn assert_only_buffered_rows_were_lost(mut coalescer: BatchCoalescer, completed: RecordBatch) {
+        assert_eq!(coalescer.get_buffered_rows(), 0);
+        assert_eq!(coalescer.next_completed_batch().as_ref(), Some(&completed));
+        coalescer.push_batch(completed.clone()).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+        assert_eq!(coalescer.next_completed_batch(), Some(completed));
+        assert!(coalescer.is_empty());
+    }
+
+    #[test]
+    fn test_failed_finish_discards_buffered_rows() {
+        // a dictionary of different strings between two other columns
+        let numbered_rows = |numbers: Range<i32>| {
+            let keys = Int8Array::from_iter_values(0..numbers.len() as i8);
+            let values = StringArray::from_iter_values(numbers.clone().map(|n| n.to_string()));
+            let dictionary: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::new(values)));
+            let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(numbers));
+            RecordBatch::try_from_iter([("a", Arc::clone(&ids)), ("d", dictionary), ("b", ids)])
+                .unwrap()
+        };
+        let completed = numbered_rows(0..100);
+        let mut coalescer = BatchCoalescer::new(completed.schema(), 150);
+        coalescer.push_batch(completed.clone()).unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+
+        // 150 different values do not fit Int8 keys
+        coalescer.push_batch(numbered_rows(100..200)).unwrap();
+        let error = coalescer.push_batch(numbered_rows(200..300)).unwrap_err();
+        assert!(error.to_string().contains("column 'd'"), "{error}");
+        assert_only_buffered_rows_were_lost(coalescer, completed);
+    }
+
+    #[derive(Debug)]
+    struct FailingInProgressArray;
+
+    impl InProgressArray for FailingInProgressArray {
+        fn set_source(&mut self, _source: Option<ArrayRef>) {}
+
+        fn copy_rows(&mut self, _offset: usize, _len: usize) -> Result<(), ArrowError> {
+            Err(ArrowError::OffsetOverflowError(0))
+        }
+
+        fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
+            unreachable!()
+        }
+
+        fn size(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn test_failed_copy_discards_buffered_rows() {
+        type Push = fn(&mut BatchCoalescer, RecordBatch) -> Result<(), ArrowError>;
+        let push_batch: Push = |coalescer, batch| coalescer.push_batch(batch);
+        let push_filtered: Push = |coalescer, batch| {
+            let filter = BooleanArray::from_iter((0..100).map(|row| Some(row < 2)));
+            coalescer.push_batch_with_filter(batch, &filter)
+        };
+        let push_indexed: Push = |coalescer, batch| {
+            coalescer.push_batch_with_indices(batch, &UInt32Array::from(vec![0, 1]))
+        };
+
+        let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..100));
+        let batch =
+            RecordBatch::try_from_iter(["a", "b", "c"].map(|name| (name, Arc::clone(&ids))))
+                .unwrap();
+        for (target_batch_size, push) in [
+            (150, push_batch), // completes the current output batch
+            (1000, push_batch),
+            (1000, push_filtered),
+            (1000, push_indexed),
+        ] {
+            let mut coalescer = BatchCoalescer::new(batch.schema(), target_batch_size);
+            coalescer.push_batch(batch.clone()).unwrap();
+            coalescer.finish_buffered_batch().unwrap();
+            coalescer.push_batch(batch.clone()).unwrap();
+            coalescer.in_progress_arrays[1] = Box::new(FailingInProgressArray);
+
+            let error = push(&mut coalescer, batch.clone()).unwrap_err();
+            assert!(matches!(error, ArrowError::OffsetOverflowError(_)));
+            assert_only_buffered_rows_were_lost(coalescer, batch.clone());
+        }
     }
 }
