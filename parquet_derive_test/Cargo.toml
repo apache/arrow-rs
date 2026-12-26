@@ -18,6 +18,7 @@ rust-version = { workspace = true }
 parquet = { workspace = true }
 parquet_derive = { path = "../parquet_derive", default-features = false }
 chrono = { workspace = true }
+jiff = { version = "1.0" }
 uuid = { version = "1", features = ["v4"] }
 
 [package.metadata.docs.rs]
