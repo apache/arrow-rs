@@ -362,26 +362,6 @@ pub(crate) fn unpack_dictionary<K: ArrowDictionaryKeyType>(
     take(cast_dict_values.as_ref(), array.keys(), None)
 }
 
-/// Pack a data type into a dictionary array passing the values through a primitive array
-pub(crate) fn pack_array_to_dictionary_via_primitive<K: ArrowDictionaryKeyType>(
-    array: &dyn Array,
-    primitive_type: DataType,
-    dict_value_type: &DataType,
-    cast_options: &CastOptions,
-) -> Result<ArrayRef, ArrowError> {
-    let primitive = cast_with_options(array, &primitive_type, cast_options)?;
-    let dict = cast_with_options(
-        primitive.as_ref(),
-        &DataType::Dictionary(Box::new(K::DATA_TYPE), Box::new(primitive_type)),
-        cast_options,
-    )?;
-    cast_with_options(
-        dict.as_ref(),
-        &DataType::Dictionary(Box::new(K::DATA_TYPE), Box::new(dict_value_type.clone())),
-        cast_options,
-    )
-}
-
 /// Attempts to encode an array into an `ArrayDictionary` with index
 /// type K and value (dictionary) type value_type
 ///
@@ -393,82 +373,14 @@ pub(crate) fn cast_to_dictionary<K: ArrowDictionaryKeyType>(
 ) -> Result<ArrayRef, ArrowError> {
     use DataType::*;
 
-    match *dict_value_type {
-        Int8 => pack_numeric_to_dictionary::<K, Int8Type>(array, dict_value_type, cast_options),
-        Int16 => pack_numeric_to_dictionary::<K, Int16Type>(array, dict_value_type, cast_options),
-        Int32 => pack_numeric_to_dictionary::<K, Int32Type>(array, dict_value_type, cast_options),
-        Int64 => pack_numeric_to_dictionary::<K, Int64Type>(array, dict_value_type, cast_options),
-        UInt8 => pack_numeric_to_dictionary::<K, UInt8Type>(array, dict_value_type, cast_options),
-        UInt16 => pack_numeric_to_dictionary::<K, UInt16Type>(array, dict_value_type, cast_options),
-        UInt32 => pack_numeric_to_dictionary::<K, UInt32Type>(array, dict_value_type, cast_options),
-        UInt64 => pack_numeric_to_dictionary::<K, UInt64Type>(array, dict_value_type, cast_options),
-        Decimal32(p, s) => pack_decimal_to_dictionary::<K, Decimal32Type>(
-            array,
-            dict_value_type,
-            p,
-            s,
-            cast_options,
-        ),
-        Decimal64(p, s) => pack_decimal_to_dictionary::<K, Decimal64Type>(
-            array,
-            dict_value_type,
-            p,
-            s,
-            cast_options,
-        ),
-        Decimal128(p, s) => pack_decimal_to_dictionary::<K, Decimal128Type>(
-            array,
-            dict_value_type,
-            p,
-            s,
-            cast_options,
-        ),
-        Decimal256(p, s) => pack_decimal_to_dictionary::<K, Decimal256Type>(
-            array,
-            dict_value_type,
-            p,
-            s,
-            cast_options,
-        ),
-        Float16 => {
-            pack_numeric_to_dictionary::<K, Float16Type>(array, dict_value_type, cast_options)
-        }
-        Float32 => {
-            pack_numeric_to_dictionary::<K, Float32Type>(array, dict_value_type, cast_options)
-        }
-        Float64 => {
-            pack_numeric_to_dictionary::<K, Float64Type>(array, dict_value_type, cast_options)
-        }
-        Date32 => pack_array_to_dictionary_via_primitive::<K>(
-            array,
-            DataType::Int32,
-            dict_value_type,
-            cast_options,
-        ),
-        Date64 => pack_array_to_dictionary_via_primitive::<K>(
-            array,
-            DataType::Int64,
-            dict_value_type,
-            cast_options,
-        ),
-        Time32(_) => pack_array_to_dictionary_via_primitive::<K>(
-            array,
-            DataType::Int32,
-            dict_value_type,
-            cast_options,
-        ),
-        Time64(_) => pack_array_to_dictionary_via_primitive::<K>(
-            array,
-            DataType::Int64,
-            dict_value_type,
-            cast_options,
-        ),
-        Timestamp(_, _) => pack_array_to_dictionary_via_primitive::<K>(
-            array,
-            DataType::Int64,
-            dict_value_type,
-            cast_options,
-        ),
+    macro_rules! pack_primitive_helper {
+        ($t:ty) => {
+            pack_primitive_to_dictionary::<K, $t>(array, dict_value_type, cast_options)
+        };
+    }
+
+    downcast_primitive! {
+        dict_value_type => (pack_primitive_helper),
         Utf8 => {
             // If the input is a view type, we can avoid casting (thus copying) the data
             if array.data_type() == &DataType::Utf8View {
@@ -524,7 +436,7 @@ pub(crate) fn cast_to_dictionary<K: ArrowDictionaryKeyType>(
             )
         }
         FixedSizeBinary(byte_size) => {
-            pack_byte_to_fixed_size_dictionary::<K>(array, cast_options, byte_size)
+            pack_byte_to_fixed_size_dictionary::<K>(array, cast_options, *byte_size)
         }
         Struct(_) => pack_struct_to_dictionary::<K>(array, dict_value_type, cast_options),
         _ => Err(ArrowError::InvalidArgumentError(format!(
@@ -573,7 +485,7 @@ fn pack_struct_to_dictionary<K: ArrowDictionaryKeyType>(
 
 // Packs the data from the primitive array of type <V> to a
 // DictionaryArray with keys of type K and values of value_type V
-pub(crate) fn pack_numeric_to_dictionary<K, V>(
+pub(crate) fn pack_primitive_to_dictionary<K, V>(
     array: &dyn Array,
     dict_value_type: &DataType,
     cast_options: &CastOptions,
@@ -586,9 +498,12 @@ where
     let cast_values = cast_with_options(array, dict_value_type, cast_options)?;
     let values = cast_values.as_primitive::<V>();
 
-    let mut b = PrimitiveDictionaryBuilder::<K, V>::with_capacity(values.len(), values.len());
+    let mut b = PrimitiveDictionaryBuilder::<K, V>::new_from_empty_builders(
+        PrimitiveBuilder::with_capacity(values.len()),
+        // Preserve decimal precision/scale or timestamp timezone
+        PrimitiveBuilder::with_capacity(values.len()).with_data_type(dict_value_type.clone()),
+    );
 
-    // copy each element one at a time
     for i in 0..values.len() {
         if values.is_null(i) {
             b.append_null();
@@ -597,27 +512,6 @@ where
         }
     }
     Ok(Arc::new(b.finish()))
-}
-
-pub(crate) fn pack_decimal_to_dictionary<K, D>(
-    array: &dyn Array,
-    dict_value_type: &DataType,
-    precision: u8,
-    scale: i8,
-    cast_options: &CastOptions,
-) -> Result<ArrayRef, ArrowError>
-where
-    K: ArrowDictionaryKeyType,
-    D: DecimalType + ArrowPrimitiveType,
-{
-    let dict = pack_numeric_to_dictionary::<K, D>(array, dict_value_type, cast_options)?;
-    let dict = dict.as_dictionary::<K>();
-    let value = dict
-        .values()
-        .as_primitive::<D>()
-        .clone()
-        .with_precision_and_scale(precision, scale)?;
-    Ok(Arc::new(dict.with_values(Arc::new(value))))
 }
 
 pub(crate) fn string_view_to_dictionary<K, O: OffsetSizeTrait>(
