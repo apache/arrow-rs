@@ -75,8 +75,7 @@ def validate_fork_ci(workflows, ci):
     assert bridge[True]["workflow_run"] == {"workflows": ["CI"], "types": ["completed"]}, "Bridge must follow CI"
     assert bridge["permissions"] == {"actions": "read", "checks": "write", "pull-requests": "read"}, "Unexpected bridge permissions"
     steps = bridge["jobs"]["bridge"]["steps"]
-    assert len(steps) == 1 and steps[0]["uses"].startswith("actions/github-script@"), "Bridge must not check out or execute PR code"
-    assert "${{" not in steps[0]["with"]["script"], "Do not interpolate untrusted values into JavaScript"
+    assert len(steps) == 1 and steps[0]["uses"].startswith("apache/infrastructure-actions/fork-ci@"), "Bridge must not check out or execute PR code"
 
 
 def validate_cache_refresh(ci, suite, workflow):
