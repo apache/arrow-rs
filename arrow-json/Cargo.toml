@@ -35,7 +35,7 @@ serde_core = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 chrono = { workspace = true }
 lexical-core = { workspace = true }
-memchr = "2.7.4"
+memchr = { workspace = true, default-features = true }
 simdutf8 = { workspace = true }
 ryu = { workspace = true, default-features = true }
 itoa = "1.0"

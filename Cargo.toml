@@ -108,6 +108,7 @@ lexical-core = { version = "1.0", default-features = false }
 
 jiff = { version = "1.0", default-features = false }
 
+memchr = { version = "2.7.4", default-features = false }
 memmap2 = { version = "0.9.3", default-features = false }
 num-bigint = { version = "0.5.0", default-features = false }
 num-integer = { version = "0.1.46", default-features = false }
