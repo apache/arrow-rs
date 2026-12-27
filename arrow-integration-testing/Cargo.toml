@@ -20,7 +20,7 @@ crate-type = ["lib", "cdylib"]
 logging = ["tracing-subscriber"]
 
 [dependencies]
-arrow = { path = "../arrow", default-features = false, features = ["test_utils", "ipc", "ipc_compression", "json", "ffi"] }
+arrow = { workspace = true, features = ["test_utils", "ipc", "ipc_compression", "json", "ffi"] }
 arrow-flight = { path = "../arrow-flight", default-features = false }
 arrow-integration-test = { path = "../arrow-integration-test", default-features = false }
 clap = { workspace = true, features = ["std", "derive", "help", "error-context", "usage"] }
@@ -33,7 +33,7 @@ tracing-subscriber = { workspace = true, features = ["fmt"], optional = true }
 flate2 = { workspace = true, features = ["rust_backend"] }
 
 [dev-dependencies]
-arrow-buffer = { path = "../arrow-buffer", default-features = false }
+arrow-buffer = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
