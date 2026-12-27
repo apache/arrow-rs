@@ -10,8 +10,8 @@ use crate::type_conversion::{
     primitive_conversion_single_value,
 };
 use arrow::array::{
-    Array, ArrayRef, AsArray, StructArray, StructArrayAssembler, downcast_dictionary_array,
-    downcast_run_array, new_null_array,
+    Array, ArrayRef, AsArray, BinaryViewArray, StructArray, StructArrayAssembler,
+    downcast_dictionary_array, downcast_run_array, new_null_array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::cast;
@@ -57,6 +57,29 @@ pub(crate) fn binary_array_value(array: &dyn Array, index: usize) -> Option<&[u8
             _ => unreachable!(),
         },
         _ => None,
+    }
+}
+
+/// A binary-like column that downcasts `BinaryView` once and resolves other types per row.
+pub(crate) enum BinaryColumn<'a> {
+    View(&'a BinaryViewArray),
+    Other(&'a dyn Array),
+}
+
+impl<'a> BinaryColumn<'a> {
+    pub(crate) fn new(array: &'a dyn Array) -> Self {
+        match array.as_binary_view_opt() {
+            Some(array) => Self::View(array),
+            None => Self::Other(array),
+        }
+    }
+
+    /// The bytes of row `index`, or `None` if the row is null or the column is not binary-like.
+    pub(crate) fn value(&self, index: usize) -> Option<&'a [u8]> {
+        match self {
+            Self::View(array) => array.is_valid(index).then(|| array.value(index)),
+            Self::Other(array) => binary_array_value(*array, index),
+        }
     }
 }
 
@@ -368,10 +391,7 @@ impl VariantArray {
     /// Use `try_value` if you need to handle conversion errors gracefully.
     ///
     /// # Panics
-    /// Panics if
-    /// * the index is out of bounds,
-    /// * the `metadata`/`value` bytes of the row are invalid, which includes reading a null row, or
-    /// * both `value` and `typed_value` are non-null for a non-struct `typed_value`.
+    /// Panics if [`VariantArray::try_value`] would error.
     pub fn value(&self, index: usize) -> Variant<'_, '_> {
         self.try_value(index)
             .unwrap_or_else(|err| panic!("VariantArray::value({index}) failed: {err}"))
@@ -388,6 +408,25 @@ impl VariantArray {
     /// - the index is out of bounds
     /// - the data in `typed_value` cannot be interpreted as a valid `Variant`
     /// - both `value` and `typed_value` are non-null for a non-struct `typed_value`
+    /// - `typed_value` is a non-null struct or list for the row, even when the data is valid
+    ///   (see below)
+    ///
+    /// # Shredded structs and lists
+    ///
+    /// Rows with a non-null struct or list `typed_value` return an error
+    /// because the returned [`Variant`] borrows its bytes from this array.
+    ///
+    /// [`Variant::Object`] and [`Variant::List`] are implemented as views over
+    /// a contiguous section of bytes, but a shredded struct or list has no
+    /// variant-encoded bytes (its values are stored as Arrow arrays). Given
+    /// the current implementation of [`Variant`], reading such a row would
+    /// require encoding the row back into variant-formatted bytes, and there
+    /// is nowhere to put those bytes. Note that a `typed_value` with primitive
+    /// values does not have the same problem, because the [`Variant`] holds
+    /// those values inline or borrows a string or binary slice directly.
+    ///
+    /// To read these rows, call [`unshred_variant`](crate::unshred_variant())
+    /// once and read from the result.
     ///
     /// # Panics
     ///
@@ -1274,7 +1313,10 @@ impl ShreddedVariantFieldArray {
 
 #[cfg(test)]
 mod test {
-    use crate::{GetOptions, VariantArrayBuilder, json_to_variant, variant_get, variant_to_json};
+    use crate::{
+        GetOptions, VariantArrayBuilder, json_to_variant, shred_variant, variant_get,
+        variant_to_json,
+    };
     use std::str::FromStr;
 
     use super::*;
@@ -1853,9 +1895,6 @@ mod test {
     );
     #[test]
     fn try_value_errors_on_unimplemented_typed_value_type() {
-        use crate::{json_to_variant, shred_variant};
-        use arrow::array::StringArray;
-
         let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"qty": 3}"#]));
         let variant = json_to_variant(&json).unwrap();
         let shred_type = DataType::Struct(vec![Field::new("qty", DataType::Int64, true)].into());

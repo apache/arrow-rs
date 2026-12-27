@@ -40,6 +40,26 @@ pub(crate) fn int_size(v: usize) -> OffsetSizeBytes {
     }
 }
 
+#[inline(always)]
+fn append_packed_u32<const SIZE: u8>(dest: &mut [u8], value: usize) -> &mut [u8] {
+    let (head, tail) = dest.split_at_mut(SIZE as usize);
+    head.copy_from_slice(&value.to_le_bytes()[..SIZE as usize]);
+    tail
+}
+
+#[inline(always)]
+fn write_offsets<const SIZE: u8>(
+    mut dst: &mut [u8],
+    offsets: impl Iterator<Item = usize>,
+    data_size: usize,
+) {
+    for offset in offsets {
+        dst = append_packed_u32::<SIZE>(dst, offset);
+    }
+    dst = append_packed_u32::<SIZE>(dst, data_size);
+    debug_assert!(dst.is_empty());
+}
+
 const ONE_TOP_LEVEL_VALUE_MSG: &str =
     "VariantBuilder already contains a top-level variant value; only one is allowed";
 const EMPTY_BUILDER_MSG: &str =
@@ -434,6 +454,20 @@ impl<'a, S: BuilderSpecificState> ParentState<'a, S> {
             builder_state,
             finished: false,
         }
+    }
+
+    /// Makes room for a `header_size` byte header in front of the value being built.
+    ///
+    /// The header size is only known once all the child values are written, so this shifts them
+    /// right by `header_size` bytes and returns the gap for the caller to fill in.
+    #[inline(always)]
+    fn insert_header(&mut self, header_size: usize) -> &mut [u8] {
+        let start = self.saved_value_builder_offset;
+        let buffer = self.value_builder.inner_mut();
+        let end = buffer.len();
+        buffer.resize(end + header_size, 0);
+        buffer.copy_within(start..end, start + header_size);
+        &mut buffer[start..start + header_size]
     }
 
     /// Marks the insertion as having succeeded and invokes
@@ -990,6 +1024,18 @@ pub trait VariantBuilderExt {
     /// Appends a new variant value to this builder. See e.g. [`VariantBuilder::append_value`].
     fn append_value<'m, 'v>(&mut self, value: impl Into<Variant<'m, 'v>>);
 
+    /// Appends a new variant value, returning an error if it cannot be appended.
+    ///
+    /// The default delegates to [`Self::append_value`]. Implementations whose append operation
+    /// can fail should override this method to return the error instead of panicking.
+    fn try_append_value<'m, 'v>(
+        &mut self,
+        value: impl Into<Variant<'m, 'v>>,
+    ) -> Result<(), ArrowError> {
+        self.append_value(value);
+        Ok(())
+    }
+
     /// Creates a nested list builder. See e.g. [`VariantBuilder::new_list`]. Panics if the nested
     /// builder cannot be created, see e.g. [`ObjectBuilder::new_list`].
     fn new_list(&mut self) -> ListBuilder<'_, Self::State<'_>> {
@@ -1024,6 +1070,13 @@ impl VariantBuilderExt for VariantBuilder {
     }
     fn append_value<'m, 'v>(&mut self, value: impl Into<Variant<'m, 'v>>) {
         self.append_value(value);
+    }
+
+    fn try_append_value<'m, 'v>(
+        &mut self,
+        value: impl Into<Variant<'m, 'v>>,
+    ) -> Result<(), ArrowError> {
+        self.try_append_value(value)
     }
 
     fn try_new_list(&mut self) -> Result<ListBuilder<'_, Self::State<'_>>, ArrowError> {

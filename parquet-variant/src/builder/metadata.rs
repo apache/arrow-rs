@@ -2,10 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 use arrow_schema::ArrowError;
-use indexmap::IndexSet;
+use indexmap::{
+    IndexMap,
+    map::{RawEntryApiV1, raw_entry_v1::RawEntryMut},
+};
 
 use crate::{VARIANT_SPEC_VERSION, VariantMetadata, int_size};
 
@@ -29,6 +34,13 @@ pub trait MetadataBuilder: std::fmt::Debug {
     /// Retrieves the field name for a given field id, which must be less than
     /// [`Self::num_field_names`]. Panics if the field id is out of bounds.
     fn field_name(&self, field_id: usize) -> &str;
+
+    /// Compares the field names of two field ids, which must be less than
+    /// [`Self::num_field_names`]. Panics if a field id is out of bounds.
+    fn cmp_field_names(&self, field_a_id: u32, field_b_id: u32) -> Ordering {
+        self.field_name(field_a_id as _)
+            .cmp(self.field_name(field_b_id as _))
+    }
 
     /// Returns the number of field names stored in this metadata builder. Any number less than this
     /// is a valid field id. The builder can be reverted back to this size later on (discarding any
@@ -60,6 +72,11 @@ impl MetadataBuilder for WritableMetadataBuilder {
     }
 }
 
+// Hashing the entire dictionary into `known_field_names` costs roughly 4-5 full linear scans
+// (`metadata.len()` entries each). Spend up to this many full scans before switching to
+// incremental caching.
+const MAX_FULL_SCANS_BEFORE_CACHING: usize = 4;
+
 /// A metadata builder that cannot register new field names, and merely returns the field id
 /// associated with a known field name. This is useful for variant unshredding operations, where the
 /// metadata column is fixed and -- per variant shredding spec -- already contains all field names
@@ -75,7 +92,11 @@ pub struct ReadOnlyMetadataBuilder<'m> {
     // for a given field name is expensive -- O(n) for a large and unsorted metadata dictionary.
     // Field names borrowed from a sorted `metadata` bypass this cache; see
     // `VariantMetadata::borrowed_field_id`.
-    known_field_names: HashMap<&'m str, u32>,
+    known_field_names: HashMap<&'m [u8], u32>,
+    // For sparse projections, a few linear scans cost less than hashing the dictionary.
+    scan_budget: usize,
+    // Once the budget runs out, all entries before next_id are cached.
+    next_id: usize,
 }
 
 impl<'m> ReadOnlyMetadataBuilder<'m> {
@@ -84,7 +105,37 @@ impl<'m> ReadOnlyMetadataBuilder<'m> {
         Self {
             metadata,
             known_field_names: HashMap::new(),
+            scan_budget: metadata.len().saturating_mul(MAX_FULL_SCANS_BEFORE_CACHING),
+            next_id: 0,
         }
+    }
+
+    fn find_and_cache(&mut self, name: &[u8]) -> Result<Option<u32>, ArrowError> {
+        let view = self.metadata.view();
+        // Budget exhausted: scan forward from `next_id`, caching every entry we pass so each
+        // entry is visited at most once from here on.
+        if !view.is_sorted() && self.scan_budget == 0 {
+            for id in self.next_id..view.len() {
+                let key = view.entry(id)?;
+                self.next_id = id + 1;
+                // Unsorted dictionaries can contain duplicates. Keep the first id.
+                self.known_field_names.entry(key).or_insert(id as u32);
+                if key == name {
+                    return Ok(Some(id as u32));
+                }
+            }
+            return Ok(None);
+        }
+
+        let found = view.find(name)?;
+        if !view.is_sorted() {
+            let visited = found.map_or(view.len(), |id| id as usize + 1);
+            self.scan_budget = self.scan_budget.saturating_sub(visited);
+        }
+        if let Some(id) = found {
+            self.known_field_names.insert(view.entry(id as usize)?, id);
+        }
+        Ok(found)
     }
 }
 
@@ -101,21 +152,30 @@ impl MetadataBuilder for ReadOnlyMetadataBuilder<'_> {
             return Ok(field_id);
         }
 
-        if let Some(field_id) = self.known_field_names.get(field_name) {
+        let name = field_name.as_bytes();
+        if let Some(field_id) = self.known_field_names.get(name) {
             return Ok(*field_id);
         }
 
-        let Some((field_id, field_name)) = self.metadata.get_entry(field_name) else {
-            return Err(ArrowError::InvalidArgumentError(format!(
+        self.find_and_cache(name)?.ok_or_else(|| {
+            ArrowError::InvalidArgumentError(format!(
                 "Field name '{field_name}' not found in metadata dictionary"
-            )));
-        };
-
-        self.known_field_names.insert(field_name, field_id);
-        Ok(field_id)
+            ))
+        })
     }
     fn field_name(&self, field_id: usize) -> &str {
         &self.metadata[field_id]
+    }
+    /// Compares the field names of two field ids, which must be less than
+    /// [`Self::num_field_names`]. Panics if a field id is out of bounds.
+    fn cmp_field_names(&self, field_a_id: u32, field_b_id: u32) -> Ordering {
+        let view = self.metadata.view();
+        let name = |id: u32| {
+            view.entry(id as _)
+                .expect("Invalid metadata dictionary entry")
+        };
+        // Byte order is `str` order, so the comparison needs no UTF-8 validation.
+        name(field_a_id).cmp(name(field_b_id))
     }
     fn num_field_names(&self) -> usize {
         self.metadata.len()
@@ -138,7 +198,9 @@ impl MetadataBuilder for ReadOnlyMetadataBuilder<'_> {
 /// [`VariantBuilder`]: crate::VariantBuilder
 #[derive(Default, Debug)]
 pub struct WritableMetadataBuilder {
-    pub(crate) field_names: IndexSet<String>,
+    // We use IndexMap as a set because its raw entry API lets us reuse the
+    // lookup hash on a miss and get the insertion index as the field ID.
+    pub(crate) field_names: IndexMap<String, ()>,
 
     pub(crate) is_sorted: bool,
 
@@ -149,9 +211,15 @@ pub struct WritableMetadataBuilder {
 impl WritableMetadataBuilder {
     /// Upsert field name to dictionary, return its ID
     pub fn upsert_field_name(&mut self, field_name: &str) -> u32 {
-        let (id, new_entry) = self.field_names.insert_full(field_name.to_string());
+        let hash = self.field_names.hasher().hash_one(field_name);
+        let entry = self
+            .field_names
+            .raw_entry_mut_v1()
+            .from_key_hashed_nocheck(hash, field_name);
+        let id = entry.index();
 
-        if new_entry {
+        if let RawEntryMut::Vacant(entry) = entry {
+            entry.insert_hashed_nocheck(hash, field_name.to_string(), ());
             let n = self.num_field_names();
 
             // Dictionary sort order tracking:
@@ -159,7 +227,7 @@ impl WritableMetadataBuilder {
             // - A single-entry dictionary is trivially sorted
             // - Otherwise, an already-sorted dictionary becomes unsorted if the new entry breaks order
             self.is_sorted =
-                n == 1 || self.is_sorted && (self.field_names[n - 2] < self.field_names[n - 1]);
+                n == 1 || self.is_sorted && (self.field_name(n - 2) < self.field_name(n - 1));
         }
 
         id as u32
@@ -184,11 +252,11 @@ impl WritableMetadataBuilder {
     }
 
     fn field_name(&self, i: usize) -> &str {
-        &self.field_names[i]
+        self.field_names.get_index(i).unwrap().0
     }
 
     fn metadata_size(&self) -> usize {
-        self.field_names.iter().map(|k| k.len()).sum()
+        self.field_names.keys().map(|k| k.len()).sum()
     }
 
     /// Finalizes the metadata dictionary and appends its serialized bytes to the underlying buffer,
@@ -223,7 +291,7 @@ impl WritableMetadataBuilder {
 
         // Write offsets
         let mut cur_offset = 0;
-        for key in &field_names {
+        for key in field_names.keys() {
             write_offset(metadata_buffer, cur_offset, offset_size);
             cur_offset += key.len();
         }
@@ -231,7 +299,7 @@ impl WritableMetadataBuilder {
         write_offset(metadata_buffer, cur_offset, offset_size);
 
         // Write string data
-        for key in field_names {
+        for (key, ()) in field_names {
             metadata_buffer.extend_from_slice(key.as_bytes());
         }
 
@@ -271,10 +339,31 @@ mod test {
     use crate::{
         ParentState, ValueBuilder, VariantMetadata,
         builder::{
-            metadata::{ReadOnlyMetadataBuilder, WritableMetadataBuilder},
+            metadata::{MetadataBuilder, ReadOnlyMetadataBuilder, WritableMetadataBuilder},
             object::ObjectBuilder,
         },
     };
+
+    #[test]
+    fn test_metadata_builder_upsert_field_name() {
+        let mut builder = WritableMetadataBuilder::default();
+        for (names, sorted) in [
+            (["", "apple", "banana"], true),
+            (["banana", "", "apple"], false),
+        ] {
+            for (id, name) in names.iter().enumerate() {
+                assert_eq!(builder.upsert_field_name(name), id as u32);
+            }
+            for (id, name) in names.iter().enumerate().rev() {
+                assert_eq!(builder.upsert_field_name(name), id as u32);
+            }
+            let start = builder.offset();
+            let end = builder.finish();
+            let metadata = VariantMetadata::try_new(&builder.metadata_buffer[start..end]).unwrap();
+            assert_eq!(metadata.iter().collect::<Vec<_>>(), names);
+            assert_eq!(metadata.is_sorted(), sorted);
+        }
+    }
 
     #[test]
     fn test_metadata_builder_from_iter() {
@@ -355,6 +444,32 @@ mod test {
         let field_names: Vec<Box<str>> = vec!["a".into(), "b".into(), "c".into()];
         let metadata = WritableMetadataBuilder::from_iter(field_names);
         assert_eq!(metadata.num_field_names(), 3);
+    }
+
+    #[test]
+    fn test_unsorted_metadata_keeps_first_id() {
+        // Unsorted dictionary with entries ["a", "", "a", "b", "c"].
+        let metadata =
+            VariantMetadata::try_new(&[1, 5, 0, 1, 1, 2, 3, 4, b'a', b'a', b'b', b'c']).unwrap();
+        let mut builder = ReadOnlyMetadataBuilder::new(&metadata);
+        builder.scan_budget = metadata.len();
+        assert_eq!(builder.try_upsert_field_name("c").unwrap(), 4);
+        assert_eq!(builder.try_upsert_field_name("").unwrap(), 1);
+        assert_eq!(builder.try_upsert_field_name("b").unwrap(), 3);
+        assert_eq!(builder.try_upsert_field_name(&metadata[2]).unwrap(), 0);
+        assert!(builder.try_upsert_field_name("missing").is_err());
+    }
+
+    #[test]
+    fn test_unsorted_cache_stops_at_invalid_offset() {
+        // Invalid UTF-8 before "a" and an invalid offset after it.
+        let metadata = VariantMetadata::new(&[1, 4, 0, 1, 2, 99, 2, 0xff, b'a']);
+        let mut builder = ReadOnlyMetadataBuilder::new(&metadata);
+        builder.scan_budget = 0;
+        assert_eq!(builder.try_upsert_field_name("a").unwrap(), 1);
+        assert_eq!(builder.next_id, 2);
+        assert!(builder.try_upsert_field_name("missing").is_err());
+        assert_eq!(builder.next_id, 2);
     }
 
     #[test]

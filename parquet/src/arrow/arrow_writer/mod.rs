@@ -44,7 +44,7 @@ use crate::file::properties::{WriterProperties, WriterPropertiesPtr};
 use crate::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use crate::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
 use crate::schema::types::{ColumnDescPtr, SchemaDescriptor};
-use levels::{ArrayLevels, calculate_array_levels};
+pub(crate) use levels::{ArrayLevels, calculate_array_levels};
 
 mod byte_array;
 mod levels;
@@ -1116,11 +1116,7 @@ impl ArrowColumnWriter {
     ) -> Result<()> {
         let levels = &col.0;
         levels.validate()?;
-        let chunks = chunker.get_arrow_chunks(
-            levels.def_level_data().as_ref(),
-            levels.rep_level_data().as_ref(),
-            levels.array(),
-        )?;
+        let chunks = chunker.get_arrow_chunks(levels)?;
 
         let num_chunks = chunks.len();
         for (i, chunk) in chunks.iter().enumerate() {
@@ -1254,36 +1250,6 @@ struct ArrowTopLevelWriterSpec {
     /// run-end, string/binary offset width, or view).
     field: FieldRef,
     leaf_range: Range<usize>,
-}
-
-/// Replayable schema-planning errors kept only for the deprecated
-/// [`ArrowRowGroupWriterFactory::new`] constructor. It cannot return errors,
-/// and repeated `create_column_writers(&self)` calls need fresh owned errors.
-/// [`ArrowRowGroupWriterFactory::try_new`] returns the original error directly.
-#[derive(Debug)]
-enum ArrowWriteSchemaPlanError {
-    General(String),
-    Nyi(String),
-    ArrowError(String),
-}
-
-impl ArrowWriteSchemaPlanError {
-    fn to_parquet_error(&self) -> ParquetError {
-        match self {
-            Self::General(message) => ParquetError::General(message.clone()),
-            Self::Nyi(message) => ParquetError::NYI(message.clone()),
-            Self::ArrowError(message) => ParquetError::ArrowError(message.clone()),
-        }
-    }
-
-    fn from_parquet_error(error: ParquetError) -> Self {
-        match error {
-            ParquetError::NYI(message) => Self::Nyi(message),
-            ParquetError::General(message) => Self::General(message),
-            ParquetError::ArrowError(message) => Self::ArrowError(message),
-            error => Self::General(error.to_string()),
-        }
-    }
 }
 
 /// Immutable schema glue shared by every row group.
@@ -1446,11 +1412,7 @@ impl ArrowRowGroupWriter {
 /// See the example on [`ArrowColumnWriter`] for how to encode columns in parallel
 #[derive(Debug)]
 pub struct ArrowRowGroupWriterFactory {
-    // Only deprecated `new` can store an Err; `try_new` always stores an Ok.
-    // TODO: When removing `new`, store Arc<ArrowWriteSchemaPlan> directly,
-    // remove ArrowWriteSchemaPlanError and schema_plan(), and simplify
-    // from_schema_plan to accept the plan without a Result.
-    schema_plan: std::result::Result<Arc<ArrowWriteSchemaPlan>, ArrowWriteSchemaPlanError>,
+    schema_plan: Arc<ArrowWriteSchemaPlan>,
     props: WriterPropertiesPtr,
     page_store_factory: Arc<dyn PageStoreFactory>,
     #[cfg(feature = "encryption")]
@@ -1458,25 +1420,6 @@ pub struct ArrowRowGroupWriterFactory {
 }
 
 impl ArrowRowGroupWriterFactory {
-    /// Create a new [`ArrowRowGroupWriterFactory`] for the provided file writer and Arrow schema.
-    ///
-    /// Schema-planning errors are deferred until [`Self::create_column_writers`] is called.
-    /// Use [`Self::try_new`] to return these errors during construction instead.
-    #[deprecated(
-        since = "60.2.0",
-        note = "Use `ArrowRowGroupWriterFactory::try_new` instead"
-    )]
-    pub fn new<W: Write + Send>(
-        file_writer: &SerializedFileWriter<W>,
-        arrow_schema: SchemaRef,
-    ) -> Self {
-        let schema_plan =
-            ArrowWriteSchemaPlan::try_new(file_writer.schema_descr_ptr().as_ref(), &arrow_schema)
-                .map(Arc::new)
-                .map_err(ArrowWriteSchemaPlanError::from_parquet_error);
-        Self::from_schema_plan(file_writer, schema_plan)
-    }
-
     /// Try to create a new [`ArrowRowGroupWriterFactory`] for the provided file writer and Arrow schema.
     ///
     /// Validates and caches the schema-only field-to-leaf mapping for reuse across row groups.
@@ -1491,24 +1434,13 @@ impl ArrowRowGroupWriterFactory {
     ) -> Result<Self> {
         let schema_plan =
             ArrowWriteSchemaPlan::try_new(file_writer.schema_descr_ptr().as_ref(), &arrow_schema)?;
-        Ok(Self::from_schema_plan(
-            file_writer,
-            Ok(Arc::new(schema_plan)),
-        ))
-    }
-
-    fn from_schema_plan<W: Write + Send>(
-        file_writer: &SerializedFileWriter<W>,
-        schema_plan: std::result::Result<Arc<ArrowWriteSchemaPlan>, ArrowWriteSchemaPlanError>,
-    ) -> Self {
-        let props = Arc::clone(file_writer.properties());
-        Self {
-            schema_plan,
-            props,
+        Ok(Self {
+            schema_plan: Arc::new(schema_plan),
+            props: Arc::clone(file_writer.properties()),
             page_store_factory: Arc::new(InMemoryPageStoreFactory),
             #[cfg(feature = "encryption")]
             file_encryptor: file_writer.file_encryptor(),
-        }
+        })
     }
 
     /// Set the [`PageStoreFactory`] used to allocate the buffer for each column
@@ -1523,28 +1455,14 @@ impl ArrowRowGroupWriterFactory {
     }
 
     fn create_row_group_writer(&self, row_group_index: usize) -> Result<ArrowRowGroupWriter> {
-        let schema_plan = Arc::clone(self.schema_plan()?);
-        let writers = self.create_column_writers_from_plan(row_group_index, &schema_plan)?;
+        let schema_plan = Arc::clone(&self.schema_plan);
+        let writers = self.create_column_writers(row_group_index)?;
         Ok(ArrowRowGroupWriter::new(writers, schema_plan))
     }
 
     /// Create column writers for a new row group, with the given row group index
     pub fn create_column_writers(&self, row_group_index: usize) -> Result<Vec<ArrowColumnWriter>> {
-        self.create_column_writers_from_plan(row_group_index, self.schema_plan()?)
-    }
-
-    fn schema_plan(&self) -> Result<&Arc<ArrowWriteSchemaPlan>> {
-        match &self.schema_plan {
-            Ok(plan) => Ok(plan),
-            Err(error) => Err(error.to_parquet_error()),
-        }
-    }
-
-    fn create_column_writers_from_plan(
-        &self,
-        row_group_index: usize,
-        schema_plan: &ArrowWriteSchemaPlan,
-    ) -> Result<Vec<ArrowColumnWriter>> {
+        let schema_plan = &self.schema_plan;
         let mut writers = Vec::with_capacity(schema_plan.leaves.len());
         let mut leaves = schema_plan.leaves.iter();
         let column_factory = self.column_writer_factory(row_group_index);
@@ -2190,6 +2108,12 @@ fn chunk_array_slice(
     indices: impl ExactSizeIterator<Item = usize>,
     writer: impl Fn(usize, &mut [u8]),
 ) -> Vec<FixedLenByteArray> {
+    if chunk_size == 0 {
+        // A FixedSizeBinary(0) column has no bytes per value, and
+        // `chunks_exact_mut(0)` panics. Every value is the empty byte array.
+        let empty = FixedLenByteArray::from(ByteArray::from(Bytes::new()));
+        return vec![empty; indices.len()];
+    }
     let capacity = indices.len() * chunk_size;
     // TODO: This could be done with Vec::spare_capacity_mut,
     //       but [MaybeUninit]::write_copy_of_slice is gated behind MSRV 1.93
@@ -2351,17 +2275,25 @@ mod tests {
     use arrow_schema::Fields;
     use arrow_select::concat::concat;
 
+    use crate::arrow::ArrowSchemaConverter;
+    use crate::basic::PageType;
     use crate::basic::{Encoding, EncodingMask};
+    use crate::basic::{LogicalType, Repetition, Type as PhysicalType};
     use crate::data_type::AsBytes;
+    use crate::data_type::{ByteArray, ByteArrayType};
+    use crate::file::metadata::ParquetMetaDataOptions;
     use crate::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
     use crate::file::properties::{
         BloomFilterPosition, EnabledStatistics, ReaderProperties, WriterVersion,
     };
     use crate::file::serialized_reader::ReadOptionsBuilder;
+    use crate::file::writer::SerializedFileWriter;
     use crate::file::{
         reader::{FileReader, SerializedFileReader},
         statistics::Statistics,
     };
+    use crate::schema::types::Type as SchemaType;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     /// A [`PageStore`] that allocates *sparse, non-contiguous* handles and keeps
     /// blobs in a `HashMap` — nothing like the default `Vec<Bytes>`. Used to
@@ -2581,9 +2513,6 @@ mod tests {
     /// produced by the column-at-a-time `SerializedFileWriter`.
     #[test]
     fn dictionary_page_encoding_stats_lists_dictionary_first() {
-        use crate::basic::PageType;
-        use crate::file::metadata::ParquetMetaDataOptions;
-
         // A low-cardinality column so it stays dictionary-encoded, with enough
         // rows to emit at least one data page in addition to the dictionary page.
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
@@ -2817,9 +2746,12 @@ mod tests {
         ));
         let plain = cast(&array, &DataType::Utf8).unwrap();
         // Eight rows justify a four-slot cache, even with only two rows per mini-batch.
+        let cache_size = 4 * std::mem::size_of::<u64>();
+        // The statistics bitmap is one 64-byte buffer, plus the four keys it last folded
+        let folded_values_size = 64 + 4 * std::mem::size_of::<usize>();
         assert_eq!(
             dictionary_writer_memory_size(array, 2),
-            dictionary_writer_memory_size(plain, 2) + 4 * std::mem::size_of::<u64>()
+            dictionary_writer_memory_size(plain, 2) + cache_size + folded_values_size
         );
     }
 
@@ -3582,15 +3514,9 @@ mod tests {
             SerializedFileWriter::new(Vec::new(), parquet.root_schema_ptr(), Arc::clone(&props))
                 .unwrap();
 
-        let eager_error =
+        let err =
             ArrowRowGroupWriterFactory::try_new(&file_writer, Arc::clone(&two_fields)).unwrap_err();
-        assert!(matches!(&eager_error, ParquetError::General(_)));
-        #[expect(deprecated)] // Verify that the legacy constructor still defers errors.
-        let factory = ArrowRowGroupWriterFactory::new(&file_writer, Arc::clone(&two_fields));
-        let Err(err) = factory.create_column_writers(0) else {
-            panic!("mismatched schemas should not create column writers")
-        };
-        assert_eq!(err.to_string(), eager_error.to_string());
+        assert!(matches!(&err, ParquetError::General(_)));
         assert!(
             err.to_string()
                 .contains("Arrow schema maps to 2 leaf columns but Parquet schema has 1"),
@@ -3600,15 +3526,8 @@ mod tests {
         let parquet = ArrowSchemaConverter::new().convert(&two_fields).unwrap();
         let file_writer =
             SerializedFileWriter::new(Vec::new(), parquet.root_schema_ptr(), props).unwrap();
-        let eager_error =
-            ArrowRowGroupWriterFactory::try_new(&file_writer, Arc::clone(&one_field)).unwrap_err();
-        assert!(matches!(&eager_error, ParquetError::General(_)));
-        #[expect(deprecated)] // Verify that the legacy constructor still defers errors.
-        let factory = ArrowRowGroupWriterFactory::new(&file_writer, one_field);
-        let Err(err) = factory.create_column_writers(0) else {
-            panic!("mismatched schemas should not create column writers")
-        };
-        assert_eq!(err.to_string(), eager_error.to_string());
+        let err = ArrowRowGroupWriterFactory::try_new(&file_writer, one_field).unwrap_err();
+        assert!(matches!(&err, ParquetError::General(_)));
         assert!(
             err.to_string()
                 .contains("Arrow schema maps to 1 leaf columns but Parquet schema has 2"),
@@ -3792,25 +3711,12 @@ mod tests {
                 Arc::new(WriterProperties::default()),
             )
             .unwrap();
-            let eager_error =
-                ArrowRowGroupWriterFactory::try_new(&file, Arc::clone(&schema)).unwrap_err();
-            assert!(matches!(&eager_error, ParquetError::ArrowError(_)));
+            let err = ArrowRowGroupWriterFactory::try_new(&file, schema).unwrap_err();
+            assert!(matches!(&err, ParquetError::ArrowError(_)));
             assert_eq!(
-                eager_error.to_string(),
+                err.to_string(),
                 "Arrow: Map key field 'key' must be non-nullable, including its encoded values"
             );
-            #[expect(deprecated)] // Verify that the legacy constructor still defers errors.
-            let factory = ArrowRowGroupWriterFactory::new(&file, schema);
-            for row_group_index in 0..2 {
-                let Err(err) = factory.create_column_writers(row_group_index) else {
-                    panic!("nullable map-key schema should not create column writers")
-                };
-                assert!(matches!(&err, ParquetError::ArrowError(_)), "{err:?}");
-                assert_eq!(
-                    err.to_string(),
-                    "Arrow: Map key field 'key' must be non-nullable, including its encoded values"
-                );
-            }
         }
     }
 
@@ -3839,24 +3745,6 @@ mod tests {
                 .contains("column writers")
         );
         assert_eq!(group.buffered_rows, 0);
-    }
-
-    #[test]
-    fn arrow_write_schema_plan_preserves_error_variants() {
-        for error in [
-            ParquetError::General("schema mismatch".to_owned()),
-            ParquetError::NYI("unsupported type".to_owned()),
-            ParquetError::ArrowError("invalid schema".to_owned()),
-        ] {
-            let expected_variant = std::mem::discriminant(&error);
-            let expected_message = error.to_string();
-            let cached = ArrowWriteSchemaPlanError::from_parquet_error(error);
-            for _ in 0..2 {
-                let error = cached.to_parquet_error();
-                assert_eq!(std::mem::discriminant(&error), expected_variant);
-                assert_eq!(error.to_string(), expected_message);
-            }
-        }
     }
 
     #[test]
@@ -5042,6 +4930,57 @@ mod tests {
     }
 
     #[test]
+    fn test_dictionary_array_writes_same_file_as_its_values() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let write = |arrays: &[ArrayRef]| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "c",
+                arrays[0].data_type().clone(),
+                true,
+            )]));
+            let props = WriterProperties::builder()
+                .set_write_batch_size(64)
+                .set_data_page_size_limit(1024)
+                .build();
+            let options = ArrowWriterOptions::new()
+                .with_properties(props)
+                .with_skip_arrow_metadata(true);
+            let mut buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new_with_options(&mut buf, schema.clone(), options).unwrap();
+            for array in arrays {
+                let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()]).unwrap();
+                writer.write(&batch).unwrap();
+            }
+            writer.close().unwrap();
+            buf
+        };
+        for dict_len in [1, 3, 50, 2000] {
+            let mut dictionary = || -> ArrayRef {
+                let values: StringArray = (0..dict_len)
+                    .map(|i| (i % 11 != 3).then(|| format!("{:03x}", rng.random_range(0..4096))))
+                    .collect();
+                let keys: Int32Array = (0..5000)
+                    .map(|_| rng.random_bool(0.9).then(|| rng.random_range(0..dict_len)))
+                    .collect();
+                Arc::new(DictionaryArray::new(keys, Arc::new(values)))
+            };
+            // The same dictionary twice, then another one with different values for its keys
+            let first = dictionary();
+            let dictionaries = [first.clone(), first, dictionary()];
+            let plain = dictionaries
+                .iter()
+                .map(|dictionary| cast(dictionary, &DataType::Utf8).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                write(&dictionaries),
+                write(&plain),
+                "dictionary of {dict_len} values"
+            );
+        }
+    }
+
+    #[test]
     fn test_disabled_statistics_with_page() {
         let file_schema = Schema::new(vec![
             Field::new("a", DataType::Utf8, true),
@@ -5605,6 +5544,313 @@ mod tests {
         );
     }
 
+    /// Writes singleton `ListView<Utf8>` rows that reference the child values
+    /// at `offsets` (`None` for a null row), and returns the largest data
+    /// page body. Child 0 is one byte. Children 1 to 8 are
+    /// [`LIST_VIEW_LARGE`] bytes, against a page limit of the same size.
+    fn max_list_view_page_bytes(offsets: &[Option<i32>], write_batch_size: usize) -> usize {
+        let mut strings = vec!["s".to_owned()];
+        strings.extend((1..=8).map(|i| char::from(b'a' + i).to_string().repeat(LIST_VIEW_LARGE)));
+        let children = Arc::new(StringArray::from(strings));
+        let child_field = Arc::new(Field::new_list_field(ArrowDataType::Utf8, false));
+        let num_rows = offsets.len();
+        let lists = ListViewArray::new(
+            child_field.clone(),
+            offsets.iter().map(|o| o.unwrap_or(0)).collect(),
+            offsets.iter().map(|o| i32::from(o.is_some())).collect(),
+            children,
+            Some(offsets.iter().map(Option::is_some).collect()),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "col",
+            ArrowDataType::ListView(child_field),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(lists)]).unwrap();
+
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN)
+            .set_compression(crate::basic::Compression::UNCOMPRESSED)
+            .set_data_page_size_limit(LIST_VIEW_LARGE)
+            .set_write_batch_size(write_batch_size)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = Bytes::from(writer.into_inner().unwrap());
+
+        let mut metadata = ParquetMetaDataReader::new();
+        metadata.try_parse(&data).unwrap();
+        let metadata = metadata.finish().unwrap();
+        let col_meta = metadata.row_group(0).column(0);
+        let mut reader =
+            SerializedPageReader::new(Arc::new(data.clone()), col_meta, num_rows, None).unwrap();
+        let mut max_page_bytes = 0;
+        while let Some(page) = reader.get_next_page().unwrap() {
+            assert!(page.is_data_page());
+            max_page_bytes = max_page_bytes.max(page.buffer().len());
+        }
+        max_page_bytes
+    }
+
+    const LIST_VIEW_LARGE: usize = 4096;
+
+    /// The byte-budget chunker sizes each mini-batch to the values up to and
+    /// including the first that overflows the budget: the small value and
+    /// one large value. On a nullable column a mini-batch may hold twice
+    /// that (`SubBatchStrategy::Levels::max_values`). So a page holds at
+    /// most four values, plus levels. Without the bound, all eight large
+    /// values land in one page.
+    const LIST_VIEW_MAX_PAGE: usize = 4 * (LIST_VIEW_LARGE + 4) + 64;
+
+    #[test]
+    fn test_arrow_writer_list_view_backward_gather_splits_pages() {
+        // The gather `[0, 1, ..., 8, 0]` jumps back to the small value 0. The
+        // offsets span from the first index to the last covers only value 0,
+        // but the eight large values in between must still split into pages.
+        let offsets: Vec<_> = (0..=8).chain([0]).map(Some).collect();
+        let max = max_list_view_page_bytes(&offsets, 1024);
+        assert!(max <= LIST_VIEW_MAX_PAGE, "page of {max} bytes");
+    }
+
+    #[test]
+    fn test_arrow_writer_list_view_backward_gather_after_chunk_splits_pages() {
+        // The first 16-row chunk references children 0 to 8 in order, then
+        // holds nulls. The next chunk references child 0 again. A gather
+        // that reaches past the first chunk jumps back to value 0.
+        let offsets: Vec<_> = (0..=8)
+            .map(Some)
+            .chain([None; 7])
+            .chain([Some(0); 16])
+            .collect();
+        let max = max_list_view_page_bytes(&offsets, 16);
+        assert!(max <= LIST_VIEW_MAX_PAGE, "page of {max} bytes");
+    }
+
+    /// Size and placement of the values of a nullable string column, for
+    /// [`assert_byte_array_page_layout`].
+    struct SparseStrings {
+        num_rows: usize,
+        /// Returns the length of the value at a row, or `None` for a null.
+        value_len: fn(usize) -> Option<usize>,
+    }
+
+    impl SparseStrings {
+        fn values(&self) -> Vec<Option<String>> {
+            (0..self.num_rows)
+                .map(|row| {
+                    let len = (self.value_len)(row)?;
+                    // Distinct values, so a dictionary does not shrink them.
+                    Some(format!("{row:08}").repeat(len.div_ceil(8))[..len].to_owned())
+                })
+                .collect()
+        }
+    }
+
+    /// Returns `true` for about one row in `one_in`, without a regular
+    /// stride.
+    fn scattered(row: usize, one_in: usize) -> bool {
+        (row.wrapping_mul(2654435761) >> 7).is_multiple_of(one_in)
+    }
+
+    /// `(num_values, body bytes)` of each page of the only column of `array`
+    /// written with `props`, dictionary pages included. Checks that the
+    /// file reads back as `array`.
+    fn page_layout(array: ArrayRef, props: WriterProperties) -> Vec<(u32, usize)> {
+        let batch = RecordBatch::try_from_iter([("col", array)]).unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = Bytes::from(writer.into_inner().unwrap());
+
+        let reader = ParquetRecordBatchReader::try_new(data.clone(), batch.num_rows()).unwrap();
+        let read = reader.collect::<ArrowResult<Vec<_>>>().unwrap();
+        assert_eq!(read, std::slice::from_ref(&batch));
+
+        let mut metadata = ParquetMetaDataReader::new();
+        metadata.try_parse(&data).unwrap();
+        let metadata = metadata.finish().unwrap();
+        let col_meta = metadata.row_group(0).column(0);
+        let mut pages =
+            SerializedPageReader::new(Arc::new(data.clone()), col_meta, batch.num_rows(), None)
+                .unwrap();
+        let mut layout = vec![];
+        while let Some(page) = pages.get_next_page().unwrap() {
+            layout.push((page.num_values(), page.buffer().len()));
+        }
+        layout
+    }
+
+    const LAYOUT_PAGE_LIMIT: usize = 4096;
+
+    /// Writes `strings` in every string representation and checks what the
+    /// byte-budget chunker must guarantee, whatever way it sizes the values
+    /// of each representation:
+    ///
+    /// * No page body exceeds `max_page_bytes`.
+    /// * The page layout does not depend on the representation. A sizing
+    ///   shortcut that exists for one representation may skip work, but it
+    ///   must reach the decision that the exact sizes give.
+    fn assert_byte_array_page_layout(strings: &SparseStrings, max_page_bytes: usize) {
+        let values = strings.values();
+        let data_bytes: usize = values.iter().flatten().map(String::len).sum();
+        let max_len = values.iter().flatten().map(String::len).max().unwrap();
+        let view_blocks = |block_size: usize| -> ArrayRef {
+            let mut builder =
+                StringViewBuilder::new().with_fixed_block_size(block_size.try_into().unwrap());
+            values
+                .iter()
+                .for_each(|v| builder.append_option(v.as_deref()));
+            Arc::new(builder.finish())
+        };
+        let arrays: [(&str, ArrayRef); 5] = [
+            ("Utf8", Arc::new(StringArray::from(values.clone()))),
+            (
+                "LargeUtf8",
+                Arc::new(LargeStringArray::from(values.clone())),
+            ),
+            // One data buffer holds every long value, so its length says
+            // little about the length of one value.
+            ("Utf8View, one buffer", view_blocks(data_bytes.max(1))),
+            ("Utf8View, small buffers", view_blocks(2048)),
+            // No data buffer is longer than the longest value, so the buffer
+            // lengths bound one value closely.
+            ("Utf8View, tight buffers", view_blocks(max_len)),
+        ];
+
+        for write_batch_size in [64, 1024] {
+            for dictionary in [false, true] {
+                let props = || {
+                    WriterProperties::builder()
+                        .set_dictionary_enabled(dictionary)
+                        .set_compression(crate::basic::Compression::UNCOMPRESSED)
+                        .set_data_page_size_limit(LAYOUT_PAGE_LIMIT)
+                        .set_dictionary_page_size_limit(LAYOUT_PAGE_LIMIT)
+                        .set_write_batch_size(write_batch_size)
+                        .build()
+                };
+                let case = format!("write_batch_size={write_batch_size} dictionary={dictionary}");
+                let expected = page_layout(arrays[0].1.clone(), props());
+                let max = expected.iter().map(|(_, bytes)| *bytes).max().unwrap();
+                assert!(max <= max_page_bytes, "{case}: page of {max} bytes");
+                for (name, array) in &arrays[1..] {
+                    let layout = page_layout(array.clone(), props());
+                    assert_eq!(layout, expected, "{case}: {name} differs from Utf8");
+                }
+            }
+        }
+    }
+
+    /// A mini-batch may run up to twice the values that fit the page limit
+    /// (`SubBatchStrategy::Levels::max_values`), and the page that it joins
+    /// may already be almost full. Without the byte budget, a mini-batch of
+    /// 1024 levels holds over 100 KiB of the 1 KiB values below.
+    const LAYOUT_MAX_PAGE: usize = 4 * LAYOUT_PAGE_LIMIT;
+
+    #[test]
+    fn test_arrow_writer_sparse_small_values_page_layout() {
+        // About ten values per mini-batch of 1024 levels. Nothing here
+        // comes near the page byte limit.
+        assert_byte_array_page_layout(
+            &SparseStrings {
+                num_rows: 64 * 1024,
+                value_len: |row| scattered(row, 100).then_some(8),
+            },
+            LAYOUT_PAGE_LIMIT + 1024,
+        );
+    }
+
+    #[test]
+    fn test_arrow_writer_sparse_large_values_page_layout() {
+        assert_byte_array_page_layout(
+            &SparseStrings {
+                num_rows: 8 * 1024,
+                value_len: |row| scattered(row, 8).then_some(1024),
+            },
+            LAYOUT_MAX_PAGE,
+        );
+    }
+
+    #[test]
+    fn test_arrow_writer_sparse_mixed_values_page_layout() {
+        // Mostly small values. A mini-batch stays in budget until it
+        // reaches one of the large values, which are far apart.
+        assert_byte_array_page_layout(
+            &SparseStrings {
+                num_rows: 16 * 1024,
+                value_len: |row| {
+                    scattered(row, 8).then_some(if scattered(row, 8 * 64) { 1024 } else { 8 })
+                },
+            },
+            LAYOUT_MAX_PAGE,
+        );
+    }
+
+    #[test]
+    fn test_arrow_writer_clustered_large_values_page_layout() {
+        // Runs of 200 large values between long runs of nulls. The level to
+        // value ratio of a chunk says nothing about where its values are.
+        assert_byte_array_page_layout(
+            &SparseStrings {
+                num_rows: 8 * 1024,
+                value_len: |row| (row % 2000 >= 1800).then_some(1024),
+            },
+            LAYOUT_MAX_PAGE,
+        );
+    }
+
+    #[test]
+    fn test_arrow_writer_large_values_after_small_chunks_page_layout() {
+        // Small values for the first chunks, then only large ones. The
+        // large values lie within `write_batch_size` values of the small
+        // chunks, although they belong to later chunks.
+        assert_byte_array_page_layout(
+            &SparseStrings {
+                num_rows: 8 * 1024,
+                value_len: |row| scattered(row, 16).then_some(if row < 2048 { 8 } else { 1024 }),
+            },
+            LAYOUT_MAX_PAGE,
+        );
+    }
+
+    #[test]
+    fn test_arrow_writer_dense_values_near_page_limit_page_layout() {
+        // The payload of a mini-batch of 64 values fits the page limit. With
+        // the 4-byte length prefixes, 63 values already exceed it.
+        assert_byte_array_page_layout(
+            &SparseStrings {
+                num_rows: 4 * 1024,
+                value_len: |_| Some(62),
+            },
+            LAYOUT_MAX_PAGE,
+        );
+    }
+
+    #[test]
+    fn test_arrow_writer_dense_values_over_page_limit_page_layout() {
+        // A mini-batch of 64 values holds between one and two page limits.
+        assert_byte_array_page_layout(
+            &SparseStrings {
+                num_rows: 4 * 1024,
+                value_len: |_| Some(100),
+            },
+            LAYOUT_MAX_PAGE,
+        );
+    }
+
+    #[test]
+    fn test_arrow_writer_dense_mixed_values_page_layout() {
+        // Short and long values alternate. With tight buffers, a view array
+        // holds each short value in a data buffer of its own, so the buffers
+        // differ in length.
+        assert_byte_array_page_layout(
+            &SparseStrings {
+                num_rows: 4 * 1024,
+                value_len: |row| Some(if row % 2 == 1 { 200 } else { 20 }),
+            },
+            LAYOUT_MAX_PAGE,
+        );
+    }
+
     struct WriteBatchesShape {
         num_batches: usize,
         rows_per_batch: usize,
@@ -5938,9 +6184,6 @@ mod tests {
 
     #[test]
     fn arrow_column_chunk_close_mut_drops_column_index() {
-        use crate::arrow::ArrowSchemaConverter;
-        use crate::file::writer::SerializedFileWriter;
-
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
         let props = Arc::new(
             WriterProperties::builder()
@@ -6249,10 +6492,6 @@ mod tests {
     /// and `FixedSizeBinaryArray` (which already worked correctly).
     #[test]
     fn test_decimal_byte_array_statistics_signed_comparison() {
-        use crate::basic::{LogicalType, Repetition, Type as PhysicalType};
-        use crate::data_type::{ByteArray, ByteArrayType};
-        use crate::schema::types::Type as SchemaType;
-
         // 1-byte two's-complement decimal values: -1, 0, 1
         const VALUES: [&[u8]; 3] = [&[0xffu8], &[0x00], &[0x01]];
 
@@ -6341,5 +6580,41 @@ mod tests {
         assert_eq!(direct, (-1, 1), "incorrect direct Parquet stats");
         assert_eq!(fixed, (-1, 1), "incorrect Arrow FixedSizeBinaryArray stats");
         assert_eq!(binary, (-1, 1), "incorrect Arrow BinaryArray stats");
+    }
+
+    #[test]
+    fn test_fixed_size_binary_zero_length() {
+        // A FixedSizeBinary(0) column is a valid Arrow array. It used to panic
+        // with "chunk size must be non-zero" from `chunk_array_slice`.
+        let array = FixedSizeBinaryArray::try_new_with_len(
+            0,
+            arrow_buffer::Buffer::from(Vec::<u8>::new()),
+            None,
+            3,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter(vec![("c", Arc::new(array) as ArrayRef)]).unwrap();
+
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buf))
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+        assert_eq!(batches.len(), 1);
+        let column = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(column.len(), 3);
+        assert_eq!(column.value_size(), 0);
+        for i in 0..column.len() {
+            assert!(column.value(i).is_empty());
+        }
     }
 }

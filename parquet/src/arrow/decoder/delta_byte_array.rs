@@ -9,7 +9,7 @@ use crate::encodings::decoding::{Decoder, DeltaBitPackDecoder};
 use crate::errors::{ParquetError, Result};
 
 /// Decoder for `Encoding::DELTA_BYTE_ARRAY`
-pub struct DeltaByteArrayDecoder {
+pub(crate) struct DeltaByteArrayDecoder {
     prefix_lengths: Vec<i32>,
     suffix_lengths: Vec<i32>,
     data: Bytes,
@@ -21,7 +21,7 @@ pub struct DeltaByteArrayDecoder {
 impl DeltaByteArrayDecoder {
     /// Create a new [`DeltaByteArrayDecoder`] with the provided data page
     /// holding at most `num_values` values
-    pub fn new(data: Bytes, num_values: usize) -> Result<Self> {
+    pub(crate) fn new(data: Bytes, num_values: usize) -> Result<Self> {
         let mut prefix = DeltaBitPackDecoder::<Int32Type>::new();
         prefix.set_data(data.clone(), num_values)?;
 
@@ -63,7 +63,7 @@ impl DeltaByteArrayDecoder {
     }
 
     /// Returns the number of values remaining
-    pub fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.prefix_lengths.len() - self.length_offset
     }
 
@@ -71,7 +71,7 @@ impl DeltaByteArrayDecoder {
     /// and calling `f` with each decoded byte slice
     ///
     /// Will short-circuit and return on error
-    pub fn read<F>(&mut self, len: usize, mut f: F) -> Result<usize>
+    pub(crate) fn read<F>(&mut self, len: usize, mut f: F) -> Result<usize>
     where
         F: FnMut(&[u8]) -> Result<()>,
     {
@@ -107,7 +107,7 @@ impl DeltaByteArrayDecoder {
     }
 
     /// Skip up to `to_skip` values, returning the number of values skipped
-    pub fn skip(&mut self, to_skip: usize) -> Result<usize> {
+    pub(crate) fn skip(&mut self, to_skip: usize) -> Result<usize> {
         let to_skip = to_skip.min(self.prefix_lengths.len() - self.length_offset);
 
         let length_range = self.length_offset..self.length_offset + to_skip;

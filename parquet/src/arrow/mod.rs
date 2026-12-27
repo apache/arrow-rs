@@ -208,13 +208,15 @@ pub use self::arrow_writer::ArrowWriter;
 pub use self::async_reader::ParquetRecordBatchStreamBuilder;
 #[cfg(feature = "async")]
 pub use self::async_writer::AsyncArrowWriter;
+use crate::basic::Repetition;
 use crate::schema::types::SchemaDescriptor;
 use arrow_schema::{FieldRef, Schema};
 
 pub use self::schema::{
-    ArrowSchemaConverter, FieldLevels, add_encoded_arrow_schema_to_metadata, encode_arrow_schema,
-    parquet_to_arrow_field_levels, parquet_to_arrow_field_levels_with_virtual,
-    parquet_to_arrow_schema, parquet_to_arrow_schema_by_columns, virtual_type::*,
+    ArrowBinaryType, ArrowListType, ArrowSchemaConverter, ArrowStringType, FieldLevels,
+    add_encoded_arrow_schema_to_metadata, encode_arrow_schema, parquet_to_arrow_field_levels,
+    parquet_to_arrow_field_levels_with_virtual, parquet_to_arrow_schema,
+    parquet_to_arrow_schema_by_columns, virtual_type::*,
 };
 
 /// Schema metadata key used to store serialized Arrow schema
@@ -439,14 +441,17 @@ impl ProjectionMask {
             root_leaf_counts[root_idx] += 1;
         }
 
-        // Cache only top-level primitive columns.
-        // Even a one-leaf group is nested; caching it drops parent def levels.
+        // Cache only top-level primitive columns that are not repeated. A one-leaf group, or a
+        // repeated primitive (read as a list), is nested; caching it drops its levels.
         let mut included_leaves = Vec::new();
         for leaf_idx in 0..num_leaves {
             if self.leaf_included(leaf_idx) {
                 let root = schema.get_column_root(leaf_idx);
                 let root_idx = schema.get_column_root_idx(leaf_idx);
-                if root_leaf_counts[root_idx] == 1 && root.is_primitive() {
+                if root_leaf_counts[root_idx] == 1
+                    && root.is_primitive()
+                    && root.get_basic_info().repetition() != Repetition::REPEATED
+                {
                     included_leaves.push(leaf_idx);
                 }
             }
@@ -500,6 +505,10 @@ mod test {
     use std::sync::Arc;
 
     use super::ProjectionMask;
+    use crate::file::metadata::page_index::PageIndexProvider;
+    use crate::file::page_index::{
+        column_index::ColumnIndexMetaData, offset_index::OffsetIndexMetaData,
+    };
 
     #[test]
     // Reproducer for https://github.com/apache/arrow-rs/issues/6464
@@ -647,11 +656,6 @@ mod test {
 
     #[test]
     fn test_metadata_read_write_roundtrip_custom_page_index() {
-        use crate::file::metadata::page_index::PageIndexProvider;
-        use crate::file::page_index::{
-            column_index::ColumnIndexMetaData, offset_index::OffsetIndexMetaData,
-        };
-
         /// A custom provider that forwards to another provider
         #[derive(Debug)]
         struct Forward(Arc<dyn PageIndexProvider>);
@@ -1176,6 +1180,30 @@ mod test {
             Some(ProjectionMask::leaves(&schema, [1])),
             mask.without_nested_types(&schema)
         );
+
+        // all --> id only
+        let mask = ProjectionMask::all();
+        assert_eq!(
+            Some(ProjectionMask::leaves(&schema, [1])),
+            mask.without_nested_types(&schema)
+        );
+    }
+
+    #[test]
+    fn test_projection_mask_without_nested_repeated_primitive() {
+        // Regression: a repeated primitive root reads as a list, so it is nested.
+        let schema = parse_schema(
+            "
+            message test_schema {
+                REPEATED INT32 values;
+                REQUIRED INT32 id;
+            }
+            ",
+        );
+
+        // values -> empty; root is repeated
+        let mask = ProjectionMask::leaves(&schema, [0]);
+        assert_eq!(None, mask.without_nested_types(&schema));
 
         // all --> id only
         let mask = ProjectionMask::all();

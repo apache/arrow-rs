@@ -34,7 +34,7 @@ type Result<T = (), E = Error> = std::result::Result<T, E>;
 
 /// Run a scenario that tests integration testing.
 pub async fn scenario_setup(port: u16) -> Result {
-    let addr = super::listen_on(port).await?;
+    let (incoming, addr) = super::listen_on(port).await?;
     let resolved_port = addr.port();
 
     let service = FlightServiceImpl {
@@ -46,7 +46,9 @@ pub async fn scenario_setup(port: u16) -> Result {
     };
     let svc = FlightServiceServer::new(service);
 
-    let server = Server::builder().add_service(svc).serve(addr);
+    let server = Server::builder()
+        .add_service(svc)
+        .serve_with_incoming(incoming);
 
     // NOTE: Log output used in tests to signal server is ready
     println!("Server listening on localhost:{}", addr.port());
@@ -58,6 +60,16 @@ pub async fn scenario_setup(port: u16) -> Result {
 struct IntegrationDataset {
     schema: Schema,
     chunks: Vec<RecordBatch>,
+}
+
+fn total_record_count(chunks: &[RecordBatch]) -> Result<i64, Status> {
+    chunks.iter().try_fold(0_i64, |total, chunk| {
+        let rows = i64::try_from(chunk.num_rows())
+            .map_err(|_| Status::out_of_range("Flight record count exceeds i64::MAX"))?;
+        total
+            .checked_add(rows)
+            .ok_or_else(|| Status::out_of_range("Flight record count exceeds i64::MAX"))
+    })
 }
 
 /// Flight service implementation for integration testing
@@ -190,7 +202,7 @@ impl FlightService for FlightServiceImpl {
 
                 let endpoint = self.endpoint_from_path(&path[0]);
 
-                let total_records: usize = flight.chunks.iter().map(|chunk| chunk.num_rows()).sum();
+                let total_records = total_record_count(&flight.chunks)?;
 
                 let options = arrow::ipc::writer::IpcWriteOptions::default();
                 let message = SchemaAsIpc::new(&flight.schema, &options)
@@ -205,7 +217,7 @@ impl FlightService for FlightServiceImpl {
                     schema,
                     flight_descriptor: Some(descriptor.clone()),
                     endpoint: vec![endpoint],
-                    total_records: total_records as i64,
+                    total_records,
                     total_bytes: -1,
                     ordered: false,
                     app_metadata: vec![].into(),

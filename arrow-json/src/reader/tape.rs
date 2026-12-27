@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::reader::check_capacity;
 use crate::reader::serializer::TapeSerializer;
 use arrow_schema::ArrowError;
 use memchr::memchr2;
@@ -361,7 +362,7 @@ pub struct TapeDecoderOptions {
 
 impl TapeDecoder {
     /// Create a new [`TapeDecoder`] with the provided options
-    pub fn new(options: TapeDecoderOptions) -> Self {
+    pub fn new(options: TapeDecoderOptions) -> Result<Self, ArrowError> {
         let TapeDecoderOptions {
             batch_size,
             num_fields,
@@ -369,23 +370,37 @@ impl TapeDecoder {
             allow_non_finite_floats,
         } = options;
 
-        let tokens_per_row = 2 + num_fields * 2;
-        let mut offsets = Vec::with_capacity(batch_size * (num_fields * 2) + 1);
+        let overflow = || ArrowError::JsonError("JSON tape capacity overflow".to_string());
+        let fields_per_row = num_fields.checked_mul(2).ok_or_else(overflow)?;
+        let tokens_per_row = fields_per_row.checked_add(2).ok_or_else(overflow)?;
+        let offsets_capacity = batch_size
+            .checked_mul(fields_per_row)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(overflow)?;
+        let elements_capacity = batch_size
+            .checked_mul(tokens_per_row)
+            .ok_or_else(overflow)?;
+        let bytes_capacity = fields_per_row.checked_mul(8).ok_or_else(overflow)?;
+        check_capacity::<usize>(offsets_capacity)?;
+        check_capacity::<TapeElement>(elements_capacity)?;
+        check_capacity::<u8>(bytes_capacity)?;
+
+        let mut offsets = Vec::with_capacity(offsets_capacity);
         offsets.push(0);
 
-        let mut elements = Vec::with_capacity(batch_size * tokens_per_row);
+        let mut elements = Vec::with_capacity(elements_capacity);
         elements.push(TapeElement::Null);
 
-        Self {
+        Ok(Self {
             offsets,
             elements,
             batch_size,
             flatten_top_level_arrays,
             allow_non_finite_floats,
             cur_row: 0,
-            bytes: Vec::with_capacity(num_fields * 2 * 8),
+            bytes: Vec::with_capacity(bytes_capacity),
             stack: Vec::with_capacity(10),
-        }
+        })
     }
 
     pub fn decode(&mut self, buf: &[u8]) -> Result<usize, ArrowError> {
@@ -813,7 +828,7 @@ fn err(b: u8, ctx: &str) -> ArrowError {
 fn char_from_surrogate_pair(low: u16, high: u16) -> Result<char, ArrowError> {
     match (low, high) {
         (0xDC00..=0xDFFF, 0xD800..=0xDBFF) => {
-            let n = (((high - 0xD800) as u32) << 10) | ((low - 0xDC00) as u32 + 0x1_0000);
+            let n = (((high - 0xD800) as u32) << 10) + ((low - 0xDC00) as u32 + 0x1_0000);
             char::from_u32(n)
                 .ok_or_else(|| ArrowError::JsonError(format!("Invalid UTF-16 surrogate pair {n}")))
         }
@@ -846,6 +861,7 @@ fn parse_hex(b: u8) -> Result<u8, ArrowError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
     /// Helper method to create a `TapeDecoder` with sensible defaults
     fn tape_decoder() -> TapeDecoder {
@@ -855,6 +871,7 @@ mod tests {
             flatten_top_level_arrays: false,
             allow_non_finite_floats: false,
         })
+        .unwrap()
     }
 
     #[test]
@@ -988,91 +1005,90 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid() {
-        // Test invalid
+    fn test_surrogate_pairs() {
         let mut decoder = tape_decoder();
-        let err = decoder.decode(b"hello").unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected 'h' whilst parsing value"
-        );
+        decoder
+            .decode(
+                br#"{"v": [
+                    "\ud800\udc00",
+                    "\ud83d\ude00",
+                    "\ud840\udc00",
+                    "\udbff\udfff",
+                    "\uD840\uDC00",
+                    "a\ud840\udc00b"
+                ]}"#,
+            )
+            .unwrap();
+        let tape = decoder.finish().unwrap();
 
-        let mut decoder = tape_decoder();
-        let err = decoder.decode(b"{\"hello\": }").unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected '}' whilst parsing value"
-        );
+        // String 0 is the key "v"
+        assert_eq!(tape.get_string(1), "\u{10000}"); // lowest supplementary
+        assert_eq!(tape.get_string(2), "\u{1F600}"); // emoji
+        assert_eq!(tape.get_string(3), "\u{20000}");
+        assert_eq!(tape.get_string(4), "\u{10FFFF}");
+        assert_eq!(tape.get_string(5), "\u{20000}"); // uppercase hex
+        assert_eq!(tape.get_string(6), "a\u{20000}b"); // surrounded by ASCII
+    }
 
+    #[rstest]
+    #[case::invalid_value(
+        b"hello",
+        "Json error: Encountered unexpected 'h' whilst parsing value"
+    )]
+    #[case::missing_value(
+        b"{\"hello\": }",
+        "Json error: Encountered unexpected '}' whilst parsing value"
+    )]
+    #[case::invalid_literal(
+        b"{\"hello\": [ false, tru ]}",
+        "Json error: Encountered unexpected ' ' whilst parsing literal"
+    )]
+    #[case::incomplete_unicode_escape(
+        b"{\"hello\": \"\\ud8\"}",
+        "Json error: Encountered unexpected '\"' whilst unicode escape"
+    )]
+    #[case::missing_surrogate_pair(
+        b"{\"hello\": \"\\ud83d\"}",
+        "Json error: Encountered unexpected '\"' whilst parsing surrogate pair escape"
+    )]
+    fn test_invalid_decode(#[case] input: &[u8], #[case] expected: &str) {
         let mut decoder = tape_decoder();
-        let err = decoder
-            .decode(b"{\"hello\": [ false, tru ]}")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected ' ' whilst parsing literal"
-        );
+        let err = decoder.decode(input).unwrap_err().to_string();
+        assert_eq!(err, expected);
+    }
 
+    #[rstest]
+    #[case::string(b"{\"he", "Json error: Truncated record whilst reading string")]
+    #[case::value(b"{\"hello\" : ", "Json error: Truncated record whilst reading value")]
+    #[case::list(b"{\"hello\" : [", "Json error: Truncated record whilst reading list")]
+    #[case::true_literal(
+        b"{\"hello\" : tru",
+        "Json error: Truncated record whilst reading true"
+    )]
+    #[case::null_literal(b"{\"hello\" : nu", "Json error: Truncated record whilst reading null")]
+    fn test_truncated_record(#[case] input: &[u8], #[case] expected: &str) {
         let mut decoder = tape_decoder();
-        let err = decoder
-            .decode(b"{\"hello\": \"\\ud8\"}")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected '\"' whilst unicode escape"
-        );
-
-        // Missing surrogate pair
-        let mut decoder = tape_decoder();
-        let err = decoder
-            .decode(b"{\"hello\": \"\\ud83d\"}")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            err,
-            "Json error: Encountered unexpected '\"' whilst parsing surrogate pair escape"
-        );
-
-        // Test truncation
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"he").unwrap();
+        decoder.decode(input).unwrap();
         assert!(decoder.has_partial_row());
         assert_eq!(decoder.num_buffered_rows(), 1);
         let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading string");
+        assert_eq!(err, expected);
+    }
 
+    #[rstest]
+    #[case::invalid_byte(
+        b"{\"hello\" : \"world\xFF\"}",
+        "Json error: Encountered non-UTF-8 data"
+    )]
+    #[case::truncated_sequence(
+        b"{\"\xe2\" : \"\x96\xa1\"}",
+        "Json error: Encountered truncated UTF-8 sequence"
+    )]
+    fn test_invalid_utf8(#[case] input: &[u8], #[case] expected: &str) {
         let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : ").unwrap();
+        decoder.decode(input).unwrap();
         let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading value");
-
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : [").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading list");
-
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : tru").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading true");
-
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : nu").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Truncated record whilst reading null");
-
-        // Test invalid UTF-8
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"hello\" : \"world\xFF\"}").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Encountered non-UTF-8 data");
-
-        let mut decoder = tape_decoder();
-        decoder.decode(b"{\"\xe2\" : \"\x96\xa1\"}").unwrap();
-        let err = decoder.finish().unwrap_err().to_string();
-        assert_eq!(err, "Json error: Encountered truncated UTF-8 sequence");
+        assert_eq!(err, expected);
     }
 
     #[test]
@@ -1167,7 +1183,8 @@ mod tests {
                 num_fields: 2,
                 flatten_top_level_arrays: true,
                 allow_non_finite_floats: false,
-            });
+            })
+            .unwrap();
             decoder.decode(input.as_bytes()).unwrap();
             assert!(!decoder.has_partial_row());
             assert_eq!(decoder.num_buffered_rows(), batch_size.min(TOTAL_ROWS));

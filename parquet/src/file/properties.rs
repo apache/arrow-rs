@@ -5,7 +5,7 @@
 //! Configuration via [`WriterProperties`] and [`ReaderProperties`]
 use crate::basic::{Compression, Encoding};
 use crate::compression::{CodecOptions, CodecOptionsBuilder};
-pub use crate::encodings::encoding::DeltaBinaryPackedEncoderOptions;
+pub use crate::encodings::encoding::{AlpEncoderOptions, DeltaBinaryPackedEncoderOptions};
 #[cfg(feature = "encryption")]
 use crate::encryption::encrypt::FileEncryptionProperties;
 use crate::errors::{ParquetError, Result};
@@ -229,6 +229,43 @@ enum OffsetIndexSetting {
 ///     Some(Encoding::PLAIN)
 /// );
 /// ```
+///
+/// # Page limits and batch size
+///
+/// [`set_data_page_size_limit`](WriterPropertiesBuilder::set_data_page_size_limit),
+/// [`set_data_page_row_count_limit`](WriterPropertiesBuilder::set_data_page_row_count_limit)
+/// and [`set_dictionary_page_size_limit`](WriterPropertiesBuilder::set_dictionary_page_size_limit)
+/// are best effort, so a page can end up larger than the limit set for it. Limits
+/// are only checked between batches, and [`set_write_batch_size`](WriterPropertiesBuilder::set_write_batch_size)
+/// sets how large those batches are. A page can therefore pass its limit by up to
+/// one batch worth of data. Chunks also extend to record boundaries, so a column
+/// with large repeated values can pass it by more than that. Lowering the write
+/// batch size keeps pages closer to their limits.
+///
+/// [`set_data_page_size_limit`](WriterPropertiesBuilder::set_data_page_size_limit)
+/// can also make pages smaller than the row count limit alone would. When a batch
+/// would not fit the byte budget the writer splits it further. For example,
+/// a flat, non-null `INT64` column with dictionary encoding disabled and
+/// `PLAIN` encoding can produce pages of about 1,250 rows at a 10,000 byte
+/// page limit, even with a much larger write batch size.
+///
+/// There is one exception to the batch size rule. When the definition and
+/// repetition levels of a batch are all the same value, for example a nullable
+/// column whose batch happens to contain no nulls, there is no level array to
+/// split and a larger batch costs no extra work. Those batches are written
+/// [`set_data_page_row_count_limit`](WriterPropertiesBuilder::set_data_page_row_count_limit)
+/// rows at a time instead, so for them that limit is the base chunk size,
+/// subject to further byte-budget splitting, and the write batch size does
+/// not move page boundaries.
+///
+/// Which of the two applies depends on the write path and on the data being
+/// written, not only on the schema. The Arrow writer can pass levels in compact
+/// form, while level slices supplied by the caller are always kept in full, so
+/// `write_batch_size` keeps its usual effect on that path. Even within one path
+/// the same column can be batched at either size, depending on whether a given
+/// batch contains a null. A column with no level data at all, such as a
+/// non-nullable flat column, always uses the write batch size as its base
+/// chunk size, again subject to further byte-budget splitting.
 #[derive(Debug, Clone)]
 pub struct WriterProperties {
     write_batch_size: usize,
@@ -486,6 +523,13 @@ impl WriterProperties {
         )
     }
 
+    /// Returns custom ALP encoder options for a specific column.
+    ///
+    /// See [`AlpEncoderOptions`] for the vector-size trade-offs.
+    pub fn alp_encoder_options(&self, col: &ColumnPath) -> Option<AlpEncoderOptions> {
+        resolve_alp_encoder_options(self.column_override(col), &self.default_column_properties)
+    }
+
     /// Returns custom delta binary packed encoder options for a specific column.
     ///
     /// See [`DeltaBinaryPackedEncoderOptions`] for layout trade-offs. These options also apply to
@@ -607,6 +651,7 @@ impl WriterProperties {
             delta_binary_packed_encoder_options: resolve_delta_binary_packed_encoder_options(
                 column, default,
             ),
+            alp_encoder_options: resolve_alp_encoder_options(column, default),
         }
     }
 
@@ -755,6 +800,8 @@ impl WriterPropertiesBuilder {
     ///
     /// Note: this is a best effort limit based on value of
     /// [`set_write_batch_size`](Self::set_write_batch_size).
+    /// Batches with uniform level data are written at this limit instead of the
+    /// write batch size. See [page limits and batch size](WriterProperties#page-limits-and-batch-size).
     ///
     /// # Panics
     /// If the value is `0`.
@@ -770,10 +817,13 @@ impl WriterPropertiesBuilder {
     /// For performance reasons, data for each column is written in
     /// batches of this size.
     ///
-    /// Additional limits such as such as
+    /// Additional limits such as
     /// [`set_data_page_row_count_limit`](Self::set_data_page_row_count_limit)
     /// are checked between batches, and thus the write batch size value acts as an
     /// upper-bound on the enforcement granularity of other limits.
+    ///
+    /// Batches with uniform level data are written at the row count limit
+    /// instead. See [page limits and batch size](WriterProperties#page-limits-and-batch-size).
     ///
     /// # Panics
     /// If the value is `0`.
@@ -1081,6 +1131,16 @@ impl WriterPropertiesBuilder {
         self
     }
 
+    /// Sets the default ALP encoder options for all columns.
+    ///
+    /// See [`AlpEncoderOptions`] for the vector-size trade-offs. Only affects columns
+    /// written with [`Encoding::ALP`].
+    pub fn set_alp_encoder_options(mut self, value: AlpEncoderOptions) -> Self {
+        self.default_column_properties
+            .set_alp_encoder_options(value);
+        self
+    }
+
     /// Sets the default delta binary packed encoder block layout for all columns.
     ///
     /// See [`DeltaBinaryPackedEncoderOptions`] for layout trade-offs. These options also apply to
@@ -1157,6 +1217,7 @@ impl WriterPropertiesBuilder {
     ///
     /// Note: this is a best effort limit based on value of
     /// [`set_write_batch_size`](Self::set_write_batch_size).
+    /// See [page limits and batch size](WriterProperties#page-limits-and-batch-size).
     pub fn set_dictionary_page_size_limit(mut self, value: usize) -> Self {
         self.default_column_properties
             .set_dictionary_page_size_limit(value);
@@ -1173,6 +1234,7 @@ impl WriterPropertiesBuilder {
     ///
     /// Note: this is a best effort limit based on value of
     /// [`set_write_batch_size`](Self::set_write_batch_size).
+    /// See [page limits and batch size](WriterProperties#page-limits-and-batch-size).
     pub fn set_data_page_size_limit(mut self, value: usize) -> Self {
         self.default_column_properties
             .set_data_page_size_limit(value);
@@ -1400,6 +1462,19 @@ impl WriterPropertiesBuilder {
     ) -> Self {
         self.get_mut_props(col)
             .set_data_page_v2_compression_ratio_threshold(value);
+        self
+    }
+
+    /// Sets the ALP encoder options for a specific column.
+    ///
+    /// Takes precedence over [`Self::set_alp_encoder_options`].
+    /// See [`AlpEncoderOptions`] for the vector-size trade-offs.
+    pub fn set_column_alp_encoder_options(
+        mut self,
+        col: ColumnPath,
+        value: AlpEncoderOptions,
+    ) -> Self {
+        self.get_mut_props(col).set_alp_encoder_options(value);
         self
     }
 
@@ -1730,6 +1805,7 @@ struct ColumnProperties {
     bloom_filter_ndv_is_set: bool,
     data_page_v2_compression_ratio_threshold: Option<f64>,
     delta_binary_packed_encoder_options: Option<DeltaBinaryPackedEncoderOptions>,
+    alp_encoder_options: Option<AlpEncoderOptions>,
 }
 
 impl ColumnProperties {
@@ -1847,6 +1923,10 @@ impl ColumnProperties {
         self.delta_binary_packed_encoder_options = Some(value);
     }
 
+    fn set_alp_encoder_options(&mut self, value: AlpEncoderOptions) {
+        self.alp_encoder_options = Some(value);
+    }
+
     /// Returns optional encoding for this column.
     fn encoding(&self) -> Option<Encoding> {
         self.encoding
@@ -1907,6 +1987,11 @@ impl ColumnProperties {
         self.delta_binary_packed_encoder_options
     }
 
+    /// Returns optional ALP encoder options for this column.
+    fn alp_encoder_options(&self) -> Option<AlpEncoderOptions> {
+        self.alp_encoder_options
+    }
+
     /// If bloom filter is enabled and NDV was not explicitly set, resolve it to the
     /// given `default_ndv` (typically derived from `max_row_group_row_count`).
     fn resolve_bloom_filter_ndv(&mut self, default_ndv: u64) {
@@ -1946,6 +2031,8 @@ pub(crate) struct ResolvedColumnProperties {
     pub(crate) bloom_filter_properties: Option<BloomFilterProperties>,
     /// See [`WriterProperties::delta_binary_packed_encoder_options`].
     pub(crate) delta_binary_packed_encoder_options: Option<DeltaBinaryPackedEncoderOptions>,
+    /// See [`WriterProperties::alp_encoder_options`].
+    pub(crate) alp_encoder_options: Option<AlpEncoderOptions>,
 }
 
 /// Returns the setting read by `get` for `column` if it sets one, otherwise the
@@ -2050,6 +2137,13 @@ fn resolve_bloom_filter_properties<'a>(
     column
         .and_then(ColumnProperties::bloom_filter_properties)
         .or_else(|| default.bloom_filter_properties())
+}
+
+fn resolve_alp_encoder_options(
+    column: Option<&ColumnProperties>,
+    default: &ColumnProperties,
+) -> Option<AlpEncoderOptions> {
+    column_or_default(column, default, ColumnProperties::alp_encoder_options)
 }
 
 fn resolve_delta_binary_packed_encoder_options(
@@ -2313,6 +2407,32 @@ mod tests {
             props
                 .delta_binary_packed_encoder_options(&ColumnPath::from("col"))
                 .is_none()
+        );
+        assert!(
+            props
+                .alp_encoder_options(&ColumnPath::from("col"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_writer_properties_alp_encoder_options() {
+        let default = AlpEncoderOptions::try_new(10).unwrap();
+        let overridden = AlpEncoderOptions::try_new(13).unwrap();
+        let column = ColumnPath::from("column");
+        let props = WriterProperties::builder()
+            .set_alp_encoder_options(default)
+            .set_column_alp_encoder_options(column.clone(), overridden)
+            .build();
+
+        assert_eq!(props.alp_encoder_options(&column), Some(overridden));
+        assert_eq!(
+            props.alp_encoder_options(&ColumnPath::from("other")),
+            Some(default)
+        );
+        assert_eq!(
+            props.resolve_column_properties(&column).alp_encoder_options,
+            Some(overridden)
         );
     }
 

@@ -259,6 +259,7 @@ impl From<usize> for VariantPathElement<'_> {
 mod tests {
     use super::*;
     use crate::{Variant, VariantBuilder};
+    use VariantPathElement::Field;
 
     // Expected results below match Spark's `VariantPathParser`, run on Spark 4.3.0
     // (literal backslashes) and 4.4.0-SNAPSHOT (escapes).
@@ -391,8 +392,6 @@ mod tests {
 
     #[test]
     fn test_parse_borrows_unescaped_names() {
-        use VariantPathElement::Field;
-
         let input = r"$['plain'][''].dotted['esc\'aped']['back\slash']";
         let path = VariantPath::try_from(input).unwrap();
         assert!(matches!(
