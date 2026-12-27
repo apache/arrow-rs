@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Create or update the check
-        uses: apache/infrastructure-actions/fork-ci@05004b32a492c4c39567cd8aea55ed9c27388d19 # v1.0.5
+        uses: apache/infrastructure-actions/fork-ci@05004b32a492c4c39567cd8aea55ed9c27388d19 # fork-ci/v1.0.5
         with:
           workflow: ci.yml
           check-name: CI (fork)
