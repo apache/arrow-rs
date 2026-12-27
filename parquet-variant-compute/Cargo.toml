@@ -22,8 +22,8 @@ parquet-variant-json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true, default-features = true, features = ["v4"] }
 num-traits = { workspace = true }
-lexical-core = { version = "1.0", default-features = false, features = ["write-integers"] }
 ryu = { workspace = true, default-features = true }
+lexical-core = { workspace = true, features = ["write-integers"] }
 
 # uuid requires the `js` feature to run on wasm
 [target.'cfg(target_arch = "wasm32")'.dependencies]
