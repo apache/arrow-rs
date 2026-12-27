@@ -538,8 +538,12 @@ impl ParquetPushDecoder {
     ///
     /// When the decoder has fetched the data of a row group, it releases the
     /// bytes of all column chunks of that row group, also the bytes that it
-    /// did not request. A row group that the queue reads again keeps its
-    /// bytes.
+    /// did not request.
+    ///
+    /// If the queue reads the row group again, the decoder releases only the
+    /// pushed buffers whose range is equal to a requested range. It requests
+    /// such a range again if it still needs the bytes. Larger pushed buffers
+    /// stay buffered.
     ///
     /// Other bytes stay buffered, for example the bytes of row groups that
     /// the decoder does not read (row groups without selected rows, or after
