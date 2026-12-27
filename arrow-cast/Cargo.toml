@@ -37,7 +37,7 @@ num-traits = { version = "0.2.19", default-features = false, features = ["std"] 
 lexical-core = { version = "1.0", default-features = false, features = ["write-integers", "write-floats", "parse-integers", "parse-floats"] }
 atoi = "3.1.1"
 comfy-table = { version = "8", optional = true, default-features = false }
-base64 = "0.23"
+base64 = { workspace = true, default-features = true }
 ryu = { workspace = true, default-features = true }
 
 [dev-dependencies]
