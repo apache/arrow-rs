@@ -44,9 +44,9 @@ brotli = { version = "9.0", default-features = false, features = ["std"], option
 flate2 = { version = "1.1", default-features = false, optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"], optional = true }
 zstd = { version = "0.14", optional = true, default-features = false }
-num-bigint = { version = "0.5", default-features = false }
 num-integer = { version = "0.1.46", default-features = false, features = ["std"] }
 clap = { version = "4.1", default-features = false, features = ["std", "derive", "env", "help", "error-context", "usage"], optional = true }
+num-bigint = { workspace = true }
 num-traits = { workspace = true, features = ["std"] }
 base64 = { workspace = true, features = ["std"], optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }

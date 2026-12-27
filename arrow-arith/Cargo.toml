@@ -31,7 +31,7 @@ num-traits = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 criterion = { workspace = true }
-num-bigint = { version = "0.5.0", default-features = false, features = ["std"] }
+num-bigint = { workspace = true, features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 
 [[bench]]

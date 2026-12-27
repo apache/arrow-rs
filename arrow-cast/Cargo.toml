@@ -47,7 +47,7 @@ arrow-array = { workspace = true, features = ["chrono-tz"] }
 criterion = { workspace = true, default-features = false }
 half = { workspace = true }
 insta = { workspace = true }
-num-bigint = { version = "0.5", default-features = false, features = ["std"] }
+num-bigint = { workspace = true, features = ["std"] }
 rand = "0.10"
 rstest = { workspace = true }
 

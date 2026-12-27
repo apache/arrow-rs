@@ -32,7 +32,7 @@ force_validate = []
 [dependencies]
 arrow-bit-utils = { workspace = true }
 bytes = { version = "1.9" }
-num-bigint = { version = "0.5.0", default-features = false, features = ["std"] }
+num-bigint = { workspace = true, features = ["std"] }
 num-traits = { workspace = true, features = ["std"] }
 half = { workspace = true }
 
