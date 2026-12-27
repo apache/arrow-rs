@@ -754,8 +754,6 @@ fn test_cast_primitive_array_to_dict() {
 
 #[test]
 fn test_cast_time_array_to_dict() {
-    use DataType::*;
-
     let array = Arc::new(Date32Array::from(vec![Some(1000), None, Some(2000)])) as ArrayRef;
 
     let expected = vec!["1972-09-27", "null", "1975-06-24"];
@@ -768,8 +766,6 @@ fn test_cast_time_array_to_dict() {
 
 #[test]
 fn test_cast_timestamp_array_to_dict() {
-    use DataType::*;
-
     let array = Arc::new(
         TimestampSecondArray::from(vec![Some(1000), None, Some(2000)]).with_timezone_utc(),
     ) as ArrayRef;
@@ -784,8 +780,6 @@ fn test_cast_timestamp_array_to_dict() {
 
 #[test]
 fn test_cast_string_array_to_dict() {
-    use DataType::*;
-
     let array = Arc::new(StringArray::from(vec![Some("one"), None, Some("three")])) as ArrayRef;
 
     let expected = vec!["one", "null", "three"];

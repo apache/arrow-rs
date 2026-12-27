@@ -1336,6 +1336,7 @@ impl ReaderBuilder {
             block_data: Vec::new(),
             block_count: 0,
             block_cursor: 0,
+            sync_mismatch: false,
             finished: false,
         })
     }
@@ -1377,6 +1378,7 @@ pub struct Reader<R: BufRead> {
     block_data: Vec<u8>,
     block_count: usize,
     block_cursor: usize,
+    sync_mismatch: bool,
     finished: bool,
 }
 
@@ -1392,11 +1394,31 @@ impl<R: BufRead> Reader<R> {
         &self.header
     }
 
+    fn finish_sync_mismatch(&mut self) -> Result<Option<RecordBatch>, AvroError> {
+        if self.finished {
+            return Ok(None);
+        }
+        self.sync_mismatch = true;
+        // Only rows from earlier blocks have been decoded at this point.
+        let result = match self.decoder.flush_block() {
+            Ok(None) => Err(AvroError::ParseError(
+                "Avro block sync marker does not match file header".to_string(),
+            )),
+            other => other,
+        };
+        self.finished = result.is_err();
+        result
+    }
+
     /// Reads the next `RecordBatch` from the Avro file, or `Ok(None)` on EOF.
     ///
     /// Batches are bounded by `batch_size`; a single OCF block may yield multiple batches,
     /// and a batch may also span multiple blocks.
     fn read(&mut self) -> Result<Option<RecordBatch>, AvroError> {
+        if self.sync_mismatch {
+            return self.finish_sync_mismatch();
+        }
+
         'outer: while !self.finished && !self.decoder.batch_is_full() {
             while self.block_cursor == self.block_data.len() {
                 let buf = self.reader.fill_buf()?;
@@ -1408,11 +1430,8 @@ impl<R: BufRead> Reader<R> {
                 let consumed = self.block_decoder.decode(buf)?;
                 self.reader.consume(consumed);
                 if let Some(block) = self.block_decoder.flush() {
-                    // Successfully decoded a block.
                     if block.sync != self.header.sync() {
-                        return Err(AvroError::ParseError(
-                            "Avro block sync marker does not match file header".to_string(),
-                        ));
+                        return self.finish_sync_mismatch();
                     }
                     self.block_data = if let Some(ref codec) = self.header.compression()? {
                         let decompressed: Vec<u8> = codec.decompress(&block.data)?;
@@ -1470,6 +1489,8 @@ mod test {
     };
     use crate::test_util::arrow_test_data;
     use crate::writer::AvroWriter;
+    use apache_avro::{Schema as ApacheSchema, Writer as ApacheWriter, types::Value as AvroValue};
+    use arrow_array::Float64Array;
     use arrow_array::builder::{
         ArrayBuilder, BooleanBuilder, Float32Builder, Int32Builder, Int64Builder, ListBuilder,
         MapBuilder, StringBuilder, StructBuilder,
@@ -1489,6 +1510,8 @@ mod test {
     #[cfg(feature = "snappy")]
     use arrow_buffer::{Buffer, NullBuffer};
     use arrow_buffer::{IntervalMonthDayNano, OffsetBuffer, ScalarBuffer, i256};
+    #[cfg(feature = "snappy")]
+    use arrow_data::ArrayDataBuilder;
     #[cfg(feature = "avro_custom_types")]
     use arrow_schema::{
         ArrowError, DataType, Field, FieldRef, Fields, IntervalUnit, Schema, TimeUnit, UnionFields,
@@ -1499,11 +1522,14 @@ mod test {
         ArrowError, DataType, Field, FieldRef, Fields, IntervalUnit, Schema, UnionFields, UnionMode,
     };
     use bytes::Bytes;
+    use flate2::read::GzDecoder;
     use futures::executor::block_on;
     use futures::{Stream, StreamExt, TryStreamExt, stream};
+    use rstest::rstest;
     use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::fs::File;
+    use std::io::Read;
     use std::io::{BufReader, Cursor};
     use std::sync::Arc;
 
@@ -1557,6 +1583,51 @@ mod test {
         let col = batches[0].column(0).as_string_view();
         assert_eq!(col.null_count(), 2);
         assert_eq!(col, &StringViewArray::from(values));
+    }
+
+    #[rstest]
+    #[case(1)]
+    #[case(2)]
+    fn test_rows_before_sync_marker_mismatch(#[case] batch_size: usize) {
+        let rows = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let blocks = [0, 1, 2].map(|i| rows.slice(i, 1));
+        let mut bytes = write_ocf(&rows.schema(), &blocks);
+
+        // Corrupt the second block's marker, leaving a valid block after it.
+        let (prefix, sync) = bytes.split_last_chunk::<16>().unwrap();
+        let pos = prefix.windows(sync.len()).rposition(|w| w == sync).unwrap();
+        bytes[pos] ^= 1;
+
+        let mut reader = ReaderBuilder::new()
+            .with_batch_size(batch_size)
+            .build(bytes.as_slice())
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.column(0).as_primitive::<Int32Type>().values(), &[1]);
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(err.to_string().contains("sync marker"), "{err}");
+        assert!(reader.next().is_none());
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn test_sync_marker_mismatch_when_buffered_batch_fails_to_flush() {
+        let rows = record_batch!(("id", Binary, [b"\xff", b"b"])).unwrap();
+        let mut bytes = write_ocf(&rows.schema(), &[rows.slice(0, 1), rows.slice(1, 1)]);
+        *bytes.last_mut().unwrap() ^= 1;
+
+        // Promoting the first block's bytes to a string fails only at flush time.
+        let schema =
+            r#"{"type":"record","name":"topLevelRecord","fields":[{"name":"id","type":"string"}]}"#;
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(schema.to_string()))
+            .with_batch_size(2)
+            .build(bytes.as_slice())
+            .unwrap();
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+        assert!(reader.next().is_none());
+        assert!(reader.next().is_none());
     }
 
     #[test]
@@ -1991,8 +2062,6 @@ mod test {
     #[test]
     #[cfg(feature = "snappy")]
     fn test_alltypes_plain_with_projection_and_reader_schema() {
-        use std::fs::File;
-        use std::io::BufReader;
         let path = arrow_test_data("avro/alltypes_plain.avro");
         // Build a reader schema that selects [double_col, id, tinyint_col] in that order
         let reader_schema = make_reader_schema_with_selected_fields_in_order(
@@ -2041,8 +2110,6 @@ mod test {
     #[test]
     #[cfg(feature = "snappy")]
     fn test_alltypes_plain_with_projection() {
-        use std::fs::File;
-        use std::io::BufReader;
         let path = arrow_test_data("avro/alltypes_plain.avro");
         let file = File::open(&path).expect("open avro/alltypes_plain.avro");
         let reader = ReaderBuilder::new()
@@ -2972,24 +3039,28 @@ mod test {
         );
     }
 
-    #[test]
-    fn test_two_messages_same_schema_id() {
+    #[rstest]
+    #[case::id32(FingerprintAlgorithm::Id, Fingerprint::Id(100), |value| make_message_id(100, value))]
+    #[case::id64(FingerprintAlgorithm::Id64, Fingerprint::Id64(100), |value| make_message_id64(100, value))]
+    fn test_two_messages_same_schema_id(
+        #[case] algorithm: FingerprintAlgorithm,
+        #[case] fingerprint: Fingerprint,
+        #[case] make_message: fn(i64) -> Vec<u8>,
+    ) {
         let writer_schema = make_value_schema(PrimitiveType::Int);
         let reader_schema = writer_schema.clone();
-        let id = 100u32;
-        // Set up store with None fingerprint algorithm and register schema by id
-        let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id);
+        let mut store = SchemaStore::new_with_type(algorithm);
         let _ = store
-            .set(Fingerprint::Id(id), writer_schema.clone())
+            .set(fingerprint, writer_schema.clone())
             .expect("set id schema");
-        let msg1 = make_message_id(id, 21);
-        let msg2 = make_message_id(id, 22);
+        let msg1 = make_message(21);
+        let msg2 = make_message(22);
         let input = [msg1.clone(), msg2.clone()].concat();
         let mut decoder = ReaderBuilder::new()
             .with_batch_size(8)
             .with_reader_schema(reader_schema)
             .with_writer_schema_store(store)
-            .with_active_fingerprint(Fingerprint::Id(id))
+            .with_active_fingerprint(fingerprint)
             .build_decoder()
             .unwrap();
         let _ = decoder.decode(&input).unwrap();
@@ -3048,38 +3119,6 @@ mod test {
         let res = decoder.handle_prefix(buf).unwrap();
         assert_eq!(res, Some(0));
         assert!(decoder.pending_schema.is_none());
-    }
-
-    #[test]
-    fn test_two_messages_same_schema_id64() {
-        let writer_schema = make_value_schema(PrimitiveType::Int);
-        let reader_schema = writer_schema.clone();
-        let id = 100u64;
-        // Set up store with None fingerprint algorithm and register schema by id
-        let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id64);
-        let _ = store
-            .set(Fingerprint::Id64(id), writer_schema.clone())
-            .expect("set id schema");
-        let msg1 = make_message_id64(id, 21);
-        let msg2 = make_message_id64(id, 22);
-        let input = [msg1.clone(), msg2.clone()].concat();
-        let mut decoder = ReaderBuilder::new()
-            .with_batch_size(8)
-            .with_reader_schema(reader_schema)
-            .with_writer_schema_store(store)
-            .with_active_fingerprint(Fingerprint::Id64(id))
-            .build_decoder()
-            .unwrap();
-        let _ = decoder.decode(&input).unwrap();
-        let batch = decoder.flush().unwrap().expect("batch");
-        assert_eq!(batch.num_rows(), 2);
-        let col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        assert_eq!(col.value(0), 21);
-        assert_eq!(col.value(1), 22);
     }
 
     #[test]
@@ -5888,7 +5927,6 @@ mod test {
     #[test]
     #[cfg(feature = "snappy")]
     fn test_nested_lists() {
-        use arrow_data::ArrayDataBuilder;
         let file = arrow_test_data("avro/nested_lists.snappy.avro");
         let inner_values = StringArray::from(vec![
             Some("a"),
@@ -6088,7 +6126,6 @@ mod test {
     fn test_single_nan() {
         let file = arrow_test_data("avro/single_nan.avro");
         let actual = read_file(&file, 1, false);
-        use arrow_array::Float64Array;
         let schema = Arc::new(Schema::new(vec![Field::new(
             "mycol",
             DataType::Float64,
@@ -6428,7 +6465,6 @@ mod test {
     // TODO: avoid requiring snappy for this file
     #[cfg(feature = "snappy")]
     fn test_repeated_no_annotation() {
-        use arrow_data::ArrayDataBuilder;
         let file = arrow_test_data("avro/repeated_no_annotation.avro");
         let batch_large = read_file(&file, 8, false);
         // id column
@@ -7144,8 +7180,6 @@ mod test {
 
     #[test]
     fn test_bad_varint_bug_nullable_array_items() {
-        use flate2::read::GzDecoder;
-        use std::io::Read;
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let gz_path = format!("{manifest_dir}/test/data/bad-varint-bug.avro.gz");
         let gz_file = File::open(&gz_path).expect("test file should exist");
@@ -8544,9 +8578,6 @@ mod test {
     #[test]
     #[cfg_attr(miri, ignore)] // Takes too long
     fn comprehensive_e2e_resolution_test() {
-        use serde_json::Value;
-        use std::collections::HashMap;
-
         // Build a reader schema that stresses Avro schema‑resolution
         //
         // Changes relative to writer schema:
@@ -9866,7 +9897,6 @@ mod test {
     // }
     // ```
     fn make_type_ref_ocf() -> Vec<u8> {
-        use apache_avro::{Schema as ApacheSchema, Writer as ApacheWriter, types::Value};
         let schema_json = r#"{
             "type": "record", "name": "Root",
             "fields": [
@@ -9884,18 +9914,18 @@ mod test {
         {
             let mut writer = ApacheWriter::new(&schema, &mut out).unwrap();
             let ts_val = |s: i64, n: i32| {
-                Value::Record(vec![
-                    ("seconds".into(), Value::Long(s)),
-                    ("nanos".into(), Value::Int(n)),
+                AvroValue::Record(vec![
+                    ("seconds".into(), AvroValue::Long(s)),
+                    ("nanos".into(), AvroValue::Int(n)),
                 ])
             };
             // Two rows: ts={1000,100}/extra.time={-1,-1}  and  ts={2000,200}/extra.time={-2,-2}.
             for (ts_s, ts_n, ex_s, ex_n) in [(1000i64, 100i32, -1i64, -1i32), (2000, 200, -2, -2)] {
-                let row = Value::Record(vec![
+                let row = AvroValue::Record(vec![
                     ("ts".into(), ts_val(ts_s, ts_n)),
                     (
                         "extra".into(),
-                        Value::Record(vec![("time".into(), ts_val(ex_s, ex_n))]),
+                        AvroValue::Record(vec![("time".into(), ts_val(ex_s, ex_n))]),
                     ),
                 ]);
                 writer.append_value_ref(&row).expect("append row");
@@ -10001,7 +10031,6 @@ mod test {
     // nullable-wrapped reader type — when consuming bytes.
     #[test]
     fn test_skip_array_of_structs_uses_writer_schema_not_resolved() {
-        use apache_avro::{Schema as ApacheSchema, Writer as ApacheWriter, types::Value};
         let schema_json = r#"{
             "type": "record", "name": "Root",
             "fields": [
@@ -10022,16 +10051,19 @@ mod test {
             let mut writer = ApacheWriter::new(&schema, &mut bytes).unwrap();
             // One row: ts={100, 5}, events=[{time={200, 1}}]
             let ts_val = |s: i64, n: i32| {
-                Value::Record(vec![
-                    ("seconds".into(), Value::Long(s)),
-                    ("nanos".into(), Value::Int(n)),
+                AvroValue::Record(vec![
+                    ("seconds".into(), AvroValue::Long(s)),
+                    ("nanos".into(), AvroValue::Int(n)),
                 ])
             };
-            let row = Value::Record(vec![
+            let row = AvroValue::Record(vec![
                 ("ts".into(), ts_val(100, 5)),
                 (
                     "events".into(),
-                    Value::Array(vec![Value::Record(vec![("time".into(), ts_val(200, 1))])]),
+                    AvroValue::Array(vec![AvroValue::Record(vec![(
+                        "time".into(),
+                        ts_val(200, 1),
+                    )])]),
                 ),
             ]);
             writer.append_value_ref(&row).expect("append row");

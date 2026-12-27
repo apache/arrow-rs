@@ -118,7 +118,9 @@ impl ArrayReader for MapArrayReader {
 mod tests {
     use super::*;
     use crate::arrow::ArrowWriter;
+    use crate::arrow::array_reader::test_util::make_int32_page_reader;
     use crate::arrow::arrow_reader::ParquetRecordBatchReader;
+    use crate::errors::ParquetError;
     use arrow::datatypes::{Field, Int32Type, Schema};
     use arrow_array::RecordBatch;
     use arrow_array::builder::{MapBuilder, PrimitiveBuilder, StringBuilder};
@@ -128,9 +130,6 @@ mod tests {
 
     #[test]
     fn test_map_reader_propagates_mismatched_child_lengths() {
-        use crate::arrow::array_reader::test_util::make_int32_page_reader;
-        use crate::errors::ParquetError;
-
         // One map row has two keys but only one value.
         let keys = make_int32_page_reader(&[1, 2], &[1, 1], &[0, 1], 1, 1, Some(1));
         let values = make_int32_page_reader(&[10], &[1], &[0], 1, 1, Some(1));

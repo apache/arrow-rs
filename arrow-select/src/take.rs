@@ -49,6 +49,7 @@ use num_traits::{CheckedAdd, Zero};
 /// This function errors whenever:
 /// * An index cannot be casted to `usize` (typically 32 bit architectures)
 /// * An index is out of bounds and `options` is set to check bounds.
+/// * Taking from a run-end encoded array produces a length that does not fit its run-end type.
 ///
 /// # Panics
 ///
@@ -1832,9 +1833,17 @@ fn take_run<T: RunEndIndexType, I: ArrowPrimitiveType>(
 
     let physical_indices = physical_indices_for_take(run_array, logical_indices)?;
 
+    // New run ends count indices, not input rows. Reject a length that does
+    // not fit the run-end type before building them, as `concat` does.
+    let output_len = physical_indices.len();
+    if T::Native::from_usize(output_len).is_none() {
+        return Err(ArrowError::RunEndIndexOverflowError);
+    }
+
     // Run encode the physical indices into new_run_ends
-    // Keep track of the physical indices to take in take_value_indices
-    // `unwrap` is used in this function because the unwrapped values are bounded by the corresponding `::Native`.
+    // Keep track of the physical indices to take in take_value_indices.
+    // Physical-index unwraps are safe: each index came from a valid run array
+    // and fits in `I::Native`. `ix` is less than `output_len`.
     let mut new_run_ends = Vec::with_capacity(1);
     let mut take_value_indices = Vec::with_capacity(1);
     let mut take_value_is_valid = NullBufferBuilder::new(1);
@@ -1854,15 +1863,17 @@ fn take_run<T: RunEndIndexType, I: ArrowPrimitiveType>(
             take_value_indices.push(index);
             take_value_is_valid
                 .append(prev_idx.is_some_and(|idx| run_array.values().is_valid(idx)));
-            new_run_ends.push(T::Native::from_usize(ix).unwrap());
+            new_run_ends
+                .push(T::Native::from_usize(ix).ok_or(ArrowError::RunEndIndexOverflowError)?);
         }
     }
-    let last = physical_indices[physical_indices.len() - 1];
+    let last = physical_indices[output_len - 1];
     // Safe unwrap since physical indices came from a valid run array.
     let index = I::Native::from_usize(last.unwrap_or_default()).unwrap();
     take_value_indices.push(index);
     take_value_is_valid.append(last.is_some_and(|idx| run_array.values().is_valid(idx)));
-    new_run_ends.push(T::Native::from_usize(physical_indices.len()).unwrap());
+    new_run_ends
+        .push(T::Native::from_usize(output_len).ok_or(ArrowError::RunEndIndexOverflowError)?);
 
     // SAFETY: run-ends are strictly increasing with last value == logical length.
     let run_ends = unsafe {
@@ -3374,6 +3385,28 @@ mod tests {
     }
 
     #[test]
+    fn test_take_list_dictionary_with_more_values_than_keys_can_index() {
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..129));
+        let list = |keys: Vec<i8>| {
+            let dictionary = DictionaryArray::new(Int8Array::from(keys), Arc::clone(&values));
+            let field = Arc::new(Field::new_list_field(dictionary.data_type().clone(), true));
+            ListArray::new(
+                field,
+                OffsetBuffer::from_lengths([2, 2]),
+                Arc::new(dictionary),
+                None,
+            )
+        };
+        let taken = take(
+            &list(vec![0, 1, 2, 127]),
+            &UInt32Array::from(vec![1, 0]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(taken.as_ref(), &list(vec![2, 127, 0, 1]) as &dyn Array);
+    }
+
+    #[test]
     fn test_take_large_list() {
         test_take_list!(i64, LargeList, LargeListArray);
     }
@@ -4036,6 +4069,29 @@ mod tests {
             error.to_string(),
             "Compute error: Cannot take null indices from a RunEndEncoded array with a non-nullable values field"
         );
+    }
+
+    #[test]
+    fn test_take_run_end_index_overflow() {
+        // https://github.com/apache/arrow-rs/issues/12601
+        // 40_000 indices do not fit in an Int16 run end.
+        let ree =
+            RunArray::<Int16Type>::try_new(&Int16Array::from(vec![1]), &Int32Array::from(vec![7]))
+                .unwrap();
+        let indices = Int32Array::from(vec![0; 40_000]);
+        let err = take(&ree, &indices, None).unwrap_err();
+        assert!(matches!(err, ArrowError::RunEndIndexOverflowError));
+
+        // A struct child reaches the same overflow when an index is null.
+        let child = Arc::new(ree) as ArrayRef;
+        let strukt = StructArray::from(vec![(
+            Arc::new(Field::new("c", child.data_type().clone(), true)),
+            child,
+        )]);
+        let mut with_null = vec![Some(0); 40_000];
+        with_null[0] = None;
+        let err = take(&strukt, &Int32Array::from(with_null), None).unwrap_err();
+        assert!(matches!(err, ArrowError::RunEndIndexOverflowError));
     }
 
     #[test]

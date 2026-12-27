@@ -86,18 +86,18 @@ mod tests {
     use super::*;
     use crate::{json_to_variant, shred_variant, variant_to_json};
     use arrow::array::{
-        ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal32Array,
+        ArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal32Array,
         Decimal64Array, Decimal128Array, Decimal256Array, DictionaryArray,
         DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
         DurationSecondArray, FixedSizeBinaryBuilder, FixedSizeListBuilder, Float16Array,
         Float32Array, Float64Array, GenericByteBuilder, GenericByteViewBuilder, Int8Array,
         Int16Array, Int32Array, Int64Array, IntervalDayTimeArray, IntervalMonthDayNanoArray,
         IntervalYearMonthArray, LargeListArray, LargeListViewBuilder, LargeStringArray, ListArray,
-        ListViewBuilder, MapArray, NullArray, StringArray, StringRunBuilder, StringViewArray,
-        StructArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
-        Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-        TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array, UnionArray, new_empty_array, new_null_array,
+        ListViewBuilder, MapArray, NullArray, RunArray, StringArray, StringRunBuilder,
+        StringViewArray, StructArray, Time32MillisecondArray, Time32SecondArray,
+        Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array, UnionArray, new_empty_array, new_null_array,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{
@@ -2000,11 +2000,6 @@ mod tests {
 
     #[test]
     fn test_cast_to_variant_map_with_nulls_and_empty() {
-        use arrow::array::{Int32Array, MapArray, StringArray, StructArray};
-        use arrow::buffer::{NullBuffer, OffsetBuffer};
-        use arrow::datatypes::{DataType, Field, Fields};
-        use std::sync::Arc;
-
         // Create entries struct array
         let keys = StringArray::from(vec!["key1", "key2", "key3"]);
         let values = Int32Array::from(vec![1, 2, 3]);
@@ -2249,9 +2244,6 @@ mod tests {
 
     #[test]
     fn test_cast_to_variant_run_end_encoded_with_nulls() {
-        use arrow::array::StringRunBuilder;
-        use arrow::datatypes::Int32Type;
-
         // Test run-end encoded array with nulls
         let mut builder = StringRunBuilder::<Int32Type>::new();
         builder.append_value("apple");
@@ -2377,8 +2369,6 @@ mod tests {
 
     #[test]
     fn test_cast_to_variant_run_end_encoded_with_variant_values() {
-        use arrow::array::{ArrayData, RunArray};
-
         let values = json_variants(&[Some(r#"{"k":[2]}"#)]);
         // `RunArray::try_new` drops the values field's extension type.
         let data_type = DataType::RunEndEncoded(

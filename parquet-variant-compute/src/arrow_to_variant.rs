@@ -881,8 +881,18 @@ impl<'a, R: RunEndIndexType> RunEndEncodedArrowToVariantBuilder<'a, R> {
 mod tests {
     use super::*;
     use crate::{VariantArray, VariantArrayBuilder};
-    use arrow::array::{ArrayRef, BooleanArray, Int32Array, StringArray};
-    use arrow::datatypes::Int32Type;
+    use arrow::array::{
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
+        Decimal32Array, Decimal128Array, Decimal256Array, DictionaryArray, FixedSizeBinaryArray,
+        Float64Array, Int32Array, ListArray, MapArray, RunArray, StringArray, StringViewArray,
+        StructArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+        Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray, UnionArray,
+    };
+    use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use arrow::datatypes::{DataType, Field, Fields, Int32Type, UnionFields, i256};
+    use chrono::{DateTime, NaiveDate, NaiveTime};
+    use parquet_variant::{VariantDecimal4, VariantDecimal16};
     use std::sync::Arc;
 
     /// Builds a VariantArray from an Arrow array using the row builder.
@@ -981,10 +991,6 @@ mod tests {
 
     #[test]
     fn test_struct_row_builder() {
-        use arrow::array::{ArrayRef, Int32Array, StringArray, StructArray};
-        use arrow_schema::{DataType, Field};
-        use std::sync::Arc;
-
         // Create a struct array with int and string fields
         let int_field = Field::new("id", DataType::Int32, true);
         let string_field = Field::new("name", DataType::Utf8, true);
@@ -1028,9 +1034,6 @@ mod tests {
 
     #[test]
     fn test_run_end_encoded_row_builder() {
-        use arrow::array::{Int32Array, RunArray};
-        use arrow::datatypes::Int32Type;
-
         // Create a run-end encoded array: [A, A, B, B, B, C]
         // run_ends: [2, 5, 6]
         // values: ["A", "B", "C"]
@@ -1051,9 +1054,6 @@ mod tests {
 
     #[test]
     fn test_run_end_encoded_random_access() {
-        use arrow::array::{Int32Array, RunArray};
-        use arrow::datatypes::Int32Type;
-
         // Create a run-end encoded array: [A, A, B, B, B, C]
         let values = StringArray::from(vec!["A", "B", "C"]);
         let run_ends = Int32Array::from(vec![2, 5, 6]);
@@ -1080,9 +1080,6 @@ mod tests {
 
     #[test]
     fn test_run_end_encoded_with_nulls() {
-        use arrow::array::{Int32Array, RunArray};
-        use arrow::datatypes::Int32Type;
-
         // Create a run-end encoded array with null values: [A, A, null, null, B]
         let values = StringArray::from(vec![Some("A"), None, Some("B")]);
         let run_ends = Int32Array::from(vec![2, 4, 5]);
@@ -1114,9 +1111,6 @@ mod tests {
 
     #[test]
     fn test_dictionary_row_builder() {
-        use arrow::array::{DictionaryArray, Int32Array};
-        use arrow::datatypes::Int32Type;
-
         // Create a dictionary array: keys=[0, 1, 0, 2, 1], values=["apple", "banana", "cherry"]
         let values = StringArray::from(vec!["apple", "banana", "cherry"]);
         let keys = Int32Array::from(vec![0, 1, 0, 2, 1]);
@@ -1134,9 +1128,6 @@ mod tests {
 
     #[test]
     fn test_dictionary_with_nulls() {
-        use arrow::array::{DictionaryArray, Int32Array};
-        use arrow::datatypes::Int32Type;
-
         // Create a dictionary array with null keys: keys=[0, null, 1, null, 2], values=["x", "y", "z"]
         let values = StringArray::from(vec!["x", "y", "z"]);
         let keys = Int32Array::from(vec![Some(0), None, Some(1), None, Some(2)]);
@@ -1169,9 +1160,6 @@ mod tests {
 
     #[test]
     fn test_dictionary_random_access() {
-        use arrow::array::{DictionaryArray, Int32Array};
-        use arrow::datatypes::Int32Type;
-
         // Create a dictionary array: keys=[0, 1, 2, 0, 1, 2], values=["red", "green", "blue"]
         let values = StringArray::from(vec!["red", "green", "blue"]);
         let keys = Int32Array::from(vec![0, 1, 2, 0, 1, 2]);
@@ -1199,9 +1187,6 @@ mod tests {
 
     #[test]
     fn test_nested_dictionary() {
-        use arrow::array::{DictionaryArray, Int32Array, StructArray};
-        use arrow::datatypes::{Field, Int32Type};
-
         // Create a dictionary with struct values
         let id_array = Int32Array::from(vec![1, 2, 3]);
         let name_array = StringArray::from(vec!["Alice", "Bob", "Charlie"]);
@@ -1266,8 +1251,6 @@ mod tests {
 
     #[test]
     fn test_list_row_builder() {
-        use arrow::array::ListArray;
-
         // Create a list array: [[1, 2], [3, 4, 5], null, []]
         let data = vec![
             Some(vec![Some(1), Some(2)]),
@@ -1305,8 +1288,6 @@ mod tests {
 
     #[test]
     fn test_sliced_list_row_builder() {
-        use arrow::array::ListArray;
-
         // Create a list array: [[1, 2], [3, 4, 5], [6]]
         let data = vec![
             Some(vec![Some(1), Some(2)]),
@@ -1347,9 +1328,6 @@ mod tests {
 
     #[test]
     fn test_nested_list_row_builder() {
-        use arrow::array::ListArray;
-        use arrow::datatypes::Field;
-
         // Build the nested structure manually
         let inner_field = Arc::new(Field::new("item", DataType::Int32, true));
         let inner_list_field = Arc::new(Field::new("item", DataType::List(inner_field), true));
@@ -1407,11 +1385,6 @@ mod tests {
 
     #[test]
     fn test_map_row_builder() {
-        use arrow::array::{Int32Array, MapArray, StringArray, StructArray};
-        use arrow::buffer::{NullBuffer, OffsetBuffer};
-        use arrow::datatypes::{DataType, Field, Fields};
-        use std::sync::Arc;
-
         // Create the entries struct array (key-value pairs)
         let keys = StringArray::from(vec!["key1", "key2", "key3"]);
         let values = Int32Array::from(vec![1, 2, 3]);
@@ -1478,11 +1451,6 @@ mod tests {
 
     #[test]
     fn test_union_sparse_row_builder() {
-        use arrow::array::{Float64Array, Int32Array, StringArray, UnionArray};
-        use arrow::buffer::ScalarBuffer;
-        use arrow::datatypes::{DataType, Field, UnionFields};
-        use std::sync::Arc;
-
         // Create a sparse union array with mixed types (int, float, string)
         let int_array = Int32Array::from(vec![Some(1), None, None, None, Some(34), None]);
         let float_array = Float64Array::from(vec![None, Some(3.2), None, Some(32.5), None, None]);
@@ -1520,11 +1488,6 @@ mod tests {
 
     #[test]
     fn test_union_dense_row_builder() {
-        use arrow::array::{Float64Array, Int32Array, StringArray, UnionArray};
-        use arrow::buffer::ScalarBuffer;
-        use arrow::datatypes::{DataType, Field, UnionFields};
-        use std::sync::Arc;
-
         // Create a dense union array with mixed types (int, float, string)
         let int_array = Int32Array::from(vec![Some(1), Some(34), None]);
         let float_array = Float64Array::from(vec![3.2, 32.5]);
@@ -1580,11 +1543,6 @@ mod tests {
 
     #[test]
     fn test_union_sparse_type_ids_row_builder() {
-        use arrow::array::{Int32Array, StringArray, UnionArray};
-        use arrow::buffer::ScalarBuffer;
-        use arrow::datatypes::{DataType, Field, UnionFields};
-        use std::sync::Arc;
-
         // Create a sparse union with non-contiguous type IDs (1, 3)
         let int_array = Int32Array::from(vec![Some(42), None]);
         let string_array = StringArray::from(vec![None, Some("test")]);
@@ -1636,9 +1594,6 @@ mod tests {
 
     #[test]
     fn test_decimal32_row_builder() {
-        use arrow::array::Decimal32Array;
-        use parquet_variant::VariantDecimal4;
-
         // Test Decimal32Array with scale 2 (e.g., for currency: 12.34)
         let decimal_array = Decimal32Array::from(vec![Some(1234), None, Some(-5678)])
             .with_precision_and_scale(9, 2)
@@ -1656,9 +1611,6 @@ mod tests {
 
     #[test]
     fn test_decimal128_row_builder() {
-        use arrow::array::Decimal128Array;
-        use parquet_variant::VariantDecimal16;
-
         // Test Decimal128Array with negative scale (multiply by 10^|scale|)
         let decimal_array = Decimal128Array::from(vec![Some(123), None, Some(456)])
             .with_precision_and_scale(10, -2)
@@ -1676,9 +1628,6 @@ mod tests {
 
     #[test]
     fn test_decimal256_overflow_row_builder() {
-        use arrow::array::Decimal256Array;
-        use arrow::datatypes::i256;
-
         // Test Decimal256Array with a value that overflows i128
         let large_value = i256::from_i128(i128::MAX) + i256::from(1); // Overflows i128
         let decimal_array = Decimal256Array::from(vec![Some(large_value), Some(i256::from(123))])
@@ -1697,8 +1646,6 @@ mod tests {
 
     #[test]
     fn test_binary_row_builder() {
-        use arrow::array::BinaryArray;
-
         let binary_data = vec![
             Some(b"hello".as_slice()),
             None,
@@ -1720,8 +1667,6 @@ mod tests {
 
     #[test]
     fn test_binary_view_row_builder() {
-        use arrow::array::BinaryViewArray;
-
         let binary_data = vec![
             Some(b"short".as_slice()),
             None,
@@ -1743,8 +1688,6 @@ mod tests {
 
     #[test]
     fn test_fixed_size_binary_row_builder() {
-        use arrow::array::FixedSizeBinaryArray;
-
         let binary_data = vec![
             Some([0x01, 0x02, 0x03, 0x04]),
             None,
@@ -1766,8 +1709,6 @@ mod tests {
 
     #[test]
     fn test_utf8_view_row_builder() {
-        use arrow::array::StringViewArray;
-
         let string_data = vec![
             Some("short"),
             None,
@@ -1789,8 +1730,6 @@ mod tests {
 
     #[test]
     fn test_timestamp_second_row_builder() {
-        use arrow::array::TimestampSecondArray;
-
         let timestamp_data = vec![
             Some(1609459200), // 2021-01-01 00:00:00 UTC
             None,
@@ -1813,9 +1752,6 @@ mod tests {
 
     #[test]
     fn test_timestamp_with_timezone_row_builder() {
-        use arrow::array::TimestampMicrosecondArray;
-        use chrono::DateTime;
-
         let timestamp_data = vec![
             Some(1609459200000000), // 2021-01-01 00:00:00 UTC (in microseconds)
             None,
@@ -1840,8 +1776,6 @@ mod tests {
 
     #[test]
     fn test_timestamp_nanosecond_precision_row_builder() {
-        use arrow::array::TimestampNanosecondArray;
-
         let timestamp_data = vec![
             Some(1609459200123456789), // 2021-01-01 00:00:00.123456789 UTC
             None,
@@ -1866,8 +1800,6 @@ mod tests {
 
     #[test]
     fn test_timestamp_millisecond_row_builder() {
-        use arrow::array::TimestampMillisecondArray;
-
         let timestamp_data = vec![
             Some(1609459200123), // 2021-01-01 00:00:00.123 UTC
             None,
@@ -1892,9 +1824,6 @@ mod tests {
 
     #[test]
     fn test_date32_row_builder() {
-        use arrow::array::Date32Array;
-        use chrono::NaiveDate;
-
         let date_data = vec![
             Some(0), // 1970-01-01
             None,
@@ -1920,9 +1849,6 @@ mod tests {
 
     #[test]
     fn test_date64_row_builder() {
-        use arrow::array::Date64Array;
-        use chrono::NaiveDate;
-
         // Test Date64Array with various dates (milliseconds since epoch)
         let date_data = vec![
             Some(0), // 1970-01-01
@@ -1949,9 +1875,6 @@ mod tests {
 
     #[test]
     fn test_time32_second_row_builder() {
-        use arrow::array::Time32SecondArray;
-        use chrono::NaiveTime;
-
         // Test Time32SecondArray with various times (seconds since midnight)
         let time_data = vec![
             Some(0), // 00:00:00
@@ -1978,9 +1901,6 @@ mod tests {
 
     #[test]
     fn test_time32_millisecond_row_builder() {
-        use arrow::array::Time32MillisecondArray;
-        use chrono::NaiveTime;
-
         // Test Time32MillisecondArray with various times (milliseconds since midnight)
         let time_data = vec![
             Some(0), // 00:00:00.000
@@ -2007,9 +1927,6 @@ mod tests {
 
     #[test]
     fn test_time64_microsecond_row_builder() {
-        use arrow::array::Time64MicrosecondArray;
-        use chrono::NaiveTime;
-
         // Test Time64MicrosecondArray with various times (microseconds since midnight)
         let time_data = vec![
             Some(0), // 00:00:00.000000
@@ -2036,9 +1953,6 @@ mod tests {
 
     #[test]
     fn test_time64_nanosecond_row_builder() {
-        use arrow::array::Time64NanosecondArray;
-        use chrono::NaiveTime;
-
         // Test Time64NanosecondArray with various times (nanoseconds since midnight)
         let time_data = vec![
             Some(0), // 00:00:00.000000000

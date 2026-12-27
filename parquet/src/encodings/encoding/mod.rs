@@ -9,6 +9,9 @@ use std::{cmp, marker::PhantomData};
 use crate::basic::*;
 use crate::data_type::private::ParquetValueType;
 use crate::data_type::*;
+use crate::encodings::alp::{
+    ALP_DEFAULT_LOG_VECTOR_SIZE, ALP_MAX_LOG_VECTOR_SIZE, ALP_MIN_LOG_VECTOR_SIZE, AlpFloat,
+};
 use crate::encodings::rle::RleEncoder;
 use crate::errors::{ParquetError, Result};
 use crate::file::properties::ResolvedColumnProperties;
@@ -183,7 +186,7 @@ pub(crate) mod private {
     impl GetEncoder for ByteArray {}
     impl GetEncoder for FixedLenByteArray {}
 
-    impl GetEncoder for f32 {
+    impl<F: AlpFloat> GetEncoder for F {
         #[expect(
             private_interfaces,
             reason = "this trait is not nameable outside the crate"
@@ -194,24 +197,11 @@ pub(crate) mod private {
             options: Option<&ResolvedColumnProperties>,
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
-                Encoding::ALP => Ok(Box::new(AlpEncoder::new())),
-                _ => get_encoder_default(descr, encoding, options),
-            }
-        }
-    }
-
-    impl GetEncoder for f64 {
-        #[expect(
-            private_interfaces,
-            reason = "this trait is not nameable outside the crate"
-        )]
-        fn get_encoder<T: DataType<T = Self>>(
-            descr: &ColumnDescPtr,
-            encoding: Encoding,
-            options: Option<&ResolvedColumnProperties>,
-        ) -> Result<Box<dyn Encoder<T>>> {
-            match encoding {
-                Encoding::ALP => Ok(Box::new(AlpEncoder::new())),
+                Encoding::ALP => Ok(Box::new(AlpEncoder::new_with_options(
+                    options
+                        .and_then(|props| props.alp_encoder_options)
+                        .unwrap_or_default(),
+                ))),
                 _ => get_encoder_default(descr, encoding, options),
             }
         }
@@ -457,6 +447,54 @@ impl DeltaBinaryPackedEncoderOptions {
     /// Returns the number of mini blocks in each block.
     pub fn mini_blocks_per_block(&self) -> usize {
         self.mini_blocks_per_block
+    }
+}
+
+/// Options for the [Parquet ALP encoding].
+///
+/// ALP divides a column chunk into fixed-size vectors and picks encoding parameters for
+/// each one. A larger vector amortises the per-vector parameters over more values, while a
+/// smaller one lets those parameters track local changes in the data more closely.
+/// Benchmark representative data before changing the default.
+///
+/// The format permits a `log_vector_size` of 3 to 15 inclusive. The default is 10, the
+/// 1024-value vector recommended by the spec and used by the ALP paper.
+///
+/// [Parquet ALP encoding]: https://github.com/apache/parquet-format/blob/master/Encodings.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlpEncoderOptions {
+    log_vector_size: u8,
+}
+
+impl AlpEncoderOptions {
+    /// Creates validated ALP encoder options.
+    pub fn try_new(log_vector_size: u8) -> Result<Self> {
+        if !(ALP_MIN_LOG_VECTOR_SIZE..=ALP_MAX_LOG_VECTOR_SIZE).contains(&log_vector_size) {
+            return Err(general_err!(
+                "ALP log_vector_size must be between {} and {}, got {log_vector_size}",
+                ALP_MIN_LOG_VECTOR_SIZE,
+                ALP_MAX_LOG_VECTOR_SIZE
+            ));
+        }
+        Ok(Self { log_vector_size })
+    }
+
+    /// Returns the base-2 logarithm of the number of values in each vector.
+    pub fn log_vector_size(&self) -> u8 {
+        self.log_vector_size
+    }
+
+    /// Returns the number of values in each vector.
+    pub(crate) fn vector_size(&self) -> usize {
+        1usize << self.log_vector_size
+    }
+}
+
+impl Default for AlpEncoderOptions {
+    fn default() -> Self {
+        Self {
+            log_vector_size: ALP_DEFAULT_LOG_VECTOR_SIZE,
+        }
     }
 }
 
@@ -988,10 +1026,12 @@ mod tests {
     use std::sync::Arc;
 
     use crate::encodings::decoding::{Decoder, DictDecoder, PlainDecoder, get_decoder};
-    use crate::file::properties::WriterProperties;
+    use crate::file::properties::{WriterProperties, WriterVersion};
+    use crate::file::writer::SerializedFileWriter;
     use crate::schema::types::{ColumnDescPtr, ColumnDescriptor, ColumnPath, Type as SchemaType};
     use crate::util::bit_util;
     use crate::util::test_common::rand_gen::{RandGen, random_bytes};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const TEST_SET_SIZE: usize = 1024;
 
@@ -1073,6 +1113,22 @@ mod tests {
             let error = DeltaBinaryPackedEncoderOptions::try_new(block_size, mini_blocks_per_block)
                 .unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_alp_encoder_options_validation() {
+        // The format permits log_vector_size 3..=15.
+        assert_eq!(AlpEncoderOptions::try_new(3).unwrap().vector_size(), 8);
+        assert_eq!(AlpEncoderOptions::try_new(15).unwrap().vector_size(), 32768);
+        assert_eq!(AlpEncoderOptions::default().log_vector_size(), 10);
+
+        for bad in [0u8, 2, 16, 64] {
+            let err = AlpEncoderOptions::try_new(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("log_vector_size must be between 3 and 15"),
+                "unexpected error for {bad}: {err}"
+            );
         }
     }
 
@@ -1185,11 +1241,6 @@ mod tests {
 
     #[test]
     fn column_construction_validates_encoding_fallback_matrix() {
-        use crate::file::properties::{WriterProperties, WriterVersion};
-        use crate::file::writer::SerializedFileWriter;
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::sync::Arc;
-
         fn check_encoder<T: DataType>(encoding: Encoding, supported: bool) {
             let error = if supported {
                 None
@@ -1645,6 +1696,27 @@ mod tests {
         let data = encoder.flush_buffer()?;
         decoder.set_data(data, input.len())?;
         decoder.get(output)
+    }
+
+    /// The configured vector size must travel from `WriterProperties`, through
+    /// `get_encoder_with_properties`, into the encoded page header - which is what
+    /// lets the decoder read the page back without being configured itself.
+    #[test]
+    fn test_alp_encoder_options_reach_the_encoder() {
+        let desc = create_test_col_desc_ptr(-1, Type::DOUBLE);
+        let path = ColumnPath::from("t");
+        let props = WriterProperties::builder()
+            .set_column_alp_encoder_options(path.clone(), AlpEncoderOptions::try_new(13).unwrap())
+            .build();
+        let mut encoder = get_encoder_with_properties::<DoubleType>(
+            Encoding::ALP,
+            &desc,
+            &props.resolve_column_properties(&path),
+        )
+        .unwrap();
+        encoder.put(&[1.25, -2.5, 3.75]).unwrap();
+        // log_vector_size is byte 2 of the ALP page header.
+        assert_eq!(encoder.flush_buffer().unwrap()[2], 13);
     }
 
     fn create_and_check_encoder<T: DataType>(

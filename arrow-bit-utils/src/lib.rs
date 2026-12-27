@@ -9,6 +9,13 @@
 //! - Bit chunks: [`UnalignedBitChunk`] and [`BitChunks`] read a bitmap 64 bits at a time from
 //!   any bit offset. [`UnalignedBitChunk::count_ones`] counts its set bits.
 //!
+//! # Platform Support
+//!
+//! Only little-endian platforms are officially supported and tested in CI.
+//! Big-endian platforms are not tested in CI and may not work correctly.
+//! Fixes for big-endian platforms are welcome and handled on a best-effort basis,
+//! but compatibility is not guaranteed.
+//!
 //! [`arrow`]: https://docs.rs/arrow
 //! [`parquet`]: https://docs.rs/parquet
 //! [`UnalignedBitChunk`]: bit_chunk_iterator::UnalignedBitChunk

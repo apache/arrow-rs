@@ -401,3 +401,19 @@ fn list_split_across_row_groups() {
         assert_eq!(split_pages, page_starts_for(&zeroed_bytes, rg, 0));
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)] // Takes too long
+fn list_split_across_write_calls() {
+    let list = ListArray::from_iter_primitive::<Int32Type, _, _>(values(2_000));
+    let batch = RecordBatch::try_from_iter([("c", Arc::new(list) as ArrayRef)]).unwrap();
+    let whole = write_cdc(std::slice::from_ref(&batch), None);
+
+    // A row per call puts every content-defined cut at the start of a call
+    let rows: Vec<RecordBatch> = (0..batch.num_rows()).map(|i| batch.slice(i, 1)).collect();
+    let split = write_cdc(&rows, None);
+
+    let pages = page_starts_for(&whole, 0, 0);
+    assert!(pages.len() > 1);
+    assert_eq!(pages, page_starts_for(&split, 0, 0));
+}

@@ -23,5 +23,8 @@ all-features = true
 
 [dependencies]
 
+[dev-dependencies]
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+
 [lints]
 workspace = true

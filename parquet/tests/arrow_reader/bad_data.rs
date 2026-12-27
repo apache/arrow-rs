@@ -10,7 +10,10 @@ use arrow::util::test_util::parquet_test_data;
 use arrow_array::RecordBatchReader;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ArrowReaderBuilder;
+use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::errors::ParquetError;
+#[cfg(feature = "async")]
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::metadata::ParquetMetaDataReader;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -136,6 +139,19 @@ fn test_arrow_gh_47662() {
     );
 }
 
+#[test]
+fn test_arrow_rs_gh_11136_byte_stream_split_truncated_page() {
+    // Checked-in malformed page: declared value count exceeds BYTE_STREAM_SPLIT payload.
+    let file = Bytes::from_static(include_bytes!("ARROW-RS-GH-11136-bss-truncated.parquet"));
+    let reader = ArrowReaderBuilder::try_new(file).unwrap().build().unwrap();
+    let err = reader.collect::<Result<Vec<_>, _>>().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("insufficient values read from column"),
+        "{err}"
+    );
+}
+
 /// Reads the file and tries to return the total row count
 /// Returns an error if the file is invalid
 fn read_file(name: &str) -> Result<usize, ParquetError> {
@@ -157,7 +173,6 @@ fn read_file(name: &str) -> Result<usize, ParquetError> {
 #[test]
 fn non_standard_delta_blocks() {
     let file = Bytes::from_static(include_bytes!("bigdelta.parquet"));
-    use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 
     let selectors = vec![RowSelector::skip(1000), RowSelector::select(5)];
 
@@ -197,8 +212,6 @@ fn skip_unknown_types() {
 #[cfg(feature = "async")]
 #[tokio::test]
 async fn bad_metadata_err() {
-    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
-
     let metadata_buffer = Bytes::from_static(include_bytes!("bad_raw_metadata.bin"));
 
     let metadata_length = metadata_buffer.len() as u64;

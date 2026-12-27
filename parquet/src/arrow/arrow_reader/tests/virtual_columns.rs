@@ -5,6 +5,7 @@
 //! Generated row numbers and row-group indices, including ordering and filtering.
 
 use super::*;
+use crate::file::metadata::{ParquetMetaDataReader, RowGroupMetaData};
 use std::collections::HashMap;
 
 #[test]
@@ -201,8 +202,6 @@ fn test_read_row_numbers_row_group_order() -> Result<()> {
 /// carries an ordinal. See <https://github.com/apache/arrow-rs/issues/10381>.
 #[test]
 fn test_mixed_row_group_ordinals() -> Result<()> {
-    use crate::file::metadata::{ParquetMetaDataReader, RowGroupMetaData};
-
     // 100 rows split across 4 row groups of 25
     let array = Int64Array::from_iter_values(5000..5100);
     let batch = RecordBatch::try_from_iter([("col", Arc::new(array) as ArrayRef)])?;

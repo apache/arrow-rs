@@ -22,11 +22,21 @@ const ARRAY_LEN: usize = 8192;
 /// digits (no leading zero, half of them negative) for the given `precision`
 /// and `scale`
 fn decimal_array<T: DecimalType>(digits: u32, precision: u8, scale: i8) -> ArrayRef {
+    decimal_array_with::<T>(|_| digits, precision, scale)
+}
+
+/// Like [`decimal_array`], but draws the number of significant digits of each
+/// value with `digits`
+fn decimal_array_with<T: DecimalType>(
+    mut digits: impl FnMut(&mut StdRng) -> u32,
+    precision: u8,
+    scale: i8,
+) -> ArrayRef {
     let mut rng = StdRng::seed_from_u64(42);
     let ten = T::Native::usize_as(10);
     let values = (0..ARRAY_LEN).map(|_| {
         let mut value = T::Native::usize_as(rng.random_range(1..10));
-        for _ in 1..digits {
+        for _ in 1..digits(&mut rng) {
             value = value
                 .mul_wrapping(ten)
                 .add_wrapping(T::Native::usize_as(rng.random_range(0..10)));
@@ -73,8 +83,16 @@ fn format_array(c: &mut Criterion) {
             decimal_array::<Decimal256Type>(38, 76, 10),
         ),
         (
+            BenchmarkId::new("decimal256", "(76, 10) 50 digits"),
+            decimal_array::<Decimal256Type>(50, 76, 10),
+        ),
+        (
             BenchmarkId::new("decimal256", "(76, 10) 76 digits"),
             decimal_array::<Decimal256Type>(76, 76, 10),
+        ),
+        (
+            BenchmarkId::new("decimal256", "(76, 10) 1 to 76 digits"),
+            decimal_array_with::<Decimal256Type>(|rng| rng.random_range(1..=76), 76, 10),
         ),
     ] {
         let formatter = ArrayFormatter::try_new(array.as_ref(), &FormatOptions::new()).unwrap();

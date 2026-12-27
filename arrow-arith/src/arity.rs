@@ -201,12 +201,6 @@ where
         )));
     }
 
-    if a.is_empty() {
-        return Ok(Ok(PrimitiveArray::from(ArrayData::new_empty(
-            &T::DATA_TYPE,
-        ))));
-    }
-
     let mut builder = a.into_builder()?;
 
     builder
@@ -310,12 +304,6 @@ where
         )));
     }
     let len = a.len();
-
-    if a.is_empty() {
-        return Ok(Ok(PrimitiveArray::from(ArrayData::new_empty(
-            &T::DATA_TYPE,
-        ))));
-    }
 
     // Physical and logical nulls coincide for a `PrimitiveArray`, but gate on `is_nullable` to
     // match `try_binary`. That check is allowed to be conservative, so fall back to the no-nulls
@@ -460,6 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn test_binary_mut_empty() {
+        let a = Int32Array::from(Vec::<i32>::new());
+        let b = Int32Array::from(Vec::<i32>::new());
+
+        let shared = binary_mut(a.clone(), &b, |l, r| l + r).unwrap_err();
+        assert_eq!(shared, a);
+        drop(shared);
+
+        let result = binary_mut(a, &b, |_, _| panic!("empty array"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, b);
+    }
+
+    #[test]
     fn test_binary_mut_null_buffer() {
         let a = Int32Array::from(vec![Some(3), Some(4), Some(5), Some(6), None]);
 
@@ -506,6 +509,21 @@ mod tests {
         })
         .unwrap()
         .expect_err("should got error");
+    }
+
+    #[test]
+    fn test_try_binary_mut_empty() {
+        let a = Int32Array::from(Vec::<i32>::new());
+        let b = Int32Array::from(Vec::<i32>::new());
+
+        let shared = try_binary_mut(a.clone(), &b, |l, r| Ok(l + r)).unwrap_err();
+        assert_eq!(shared, a);
+        drop(shared);
+
+        let result = try_binary_mut(a, &b, |_, _| panic!("empty array"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, b);
     }
 
     #[test]
