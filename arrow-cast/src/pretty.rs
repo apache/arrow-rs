@@ -861,8 +861,8 @@ mod tests {
             "Teamsters",
             vec![0, 1],
             vec![
-                Field::new("a", DataType::Int32, false),
-                Field::new("b", DataType::Float64, false),
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Float64, true),
             ],
             UnionMode::Dense,
         )]);
@@ -895,8 +895,8 @@ mod tests {
             "Teamsters",
             vec![0, 1],
             vec![
-                Field::new("a", DataType::Int32, false),
-                Field::new("b", DataType::Float64, false),
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Float64, true),
             ],
             UnionMode::Sparse,
         )]);

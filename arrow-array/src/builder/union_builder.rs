@@ -43,6 +43,9 @@ impl<T: ArrowPrimitiveType> FieldBuilder for PrimitiveBuilder<T> {
 struct FieldData {
     /// The type id for this field
     type_id: i8,
+    /// Whether a null has been appended to this field, not counting the
+    /// placeholders of a sparse union
+    nullable: bool,
     /// The builder for this field, which also carries its data type
     builder: Box<dyn FieldBuilder>,
 }
@@ -52,6 +55,7 @@ impl std::fmt::Debug for FieldData {
         f.debug_struct("FieldData")
             .field("type_id", &self.type_id)
             .field("data_type", &self.builder.data_type())
+            .field("nullable", &self.nullable)
             .field("len", &self.builder.len())
             .finish()
     }
@@ -62,6 +66,7 @@ impl FieldData {
     fn new<T: ArrowPrimitiveType>(type_id: i8, capacity: usize) -> Self {
         Self {
             type_id,
+            nullable: false,
             builder: Box::new(PrimitiveBuilder::<T>::with_capacity(capacity)),
         }
     }
@@ -176,6 +181,9 @@ impl UnionBuilder {
     /// (it doesn't have a validity bitmap itself), and where the null
     /// is part of the final array, appending a NULL requires
     /// specifying which field (child) to use.
+    ///
+    /// The child [`Field`] is nullable in the built array if a null was
+    /// appended to it, and non-nullable otherwise.
     #[inline]
     pub fn append_null<T: ArrowPrimitiveType>(
         &mut self,
@@ -246,7 +254,10 @@ impl UnionBuilder {
 
         match v {
             Some(v) => field_data.append_value::<T>(v),
-            None => field_data.append_null(),
+            None => {
+                field_data.nullable = true;
+                field_data.append_null();
+            }
         }
 
         self.fields.insert(type_name, field_data);
@@ -265,12 +276,13 @@ impl UnionBuilder {
                     name,
                     FieldData {
                         type_id,
+                        nullable,
                         mut builder,
                     },
                 )| {
                     let data_type = builder.data_type();
                     children.push(builder.finish());
-                    (type_id, Arc::new(Field::new(name, data_type, false)))
+                    (type_id, Arc::new(Field::new(name, data_type, nullable)))
                 },
             )
             .collect();
@@ -290,12 +302,12 @@ impl UnionBuilder {
         let union_fields: Vec<_> = self
             .fields
             .iter()
-            .map(|(name, FieldData { type_id, builder })| {
-                let data_type = builder.data_type();
-                children.push(builder.finish_cloned());
+            .map(|(name, data)| {
+                let data_type = data.builder.data_type();
+                children.push(data.builder.finish_cloned());
                 (
-                    *type_id,
-                    Arc::new(Field::new(name.clone(), data_type, false)),
+                    data.type_id,
+                    Arc::new(Field::new(name.clone(), data_type, data.nullable)),
                 )
             })
             .collect();
@@ -450,6 +462,33 @@ mod tests {
         assert_eq!(decimal_array.data_type(), &DataType::Decimal128(38, 10));
         assert!(decimal_array.is_null(0));
         assert_eq!(decimal_array.value(1), 123);
+    }
+
+    #[test]
+    fn test_union_builder_child_nullability() {
+        for mut builder in [UnionBuilder::new_dense(), UnionBuilder::new_sparse()] {
+            builder.append::<Int32Type>("a", 1).unwrap();
+            builder.append::<Float64Type>("b", 3.0).unwrap();
+            // The placeholders of a sparse union are not values of the child
+            let without_nulls = builder.finish_cloned();
+            assert_eq!(child_nullability(&without_nulls), [false, false]);
+
+            builder.append_null::<Float64Type>("b").unwrap();
+            for array in [builder.finish_cloned(), builder.finish()] {
+                assert_eq!(child_nullability(&array), [false, true]);
+                assert_eq!(array.logical_null_count(), 1);
+            }
+
+            builder.append::<Float64Type>("b", 3.0).unwrap();
+            assert_eq!(child_nullability(&builder.finish()), [false]);
+        }
+    }
+
+    fn child_nullability(array: &dyn Array) -> Vec<bool> {
+        let DataType::Union(fields, _) = array.data_type() else {
+            unreachable!()
+        };
+        fields.iter().map(|(_, f)| f.is_nullable()).collect()
     }
 
     #[test]
