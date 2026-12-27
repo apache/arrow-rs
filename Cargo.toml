@@ -96,6 +96,7 @@ chrono = { version = "0.4.40", default-features = false, features = ["clock"] }
 
 criterion = { version = "0.8.0", default-features = false }
 
+half = { version = "2.1", default-features = false }
 insta = { version = "1.46.3", default-features = false }
 
 jiff = { version = "1.0", default-features = false }

@@ -28,7 +28,7 @@ arrow-schema = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }
-half = { version = "2.1", default-features = false, features = ["num-traits"] }
+half = { workspace = true, features = ["num-traits"] }
 criterion = { workspace = true }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 
