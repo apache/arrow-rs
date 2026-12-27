@@ -21,7 +21,7 @@ parquet-variant = { workspace = true }
 parquet-variant-json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true, default-features = true, features = ["v4"] }
-num-traits = { version = "0.2.19", default-features = false }
+num-traits = { workspace = true }
 lexical-core = { version = "1.0", default-features = false, features = ["write-integers"] }
 ryu = { workspace = true, default-features = true }
 
