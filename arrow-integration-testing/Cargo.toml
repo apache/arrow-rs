@@ -24,7 +24,7 @@ arrow = { path = "../arrow", default-features = false, features = ["test_utils",
 arrow-flight = { path = "../arrow-flight", default-features = false }
 arrow-integration-test = { path = "../arrow-integration-test", default-features = false }
 clap = { workspace = true, features = ["std", "derive", "help", "error-context", "usage"] }
-futures = { version = "0.3", default-features = false }
+futures = { workspace = true }
 prost = { version = "0.14.1", default-features = false }
 tokio = { version = "1.0", default-features = false, features = [ "rt-multi-thread"] }
 tonic = { version = "=0.14.11", default-features = false }

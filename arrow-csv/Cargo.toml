@@ -37,8 +37,8 @@ rstest = { workspace = true }
 arrow-array = { workspace = true, features = ["chrono-tz"] }
 arrow-buffer = { workspace = true }
 tempfile = "3.3"
-futures = "0.3"
 tokio = { version = "1.27", default-features = false, features = ["io-util"] }
+futures = { workspace = true, default-features = true }
 bytes = { workspace = true, default-features = true }
 half = { workspace = true }
 

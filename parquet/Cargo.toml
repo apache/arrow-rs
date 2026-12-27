@@ -52,7 +52,7 @@ clap = { workspace = true, features = ["std", "derive", "env", "help", "error-co
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, features = ["std"], optional = true }
 seq-macro = { version = "0.3", default-features = false }
-futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
+futures = { workspace = true, features = ["std"], optional = true }
 tokio = { version = "1.0", optional = true, default-features = false, features = ["macros", "rt", "io-util"] }
 # `inline-more` marks `HashTable::entry` `#[inline]`, so the dictionary encoder's
 # hash probe is compiled into `Interner::intern` (see the note there).
