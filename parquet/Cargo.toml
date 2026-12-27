@@ -38,7 +38,7 @@ parquet-variant-compute = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true, features = ["tokio"] }
 
 bytes = { workspace = true, features = ["std"] }
-snap = { version = "1.0", default-features = false, optional = true }
+snap = { workspace = true, optional = true }
 brotli = { version = "9.0", default-features = false, features = ["std"], optional = true }
 # To use `flate2` you must enable either the `flate2-zlib-rs` or `flate2-rust_backend` backends
 flate2 = { version = "1.1", default-features = false, optional = true }
@@ -70,7 +70,7 @@ chrono = { workspace = true }
 mimalloc = { version = "3.7", default-features = false }
 base64 = { workspace = true, features = ["std"] }
 criterion = { workspace = true, default-features = false, features = ["async_futures"]  }
-snap = { version = "1.0", default-features = false }
+snap = { workspace = true }
 tempfile = { version = "3.0", default-features = false }
 insta = { workspace = true, default-features = true }
 proptest = { workspace = true, features = ["std"] }
