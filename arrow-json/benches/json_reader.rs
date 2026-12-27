@@ -369,6 +369,12 @@ fn build_map_schema() -> Arc<Schema> {
     )]))
 }
 
+fn bench_decode_boolean(c: &mut Criterion) {
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)]));
+    let data = b"{\"b\":true}\n{\"b\":false}\n{\"b\":null}\n{\"b\":true}\n".repeat(ROWS / 4);
+    bench_decode_schema(c, "decode_boolean_json", &data, schema);
+}
+
 fn bench_decode_map(c: &mut Criterion) {
     let schema = build_map_schema();
 
@@ -554,6 +560,7 @@ criterion_group!(
     bench_wide_projection,
     bench_decode_list,
     bench_serialize_list,
+    bench_decode_boolean,
     bench_decode_map,
     bench_serialize_map,
     bench_decode_ree,
