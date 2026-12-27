@@ -45,7 +45,7 @@ rstest = { workspace = true }
 # Enable `chrono-tz` so that tests can exercise IANA (named) timezones such as
 # `America/New_York`, which is where DST transitions can be observed.
 arrow-array = { workspace = true, features = ["chrono-tz"] }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { workspace = true, features = ["rust_backend"] }
 tokio = { version = "1.27", default-features = false, features = ["io-util"] }
 serde = { workspace = true, features = ["derive"] }
 futures = { workspace = true, default-features = true }

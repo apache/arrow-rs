@@ -41,7 +41,7 @@ bytes = { workspace = true, features = ["std"] }
 snap = { workspace = true, optional = true }
 brotli = { version = "9.0", default-features = false, features = ["std"], optional = true }
 # To use `flate2` you must enable either the `flate2-zlib-rs` or `flate2-rust_backend` backends
-flate2 = { version = "1.1", default-features = false, optional = true }
+flate2 = { workspace = true, optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"], optional = true }
 zstd = { version = "0.14", optional = true, default-features = false }
 num-bigint = { workspace = true }
@@ -75,7 +75,7 @@ tempfile = { version = "3.0", default-features = false }
 insta = { workspace = true, default-features = true }
 proptest = { workspace = true, features = ["std"] }
 brotli = { version = "9.0", default-features = false, features = ["std"] }
-flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+flate2 = { workspace = true, features = ["rust_backend"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
 zstd = { version = "0.14", default-features = false }
 serde_json = { workspace = true, features = ["std"] }
