@@ -23,9 +23,7 @@ serde_core = { version = "1.0", default-features = false, features = [
     "std",
     "rc",
 ], optional = true }
-serde = { version = "1.0", default-features = false, features = [
-    "derive",
-], optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
 bitflags = { version = "2.0.0", default-features = false, optional = true }
 serde_json = { workspace = true, default-features = true, optional = true }
 

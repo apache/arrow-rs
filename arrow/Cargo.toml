@@ -80,7 +80,7 @@ chrono = { workspace = true }
 criterion = { workspace = true, default-features = false }
 half = { workspace = true }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
-serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
 # used in examples
 memmap2 = { workspace = true, default-features = true }
 bytes = "1.9"
