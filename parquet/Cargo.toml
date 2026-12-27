@@ -42,7 +42,7 @@ snap = { workspace = true, optional = true }
 brotli = { version = "9.0", default-features = false, features = ["std"], optional = true }
 # To use `flate2` you must enable either the `flate2-zlib-rs` or `flate2-rust_backend` backends
 flate2 = { workspace = true, optional = true }
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"], optional = true }
+lz4_flex = { workspace = true, features = ["std", "frame"], optional = true }
 zstd = { version = "0.14", optional = true, default-features = false }
 num-bigint = { workspace = true }
 num-integer = { workspace = true, features = ["std"] }
@@ -76,7 +76,7 @@ insta = { workspace = true, default-features = true }
 proptest = { workspace = true, features = ["std"] }
 brotli = { version = "9.0", default-features = false, features = ["std"] }
 flate2 = { workspace = true, features = ["rust_backend"] }
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
+lz4_flex = { workspace = true, features = ["std", "frame"] }
 zstd = { version = "0.14", default-features = false }
 serde_json = { workspace = true, features = ["std"] }
 arrow = { workspace = true, features = ["ipc", "test_utils", "prettyprint", "json"] }

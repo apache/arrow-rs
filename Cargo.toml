@@ -107,6 +107,7 @@ hashbrown = { version = "0.17.0", default-features = false }
 indexmap = { version = "2.10.0", default-features = false }
 insta = { version = "1.46.3", default-features = false }
 lexical-core = { version = "1.0", default-features = false }
+lz4_flex = { version = "0.14", default-features = false }
 
 jiff = { version = "1.0", default-features = false }
 
