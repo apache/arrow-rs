@@ -28,7 +28,7 @@ arrow-string = { workspace = true, optional = true }
 base64 = { workspace = true, features = ["std"] }
 bytes = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
-prost = { version = "0.14.1", default-features = false, features = ["derive"] }
+prost = { workspace = true, features = ["derive"] }
 # For Timestamp type
 prost-types = { version = "0.14.1", default-features = false }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"], optional = true }

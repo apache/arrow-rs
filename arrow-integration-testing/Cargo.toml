@@ -25,7 +25,7 @@ arrow-flight = { path = "../arrow-flight", default-features = false }
 arrow-integration-test = { path = "../arrow-integration-test", default-features = false }
 clap = { workspace = true, features = ["std", "derive", "help", "error-context", "usage"] }
 futures = { workspace = true }
-prost = { version = "0.14.1", default-features = false }
+prost = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tonic = { workspace = true }
