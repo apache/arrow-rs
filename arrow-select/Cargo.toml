@@ -28,7 +28,7 @@ arrow-data = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-array = { workspace = true }
 num-traits = { workspace = true, features = ["std"] }
-ahash = { version = "0.8", default-features = false}
+ahash = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }

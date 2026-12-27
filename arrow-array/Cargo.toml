@@ -19,10 +19,10 @@ name = "arrow_array"
 bench = false
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-ahash = { version = "0.8", default-features = false, features = ["compile-time-rng"] }
+ahash = { workspace = true, features = ["compile-time-rng"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-ahash = { version = "0.8", default-features = false, features = ["runtime-rng"] }
+ahash = { workspace = true, features = ["runtime-rng"] }
 
 # Used by the ffi feature for platform-correct errno values. Excluded on
 # wasm32-unknown-unknown, which has no libc.
