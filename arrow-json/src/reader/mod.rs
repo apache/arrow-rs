@@ -2258,6 +2258,34 @@ mod tests {
         assert_eq!(u64.values(), &[u64::MAX, u64::MAX, u64::MIN, u64::MIN]);
     }
 
+    #[rstest]
+    #[case::int64(Int64Type {})]
+    #[case::timestamp(TimestampNanosecondType {})]
+    fn test_integer_below_i64_min<T: ArrowPrimitiveType<Native = i64>>(#[case] _ty: T) {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", T::DATA_TYPE, true)]));
+        let buf = br#"{"n": -9223372036854775809}
+                     {"n": -10000000000000000000e-19}"#;
+        let read = |ignore| {
+            ReaderBuilder::new(schema.clone())
+                .with_ignore_type_conflicts(ignore)
+                .build(Cursor::new(buf))
+                .unwrap()
+                .next()
+                .unwrap()
+        };
+
+        let err = read(false).unwrap_err().to_string();
+        assert!(
+            err.contains("failed to parse -9223372036854775809"),
+            "{err}"
+        );
+
+        let batch = read(true).unwrap();
+        let values = batch.column(0).as_primitive::<T>();
+        assert!(values.is_null(0));
+        assert_eq!(values.value(1), -1);
+    }
+
     #[test]
     fn test_timestamp_truncation() {
         let buf = r#"
