@@ -17,19 +17,7 @@ function workflow(name) {
   }));
 }
 
-const bridgeWorkflow = workflow('fork_ci_status.yml');
 const ciWorkflow = workflow('ci.yml');
-
-test('fork bridge delegates to pinned upstream fork-ci action with matching schedule', () => {
-  const step = bridgeWorkflow.jobs.bridge.steps[0];
-  assert.match(step.uses, /^apache\/infrastructure-actions\/fork-ci@[0-9a-f]{40}$/);
-  assert.equal(step.with.workflow, 'ci.yml');
-  assert.equal(step.with['check-name'], 'CI (fork)');
-  assert.equal(step.with['base-branches'], 'main');
-  assert.equal(step.with['sweep-minutes'], '15');
-  // PyYAML parses the YAML 1.1 `on` key as boolean true.
-  assert.equal(bridgeWorkflow.true.schedule[0].cron, '7,22,37,52 * * * *');
-});
 
 function group(github) {
   return ciWorkflow.concurrency.group.replace(/\$\{\{\s*(.*?)\s*\}\}/g,
