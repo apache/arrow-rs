@@ -94,6 +94,7 @@ parquet-variant-compute = { version = "60.3.0", path = "./parquet-variant-comput
 
 ahash = { version = "0.8", default-features = false }
 base64 = { version = "0.23", default-features = false }
+bytes = { version = "1.11.0", default-features = false }
 chrono = { version = "0.4.40", default-features = false, features = ["clock"] }
 clap = { version = "4.4.6", default-features = false }
 

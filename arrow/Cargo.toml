@@ -83,7 +83,7 @@ rand = { version = "0.10", default-features = false, features = ["std", "std_rng
 serde = { workspace = true, features = ["derive"] }
 # used in examples
 memmap2 = { workspace = true, default-features = true }
-bytes = "1.9"
+bytes = { workspace = true, default-features = true }
 
 [build-dependencies]
 

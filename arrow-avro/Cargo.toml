@@ -47,7 +47,7 @@ arrow-select = { workspace = true, optional = true }
 
 object_store = { workspace = true, optional = true }
 
-bytes = { version = "1.11.0", default-features = false, features = ["std"] }
+bytes = { workspace = true, features = ["std"] }
 flate2 = { version = "1.0", default-features = false, features = [
     "rust_backend",
 ], optional = true }
