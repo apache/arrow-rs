@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::fmt::Formatter;
-use std::ops::{BitOr, BitXor, Not, Shr};
+use std::ops::{BitAnd, BitOr, BitXor, Not, Shr};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -509,6 +509,14 @@ fn unless_valid_overflow<T: ArrowPrimitiveType>(
     (!valid_overflow).then(|| PrimitiveArray::new(values.into(), nulls))
 }
 
+// On x86_64 targets without SSE4.2, LLVM implements the packed i64 comparison
+// `a > sum` by comparing 32-bit halves and combining the results. Checking
+// overflow with XOR and AND avoids those extra instructions.
+// Callers only pass signed integers, so the size check selects i64.
+const fn use_bitwise_add<N>() -> bool {
+    cfg!(all(target_arch = "x86_64", not(target_feature = "sse4.2"))) && size_of::<N>() == 8
+}
+
 /// Returns `true` if signed addition overflows on any valid row.
 ///
 /// The first pass includes null slots, so an overflow alone doesn't imply an
@@ -537,8 +545,12 @@ fn any_valid_add<N: ArrowNativeTypeOp + OverflowingOp>(
             for (j, &valid_byte) in v.iter().enumerate() {
                 let i = j * 8 + bit;
                 let (a, b) = (x[i], y[i]);
-                let s = a.add_wrapping(b);
-                let overflow = (a > s) ^ (b < N::ZERO);
+                let overflow = if use_bitwise_add::<N>() {
+                    a.add_overflowing(b).1
+                } else {
+                    let s = a.add_wrapping(b);
+                    (a > s) ^ (b < N::ZERO)
+                };
                 *lane |= if overflow { valid_byte } else { 0 };
             }
         }
@@ -826,7 +838,11 @@ fn integer_op<T>(
 ) -> Result<ArrayRef, ArrowError>
 where
     T: ArrowPrimitiveType,
-    T::Native: OverflowingOp + Not<Output = T::Native> + BitOr<Output = T::Native>,
+    T::Native: OverflowingOp
+        + Not<Output = T::Native>
+        + BitOr<Output = T::Native>
+        + BitXor<Output = T::Native>
+        + BitAnd<Output = T::Native>,
 {
     let l = l.as_primitive::<T>();
     let r = r.as_primitive::<T>();
@@ -835,6 +851,9 @@ where
         Op::Add if T::DATA_TYPE.is_signed_integer() => {
             let add = |a: T::Native, b| {
                 let s = a.add_wrapping(b);
+                if use_bitwise_add::<T::Native>() {
+                    return (s, (a ^ s) & (b ^ s));
+                }
                 // Without overflow, s < a iff b is negative. When s < a,
                 // invert b to put the mismatch in the sign bit. Only that bit
                 // matters after OR-reducing the entire batch.
