@@ -19,12 +19,12 @@ arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
 chrono = { workspace = true }
 half = { version = "2.1", default-features = false }
 indexmap = "2.10.0"
-uuid = { version = "1.18.0", features = ["v4"] }
+uuid = { workspace = true, default-features = true, features = ["v4"] }
 simdutf8 = { workspace = true, optional = true }
 
 # uuid requires the `js` feature to run on wasm
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-uuid = { version = "1.18.0", features = ["v4", "js"] }
+uuid = { workspace = true, default-features = true, features = ["v4", "js"] }
 
 [lib]
 name = "parquet_variant"

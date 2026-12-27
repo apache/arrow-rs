@@ -60,7 +60,7 @@ bzip2 = { version = "0.6.0", optional = true }
 xz = { package = "liblzma", version = "0.4", default-features = false, optional = true }
 crc = { version = "3.0", optional = true }
 strum_macros = "0.28"
-uuid = "1.17"
+uuid = { workspace = true, default-features = true }
 indexmap = "2.10"
 rand = "0.10"
 md5 = { version = "0.8", optional = true }
