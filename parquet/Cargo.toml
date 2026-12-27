@@ -44,11 +44,11 @@ brotli = { version = "9.0", default-features = false, features = ["std"], option
 flate2 = { version = "1.1", default-features = false, optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"], optional = true }
 zstd = { version = "0.14", optional = true, default-features = false }
-clap = { version = "4.1", default-features = false, features = ["std", "derive", "env", "help", "error-context", "usage"], optional = true }
 num-bigint = { workspace = true }
 num-integer = { workspace = true, features = ["std"] }
 num-traits = { workspace = true, features = ["std"] }
 base64 = { workspace = true, features = ["std"], optional = true }
+clap = { workspace = true, features = ["std", "derive", "env", "help", "error-context", "usage"], optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, features = ["std"], optional = true }
 seq-macro = { version = "0.3", default-features = false }

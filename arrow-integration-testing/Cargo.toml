@@ -23,7 +23,7 @@ logging = ["tracing-subscriber"]
 arrow = { path = "../arrow", default-features = false, features = ["test_utils", "ipc", "ipc_compression", "json", "ffi"] }
 arrow-flight = { path = "../arrow-flight", default-features = false }
 arrow-integration-test = { path = "../arrow-integration-test", default-features = false }
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "error-context", "usage"] }
+clap = { workspace = true, features = ["std", "derive", "help", "error-context", "usage"] }
 futures = { version = "0.3", default-features = false }
 prost = { version = "0.14.1", default-features = false }
 tokio = { version = "1.0", default-features = false, features = [ "rt-multi-thread"] }
