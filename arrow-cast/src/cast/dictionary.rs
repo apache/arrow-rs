@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::cast::*;
+use arrow_select::dictionary::garbage_collect_dictionary;
 
 /// Attempts to cast an `ArrayDictionary` with index type K into
 /// `to_type` for supported types.
@@ -10,6 +11,25 @@ use crate::cast::*;
 /// K is the key type
 pub(crate) fn dictionary_cast<K: ArrowDictionaryKeyType>(
     array: &dyn Array,
+    to_type: &DataType,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef, ArrowError> {
+    let array = array.as_dictionary::<K>();
+    let result = dictionary_cast_all_values(array, to_type, cast_options);
+    if result.is_ok() || cast_options.safe {
+        return result;
+    }
+    // The failure may come from a value that no row uses, e.g. after a filter or slice.
+    // Compacting only on failure keeps the common case free of the extra key scan.
+    let compacted = garbage_collect_dictionary(array)?;
+    if compacted.values().len() == array.values().len() {
+        return result;
+    }
+    dictionary_cast_all_values(&compacted, to_type, cast_options)
+}
+
+fn dictionary_cast_all_values<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
     to_type: &DataType,
     cast_options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError> {
@@ -26,7 +46,6 @@ pub(crate) fn dictionary_cast<K: ArrowDictionaryKeyType>(
         values.values().len() < i32::MAX as usize
     }
 
-    let array = array.as_dictionary::<K>();
     let from_child_type = array.values().data_type();
     match (from_child_type, to_type) {
         (_, Dictionary(to_index_type, to_value_type)) => {
