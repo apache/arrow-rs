@@ -32,7 +32,7 @@ num-traits = { workspace = true, features = ["std"] }
 [dev-dependencies]
 criterion = { workspace = true }
 num-bigint = { workspace = true, features = ["std"] }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
+rand = { workspace = true, features = ["std", "std_rng"] }
 
 [[bench]]
 name = "decimal_arithmetic"

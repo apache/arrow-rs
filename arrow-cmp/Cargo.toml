@@ -30,7 +30,7 @@ arrow-schema = { workspace = true }
 rstest = { workspace = true }
 half = { workspace = true, features = ["num-traits"] }
 criterion = { workspace = true }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 
 [[bench]]
 name = "dict_cmp"

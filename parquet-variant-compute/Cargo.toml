@@ -34,7 +34,7 @@ name = "parquet_variant_compute"
 bench = false
 
 [dev-dependencies]
-rand = "0.10.1"
+rand = { workspace = true, default-features = true }
 criterion = { workspace = true, default-features = false }
 serde_json = { workspace = true, default-features = true }
 

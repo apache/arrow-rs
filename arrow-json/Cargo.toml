@@ -51,7 +51,7 @@ serde = { workspace = true, features = ["derive"] }
 futures = { workspace = true, default-features = true }
 bytes = { workspace = true, default-features = true }
 criterion = { workspace = true, default-features = false }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 arbitrary = { version = "1.4.2", features = ["derive"] }
 
 [[bench]]

@@ -33,11 +33,7 @@ bench = false
 [dev-dependencies]
 proptest = { workspace = true, features = ["std"] }
 criterion = { workspace = true, default-features = false }
-rand = { version = "0.10", default-features = false, features = [
-    "std",
-    "std_rng",
-    "thread_rng",
-] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 
 [features]
 default = ["simdutf8"]

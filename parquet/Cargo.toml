@@ -82,7 +82,7 @@ serde_json = { workspace = true, features = ["std"] }
 arrow = { workspace = true, features = ["ipc", "test_utils", "prettyprint", "json"] }
 arrow-cast = { workspace = true }
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt-multi-thread", "io-util", "fs", "sync"] }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 object_store = { workspace = true, features = ["azure", "fs"] }
 opendal = { workspace = true, features = ["services-memory"] }
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }

@@ -33,7 +33,7 @@ ahash = { workspace = true }
 [dev-dependencies]
 rstest = { workspace = true }
 criterion = { workspace = true, default-features = false }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 
 [[bench]]
 name = "filter_bits"

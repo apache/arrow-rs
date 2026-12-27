@@ -48,7 +48,7 @@ criterion = { workspace = true, default-features = false }
 half = { workspace = true }
 insta = { workspace = true }
 num-bigint = { workspace = true, features = ["std"] }
-rand = "0.10"
+rand = { workspace = true, default-features = true }
 rstest = { workspace = true }
 
 [[test]]
