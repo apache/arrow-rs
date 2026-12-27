@@ -102,6 +102,7 @@ insta = { version = "1.46.3", default-features = false }
 
 jiff = { version = "1.0", default-features = false }
 
+memmap2 = { version = "0.9.3", default-features = false }
 object_store = { version = "0.14.1", default-features = false }
 
 rstest = { version = "0.29.0", default-features = false }
