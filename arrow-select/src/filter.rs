@@ -64,6 +64,15 @@ impl Iterator for SlicesIterator<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next()
     }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        self.0.fold(init, f)
+    }
 }
 
 /// An iterator of `usize` whose index in [`BooleanArray`] is true
@@ -85,19 +94,24 @@ impl<'a> IndexIterator<'a> {
     /// Collect this iterator as a [`Vec`]
     /// This is more efficient than the standard `collect` as we can
     /// pre-allocate the entire uninitialized buffer and then fill it (roughly 1.6x faster)
-    pub fn collect(mut self) -> Vec<usize> {
+    pub fn collect(self) -> Vec<usize> {
         let len = self.remaining;
         let mut result = Vec::with_capacity(len);
-        let ptr: *mut usize = result.as_mut_ptr();
-        for i in 0..len {
+        let mut ptr: *mut usize = result.as_mut_ptr();
+        let start = ptr;
+        self.iter.for_each(|idx| {
             // SAFETY: we have allocated enough space in `result` and remaining
             // correctly tracks the number of elements
-            let next = self.iter.next();
-            debug_assert!(next.is_some(), "IndexIterator exhausted early");
             unsafe {
-                *ptr.add(i) = next.unwrap_unchecked();
+                *ptr = idx;
+                ptr = ptr.add(1);
             }
-        }
+        });
+        debug_assert_eq!(
+            unsafe { ptr.offset_from(start) } as usize,
+            len,
+            "IndexIterator exhausted early"
+        );
         // SAFETY: we have initialized `len` elements
         unsafe {
             result.set_len(len);
@@ -123,6 +137,21 @@ impl Iterator for IndexIterator<'_> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        let mut count = 0;
+        let acc = self.iter.fold(init, |acc, idx| {
+            count += 1;
+            f(acc, idx)
+        });
+        assert_eq!(count, self.remaining, "IndexIterator exhausted early");
+        acc
     }
 }
 
@@ -816,9 +845,9 @@ fn filter_bits_strategy(buffer: &BooleanBuffer, predicate: &FilterPredicate) -> 
         }
         IterationStrategy::SlicesIterator => {
             let mut builder = BooleanBufferBuilder::new(predicate.count);
-            for (start, end) in SlicesIterator::new(&predicate.filter) {
+            SlicesIterator::new(&predicate.filter).for_each(|(start, end)| {
                 builder.append_packed_range(start + offset..end + offset, src)
-            }
+            });
             builder.into()
         }
         IterationStrategy::Slices(slices) => {
@@ -947,10 +976,10 @@ pub(crate) fn filter_native<T: ArrowNativeType>(
     match &predicate.strategy {
         IterationStrategy::SlicesIterator => {
             let mut buffer = Vec::with_capacity(predicate.count);
-            for (start, end) in SlicesIterator::new(&predicate.filter) {
+            SlicesIterator::new(&predicate.filter).for_each(|(start, end)| {
                 // SAFETY: indices were derived from the filter predicate
                 buffer.extend_from_slice(unsafe { values.get_unchecked(start..end) });
-            }
+            });
             buffer.into()
         }
         IterationStrategy::Slices(slices) => {
@@ -1062,36 +1091,36 @@ where
     fn extend_idx(&mut self, iter: impl Iterator<Item = usize>) {
         self.dst_values.reserve_exact(self.cur_offset.as_usize());
 
-        for idx in iter {
+        iter.for_each(|idx| {
             let start = self.src_offsets[idx].as_usize();
             let end = self.src_offsets[idx + 1].as_usize();
             self.dst_values
                 .extend_from_slice(&self.src_values[start..end]);
-        }
+        });
     }
 
     fn extend_offsets_slices(&mut self, iter: impl Iterator<Item = (usize, usize)>, count: usize) {
         self.dst_offsets.reserve_exact(count);
-        for (start, end) in iter {
+        iter.for_each(|(start, end)| {
             // These can only fail if `array` contains invalid data
             for idx in start..end {
                 let (_, _, len) = self.get_value_range(idx);
                 self.cur_offset += len;
                 self.dst_offsets.push(self.cur_offset);
             }
-        }
+        });
     }
 
     /// Extends the in-progress array by the ranges in the provided iterator
     fn extend_slices(&mut self, iter: impl Iterator<Item = (usize, usize)>) {
         self.dst_values.reserve_exact(self.cur_offset.as_usize());
 
-        for (start, end) in iter {
+        iter.for_each(|(start, end)| {
             let value_start = self.get_value_offset(start);
             let value_end = self.get_value_offset(end);
             self.dst_values
                 .extend_from_slice(&self.src_values[value_start..value_end]);
-        }
+        });
     }
 }
 
@@ -1201,11 +1230,11 @@ fn filter_fixed_size_binary(
         IterationStrategy::SlicesIterator => {
             let mut buffer = MutableBuffer::try_with_capacity(capacity)
                 .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
-            for (start, end) in SlicesIterator::new(&predicate.filter) {
+            SlicesIterator::new(&predicate.filter).for_each(|(start, end)| {
                 buffer.extend_from_slice(
                     &values[calculate_offset_from_index(start)..calculate_offset_from_index(end)],
                 );
-            }
+            });
             buffer
         }
         IterationStrategy::Slices(slices) => {
@@ -2893,5 +2922,44 @@ mod tests {
         ]);
         let filter = FilterBuilder::new(&predicate).optimize().build();
         filter.filter_nulls(Some(&nulls));
+    }
+
+    #[test]
+    fn test_filter_iterators_fold() {
+        let values: Vec<bool> = (0..200).map(|i| i % 3 == 0 || i % 7 == 0).collect();
+        let predicate = BooleanArray::from(values);
+        let count = predicate.true_count();
+
+        let expected_slices: Vec<_> = {
+            let mut it = SlicesIterator::new(&predicate);
+            std::iter::from_fn(|| it.next()).collect()
+        };
+        let folded_slices = SlicesIterator::new(&predicate).fold(Vec::new(), |mut acc, s| {
+            acc.push(s);
+            acc
+        });
+        assert_eq!(folded_slices, expected_slices);
+
+        let expected_indices: Vec<_> = {
+            let mut it = IndexIterator::new(&predicate, count);
+            std::iter::from_fn(|| it.next()).collect()
+        };
+        let folded_indices =
+            IndexIterator::new(&predicate, count).fold(Vec::new(), |mut acc, i| {
+                acc.push(i);
+                acc
+            });
+        assert_eq!(folded_indices, expected_indices);
+        assert_eq!(
+            IndexIterator::new(&predicate, count).collect(),
+            expected_indices
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "IndexIterator exhausted early")]
+    fn test_index_iterator_fold_exhausted_early() {
+        let predicate = BooleanArray::from(vec![true, false, true]);
+        IndexIterator::new(&predicate, 3).fold(0usize, |acc, _| acc + 1);
     }
 }
