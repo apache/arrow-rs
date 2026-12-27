@@ -12,12 +12,12 @@ pub trait JsonValue<'a> {
 
     /// Returns an iterator over the elements of this JSON array.
     ///
-    /// May panic if the JSON value is not an array.
+    /// Panics if the JSON value is not an array.
     fn elements(&self) -> impl Iterator<Item = Self>;
 
     /// Returns an iterator over the fields of this JSON object.
     ///
-    /// May panic if the JSON value is not an object.
+    /// Panics if the JSON value is not an object.
     fn fields(&self) -> impl Iterator<Item = (&'a str, Self)>;
 }
 

@@ -141,12 +141,12 @@ impl<'a> Tape<'a> {
     }
 
     /// Iterates over the rows of the tape
-    pub fn iter_rows(&self) -> impl Iterator<Item = u32> {
+    pub(crate) fn iter_rows(&self) -> impl Iterator<Item = u32> {
         self.iter_values(0, self.elements.len() as u32)
     }
 
     /// Iterates over the elements of the array starting at `idx`
-    pub fn iter_elements(&self, idx: u32) -> impl Iterator<Item = u32> {
+    pub(crate) fn iter_elements(&self, idx: u32) -> impl Iterator<Item = u32> {
         let end = match self.get(idx) {
             TapeElement::StartList(end) => end,
             elem => panic!("Expected the start of a list, found {elem:?}"),
@@ -155,8 +155,8 @@ impl<'a> Tape<'a> {
         self.iter_values(idx, end)
     }
 
-    /// Iterates over the fields of the objected starting at `idx`
-    pub fn iter_fields(&self, idx: u32) -> impl Iterator<Item = (&'a str, u32)> {
+    /// Iterates over the fields of the object starting at `idx`
+    pub(crate) fn iter_fields(&self, idx: u32) -> impl Iterator<Item = (&'a str, u32)> {
         let end = match self.get(idx) {
             TapeElement::StartObject(end) => end,
             elem => panic!("Expected the start of an object, found {elem:?}"),

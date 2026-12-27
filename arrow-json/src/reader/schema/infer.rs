@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::{Arc, LazyLock};
 
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
+use indexmap::IndexMap;
 
 use super::json_type::{JsonType, JsonValue};
 
@@ -28,8 +28,8 @@ pub(crate) enum ScalarTy {
     String,
 }
 
-/// A field in an inferred object type.
-pub(crate) type InferFields = [(Arc<str>, InferTy)];
+/// The fields of an inferred object type, in the order they were first seen.
+pub(crate) type InferFields = IndexMap<Arc<str>, InferTy>;
 
 /// Infers the type of a JSON value, given an expected type.
 pub fn infer_json_type<'a, T>(value: T, expected: InferTy) -> Result<InferTy, ArrowError>
@@ -116,51 +116,39 @@ where
         )))?,
     };
 
-    let mut num_fields = expected_fields.len();
-    let mut substs = HashMap::<usize, (Arc<str>, InferTy)>::new();
+    // Fields whose type this object adds or changes, relative to `expected_fields`.
+    // Usually empty, in which case `expected_fields` is reused without allocating.
+    //
+    // A key can repeat within an object, and the reader keeps only its last
+    // occurrence. So each occurrence is inferred against the type from previous
+    // objects, and replaces the outcome of the one before it. That includes errors,
+    // which only count if they come from the last occurrence.
+    let mut updates = IndexMap::<&str, Result<InferTy, ArrowError>>::new();
 
     for (key, value) in fields {
-        let existing_field = expected_fields
-            .iter()
-            .enumerate()
-            .find(|(_, (existing_key, _))| &**existing_key == key);
+        let known = expected_fields.get(key);
+        let base = known.cloned().unwrap_or(InferTy::Any);
 
-        let (field_idx, base) = match existing_field {
-            Some((idx, (_, expect_ty))) => (idx, expect_ty.clone()),
-            None => {
-                let idx = substs
-                    .iter()
-                    .filter(|&(&idx, _)| idx >= expected_fields.len())
-                    .find(|(_, (existing_key, _))| &**existing_key == key)
-                    .map(|(&idx, _)| idx)
-                    .unwrap_or_else(|| {
-                        num_fields += 1;
-                        num_fields - 1
-                    });
-                (idx, InferTy::Any)
+        match infer_json_type(value, base.clone()) {
+            Ok(ty) if known.is_some() && ty.ptr_eq(&base) => {
+                updates.shift_remove(key);
             }
-        };
-
-        let ty = infer_json_type(value, base.clone())?;
-        if field_idx < expected_fields.len() && ty.ptr_eq(&base) {
-            substs.remove(&field_idx);
-        } else {
-            substs.insert(field_idx, (key.into(), ty));
+            result => {
+                updates.insert(key, result);
+            }
         }
     }
 
-    if substs.is_empty() {
+    if updates.is_empty() {
         return Ok(InferTy::Object(expected_fields));
     }
 
-    let fields = (0..num_fields)
-        .map(|idx| match substs.remove(&idx) {
-            Some(subst) => subst,
-            None => expected_fields[idx].clone(),
-        })
-        .collect();
+    let mut fields = (*expected_fields).clone();
+    for (key, ty) in updates {
+        fields.insert(key.into(), ty?);
+    }
 
-    Ok(InferTy::Object(fields))
+    Ok(InferTy::Object(Arc::new(fields)))
 }
 
 macro_rules! memoize {
@@ -178,7 +166,7 @@ impl InferTy {
 
     /// Returns an `InferFields` with no fields.
     fn empty_fields() -> Arc<InferFields> {
-        memoize!(InferFields, [])
+        memoize!(InferFields, IndexMap::new())
     }
 
     /// Returns this `InferTy` as an `Arc`.

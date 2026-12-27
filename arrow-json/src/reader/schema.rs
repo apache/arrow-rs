@@ -22,7 +22,11 @@ mod json_type;
 ///
 /// If `max_read_records` is not set, the whole file is read to infer its field types.
 ///
-/// Returns inferred schema and number of records read.
+/// Returns the inferred schema and the number of records used to infer it.
+///
+/// Records are parsed in batches of up to 1024, so if `max_read_records` is above 1024 and
+/// not a multiple of it, up to 1023 records past the limit are parsed too. They don't affect
+/// the schema or the returned count, but invalid JSON among them is still an error.
 ///
 /// Contrary to [`infer_json_schema`], this function will seek back to the start of the `reader`.
 /// That way, the `reader` can be used immediately afterwards to create a [`Reader`].
@@ -57,7 +61,12 @@ pub fn infer_json_schema_from_seekable<R: BufRead + Seek>(
 ///
 /// If `max_read_records` is not set, the whole file is read to infer its field types.
 ///
-/// Returns inferred schema and number of records read.
+/// Returns the inferred schema and the number of records used to infer it.
+///
+/// Records are parsed in batches of up to 1024, so if `max_read_records` is above 1024 and
+/// not a multiple of it, up to 1023 records past the limit are parsed too. They don't affect
+/// the schema or the returned count, but invalid JSON among them is still an error,
+/// and `reader` is left positioned after them.
 ///
 /// This function will not seek back to the start of the `reader`. The user has to manage the
 /// original file's cursor. This function is useful when the `reader`'s cursor is not available
@@ -156,7 +165,9 @@ struct SchemaDecoder {
 impl SchemaDecoder {
     pub fn new(max_read_records: Option<usize>) -> Self {
         let decoder = TapeDecoder::new(TapeDecoderOptions {
-            // Use a sensible batch size, capped to `max_read_records`
+            // Capped to `max_read_records` so that small limits are exact. The batch size
+            // isn't reduced for the final batch, so larger limits can parse extra records,
+            // which `infer_batch` then ignores.
             batch_size: 1024.min(max_read_records.unwrap_or(usize::MAX)),
             num_fields: 8,
             flatten_top_level_arrays: false,
@@ -480,6 +491,21 @@ mod tests {
             schema,
             Schema::new(vec![Field::new("a", DataType::Utf8, true)])
         );
+    }
+
+    #[test]
+    fn test_duplicate_fields_overridden_conflict() {
+        // Only the last occurrence of a key has to be compatible with previous records
+        for (data, expected) in [
+            ("{\"a\":1}\n{\"a\":{},\"a\":2}", Some(DataType::Int64)),
+            ("{\"a\":1}\n{\"a\":\"x\",\"a\":2}", Some(DataType::Int64)),
+            ("{\"a\":\"value\",\"a\":1}", Some(DataType::Int64)),
+            ("{\"a\":1}\n{\"a\":2,\"a\":{}}", None),
+        ] {
+            let schema = infer_json_schema(Cursor::new(data), None).ok();
+            let expected = expected.map(|ty| Schema::new(vec![Field::new("a", ty, true)]));
+            assert_eq!(schema.map(|(schema, _)| schema), expected, "{data}");
+        }
     }
 
     #[test]
