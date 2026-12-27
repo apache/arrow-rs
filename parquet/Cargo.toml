@@ -53,7 +53,7 @@ serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, features = ["std"], optional = true }
 seq-macro = { version = "0.3", default-features = false }
 futures = { workspace = true, features = ["std"], optional = true }
-tokio = { version = "1.0", optional = true, default-features = false, features = ["macros", "rt", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "io-util"], optional = true }
 # `inline-more` marks `HashTable::entry` `#[inline]`, so the dictionary encoder's
 # hash probe is compiled into `Interner::intern` (see the note there).
 hashbrown = { workspace = true, features = ["inline-more"] }
@@ -81,7 +81,7 @@ zstd = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 arrow = { workspace = true, features = ["ipc", "test_utils", "prettyprint", "json"] }
 arrow-cast = { workspace = true }
-tokio = { version = "1.0", default-features = false, features = ["macros", "rt-multi-thread", "io-util", "fs", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "fs", "sync"] }
 rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 object_store = { workspace = true, features = ["azure", "fs"] }
 opendal = { workspace = true, features = ["services-memory"] }

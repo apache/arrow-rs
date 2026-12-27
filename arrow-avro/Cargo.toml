@@ -63,7 +63,7 @@ indexmap = { workspace = true, default-features = true }
 rand = { workspace = true, default-features = true }
 md5 = { version = "0.8", optional = true }
 sha2 = { version = "0.11", optional = true }
-tokio = { version = "1.0", optional = true, default-features = false, features = ["macros", "rt", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "io-util"], optional = true }
 
 [dev-dependencies]
 flate2 = { workspace = true, features = ["rust_backend"] }
@@ -78,8 +78,8 @@ async-stream = "0.3.6"
 apache-avro = "0.22.0"
 object_store = { workspace = true, features = ["fs"] }
 opendal = { workspace = true, features = ["services-memory"] }
-tokio = { version = "1.0", default-features = false, features = ["macros", "rt-multi-thread", "io-util", "fs"] }
 half = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "fs"] }
 
 [[example]]
 name = "object_store"
