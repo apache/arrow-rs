@@ -4482,6 +4482,7 @@ mod tests {
         r#""2024-01-01T00:00:00""#,
         r#""2024-01-02T00:00:00""#
     )]
+    #[case::duration(DataType::Duration(TimeUnit::Second), "1", "2")]
     #[case::large_utf8(DataType::LargeUtf8, r#""x""#, r#""y""#)]
     #[case::utf8_view(DataType::Utf8View, r#""x""#, r#""y""#)]
     #[case::binary(DataType::Binary, r#""6869""#, r#""6a6b""#)]
@@ -4511,7 +4512,6 @@ mod tests {
     #[rstest]
     #[case::boolean(DataType::Boolean)]
     #[case::null(DataType::Null)]
-    #[case::duration(DataType::Duration(TimeUnit::Second))]
     #[case::list(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))))]
     #[case::struct_(DataType::Struct(Fields::from(vec![Field::new("d", DataType::Utf8, true)])))]
     #[case::dictionary(dict_type(DataType::Int32, DataType::Utf8))]
