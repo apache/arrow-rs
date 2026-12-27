@@ -1080,7 +1080,9 @@ impl DecoderContext {
         field: &FieldRef,
         is_nullable: bool,
     ) -> Result<Box<dyn ArrayDecoder>, ArrowError> {
-        make_decoder(self, field, is_nullable)
+        make_decoder_with_fallback(self, field, is_nullable, || {
+            self.make_builtin_decoder(field, is_nullable)
+        })
     }
 
     /// Create the decoder the reader would use for `field`, ignoring any
@@ -1097,10 +1099,11 @@ impl DecoderContext {
     }
 }
 
-fn make_decoder(
+fn make_decoder_with_fallback(
     ctx: &DecoderContext,
     field: &FieldRef,
     is_nullable: bool,
+    fallback: impl FnOnce() -> Result<Box<dyn ArrayDecoder>, ArrowError>,
 ) -> Result<Box<dyn ArrayDecoder>, ArrowError> {
     if let Some(factory) = ctx.decoder_factory()
         && let Some(decoder) = factory.make_default_decoder(ctx, field, is_nullable)?
@@ -1111,7 +1114,7 @@ fn make_decoder(
         }));
     }
 
-    make_builtin_decoder(ctx, field, is_nullable)
+    fallback()
 }
 
 fn make_builtin_decoder(
@@ -1187,7 +1190,7 @@ fn make_builtin_decoder(
         DataType::Decimal64(p, s) => decimal_decoder!(Decimal64Type, p, s),
         DataType::Decimal128(p, s) => decimal_decoder!(Decimal128Type, p, s),
         DataType::Decimal256(p, s) => decimal_decoder!(Decimal256Type, p, s),
-        DataType::Boolean => Ok(Box::new(BooleanArrayDecoder::new(ctx))),
+        DataType::Boolean => Ok(Box::new(BooleanArrayDecoder::<false>::new(ctx))),
         DataType::Utf8 => Ok(Box::new(StringArrayDecoder::<i32>::new(ctx))),
         DataType::Utf8View => Ok(Box::new(StringViewArrayDecoder::new(ctx))),
         DataType::LargeUtf8 => Ok(Box::new(StringArrayDecoder::<i64>::new(ctx))),
@@ -1682,6 +1685,89 @@ mod tests {
         assert_eq!(formatter.value(0).to_string(), "{a: [foo, null]}");
         assert_eq!(formatter.value(1).to_string(), "{a: [null], b: []}");
         assert_eq!(formatter.value(2).to_string(), "{c: null, a: [baz]}");
+    }
+
+    fn boolean_key_map(value_type: DataType) -> Field {
+        Field::new_map(
+            "map",
+            "entries",
+            Field::new("key", DataType::Boolean, false),
+            Field::new("value", value_type, true),
+            false,
+            true,
+        )
+    }
+
+    #[test]
+    fn test_map_boolean_keys() {
+        let schema = Arc::new(Schema::new(vec![boolean_key_map(DataType::Int32)]));
+        let buf = r#"{"map":{"true":1}}
+                     {"map":{}}
+                     {"map":null}
+                     {"map":{"false":2,"tr\u0075e":3}}"#;
+        let batches = do_read(buf, 3, false, false, schema);
+        let first = batches[0].column(0).as_map();
+        assert_eq!(first.value_offsets(), &[0, 1, 1, 1]);
+        assert!(first.is_valid(1));
+        assert!(first.is_null(2));
+        assert_eq!(first.keys().as_boolean(), &BooleanArray::from(vec![true]));
+        assert_eq!(first.values().as_primitive::<Int32Type>().values(), &[1]);
+
+        let second = batches[1].column(0).as_map();
+        let keys = second.keys().as_boolean();
+        let values = second.values().as_primitive::<Int32Type>();
+        assert_eq!(keys, &BooleanArray::from(vec![false, true]));
+        assert_eq!(values.values(), &[2, 3]);
+    }
+
+    #[test]
+    fn test_map_boolean_invalid_keys() {
+        for key in ["True", "1", "0", "", " true "] {
+            let buf = format!(r#"{{"{key}":1}}"#);
+            for ignore in [false, true] {
+                let mut reader = ReaderBuilder::new_with_field(boolean_key_map(DataType::Int32))
+                    .with_ignore_type_conflicts(ignore)
+                    .build(buf.as_bytes())
+                    .unwrap();
+                let err = reader.read().unwrap_err();
+                assert!(
+                    err.to_string().contains("expected boolean map key"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_map_boolean_values() {
+        let input = r#"{"true":false,"false":"true"}"#;
+        let builder = ReaderBuilder::new_with_field(boolean_key_map(DataType::Boolean));
+        let mut reader = builder.clone().build(input.as_bytes()).unwrap();
+        let err = reader.read().unwrap_err();
+        assert!(
+            err.to_string().contains("expected boolean got \"true\""),
+            "{err}"
+        );
+
+        let batches = do_read_config(input, builder.with_ignore_type_conflicts(true));
+        let map = batches[0].column(0).as_map();
+        assert_eq!(
+            map.values().as_boolean(),
+            &BooleanArray::from(vec![Some(false), None])
+        );
+    }
+
+    #[test]
+    fn test_map_boolean_serialized_keys() {
+        use std::collections::BTreeMap;
+
+        let builder = ReaderBuilder::new_with_field(boolean_key_map(DataType::Int64));
+        let mut decoder = builder.clone().build_decoder().unwrap();
+        decoder
+            .serialize(&[BTreeMap::from([(false, 2_i64), (true, 3)])])
+            .unwrap();
+        let batches = do_read_config(r#"{"false":2,"true":3}"#, builder);
+        assert_eq!(decoder.flush().unwrap().unwrap(), batches[0]);
     }
 
     #[test]
@@ -4661,8 +4747,9 @@ mod tests {
             Field::new("a", DataType::Int32, true),
             Field::new("b", DataType::Utf8, true),
             Field::new_list("c", Field::new("item", DataType::Float64, true), true),
+            boolean_key_map(DataType::Int32),
         ]));
-        let buf = r#"{"a": 1, "b": "x", "c": [1.5, 2.5]}
+        let buf = r#"{"a": 1, "b": "x", "c": [1.5, 2.5], "map": {"true": 1}}
         {"a": null, "c": []}
         "#;
 
@@ -4699,6 +4786,7 @@ mod tests {
             ("a", &DataType::Int32),
             ("b", &DataType::Utf8),
             ("item", &DataType::Float64),
+            ("key", &DataType::Boolean),
         ] {
             assert!(
                 by_name.contains(&expected),
@@ -4738,7 +4826,7 @@ mod tests {
                 _is_nullable: bool,
             ) -> Result<Option<Box<dyn ArrayDecoder>>, ArrowError> {
                 match field.data_type() {
-                    DataType::Utf8 => Ok(Some(Box::new(Bad {
+                    DataType::Utf8 | DataType::Boolean => Ok(Some(Box::new(Bad {
                         wrong_type: self.wrong_type,
                     }))),
                     _ => Ok(None),
@@ -4766,6 +4854,18 @@ mod tests {
 
         let err = read(false);
         assert!(err.contains("returned 0 values for 1 rows"), "{err}");
+
+        let err = ReaderBuilder::new_with_field(boolean_key_map(DataType::Int32))
+            .with_decoder_factory(Arc::new(BadFactory { wrong_type: true }))
+            .build(br#"{"true":1}"#.as_slice())
+            .unwrap()
+            .read()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("returned Utf8View for a field of type Boolean"),
+            "{err}"
+        );
     }
 
     #[test]
