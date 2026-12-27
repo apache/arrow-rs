@@ -40,7 +40,7 @@ tonic-reflection = { version = "0.14.9", default-features = false, features = ["
 anyhow = { version = "1.0", optional = true }
 clap = { workspace = true, features = ["std", "derive", "env", "help", "error-context", "usage", "wrap_help", "color", "suggestions"], optional = true }
 tracing-log = { version = "0.2", optional = true }
-tracing-subscriber = { version = "0.3.1", default-features = false, features = ["ansi", "env-filter", "fmt"], optional = true }
+tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

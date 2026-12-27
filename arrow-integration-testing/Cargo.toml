@@ -28,8 +28,8 @@ futures = { workspace = true }
 prost = { version = "0.14.1", default-features = false }
 tokio = { version = "1.0", default-features = false, features = [ "rt-multi-thread"] }
 tonic = { version = "=0.14.11", default-features = false }
-tracing-subscriber = { version = "0.3.1", default-features = false, features = ["fmt"], optional = true }
 serde_json = { workspace = true, features = ["std"] }
+tracing-subscriber = { workspace = true, features = ["fmt"], optional = true }
 flate2 = { workspace = true, features = ["rust_backend"] }
 
 [dev-dependencies]
