@@ -102,7 +102,7 @@ pub fn infer_json_schema<R: BufRead>(
     mut reader: R,
     max_read_records: Option<usize>,
 ) -> Result<(Schema, usize), ArrowError> {
-    let mut decoder = SchemaDecoder::new(max_read_records);
+    let mut decoder = SchemaDecoder::new(max_read_records)?;
 
     loop {
         let buf = reader.fill_buf()?;
@@ -163,7 +163,7 @@ struct SchemaDecoder {
 }
 
 impl SchemaDecoder {
-    pub fn new(max_read_records: Option<usize>) -> Self {
+    pub fn new(max_read_records: Option<usize>) -> Result<Self, ArrowError> {
         let decoder = TapeDecoder::new(TapeDecoderOptions {
             // Capped to `max_read_records` so that small limits are exact. The batch size
             // isn't reduced for the final batch, so larger limits can parse extra records,
@@ -172,14 +172,14 @@ impl SchemaDecoder {
             num_fields: 8,
             flatten_top_level_arrays: false,
             allow_non_finite_floats: false,
-        });
+        })?;
 
-        Self {
+        Ok(Self {
             decoder,
             max_read_records,
             record_count: 0,
             schema: InferTy::empty_object(),
-        }
+        })
     }
 
     pub fn decode(&mut self, buf: &[u8]) -> Result<usize, ArrowError> {
