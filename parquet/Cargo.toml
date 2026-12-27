@@ -105,7 +105,9 @@ json = ["serde_json", "base64"]
 # Enable internal testing APIs
 test_common = ["arrow/test_utils"]
 # Experimental, unstable functionality primarily used for testing
-experimental = ["variant_experimental", "file_experimental"]
+experimental = ["variant_experimental", "file_experimental", "encodings_experimental"]
+# Expose the experimental low-level encoding and decoding APIs
+encodings_experimental = []
 # Enable async APIs
 async = ["futures", "tokio"]
 # Enable object_store integration
@@ -191,6 +193,11 @@ path = "./tests/ieee754_nan_interop.rs"
 name = "encryption"
 required-features = ["arrow"]
 path = "./tests/encryption/mod.rs"
+
+[[test]]
+name = "encodings"
+required-features = ["encodings_experimental"]
+path = "./tests/encodings.rs"
 
 [[test]]
 name = "variant_integration"

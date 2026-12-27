@@ -9,8 +9,8 @@ pub mod levels;
 
 // Keep this module declaration explicit so rustfmt discovers its source file.
 // See the comment in the crate root.
-#[cfg(feature = "experimental")]
+#[cfg(feature = "encodings_experimental")]
 #[doc(hidden)]
 pub mod rle;
-#[cfg(not(feature = "experimental"))]
+#[cfg(not(feature = "encodings_experimental"))]
 pub(crate) mod rle;

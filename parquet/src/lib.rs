@@ -166,17 +166,17 @@ pub mod data_type;
 use std::fmt::Debug;
 use std::ops::Range;
 // Exported for external use, such as benchmarks
-#[cfg(feature = "experimental")]
+#[cfg(feature = "encodings_experimental")]
 #[doc(hidden)]
 pub use self::encodings::{decoding, encoding};
 
 // Keep these module declarations explicit: rustfmt does not discover modules declared by macros.
 // See https://github.com/rust-lang/rustfmt/issues/3253
-#[cfg(feature = "experimental")]
+#[cfg(feature = "encodings_experimental")]
 #[doc(hidden)]
 #[macro_use]
 pub mod util;
-#[cfg(not(feature = "experimental"))]
+#[cfg(not(feature = "encodings_experimental"))]
 #[macro_use]
 mod util;
 
@@ -191,10 +191,10 @@ pub mod column;
 pub mod compression;
 #[cfg(not(feature = "experimental"))]
 mod compression;
-#[cfg(feature = "experimental")]
+#[cfg(feature = "encodings_experimental")]
 #[doc(hidden)]
 pub mod encodings;
-#[cfg(not(feature = "experimental"))]
+#[cfg(not(feature = "encodings_experimental"))]
 mod encodings;
 
 #[cfg(feature = "encryption")]
