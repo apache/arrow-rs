@@ -68,8 +68,8 @@ http-body = "1.0.0"
 hyper-util = "0.1"
 pin-project-lite = "0.2"
 rstest = { workspace = true }
-tempfile = "3.3"
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt", "rt-multi-thread"] }
+tempfile = { workspace = true, default-features = true }
 tokio-stream = { version = "0.1", features = ["net"] }
 tower = { version = "0.5.0", features = ["util"] }
 uuid = { workspace = true, default-features = true, features = ["v4"] }

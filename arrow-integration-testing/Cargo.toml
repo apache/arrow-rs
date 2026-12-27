@@ -34,7 +34,7 @@ flate2 = { workspace = true, features = ["rust_backend"] }
 
 [dev-dependencies]
 arrow-buffer = { path = "../arrow-buffer", default-features = false }
-tempfile = { version = "3", default-features = false }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

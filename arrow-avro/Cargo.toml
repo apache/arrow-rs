@@ -76,7 +76,7 @@ rand = { version = "0.10.1", default-features = false, features = [
     "thread_rng",
 ] }
 criterion = { workspace = true, default-features = false }
-tempfile = "3.3"
+tempfile = { workspace = true, default-features = true }
 futures = { workspace = true, default-features = true }
 async-stream = "0.3.6"
 apache-avro = "0.22.0"

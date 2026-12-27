@@ -38,7 +38,7 @@ lz4 = ["lz4_flex"]
 [dev-dependencies]
 criterion = { workspace = true }
 rstest = { workspace = true }
-tempfile = "3.3"
+tempfile = { workspace = true, default-features = true }
 # used in benches
 memmap2 = { workspace = true, default-features = true }
 bytes = { workspace = true, default-features = true }

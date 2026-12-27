@@ -71,7 +71,7 @@ mimalloc = { version = "3.7", default-features = false }
 base64 = { workspace = true, features = ["std"] }
 criterion = { workspace = true, default-features = false, features = ["async_futures"]  }
 snap = { workspace = true }
-tempfile = { version = "3.0", default-features = false }
+tempfile = { workspace = true }
 insta = { workspace = true, default-features = true }
 proptest = { workspace = true, features = ["std"] }
 brotli = { version = "9.0", default-features = false, features = ["std"] }
