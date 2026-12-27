@@ -27,7 +27,7 @@ serde = { version = "1.0", default-features = false, features = [
     "derive",
 ], optional = true }
 bitflags = { version = "2.0.0", default-features = false, optional = true }
-serde_json = { version = "1.0", optional = true }
+serde_json = { workspace = true, default-features = true, optional = true }
 
 [features]
 canonical_extension_types = ["dep:serde_core", "dep:serde_json"]
@@ -43,7 +43,7 @@ criterion = { workspace = true, default-features = false }
 insta = { workspace = true, default-features = true }
 postcard = { version = "1.0.10", default-features = false, features = ["use-std"] }
 rstest = { workspace = true }
-serde_json = "1.0"
+serde_json = { workspace = true, default-features = true }
 
 [[bench]]
 name = "ffi"

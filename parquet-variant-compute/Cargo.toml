@@ -36,7 +36,7 @@ bench = false
 [dev-dependencies]
 rand = "0.10.1"
 criterion = { workspace = true, default-features = false }
-serde_json = "1.0"
+serde_json = { workspace = true, default-features = true }
 
 [[bench]]
 name = "variant_kernels"

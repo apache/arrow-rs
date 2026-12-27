@@ -18,7 +18,7 @@ rust-version = { workspace = true }
 arrow-schema = { workspace = true }
 geo-traits = { version = "0.3" }
 serde = { version = "1.0", default-features = false, features = ["derive"]}
-serde_json = { version = "1.0", default-features = false, features = ["std"]}
+serde_json = { workspace = true, features = ["std"] }
 wkb = { version = "0.9.1" }
 
 [dev-dependencies]
