@@ -36,7 +36,7 @@ all-features = true
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 
-num-integer = { version = "0.1.46", default-features = false, features = ["std"] }
+num-integer = { workspace = true, features = ["std"] }
 num-traits = { workspace = true, features = ["std"] }
 half = { workspace = true }
 
