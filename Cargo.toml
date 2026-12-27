@@ -114,6 +114,7 @@ num-integer = { version = "0.1.46", default-features = false }
 num-traits = { version = "0.2.19", default-features = false }
 object_store = { version = "0.14.1", default-features = false }
 
+proptest = { version = "1.0", default-features = false }
 rstest = { version = "0.29.0", default-features = false }
 ryu = { version = "1.0.16", default-features = false }
 serde = { version = "1.0.188", default-features = false }

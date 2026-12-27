@@ -31,7 +31,7 @@ name = "parquet_variant"
 bench = false
 
 [dev-dependencies]
-proptest = { version = "1.0", default-features = false, features = ["std"] }
+proptest = { workspace = true, features = ["std"] }
 criterion = { workspace = true, default-features = false }
 rand = { version = "0.10", default-features = false, features = [
     "std",
