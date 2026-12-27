@@ -99,6 +99,7 @@ clap = { version = "4.4.6", default-features = false }
 criterion = { version = "0.8.0", default-features = false }
 
 half = { version = "2.1", default-features = false }
+indexmap = { version = "2.10.0", default-features = false }
 insta = { version = "1.46.3", default-features = false }
 lexical-core = { version = "1.0", default-features = false }
 
