@@ -5,8 +5,57 @@
 //! Cast support for numeric and boolean arrays.
 
 use crate::cast::*;
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
+use num_traits::AsPrimitive;
+use std::ops::BitOr;
+
+/// Casts every slot of an integer array, including null slots, without
+/// branching on the range check, so that the loop vectorizes.
+///
+/// Returns `None` if `safe` is false and a valid value is out of range, so that
+/// the caller reruns the checked kernel to report the error.
+fn cast_integers<FROM, TO>(from: &PrimitiveArray<FROM>, safe: bool) -> Option<PrimitiveArray<TO>>
+where
+    FROM: ArrowPrimitiveType,
+    TO: ArrowPrimitiveType,
+    FROM::Native: NumCast + NumericNative + AsPrimitive<TO::Native>,
+    TO::Native: NumCast + NumericNative,
+{
+    let input = from.values();
+    let fits = |v: FROM::Native| num_cast::<_, TO::Native>(v).is_some();
+
+    // The range of an integer type ends at a power of two, so a value fits if it
+    // sets no bit above the target's range, and the OR of all values shows whether
+    // any does. A flag per value would be narrowed from the width of the source on
+    // every iteration of the vector loop. Between signed types, flipping the bits
+    // of a negative value gives a non-negative one that fits the same types, such
+    // as 127 for -128.
+    let zero = FROM::Native::ZERO;
+    let minus_one = zero.sub_wrapping(FROM::Native::ONE);
+    let both_signed = const {
+        <FROM::Native as NumericNative>::KIND.signed && <TO::Native as NumericNative>::KIND.signed
+    };
+    let mut used_bits = zero;
+    let mut values = Vec::with_capacity(input.len());
+    values.extend(input.iter().map(|&v| {
+        let flip = both_signed && v.is_lt(zero);
+        used_bits = used_bits.bit_or(if flip { minus_one.sub_wrapping(v) } else { v });
+        v.as_()
+    }));
+    if fits(used_bits) {
+        return Some(PrimitiveArray::new(values.into(), from.nulls().cloned()));
+    }
+
+    let fits = BooleanBuffer::collect_bool(input.len(), |i| fits(input[i]));
+    let valid = NullBuffer::new(match from.nulls() {
+        Some(nulls) => nulls.inner() & &fits,
+        None => fits,
+    });
+    let only_null_slots_overflow = valid.null_count() == from.null_count();
+    (safe || only_null_slots_overflow).then(|| PrimitiveArray::new(values.into(), Some(valid)))
+}
 
 /// Convert Array into a PrimitiveArray of type, and apply numeric cast
 pub(crate) fn cast_numeric_arrays<FROM, TO>(
@@ -16,10 +65,22 @@ pub(crate) fn cast_numeric_arrays<FROM, TO>(
 where
     FROM: ArrowPrimitiveType,
     TO: ArrowPrimitiveType,
-    FROM::Native: NumCast + NumericNative,
+    FROM::Native: NumCast + NumericNative + AsPrimitive<TO::Native>,
     TO::Native: NumCast + NumericNative,
 {
     let from = from.as_primitive::<FROM>();
+    let is_fallible_integer_cast = const {
+        let from = <FROM::Native as NumericNative>::KIND;
+        let to = <TO::Native as NumericNative>::KIND;
+        !from.float && !to.float && !is_infallible_numeric_cast(from, to)
+    };
+    // The checked kernels skip null slots, so they are faster when every slot is null.
+    if is_fallible_integer_cast
+        && from.null_count() < from.len()
+        && let Some(array) = cast_integers::<FROM, TO>(from, cast_options.safe)
+    {
+        return Ok(Arc::new(array));
+    }
     let array: PrimitiveArray<TO> = if const {
         is_infallible_numeric_cast(
             <FROM::Native as NumericNative>::KIND,
@@ -54,32 +115,40 @@ pub(crate) struct NumericKind {
 /// A native type with a [`NumericKind`].
 pub(crate) trait NumericNative {
     const KIND: NumericKind;
+
+    /// ORs the bit patterns of two values.
+    fn bit_or(self, rhs: Self) -> Self;
 }
 
 macro_rules! numeric_native {
-    ($($t:ty => $float:literal, $signed:literal;)*) => {$(
+    ($($t:ty => $float:literal, $signed:literal, $bit_or:expr;)*) => {$(
         impl NumericNative for $t {
             const KIND: NumericKind = NumericKind {
                 float: $float,
                 signed: $signed,
                 bits: 8 * std::mem::size_of::<$t>() as u32,
             };
+
+            #[inline]
+            fn bit_or(self, rhs: Self) -> Self {
+                $bit_or(self, rhs)
+            }
         }
     )*};
 }
 
 numeric_native! {
-    u8 => false, false;
-    u16 => false, false;
-    u32 => false, false;
-    u64 => false, false;
-    i8 => false, true;
-    i16 => false, true;
-    i32 => false, true;
-    i64 => false, true;
-    half::f16 => true, true;
-    f32 => true, true;
-    f64 => true, true;
+    u8 => false, false, BitOr::bitor;
+    u16 => false, false, BitOr::bitor;
+    u32 => false, false, BitOr::bitor;
+    u64 => false, false, BitOr::bitor;
+    i8 => false, true, BitOr::bitor;
+    i16 => false, true, BitOr::bitor;
+    i32 => false, true, BitOr::bitor;
+    i64 => false, true, BitOr::bitor;
+    half::f16 => true, true, |l: Self, r: Self| Self::from_bits(l.to_bits() | r.to_bits());
+    f32 => true, true, |l: Self, r: Self| Self::from_bits(l.to_bits() | r.to_bits());
+    f64 => true, true, |l: Self, r: Self| Self::from_bits(l.to_bits() | r.to_bits());
 }
 
 /// Returns true if [`num_cast`] succeeds for every value of `from` when casting

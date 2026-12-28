@@ -325,8 +325,8 @@ fn test_cast_between_durations_and_numerics() {
 
     let b = cast(&array, &DataType::Int32).unwrap();
     let c = b.as_primitive::<Int32Type>();
-    assert_eq!(0, c.value(0));
-    assert_eq!(0, c.value(1));
+    assert!(c.is_null(0));
+    assert!(c.is_null(1));
     assert_eq!(10241096, c.value(2));
     assert!(c.is_null(3));
 

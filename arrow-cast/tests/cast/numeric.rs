@@ -10,9 +10,9 @@ use arrow_array::types::{
     Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Float16Array, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, ArrowNativeTypeOp, BooleanArray, Date32Array, Float16Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, PrimitiveArray,
+    StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_cast::display::FormatOptions;
@@ -1596,4 +1596,133 @@ where
         }
     }
     v
+}
+
+/// Checks an integer cast in both modes against a conversion through `i128`.
+fn check_integer_cast<F, T>(array: &PrimitiveArray<F>)
+where
+    F: ArrowPrimitiveType<Native: Into<i128>>,
+    T: ArrowPrimitiveType<Native: TryFrom<i128>>,
+{
+    let convert = |v: F::Native| T::Native::try_from(v.into()).ok();
+    let expected: PrimitiveArray<T> = array.iter().map(|v| v.and_then(convert)).collect();
+    let cast = |safe| {
+        let options = CastOptions {
+            safe,
+            ..Default::default()
+        };
+        cast_with_options(array, &T::DATA_TYPE, &options)
+    };
+
+    let safe = cast(true).unwrap();
+    assert_eq!(safe.as_primitive::<T>(), &expected);
+    if array.nulls().is_none() && expected.null_count() == 0 {
+        assert!(safe.nulls().is_none());
+    }
+    match array.iter().flatten().find(|&v| convert(v).is_none()) {
+        Some(v) => assert_eq!(
+            cast(false).unwrap_err().to_string(),
+            format!(
+                "Cast error: Can't cast value {v:?} to type {}",
+                T::DATA_TYPE
+            )
+        ),
+        None => assert_eq!(cast(false).unwrap().as_primitive::<T>(), &expected),
+    }
+}
+
+fn check_integer_pair<F, T>()
+where
+    F: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
+    T: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
+{
+    let bounds: [i128; 5] = [
+        0,
+        F::Native::MIN_TOTAL_ORDER.into(),
+        F::Native::MAX_TOTAL_ORDER.into(),
+        T::Native::MIN_TOTAL_ORDER.into(),
+        T::Native::MAX_TOTAL_ORDER.into(),
+    ];
+    let edges: Vec<F::Native> = bounds
+        .iter()
+        .flat_map(|b| [b - 1, *b, b + 1])
+        .filter_map(|v| F::Native::try_from(v).ok())
+        .collect();
+    let len = edges.len();
+    let every_third: NullBuffer = (0..len).map(|i| i % 3 != 0).collect();
+    let no_nulls = PrimitiveArray::<F>::new(edges.clone().into(), None);
+    let nulls = PrimitiveArray::<F>::new(edges.clone().into(), Some(every_third));
+    let all_null = PrimitiveArray::<F>::new(edges.clone().into(), Some(NullBuffer::new_null(len)));
+    for array in [&no_nulls, &nulls, &all_null] {
+        check_integer_cast::<F, T>(array);
+        check_integer_cast::<F, T>(&array.slice(1, len - 1));
+        check_integer_cast::<F, T>(&array.slice(0, 0));
+        for i in 0..len {
+            check_integer_cast::<F, T>(&array.slice(i, 1));
+        }
+    }
+
+    let fits = |v: &F::Native| T::Native::try_from((*v).into()).is_ok();
+    let fitting: Vec<_> = edges.iter().copied().filter(fits).collect();
+    check_integer_cast::<F, T>(&PrimitiveArray::new(fitting.into(), None));
+}
+
+/// Moves one out-of-range value through every lane of the vector loop and its
+/// remainder, in a valid slot and in a null one.
+fn check_integer_overflow_positions<F, T>()
+where
+    F: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
+    T: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
+{
+    let Some(bad) = [F::Native::MIN_TOTAL_ORDER, F::Native::MAX_TOTAL_ORDER]
+        .into_iter()
+        .find(|&v| T::Native::try_from(v.into()).is_err())
+    else {
+        return;
+    };
+    // Two iterations of a 128-row loop, 32 `i8` lanes of AVX2 unrolled four times, and a remainder.
+    const LEN: usize = 300;
+    for i in 0..LEN {
+        let next = (i + 1) % LEN;
+        for (bad_slots, null_slot) in [(&[i][..], None), (&[i], Some(i)), (&[i, next], Some(next))]
+        {
+            let mut values = vec![F::Native::default(); LEN];
+            bad_slots.iter().for_each(|&slot| values[slot] = bad);
+            let nulls = null_slot.map(|null| (0..LEN).map(|slot| slot != null).collect());
+            let array = PrimitiveArray::<F>::new(values.into(), nulls);
+            check_integer_cast::<F, T>(&array);
+            check_integer_cast::<F, T>(&array.slice(3, LEN - 3));
+        }
+    }
+}
+
+/// Calls `$check` for every pair of integer types.
+macro_rules! check_integer_pairs {
+    ($check:ident) => {
+        check_integer_pairs!(
+            $check, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+            UInt64Type
+        )
+    };
+    ($check:ident, $($from:ty),*) => {$(
+        $check::<$from, Int8Type>();
+        $check::<$from, Int16Type>();
+        $check::<$from, Int32Type>();
+        $check::<$from, Int64Type>();
+        $check::<$from, UInt8Type>();
+        $check::<$from, UInt16Type>();
+        $check::<$from, UInt32Type>();
+        $check::<$from, UInt64Type>();
+    )*};
+}
+
+#[test]
+fn test_cast_between_integers() {
+    check_integer_pairs!(check_integer_pair);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Checks the lanes of vectorized loops, which Miri doesn't run
+fn test_cast_between_integers_overflow_positions() {
+    check_integer_pairs!(check_integer_overflow_positions);
 }
