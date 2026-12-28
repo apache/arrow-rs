@@ -361,12 +361,36 @@ impl WriterBuilder {
         self
     }
 
-    /// Adds a key-value pair to the OCF file header.
+    /// Adds an entry to the file metadata in the OCF header.
     ///
-    /// Repeated keys replace the previous value. Values may contain arbitrary bytes.
-    /// Keys starting with `avro.` are reserved and cause [`Self::build`] to fail.
-    /// Formats without file metadata support and [`Self::build_encoder`] reject
-    /// non-empty file metadata. Arrow schema metadata is not copied into the header.
+    /// Repeated keys replace the previous value. [`Self::build`] returns an error if a key
+    /// starts with `avro.`, which the Avro specification reserves, or if the format doesn't
+    /// support file metadata. [`Self::build_encoder`] returns an error if any entry is set.
+    ///
+    /// Arrow schema metadata doesn't become separate entries. When the writer generates the
+    /// Avro schema, it stores that metadata as attributes inside the `avro.schema` entry.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use arrow_avro::reader::ReaderBuilder;
+    /// use arrow_avro::writer::{WriterBuilder, format::AvroOcfFormat};
+    /// use arrow_schema::{DataType, Field, Schema};
+    /// use std::io::Cursor;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    /// let mut writer = WriterBuilder::new(schema)
+    ///     .with_file_metadata("producer", "example")
+    ///     .build::<_, AvroOcfFormat>(Vec::new())?;
+    /// writer.finish()?;
+    ///
+    /// let reader = ReaderBuilder::new().build(Cursor::new(writer.into_inner()))?;
+    /// let value = reader.avro_header().get("producer");
+    /// assert_eq!(value, Some(b"example".as_slice()));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_file_metadata(mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
         self.file_metadata.insert(key.into(), value.into());
         self
