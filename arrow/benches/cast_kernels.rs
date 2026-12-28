@@ -905,6 +905,58 @@ fn add_benchmark(c: &mut Criterion) {
         }
     }
 
+    // Float to integer casts.
+    let float64 = |nulls| create_primitive_array_range::<Float64Type>(ROWS, nulls, 0.0..100.0);
+    let float32 = |nulls| create_primitive_array_range::<Float32Type>(ROWS, nulls, 0.0..100.0);
+    let pairs: [(ArrayRef, DataType); 8] = [
+        (Arc::new(float64(0.0)), DataType::Int8),
+        (Arc::new(float64(0.0)), DataType::Int16),
+        (Arc::new(float64(0.0)), DataType::Int32),
+        (Arc::new(float64(0.0)), DataType::Int64),
+        (Arc::new(float64(0.0)), DataType::UInt64),
+        (Arc::new(float32(0.0)), DataType::UInt8),
+        (Arc::new(float32(0.0)), DataType::Int32),
+        (Arc::new(float32(0.0)), DataType::Int64),
+    ];
+    for (input, target) in pairs {
+        let name = format!("cast {} to {target} 8192 fits", input.data_type()).to_lowercase();
+        bench(&name, input, target, &[true, false]);
+    }
+    let with_nulls = float64(0.1);
+    let nan_in_null_slots = Float64Array::new(
+        with_nulls.iter().map(|v| v.unwrap_or(f64::NAN)).collect(),
+        with_nulls.nulls().cloned(),
+    );
+    // From 2^52 up, a `Float64` holds no fraction.
+    let integral = 2f64.powi(52)..2f64.powi(62);
+    let integral = create_primitive_array_range::<Float64Type>(ROWS, 0.0, integral);
+    // A strict cast of a valid NaN fails.
+    let cases: [(&str, Float64Array, &[bool]); 6] = [
+        ("fits 10% nulls", with_nulls, &[true, false]),
+        ("fits 99% nulls", float64(0.99), &[true, false]),
+        ("all null", float64(1.0), &[true, false]),
+        ("null slot nan", nan_in_null_slots, &[true, false]),
+        ("1% nan", create_f64_array(ROWS, 0.01), &[true]),
+        ("fits from 2^52", integral, &[true, false]),
+    ];
+    for (name, input, modes) in cases {
+        let name = format!("cast float64 to int64 8192 {name}");
+        bench(&name, Arc::new(input), DataType::Int64, modes);
+    }
+    for percent in [50, 60, 70, 80, 90] {
+        let nulls = percent as f32 / 100.0;
+        let casts: [(ArrayRef, DataType); 3] = [
+            (Arc::new(float64(nulls)), DataType::Int64),
+            (Arc::new(float64(nulls)), DataType::Int32),
+            (Arc::new(float32(nulls)), DataType::Int32),
+        ];
+        for (input, target) in casts {
+            let from = input.data_type();
+            let name = format!("cast {from} to {target} 8192 fits {percent}% nulls").to_lowercase();
+            bench(&name, input, target, &[true, false]);
+        }
+    }
+
     // Choose fixtures for distinct conversion paths, rather than every type pair.
     let int32: ArrayRef = Arc::new(create_primitive_array_range::<Int32Type>(
         ROWS,
