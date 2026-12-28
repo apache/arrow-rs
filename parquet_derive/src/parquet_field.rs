@@ -528,8 +528,8 @@ impl Field {
 fn jiff_datetime_to_millis(value: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
     quote! {{
         let d = #value.duration_since(::jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0));
-        // Round down, like chrono, including before 1970
-        // using DateTime parts to avoid doing computation with i128
+        // Round down, like chrono, including before 1970.
+        // Uses the parts of the duration to avoid i128 arithmetic.
         d.as_secs() * 1_000 + i64::from(d.subsec_nanos().div_euclid(1_000_000))
     }}
 }
@@ -697,7 +697,7 @@ impl Type {
     ///
     /// Ex:
     ///   DateTime, civil::DateTime, jiff::civil::DateTime => true
-    ///   time::Date => false
+    ///   chrono::DateTime => false
     fn is_jiff_civil_date_time(&self) -> bool {
         ["jiff", "civil", "DateTime"]
             .map(String::from)
@@ -1628,7 +1628,7 @@ mod test {
             ("civil::DateTime", true),
             ("jiff::civil::DateTime", true),
             ("::jiff::civil::DateTime", true),
-            ("time::DateTime", false),
+            ("chrono::DateTime", false),
             ("jiff::DateTime", false),
             ("jiff::civil::Date", false),
         ];
@@ -1640,11 +1640,11 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "time::DateTime currently is not supported")]
+    #[should_panic(expected = "chrono::DateTime currently is not supported")]
     fn test_unsupported_date_time_reports_full_path() {
         let snippet: proc_macro2::TokenStream = quote! {
-          struct ATimeDateTimeStruct {
-            date_time: time::DateTime,
+          struct AChronoDateTimeStruct {
+            date_time: chrono::DateTime,
           }
         };
 
