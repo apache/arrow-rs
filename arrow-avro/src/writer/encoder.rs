@@ -2306,7 +2306,8 @@ struct RunEncodedEncoder<'a, R: RunEndIndexType> {
     offset: usize,
     len: usize,
     values: FieldEncoder<'a>,
-    // Cached run index used for sequential scans of rows [0..n)
+    // Cached run index; rows usually arrive in increasing order, but a parent
+    // list or REE that repeats a value encodes the same rows again.
     cur_run: usize,
     // Cached end (logical index, 1-based per spec) for the current run.
     cur_end: usize,
@@ -2343,17 +2344,25 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
         }
     }
 
-    /// Advance `cur_run` so that `idx` is within the run ending at `cur_end`.
+    /// Move `cur_run` so that `idx` is within the run ending at `cur_end`.
     /// Uses the REE invariant: run ends are strictly increasing, positive, and 1-based.
     #[inline(always)]
     fn advance_to_row(&mut self, idx: usize) -> Result<(), AvroError> {
         if idx < self.cur_end {
+            if self.cur_run == 0 || idx >= self.run_end(self.cur_run - 1) {
+                return Ok(());
+            }
+            // `idx` lies in an earlier run: find it by binary search.
+            let offset = self.offset;
+            self.cur_run = self.ends_slice[self.base..self.base + self.cur_run]
+                .partition_point(|end| end.as_usize() - offset <= idx);
+            self.cur_end = self.run_end(self.cur_run);
             return Ok(());
         }
         // Move forward across run boundaries until idx falls within cur_end
         while self.cur_run + 1 < self.len && idx >= self.cur_end {
             self.cur_run += 1;
-            self.cur_end = self.ends_slice[self.base + self.cur_run].as_usize() - self.offset;
+            self.cur_end = self.run_end(self.cur_run);
         }
         if idx < self.cur_end {
             Ok(())
@@ -2363,6 +2372,12 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
                 self.len
             )))
         }
+    }
+
+    /// Slice-relative logical end of `run`, counted from `base`.
+    #[inline(always)]
+    fn run_end(&self, run: usize) -> usize {
+        self.ends_slice[self.base + run].as_usize() - self.offset
     }
 
     #[inline(always)]
