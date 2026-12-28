@@ -296,6 +296,84 @@ fn test_cast_f64_to_f16_long_sliced_array_with_nulls() {
 }
 
 #[test]
+fn test_cast_every_f16_to_f32_and_f64() {
+    let input = Float16Array::from_iter_values((0..=u16::MAX).map(f16::from_bits));
+    let f32s = cast(&input, &Float32).unwrap();
+    let f64s = cast(&input, &Float64).unwrap();
+    let f32s = f32s.as_primitive::<Float32Type>().values();
+    let f64s = f64s.as_primitive::<Float64Type>().values();
+    assert_eq!((f32s.len(), f64s.len()), (input.len(), input.len()));
+    for (i, v) in input.values().iter().enumerate() {
+        // The `const` conversions never use the CPU's `f16` instructions.
+        if v.is_nan() {
+            assert!(f32s[i].is_nan() && f64s[i].is_nan(), "{i:#x}");
+        } else {
+            assert_eq!(f32s[i].to_bits(), v.to_f32_const().to_bits(), "{i:#x}");
+            assert_eq!(f64s[i].to_bits(), v.to_f64_const().to_bits(), "{i:#x}");
+        }
+    }
+}
+
+// Every midpoint of two adjacent f16 values, and of f16::MAX and 2^16, ties to
+// even, and the f32 on each side of it rounds to that side.
+#[test]
+#[cfg_attr(miri, ignore)] // Takes too long
+fn test_cast_f32_to_f16_at_every_midpoint() {
+    let mut input = vec![
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        f32::MIN,
+    ];
+    let mut expected = vec![0, 0x8000, 0x7c00, 0xfc00, 0x7c00, 0xfc00];
+    for bits in 0..=0x7bffu16 {
+        let low = f16::from_bits(bits).to_f32_const();
+        let high = match bits {
+            0x7bff => 65536.0,
+            _ => f16::from_bits(bits + 1).to_f32_const(),
+        };
+        let midpoint = f32::midpoint(low, high);
+        for (sign, s) in [(0, 1.0), (0x8000, -1.0)] {
+            input.extend([midpoint.next_down(), midpoint, midpoint.next_up()].map(|v| s * v));
+            expected.extend([bits, bits + (bits & 1), bits + 1].map(|bits| bits | sign));
+        }
+    }
+    let out = cast(&Float32Array::from(input.clone()), &Float16).unwrap();
+    let out = out.as_primitive::<Float16Type>().values();
+    assert_eq!(out.len(), input.len());
+    for ((v, out), expected) in input.iter().zip(out).zip(expected) {
+        assert_eq!(out.to_bits(), expected, "{v:e}");
+    }
+
+    let nan = cast(&Float32Array::from(vec![f32::NAN, -f32::NAN]), &Float16).unwrap();
+    let nan = nan.as_primitive::<Float16Type>().values();
+    assert!(nan.iter().all(|v| v.is_nan()));
+}
+
+// Lengths on both sides of the 4 and 8 value vectors `half` uses, sliced, and with
+// nulls.
+#[test]
+fn test_cast_f16_to_and_from_wider_floats_short_sliced_arrays() {
+    let values = (0..40).map(|i| (i % 3 != 0).then_some(i as f64 - 20.5));
+    let f64s: ArrayRef = Arc::new(Float64Array::from_iter(values));
+    let f32s = cast(&f64s, &Float32).unwrap();
+    let f16s = Float16Array::from_iter(
+        f64s.as_primitive::<Float64Type>()
+            .iter()
+            .map(|v| v.map(f16::from_f64_const)),
+    );
+    let f16s: ArrayRef = Arc::new(f16s);
+    for (from, to) in [(&f16s, &f32s), (&f16s, &f64s), (&f32s, &f16s)] {
+        for len in 0..=33 {
+            let out = cast(&from.slice(5, len), to.data_type()).unwrap();
+            assert_eq!(&out, &to.slice(5, len), "{len}");
+        }
+    }
+}
+
+#[test]
 fn test_cast_with_options_utf8_to_i32() {
     let array = StringArray::from(vec!["5", "6", "seven", "8", "9.1"]);
     let result = cast_with_options(

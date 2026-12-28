@@ -168,6 +168,27 @@ fn narrow_f64_to_f16(wide: &[f64]) -> Vec<f16> {
     values
 }
 
+// `half` converts single values with intrinsics or inline assembly that LLVM doesn't
+// always vectorize, so these casts use its slice conversions.
+
+pub(crate) fn cast_f16_to_f32(array: &PrimitiveArray<Float16Type>) -> PrimitiveArray<Float32Type> {
+    let mut values = vec![0f32; array.len()];
+    array.values().convert_to_f32_slice(&mut values);
+    PrimitiveArray::new(values.into(), array.nulls().cloned())
+}
+
+pub(crate) fn cast_f16_to_f64(array: &PrimitiveArray<Float16Type>) -> PrimitiveArray<Float64Type> {
+    let mut values = vec![0f64; array.len()];
+    array.values().convert_to_f64_slice(&mut values);
+    PrimitiveArray::new(values.into(), array.nulls().cloned())
+}
+
+pub(crate) fn cast_f32_to_f16(array: &PrimitiveArray<Float32Type>) -> PrimitiveArray<Float16Type> {
+    let mut values = vec![f16::ZERO; array.len()];
+    values.convert_from_f32_slice(array.values());
+    PrimitiveArray::new(values.into(), array.nulls().cloned())
+}
+
 pub(crate) fn cast_f64_to_f16(array: &PrimitiveArray<Float64Type>) -> PrimitiveArray<Float16Type> {
     PrimitiveArray::new(
         narrow_f64_to_f16(array.values()).into(),
