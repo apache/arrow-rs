@@ -101,11 +101,18 @@ impl ArrayReader for StructArrayReader {
             return Err(general_err!("Not all children array length are the same!"));
         }
 
-        // Build struct null bitmap if the struct is nullable.
-        // We iterate def/rep levels and select entries that correspond to
-        // struct rows: skip parent-level padding (d < threshold) and
-        // inner-list continuations (r > struct_rep_level).
-        let nulls = if self.nullable {
+        // A required struct under a null ancestor may also need a bitmap to mask
+        // null slots in its required children.
+        let needs_nulls = self.nullable
+            || (self.struct_def_level > 0
+                && fields
+                    .iter()
+                    .zip(&children_arrays)
+                    .any(|(field, child)| !field.is_nullable() && child.null_count() > 0));
+
+        // Select struct rows, skipping parent-level padding (d < threshold)
+        // and inner-list continuations (r > struct_rep_level).
+        let nulls = if needs_nulls {
             let def_levels = self.children[0]
                 .get_def_levels()
                 .ok_or_else(|| general_err!("child def levels are None"))?;
@@ -190,6 +197,54 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::{Array, ListArray};
     use arrow_schema::Fields;
+
+    #[test]
+    fn test_required_struct_under_nullable_list_element() {
+        use crate::arrow::ArrowWriter;
+        use crate::arrow::arrow_reader::ParquetRecordBatchReader;
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_buffer::OffsetBuffer;
+        use bytes::Bytes;
+
+        for valid in [vec![true, false, true], vec![true, true, true]] {
+            let fields = Fields::from(vec![Field::new("x", ArrowType::Int32, false)]);
+            let inner = Arc::new(StructArray::new(
+                fields,
+                vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+                None,
+            ));
+            let fields = Fields::from(vec![Field::new("data", inner.data_type().clone(), false)]);
+            let element = Arc::new(StructArray::new(
+                fields,
+                vec![inner],
+                Some(NullBuffer::from(valid.clone())),
+            ));
+            let list = Arc::new(ListArray::new(
+                Arc::new(Field::new("item", element.data_type().clone(), true)),
+                OffsetBuffer::from_lengths([2, 0, 1]),
+                element,
+                None,
+            ));
+            list.to_data().validate_full().unwrap();
+            let batch = RecordBatch::try_from_iter([("l", list as ArrayRef)]).unwrap();
+            let mut output = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut output, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let mut reader = ParquetRecordBatchReader::try_new(Bytes::from(output), 1024).unwrap();
+            let actual = reader.next().unwrap().unwrap();
+            assert_eq!(actual.schema(), batch.schema());
+            actual.column(0).to_data().validate_full().unwrap();
+            let elements = actual.column(0).as_list::<i32>().values().as_struct();
+            let data = elements.column(0).as_struct();
+            assert_eq!(data.is_null(1), !valid[1]);
+            assert_eq!(data.null_count(), usize::from(!valid[1]));
+            let values = data.column(0).as_primitive::<Int32Type>();
+            assert_eq!(values.value(0), 1);
+            assert_eq!(values.value(2), 3);
+        }
+    }
 
     #[test]
     fn test_struct_array_reader() {
