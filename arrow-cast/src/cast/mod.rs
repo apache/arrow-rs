@@ -429,8 +429,8 @@ pub fn can_cast_types(from_type: &DataType, to_type: &DataType) -> bool {
             List(list_from) | LargeList(list_from) | ListView(list_from) | LargeListView(list_from),
             FixedSizeList(list_to, _),
         ) => can_cast_types(list_from.data_type(), list_to.data_type()),
-        (FixedSizeList(inner, size), FixedSizeList(inner_to, size_to)) if size == size_to => {
-            can_cast_types(inner.data_type(), inner_to.data_type())
+        (FixedSizeList(inner, size), FixedSizeList(inner_to, size_to)) => {
+            size == size_to && can_cast_types(inner.data_type(), inner_to.data_type())
         }
         (_, List(list_to) | LargeList(list_to) | ListView(list_to) | LargeListView(list_to)) => {
             can_cast_types(from_type, list_to.data_type())
