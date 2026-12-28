@@ -8,11 +8,11 @@ use arrow_array::cast::AsArray;
 use arrow_array::temporal_conversions::*;
 use arrow_array::types::*;
 use arrow_array::*;
-use arrow_buffer::{NullBuffer, i256};
+use arrow_buffer::{NullBuffer, OffsetBuffer, i256};
 use arrow_cast::display::FormatOptions;
 use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
 use arrow_schema::DataType::*;
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Field, TimeUnit};
 use chrono::{FixedOffset, NaiveDate, NaiveTime};
 use half::f16;
 use rand::rngs::StdRng;
@@ -2374,6 +2374,52 @@ fn assert_cast_to_strings(array: &dyn Array, options: &CastOptions, expected: &[
         let out = cast(&out, &Utf8).unwrap();
         let actual: Vec<_> = out.as_string::<i32>().iter().collect();
         assert_eq!(actual, expected, "{} to {to_type}", array.data_type());
+    }
+}
+
+#[test]
+fn test_cast_out_of_range_temporal_in_list_to_strings() {
+    let values: ArrayRef = Arc::new(Date32Array::from(vec![
+        Some(0),
+        Some(i32::MAX),
+        None,
+        Some(1),
+        Some(i32::MAX),
+    ]));
+    let field = Arc::new(Field::new_list_field(Date32, true));
+    // The last value is not part of any row
+    let list: ArrayRef = Arc::new(ListArray::new(
+        field.clone(),
+        OffsetBuffer::new(vec![0, 2, 4].into()),
+        values.clone(),
+        None,
+    ));
+    let list_view: ArrayRef = Arc::new(ListViewArray::new(
+        field.clone(),
+        vec![0, 2].into(),
+        vec![2, 2].into(),
+        values,
+        None,
+    ));
+    let large_list = cast(&list, &LargeList(field.clone())).unwrap();
+    let large_list_view = cast(&list_view, &LargeListView(field)).unwrap();
+    let keys = Int32Array::from(vec![0, 1]);
+    let dictionary: ArrayRef = Arc::new(DictionaryArray::new(keys, list.clone()));
+
+    let safe = CastOptions::default();
+    let strict = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    for array in [list, large_list, list_view, large_list_view, dictionary] {
+        assert_cast_to_strings(&array, &safe, &[None, Some("[, 1970-01-02]")]);
+        for to_type in [Utf8, LargeUtf8, Utf8View] {
+            let err = cast_with_options(&array, &to_type, &strict).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Cast error: Failed to convert 2147483647 to temporal for Date32"
+            );
+        }
     }
 }
 
