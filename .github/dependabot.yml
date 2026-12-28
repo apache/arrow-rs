@@ -13,6 +13,8 @@ updates:
     open-pull-requests-limit: 10
     target-branch: main
     labels: [dependencies]
+    allow:
+      - dependency-type: "all"
     groups:
       prost:
         applies-to: version-updates
