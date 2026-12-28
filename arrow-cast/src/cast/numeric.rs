@@ -119,7 +119,8 @@ where
         from.float && from.bits > 16 && !<TO::Native as NumericNative>::KIND.float
     };
     // The checked kernels convert only the valid slots, so they are faster when most
-    // slots are null. The slowest casts here break even at about three quarters null.
+    // slots are null. The break-even point depends on the cast and the CPU. It ranges
+    // from about 60% null (`Float32` to `Int32` on Neoverse V2) to above three quarters.
     if from.null_count() <= from.len() / 4 * 3 {
         let array = if is_fallible_integer_cast {
             cast_integers::<FROM, TO>(from, cast_options.safe)
