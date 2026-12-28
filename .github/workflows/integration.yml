@@ -56,6 +56,13 @@ jobs:
 
       - name: Remove unnecessary preinstalled software
         run: |
+          # The checkouts and builds use about 10 GiB, so 32 GiB is plenty.
+          available_kib=$(df -Pk / | awk 'NR == 2 {print $4}')
+          if (( available_kib >= 32 * 1024 * 1024 )); then
+            echo "At least 32 GiB free, skipping disk cleanup."
+            exit 0
+          fi
+
           echo "=== Cleaning up host disk space ==="
           echo "Disk space before cleanup:"
           df -h /

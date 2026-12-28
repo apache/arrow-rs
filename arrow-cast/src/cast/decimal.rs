@@ -1126,23 +1126,18 @@ where
     type Output = Result<PrimitiveArray<T>, ArrowError>;
 
     fn visit(self, div_rem: impl Fn(D::Native) -> (D::Native, D::Native) + Copy) -> Self::Output {
-        let array: PrimitiveArray<T> = if self.cast_options.safe {
-            self.array
-                .unary_opt(|v| <T::Native as NumCast>::from(div_rem(v).0))
-        } else {
-            self.array.try_unary(|v| {
-                let v = div_rem(v).0;
-                <T::Native as NumCast>::from(v).ok_or_else(|| {
-                    ArrowError::CastError(format!(
-                        "value of {:?} is out of range {}",
-                        v,
-                        T::DATA_TYPE
-                    ))
-                })
-            })?
-        };
-        // `try_unary` returns the input's null buffer even if it holds no nulls, and `unary_opt`
-        // always returns one: https://github.com/apache/arrow-rs/issues/12844
+        if self.cast_options.safe {
+            return Ok(self
+                .array
+                .unary_opt(|v| <T::Native as NumCast>::from(div_rem(v).0)));
+        }
+        let array: PrimitiveArray<T> = self.array.try_unary(|v| {
+            let v = div_rem(v).0;
+            <T::Native as NumCast>::from(v).ok_or_else(|| {
+                ArrowError::CastError(format!("value of {:?} is out of range {}", v, T::DATA_TYPE))
+            })
+        })?;
+        // `try_unary` returns the input's null buffer even if it holds no nulls
         let (_, values, nulls) = array.into_parts();
         let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
         Ok(PrimitiveArray::new(values, nulls))
