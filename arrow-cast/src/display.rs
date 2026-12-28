@@ -425,8 +425,15 @@ impl ValueFormatter<'_> {
     /// Note: this ignores [`FormatOptions::with_display_error`] and
     /// will return an error on formatting issue
     pub fn write(&self, s: &mut dyn Write) -> Result<(), ArrowError> {
+        self.try_write(s, false).map(|_| ())
+    }
+
+    /// Like [`Self::write`], but if `safe` is true returns `false` for an [`ArrowError`]
+    /// from the value. A [`std::fmt::Error`], e.g. from an invalid format, is still an error.
+    pub(crate) fn try_write(&self, s: &mut dyn Write, safe: bool) -> Result<bool, ArrowError> {
         match self.formatter.format.write(self.idx, s) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(FormatError::Arrow(_)) if safe => Ok(false),
             Err(FormatError::Arrow(e)) => Err(e),
             Err(FormatError::Format(_)) => Err(ArrowError::CastError("Format error".to_string())),
         }

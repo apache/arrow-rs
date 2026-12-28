@@ -169,6 +169,53 @@ fn add_benchmark(c: &mut Criterion) {
         }
     }
 
+    // String view arrays that list many buffers for few rows. A column assembled from one-row
+    // slices, as ScalarValue::iter_to_array in DataFusion does, has this shape.
+    {
+        let one_row_slices = |array: &StringViewArray| {
+            (0..array.len())
+                .map(|i| array.slice(i, 1))
+                .collect::<Vec<_>>()
+        };
+        let array = |rows, block_size, seed: u64| {
+            let values =
+                create_string_view_array_with_len_range_and_seed(rows, 0.0, 128..129, seed);
+            let mut builder = StringViewBuilder::new().with_fixed_block_size(block_size);
+            values.iter().for_each(|v| builder.append_option(v));
+            builder.finish()
+        };
+        let large = (0..10)
+            .map(|seed| array(8192, 128 * 1024, seed))
+            .collect::<Vec<_>>();
+        let mut large_and_small = large.clone();
+        large_and_small.push(array(8192, 128 * 1024, 10).slice(0, 1));
+
+        for (name, inputs) in [
+            (
+                "1024 slices of 1 row, 8 buffers",
+                one_row_slices(&array(1024, 128 * 128, 0)),
+            ),
+            (
+                "1024 slices of 1 row, 1024 buffers",
+                one_row_slices(&array(1024, 128, 0)),
+            ),
+            (
+                "1024 arrays of 1 row, 1 buffer each",
+                (0..1024).map(|seed| array(1, 128, seed)).collect(),
+            ),
+            ("10 arrays of 8192 rows, 8 buffers each", large),
+            (
+                "10 arrays of 8192 rows and 1 slice of 1 row, 8 buffers each",
+                large_and_small,
+            ),
+        ] {
+            let arrays: Vec<_> = inputs.iter().map(|a| a as &dyn Array).collect();
+            c.bench_function(&format!("concat utf8_view {name}"), |b| {
+                b.iter(|| bench_concat_arrays(&arrays))
+            });
+        }
+    }
+
     let v1 = create_string_array_with_len::<i32>(10, 0.0, 20);
     let v1 = create_dict_from_values::<Int32Type>(1024, 0.0, &v1);
     let v2 = create_string_array_with_len::<i32>(10, 0.0, 20);
