@@ -1650,10 +1650,12 @@ where
         .collect();
     let len = edges.len();
     let every_third: NullBuffer = (0..len).map(|i| i % 3 != 0).collect();
+    let all_but_every_fifth: NullBuffer = (0..len).map(|i| i % 5 == 0).collect();
     let no_nulls = PrimitiveArray::<F>::new(edges.clone().into(), None);
     let nulls = PrimitiveArray::<F>::new(edges.clone().into(), Some(every_third));
+    let mostly_null = PrimitiveArray::<F>::new(edges.clone().into(), Some(all_but_every_fifth));
     let all_null = PrimitiveArray::<F>::new(edges.clone().into(), Some(NullBuffer::new_null(len)));
-    for array in [&no_nulls, &nulls, &all_null] {
+    for array in [&no_nulls, &nulls, &mostly_null, &all_null] {
         check_integer_cast::<F, T>(array);
         check_integer_cast::<F, T>(&array.slice(1, len - 1));
         check_integer_cast::<F, T>(&array.slice(0, 0));

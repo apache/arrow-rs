@@ -74,9 +74,10 @@ where
         let to = <TO::Native as NumericNative>::KIND;
         !from.float && !to.float && !is_infallible_numeric_cast(from, to)
     };
-    // The checked kernels skip null slots, so they are faster when every slot is null.
+    // The checked kernels convert only the valid slots, so they are faster when most
+    // slots are null. The slowest casts here break even at about three quarters null.
     if is_fallible_integer_cast
-        && from.null_count() < from.len()
+        && from.null_count() <= from.len() / 4 * 3
         && let Some(array) = cast_integers::<FROM, TO>(from, cast_options.safe)
     {
         return Ok(Arc::new(array));
