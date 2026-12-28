@@ -11,8 +11,8 @@ use arrow_array::types::ArrowTimestampType;
 use arrow_cast::parse::string_to_datetime;
 use arrow_schema::{ArrowError, DataType, TimeUnit};
 use chrono::TimeZone;
-use num_traits::NumCast;
 
+use crate::reader::primitive_array::ParseJsonNumber;
 use crate::reader::tape::{Tape, TapeElement};
 use crate::reader::{ArrayDecoder, DecoderContext};
 
@@ -73,17 +73,9 @@ where
                 }
                 TapeElement::Number(idx) => {
                     let s = tape.get_string(idx);
-                    let b = s.as_bytes();
-                    lexical_core::parse::<i64>(b)
-                        .ok()
-                        // a float outside the i64 range must not saturate to i64::MIN/MAX
-                        .or_else(|| lexical_core::parse::<f64>(b).ok().and_then(NumCast::from))
-                        .ok_or_else(|| {
-                            ArrowError::JsonError(format!(
-                                "failed to parse {s} as {}",
-                                self.data_type
-                            ))
-                        })
+                    i64::parse(s.as_bytes()).ok_or_else(|| {
+                        ArrowError::JsonError(format!("failed to parse {s} as {}", self.data_type))
+                    })
                 }
                 TapeElement::I32(v) => Ok(v as i64),
                 TapeElement::I64(high) => match tape.get(p + 1) {
