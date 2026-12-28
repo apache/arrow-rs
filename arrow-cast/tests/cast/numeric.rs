@@ -1601,14 +1601,17 @@ where
 /// Asserts that casting `array` to `T` nulls the values that don't fit with
 /// `safe: true`, and returns an error for the first of them with `safe: false`.
 ///
-/// `i128` holds every value of both types, so `try_from` on it decides what fits
-/// without using the cast under test.
-fn check_integer_cast<F, T>(array: &PrimitiveArray<F>)
-where
-    F: ArrowPrimitiveType<Native: Into<i128>>,
+/// `to_i128` returns the integer that `v` converts to, or `None` if there is none.
+/// `i128` holds every value of `T`, so `try_from` on it decides what fits without
+/// using the cast under test.
+fn check_cast_to_integer<F, T>(
+    array: &PrimitiveArray<F>,
+    to_i128: impl Fn(F::Native) -> Option<i128>,
+) where
+    F: ArrowPrimitiveType,
     T: ArrowPrimitiveType<Native: TryFrom<i128>>,
 {
-    let convert = |v: F::Native| T::Native::try_from(v.into()).ok();
+    let convert = |v: F::Native| T::Native::try_from(to_i128(v)?).ok();
     let expected: PrimitiveArray<T> = array.iter().map(|v| v.and_then(convert)).collect();
     let cast = |safe| {
         let options = CastOptions {
@@ -1652,6 +1655,18 @@ where
         .flat_map(|b| [b - 1, *b, b + 1])
         .filter_map(|v| F::Native::try_from(v).ok())
         .collect();
+    check_edges_cast_to_integer::<F, T>(edges, |v| Some(v.into()));
+}
+
+/// Casts `edges` with several null patterns, slices, and lengths, and then only the
+/// edges that fit.
+fn check_edges_cast_to_integer<F, T>(
+    edges: Vec<F::Native>,
+    to_i128: impl Fn(F::Native) -> Option<i128> + Copy,
+) where
+    F: ArrowPrimitiveType,
+    T: ArrowPrimitiveType<Native: TryFrom<i128>>,
+{
     let len = edges.len();
     let every_third: NullBuffer = (0..len).map(|i| i % 3 != 0).collect();
     let all_but_every_fifth: NullBuffer = (0..len).map(|i| i % 5 == 0).collect();
@@ -1660,21 +1675,23 @@ where
     let mostly_null = PrimitiveArray::<F>::new(edges.clone().into(), Some(all_but_every_fifth));
     let all_null = PrimitiveArray::<F>::new(edges.clone().into(), Some(NullBuffer::new_null(len)));
     for array in [&no_nulls, &nulls, &mostly_null, &all_null] {
-        check_integer_cast::<F, T>(array);
-        check_integer_cast::<F, T>(&array.slice(1, len - 1));
-        check_integer_cast::<F, T>(&array.slice(0, 0));
+        check_cast_to_integer::<F, T>(array, to_i128);
+        check_cast_to_integer::<F, T>(&array.slice(1, len - 1), to_i128);
+        check_cast_to_integer::<F, T>(&array.slice(0, 0), to_i128);
         for i in 0..len {
-            check_integer_cast::<F, T>(&array.slice(i, 1));
+            check_cast_to_integer::<F, T>(&array.slice(i, 1), to_i128);
         }
     }
 
-    let fits = |v: &F::Native| T::Native::try_from((*v).into()).is_ok();
+    let fits = |v: &F::Native| to_i128(*v).is_some_and(|v| T::Native::try_from(v).is_ok());
     let fitting: Vec<_> = edges.iter().copied().filter(fits).collect();
-    check_integer_cast::<F, T>(&PrimitiveArray::new(fitting.into(), None));
+    let nulls: NullBuffer = (0..fitting.len()).map(|i| i % 3 != 0).collect();
+    for nulls in [None, Some(nulls)] {
+        let array = PrimitiveArray::new(fitting.clone().into(), nulls);
+        check_cast_to_integer::<F, T>(&array, to_i128);
+    }
 }
 
-/// Moves one out-of-range value through every lane of the vector loop and its
-/// remainder, in a valid slot and in a null one.
 fn check_integer_overflow_positions<F, T>()
 where
     F: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
@@ -1686,6 +1703,18 @@ where
     else {
         return;
     };
+    check_bad_value_positions::<F, T>(bad, |v| Some(v.into()));
+}
+
+/// Moves `bad` through every lane of the vector loop and its remainder, in a valid
+/// slot and in a null one.
+fn check_bad_value_positions<F, T>(
+    bad: F::Native,
+    to_i128: impl Fn(F::Native) -> Option<i128> + Copy,
+) where
+    F: ArrowPrimitiveType,
+    T: ArrowPrimitiveType<Native: TryFrom<i128>>,
+{
     // Two iterations of a 128-row loop, 32 `i8` lanes of AVX2 unrolled four times, and a remainder.
     const LEN: usize = 300;
     for i in 0..LEN {
@@ -1696,8 +1725,8 @@ where
             bad_slots.iter().for_each(|&slot| values[slot] = bad);
             let nulls = null_slot.map(|null| (0..LEN).map(|slot| slot != null).collect());
             let array = PrimitiveArray::<F>::new(values.into(), nulls);
-            check_integer_cast::<F, T>(&array);
-            check_integer_cast::<F, T>(&array.slice(3, LEN - 3));
+            check_cast_to_integer::<F, T>(&array, to_i128);
+            check_cast_to_integer::<F, T>(&array.slice(3, LEN - 3), to_i128);
         }
     }
 }
@@ -1728,15 +1757,98 @@ fn test_cast_between_integers() {
 }
 
 #[test]
-fn test_cast_between_integers_drops_empty_null_buffer() {
-    let array = Int64Array::from(vec![None, Some(1), Some(2)]).slice(1, 2);
-    assert!(array.nulls().is_some());
-    let cast = cast(&array, &DataType::Int32).unwrap();
-    assert!(cast.nulls().is_none());
+fn test_cast_to_integer_drops_empty_null_buffer() {
+    let int64: ArrayRef = Arc::new(Int64Array::from(vec![None, Some(1), Some(2)]));
+    let float64 = cast(&int64, &DataType::Float64).unwrap();
+    for array in [int64, float64] {
+        let array = array.slice(1, 2);
+        assert!(array.nulls().is_some());
+        let cast = cast(&array, &DataType::Int32).unwrap();
+        assert!(cast.nulls().is_none());
+    }
 }
 
 #[test]
 #[cfg_attr(miri, ignore)] // Checks the lanes of vectorized loops, which Miri doesn't run
 fn test_cast_between_integers_overflow_positions() {
     check_integer_pairs!(check_integer_overflow_positions);
+}
+
+/// Returns `v` truncated toward zero, or `None` for NaN and infinity.
+fn truncate_to_i128(v: f64) -> Option<i128> {
+    v.is_finite().then(|| v.trunc() as i128)
+}
+
+/// Calls `$check::<$from, T>($arg, $to_i128)` for every integer type `T`.
+macro_rules! check_float_to_integers {
+    ($check:ident, $from:ty, $arg:expr, $to_i128:expr) => {
+        check_float_to_integers!(
+            $check, $from, $arg, $to_i128, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+            UInt16Type, UInt32Type, UInt64Type
+        )
+    };
+    ($check:ident, $from:ty, $arg:expr, $to_i128:expr, $($to:ty),*) => {$(
+        $check::<$from, $to>($arg, $to_i128);
+    )*};
+}
+
+#[test]
+fn test_cast_float_to_integer() {
+    // The limits of the integer types, and the magnitudes from which `f32` and `f64`
+    // no longer hold a fraction or every integer.
+    let limits = [7, 8, 15, 16, 23, 24, 31, 32, 51, 52, 53, 63, 64].map(|e| 2f64.powi(e));
+    let mut values = vec![0.0, f64::MIN_POSITIVE, f64::MAX, f64::INFINITY, f64::NAN];
+    for limit in limits {
+        values.extend([-1.0, -0.5, 0.0, 0.5, 1.0].map(|offset| limit + offset));
+    }
+    values.extend([0.5, 0.9, 1.0, 1.5]);
+    let values: Vec<f64> = values.into_iter().flat_map(|v| [v, -v]).collect();
+
+    let f64s: Vec<f64> = values
+        .iter()
+        .flat_map(|v| [v.next_down(), *v, v.next_up()])
+        .collect();
+    let f32s: Vec<f32> = values
+        .iter()
+        .map(|v| *v as f32)
+        .flat_map(|v| [v.next_down(), v, v.next_up()])
+        .collect();
+    let f16s: Vec<f16> = values.iter().map(|v| f16::from_f64(*v)).collect();
+    check_float_to_integers!(
+        check_edges_cast_to_integer,
+        Float64Type,
+        f64s.clone(),
+        truncate_to_i128
+    );
+    check_float_to_integers!(
+        check_edges_cast_to_integer,
+        Float32Type,
+        f32s.clone(),
+        |v: f32| truncate_to_i128(v.into())
+    );
+    check_float_to_integers!(
+        check_edges_cast_to_integer,
+        Float16Type,
+        f16s.clone(),
+        |v: f16| truncate_to_i128(v.into())
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Checks the lanes of vectorized loops, which Miri doesn't run
+fn test_cast_float_to_integer_bad_value_positions() {
+    for bad in [f64::NAN, f64::INFINITY, -1e30] {
+        check_float_to_integers!(
+            check_bad_value_positions,
+            Float64Type,
+            bad,
+            truncate_to_i128
+        );
+        check_float_to_integers!(
+            check_bad_value_positions,
+            Float32Type,
+            bad as f32,
+            |v: f32| truncate_to_i128(v.into())
+        );
+    }
 }

@@ -57,6 +57,44 @@ where
     (safe || only_null_slots_overflow).then_some(array)
 }
 
+/// Casts every slot of a float array to an integer type.
+///
+/// Returns `None` if any slot, valid or null, is NaN, out of range, or at least 2^51
+/// in magnitude, so that the caller runs the checked kernel.
+fn cast_floats<FROM, TO>(from: &PrimitiveArray<FROM>) -> Option<PrimitiveArray<TO>>
+where
+    FROM: ArrowPrimitiveType,
+    TO: ArrowPrimitiveType,
+    FROM::Native: AsPrimitive<f64>,
+    TO::Native: NumericNative,
+    i64: AsPrimitive<TO::Native>,
+{
+    // `as` saturates, which LLVM doesn't vectorize on x86, and AVX2 can't convert
+    // `f64` to 64-bit integers. Adding 1.5 * 2^52 to an integral `f64` below 2^51 in
+    // magnitude leaves the integer in the low bits of the sum.
+    const LIMIT: f64 = (1_u64 << 51) as f64;
+    const SHIFT: f64 = 3.0 * LIMIT;
+    // The exclusive bounds of the values that truncate to an integer that fits.
+    let (low, high) = const {
+        let to = <TO::Native as NumericNative>::KIND;
+        let high = (1_u128 << (to.bits - to.signed as u32)) as f64;
+        let low = if to.signed { -high - 1.0 } else { -1.0 };
+        (low.max(-LIMIT), high.min(LIMIT))
+    };
+    // Clearing a flag with `&=` when a value doesn't fit keeps most of these loops
+    // scalar.
+    let mut out_of_range = false;
+    let mut values = Vec::with_capacity(from.len());
+    values.extend(from.values().iter().map(|&v| {
+        let v: f64 = v.as_();
+        out_of_range |= !((v > low) & (v < high));
+        let bits = (v.trunc() + SHIFT).to_bits() as i64;
+        bits.wrapping_sub(SHIFT.to_bits() as i64).as_()
+    }));
+    let nulls = from.nulls().filter(|n| n.null_count() > 0).cloned();
+    (!out_of_range).then(|| PrimitiveArray::new(values.into(), nulls))
+}
+
 /// Convert Array into a PrimitiveArray of type, and apply numeric cast
 pub(crate) fn cast_numeric_arrays<FROM, TO>(
     from: &dyn Array,
@@ -65,8 +103,9 @@ pub(crate) fn cast_numeric_arrays<FROM, TO>(
 where
     FROM: ArrowPrimitiveType,
     TO: ArrowPrimitiveType,
-    FROM::Native: NumCast + NumericNative + AsPrimitive<TO::Native>,
+    FROM::Native: NumCast + NumericNative + AsPrimitive<TO::Native> + AsPrimitive<f64>,
     TO::Native: NumCast + NumericNative,
+    i64: AsPrimitive<TO::Native>,
 {
     let from = from.as_primitive::<FROM>();
     let is_fallible_integer_cast = const {
@@ -74,13 +113,24 @@ where
         let to = <TO::Native as NumericNative>::KIND;
         !from.float && !to.float && !is_infallible_numeric_cast(from, to)
     };
+    // `half` converts one `f16` at a time.
+    let is_float_to_integer_cast = const {
+        let from = <FROM::Native as NumericNative>::KIND;
+        from.float && from.bits > 16 && !<TO::Native as NumericNative>::KIND.float
+    };
     // The checked kernels convert only the valid slots, so they are faster when most
     // slots are null. The slowest casts here break even at about three quarters null.
-    if is_fallible_integer_cast
-        && from.null_count() <= from.len() / 4 * 3
-        && let Some(array) = cast_integers::<FROM, TO>(from, cast_options.safe)
-    {
-        return Ok(Arc::new(array));
+    if from.null_count() <= from.len() / 4 * 3 {
+        let array = if is_fallible_integer_cast {
+            cast_integers::<FROM, TO>(from, cast_options.safe)
+        } else if is_float_to_integer_cast {
+            cast_floats::<FROM, TO>(from)
+        } else {
+            None
+        };
+        if let Some(array) = array {
+            return Ok(Arc::new(array));
+        }
     }
     let array: PrimitiveArray<TO> = if const {
         is_infallible_numeric_cast(
