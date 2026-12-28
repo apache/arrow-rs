@@ -2849,11 +2849,16 @@ impl Skipper {
 mod tests {
     use super::*;
     use crate::codec::AvroFieldBuilder;
+    use crate::schema::Array as AvroArray;
     use crate::schema::{Attributes, ComplexType, Field, PrimitiveType, Record, Schema, TypeName};
+    use arrow_array::Array;
+    #[cfg(feature = "avro_custom_types")]
+    use arrow_array::RunArray;
     use arrow_array::cast::AsArray;
     use indexmap::IndexMap;
     use rstest::rstest;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn encode_avro_int(value: i32) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -3646,12 +3651,11 @@ mod tests {
 
     #[test]
     fn test_array_decoding_writer_nonunion_items_reader_nullable_items() {
-        use crate::schema::Array;
-        let writer_schema = Schema::Complex(ComplexType::Array(Array {
+        let writer_schema = Schema::Complex(ComplexType::Array(AvroArray {
             items: Box::new(Schema::TypeName(TypeName::Primitive(PrimitiveType::Int))),
             attributes: Attributes::default(),
         }));
-        let reader_schema = Schema::Complex(ComplexType::Array(Array {
+        let reader_schema = Schema::Complex(ComplexType::Array(AvroArray {
             items: Box::new(Schema::Union(vec![
                 Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)),
                 Schema::TypeName(TypeName::Primitive(PrimitiveType::Int)),
@@ -5462,8 +5466,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_width16_int32_basic_grouping() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Int32);
         let ree = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 16),
@@ -5494,8 +5496,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_width32_nullable_values_group_nulls() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = AvroDataType::new(
             Codec::Int32,
             Default::default(),
@@ -5551,7 +5551,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_decode_with_promotion_int_to_double_via_nullable_from_single() {
-        use arrow_array::RunArray;
         let inner_values = Decoder::Float64(Vec::with_capacity(DEFAULT_CAPACITY));
         let ree = Decoder::RunEndEncoded(
             8, /* bytes => Int64 run-ends */
@@ -5587,7 +5586,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_unsupported_run_end_width_errors() {
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Int32);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 3),
@@ -5606,8 +5604,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_empty_input_is_empty_runarray() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Utf8);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 4),
@@ -5628,8 +5624,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_strings_grouping_width32_bits() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Utf8);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 32),

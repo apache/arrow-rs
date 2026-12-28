@@ -4,10 +4,9 @@
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 case $# in
-  2) VERSION="$1"
-     RC_NUMBER="$2"
+  1) VERSION="$1"
      ;;
-  *) echo "Usage: $0 X.Y.Z RC_NUMBER"
+  *) echo "Usage: $0 X.Y.Z"
      exit 1
      ;;
 esac
@@ -18,7 +17,7 @@ set -o pipefail
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 ARROW_DIR="$(dirname $(dirname ${SOURCE_DIR}))"
-ARROW_RC_URL="https://dist.apache.org/repos/dist/dev/arrow"
+ARROW_RC_URL="https://releases.apache.org/download/path/arrow-rs"
 ARROW_KEYS_URL="https://www.apache.org/dyn/closer.lua?action=download&filename=arrow/KEYS"
 
 download_file() {
@@ -33,7 +32,7 @@ download_file() {
 
 download_rc_file() {
   download_file \
-  "${ARROW_RC_URL}/apache-arrow-rs-${VERSION}-rc${RC_NUMBER}/$1" \
+  "${ARROW_RC_URL}/${VERSION}/$1" \
   "$1"
 }
 
@@ -127,14 +126,9 @@ test_source_distribution() {
   # verify that the leaf crates can be published to crates.io
   # we can't verify crates that depend on others
   # (because the others haven't yet been published to crates.io)
-
   pushd arrow-bit-utils
     cargo publish --dry-run
   popd
-
-  # Note can't verify parquet/arrow-flight/parquet-derive until arrow is actually published
-  # as they depend on arrow
-
 }
 
 TEST_SUCCESS=no

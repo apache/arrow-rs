@@ -1422,7 +1422,10 @@ where
 }
 
 /// The bit operations that [`round_half_away`] needs, which every decimal native type has
-trait SignBits: ArrowNativeTypeOp + Shr<u8, Output = Self> + BitXor<Output = Self> {}
+pub(crate) trait SignBits:
+    ArrowNativeTypeOp + Shr<u8, Output = Self> + BitXor<Output = Self>
+{
+}
 
 impl<T> SignBits for T where T: ArrowNativeTypeOp + Shr<u8, Output = T> + BitXor<Output = T> {}
 
@@ -1440,7 +1443,7 @@ fn sign_mask<T: SignBits>(v: T) -> T {
 /// `v ^ s` is `v` when `v >= 0` and `-v - 1` when `v < 0`, so `s - (v ^ s)` is `-v` or `v`. This is
 /// `nabs` in section 2-4 of Warren, "Hacker's Delight", 2nd edition
 #[inline]
-fn neg_abs<T: SignBits>(v: T) -> T {
+pub(crate) fn neg_abs<T: SignBits>(v: T) -> T {
     let s = sign_mask(v);
     s.sub_wrapping(v ^ s)
 }
@@ -1473,7 +1476,7 @@ fn neg_abs<T: SignBits>(v: T) -> T {
 /// Adding the step can't overflow: `b` is 1 only when `|d| >= 2`, and then `|q|` is at most
 /// `MAX / 2`
 #[inline]
-fn round_half_away<T: SignBits>(q: T, r: T, d: T, neg_abs_d: T) -> T {
+pub(crate) fn round_half_away<T: SignBits>(q: T, r: T, d: T, neg_abs_d: T) -> T {
     let neg_abs_r = neg_abs(r);
     let excess = neg_abs_d.sub_wrapping(neg_abs_r).sub_wrapping(neg_abs_r);
     let b = sign_mask(excess).add_wrapping(T::ONE);
@@ -3500,68 +3503,6 @@ mod tests {
         check::<Decimal256Type>();
     }
 
-    #[test]
-    fn test_round_half_away() {
-        // Against `i64` arithmetic, for divisors at the edges, including `i32::MIN`, which
-        // `neg_abs` must map to itself and for which `2 * |r|` would overflow
-        let divisors = [
-            i32::MIN,
-            i32::MIN + 1,
-            -7,
-            -2,
-            2,
-            3,
-            7,
-            i32::MAX - 1,
-            i32::MAX,
-        ];
-        let edges = [
-            i32::MIN,
-            i32::MIN + 1,
-            i32::MIN / 2,
-            i32::MAX / 2,
-            i32::MAX / 2 + 1,
-        ];
-        let dividends: Vec<i32> = (-1000..=1000)
-            .chain(edges.iter().flat_map(|&v| [v, v.wrapping_neg()]))
-            .chain([i32::MAX])
-            .collect();
-        for d in divisors {
-            for &n in &dividends {
-                let (q, r) = (n / d, n % d);
-                let (n64, d64) = (i64::from(n), i64::from(d));
-                let (q64, r64) = (n64 / d64, n64 % d64);
-                let expected = match 2 * r64.abs() >= d64.abs() {
-                    true if (n < 0) != (d < 0) => q64 - 1,
-                    true => q64 + 1,
-                    false => q64,
-                };
-                assert_eq!(
-                    i64::from(round_half_away(q, r, d, neg_abs(d))),
-                    expected,
-                    "{n} / {d}"
-                );
-            }
-        }
-
-        // `i256` shifts by 255. 2^254 divided by `i256::MIN` is exactly -1/2
-        assert_eq!(neg_abs(i256::MIN), i256::MIN);
-        let half = i256::MIN.wrapping_div(i256::from_i128(-2));
-        let one = i256::ONE;
-        for (n, expected) in [
-            (half, i256::MINUS_ONE),
-            (half.wrapping_neg(), one),
-            (half.wrapping_sub(one), i256::ZERO),
-        ] {
-            let (q, r) = (n.wrapping_div(i256::MIN), n.wrapping_rem(i256::MIN));
-            assert_eq!(
-                round_half_away(q, r, i256::MIN, neg_abs(i256::MIN)),
-                expected,
-                "{n}"
-            );
-        }
-    }
-
     /// `l / r` for decimals at scales `s1` and `s2`, at the scale that `div` returns and rounded
     /// half away from zero. `None` where `div` returns an error: `r` is zero, scaling `r`
     /// overflows `T::Native`, or the quotient doesn't fit in it
@@ -4802,6 +4743,68 @@ mod tests {
             assert_eq!(
                 sub(dates, &month_day_nano).unwrap_err().to_string(),
                 "Compute error: Date arithmetic overflow: 0 - IntervalMonthDayNano { months: -2147483648, days: 0, nanoseconds: 0 }"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round_half_away() {
+        // Against `i64` arithmetic, for divisors at the edges, including `i32::MIN`, which
+        // `neg_abs` must map to itself and for which `2 * |r|` would overflow
+        let divisors = [
+            i32::MIN,
+            i32::MIN + 1,
+            -7,
+            -2,
+            2,
+            3,
+            7,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let edges = [
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MIN / 2,
+            i32::MAX / 2,
+            i32::MAX / 2 + 1,
+        ];
+        let dividends: Vec<i32> = (-1000..=1000)
+            .chain(edges.iter().flat_map(|&v| [v, v.wrapping_neg()]))
+            .chain([i32::MAX])
+            .collect();
+        for d in divisors {
+            for &n in &dividends {
+                let (q, r) = (n / d, n % d);
+                let (n64, d64) = (i64::from(n), i64::from(d));
+                let (q64, r64) = (n64 / d64, n64 % d64);
+                let expected = match 2 * r64.abs() >= d64.abs() {
+                    true if (n < 0) != (d < 0) => q64 - 1,
+                    true => q64 + 1,
+                    false => q64,
+                };
+                assert_eq!(
+                    i64::from(round_half_away(q, r, d, neg_abs(d))),
+                    expected,
+                    "{n} / {d}"
+                );
+            }
+        }
+
+        // `i256` shifts by 255. 2^254 divided by `i256::MIN` is exactly -1/2
+        assert_eq!(neg_abs(i256::MIN), i256::MIN);
+        let half = i256::MIN.wrapping_div(i256::from_i128(-2));
+        let one = i256::ONE;
+        for (n, expected) in [
+            (half, i256::MINUS_ONE),
+            (half.wrapping_neg(), one),
+            (half.wrapping_sub(one), i256::ZERO),
+        ] {
+            let (q, r) = (n.wrapping_div(i256::MIN), n.wrapping_rem(i256::MIN));
+            assert_eq!(
+                round_half_away(q, r, i256::MIN, neg_abs(i256::MIN)),
+                expected,
+                "{n}"
             );
         }
     }

@@ -360,6 +360,7 @@ mod tests {
     use super::*;
     use crate::array::Array;
     use crate::cast::AsArray;
+    use crate::types::{Decimal128Type, TimestampMicrosecondType};
     use crate::types::{Float64Type, Int32Type};
 
     #[test]
@@ -421,8 +422,6 @@ mod tests {
 
     #[test]
     fn test_union_builder_child_data_types() {
-        use crate::types::{Decimal128Type, TimestampMicrosecondType};
-
         let mut builder = UnionBuilder::new_dense();
         builder.append::<Int32Type>("i", 1).unwrap();
         builder

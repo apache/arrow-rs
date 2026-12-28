@@ -63,6 +63,13 @@ impl ExtensionType for RowGroupIndex {
     ) -> Result<Self, arrow_schema::ArrowError> {
         RowGroupIndex.supports_data_type(data_type).map(|()| Self)
     }
+
+    fn validate(
+        data_type: &ArrowDataType,
+        _metadata: Self::Metadata,
+    ) -> Result<(), arrow_schema::ArrowError> {
+        RowGroupIndex.supports_data_type(data_type)
+    }
 }
 
 fn create_test_file(num_row_groups: usize, rows_per_group: usize) -> Bytes {

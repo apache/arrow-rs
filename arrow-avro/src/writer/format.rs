@@ -161,7 +161,12 @@ fn write_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), AvroError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::read_header_info;
+    use arrow_schema::TimeUnit;
     use arrow_schema::{DataType, Field, Schema};
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::Arc;
 
     fn test_schema() -> Schema {
         Schema::new(vec![Field::new("x", DataType::Int32, false)])
@@ -203,10 +208,6 @@ mod tests {
 
     #[test]
     fn avro_ocf_format_uses_avro_schema_metadata_verbatim() {
-        use crate::reader::read_header_info;
-        use std::collections::HashMap;
-        use std::io::Cursor;
-
         let custom_json = r#"{"fields":[{"field-id":1,"type":["long","null"],"name":"x"}],"name":"r","type":"record"}"#;
         let schema = Schema::new_with_metadata(
             vec![Field::new("x", DataType::Int64, true)],
@@ -223,11 +224,6 @@ mod tests {
 
     #[test]
     fn avro_ocf_format_without_avro_schema_metadata_strips_internal_extras() {
-        use crate::reader::read_header_info;
-        use arrow_schema::TimeUnit;
-        use std::io::Cursor;
-        use std::sync::Arc;
-
         let schema = Schema::new(vec![
             Field::new(
                 "ts_ns",

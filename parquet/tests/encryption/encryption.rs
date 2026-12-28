@@ -23,6 +23,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelector,
 };
+use parquet::basic::Type;
 use parquet::data_type::{ByteArray, ByteArrayType};
 use parquet::encryption::decrypt::FileDecryptionProperties;
 use parquet::encryption::encrypt::{FileEncryptionProperties, ParquetCipher};
@@ -1429,8 +1430,6 @@ fn write_and_read_stats(
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
     expect_stats: &[bool],
 ) {
-    use parquet::basic::Type;
-
     let int_values = Int32Array::from(vec![8, 3, 4, 19, 5]);
     let int_values = Arc::new(int_values);
     let string_values: StringArray = vec![

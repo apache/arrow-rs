@@ -148,6 +148,11 @@ pub const EXTENSION_TYPE_METADATA_KEY: &str = "ARROW:extension:metadata";
 ///         uuid.supports_data_type(data_type)?;
 ///         Ok(uuid)
 ///     }
+///
+///     // Every `UuidVersion` is valid metadata, so we only check the data type.
+///     fn validate(data_type: &DataType, metadata: Self::Metadata) -> Result<(), ArrowError> {
+///         Self(metadata).supports_data_type(data_type)
+///     }
 /// }
 ///
 /// // We can now construct the extension type.
@@ -246,11 +251,9 @@ pub trait ExtensionType: Sized {
     /// Validate this extension type for a field with the given data type and
     /// metadata.
     ///
-    /// The default implementation delegates to [`Self::try_new`]. Extension
-    /// types may override this to validate without constructing `Self`.
-    fn validate(data_type: &DataType, metadata: Self::Metadata) -> Result<(), ArrowError> {
-        Self::try_new(data_type, metadata).map(|_| ())
-    }
+    /// This should return an error if the given data type is not supported by
+    /// this extension type, or if the metadata is not valid for it.
+    fn validate(data_type: &DataType, metadata: Self::Metadata) -> Result<(), ArrowError>;
 
     /// Construct this extension type from field metadata and data type.
     ///

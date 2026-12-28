@@ -15,11 +15,15 @@ use crate::encryption_util::{
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use futures::TryStreamExt;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path;
+use object_store_reader::ObjectStoreReader;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::arrow_writer::{
     ArrowColumnChunk, ArrowColumnWriter, ArrowLeafColumn, ArrowRowGroupWriterFactory,
     ArrowWriterOptions, compute_leaves,
 };
+use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::{ArrowSchemaConverter, AsyncArrowWriter, ParquetRecordBatchStreamBuilder};
 use parquet::encryption::decrypt::FileDecryptionProperties;
 use parquet::encryption::encrypt::FileEncryptionProperties;
@@ -482,12 +486,6 @@ mod object_store_reader {
 
 #[tokio::test]
 async fn test_read_encrypted_file_from_object_store() {
-    use object_store::local::LocalFileSystem;
-    use object_store::path::Path;
-    use object_store_reader::ObjectStoreReader;
-    use parquet::arrow::async_reader::AsyncFileReader;
-    use std::sync::Arc;
-
     let test_data = arrow::util::test_util::parquet_test_data();
     let store = Arc::new(LocalFileSystem::new_with_prefix(test_data).unwrap());
     let path = Path::from("uniform_encryption.parquet.encrypted");

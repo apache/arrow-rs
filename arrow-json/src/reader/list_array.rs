@@ -135,6 +135,11 @@ impl FixedSizeListArrayDecoder {
             DataType::FixedSizeList(f, s) => (f, *s),
             _ => unreachable!(),
         };
+        if size < 0 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "FixedSizeList size must be non-negative, got {size}"
+            )));
+        }
         let decoder = ctx.make_decoder(field, field.is_nullable())?;
 
         Ok(Self {
@@ -150,7 +155,12 @@ impl FixedSizeListArrayDecoder {
 impl ArrayDecoder for FixedSizeListArrayDecoder {
     fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
         let expected = self.size as usize;
-        let mut child_pos = Vec::with_capacity(pos.len() * expected);
+        let capacity = pos
+            .len()
+            .checked_mul(expected)
+            .ok_or_else(|| ArrowError::JsonError("FixedSizeList capacity overflow".to_string()))?;
+        super::check_capacity::<u32>(capacity)?;
+        let mut child_pos = Vec::with_capacity(capacity);
 
         let mut nulls = self.is_nullable.then(|| NullBufferBuilder::new(pos.len()));
 
