@@ -414,9 +414,10 @@ impl BufferStreamReader {
 
     /// Create a reader using the provided [`StreamDecoder`].
     ///
-    /// This allows configuring [`StreamDecoder::with_require_alignment`] and
-    /// [`StreamDecoder::with_skip_validation`] before decoding, including the
-    /// dictionaries and first record batch that may be decoded during construction.
+    /// This allows configuring [`StreamDecoder::with_require_alignment`],
+    /// [`StreamDecoder::with_copy_buffers`] and [`StreamDecoder::with_skip_validation`]
+    /// before decoding, including the dictionaries and first record batch that may be
+    /// decoded during construction.
     ///
     /// ```
     /// # use arrow_buffer::Buffer;
