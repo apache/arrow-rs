@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use super::{append_packed_u32, write_offsets};
 use crate::builder::list::ListBuilder;
 use crate::builder::metadata::MetadataBuilder;
 use crate::decoder::VariantBasicType;
@@ -45,20 +46,8 @@ impl<const OFFSET_SIZE: u8, const ID_SIZE: u8> ObjectHeaderWriter<OFFSET_SIZE, I
             dst = append_packed_u32::<ID_SIZE>(dst, id as usize);
         }
 
-        for off in offsets {
-            dst = append_packed_u32::<OFFSET_SIZE>(dst, off);
-        }
-
-        dst = append_packed_u32::<OFFSET_SIZE>(dst, data_size);
-        debug_assert!(dst.is_empty());
+        write_offsets::<OFFSET_SIZE>(dst, offsets, data_size);
     }
-}
-
-#[inline(always)]
-fn append_packed_u32<const SIZE: u8>(dest: &mut [u8], value: usize) -> &mut [u8] {
-    let (head, tail) = dest.split_at_mut(SIZE as usize);
-    head.copy_from_slice(&value.to_le_bytes()[..SIZE as usize]);
-    tail
 }
 
 /// A builder for creating [`Variant::Object`] values.
@@ -288,11 +277,8 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
         let max_id = self.fields.iter().map(|(i, _)| *i).max().unwrap_or(0);
         let id_size = int_size(max_id as usize);
 
-        let starting_offset = self.parent_state.saved_value_builder_offset;
-        let value_builder = self.parent_state.value_builder();
-        let current_offset = value_builder.offset();
-        // Current object starts from `object_start_offset`
-        let data_size = current_offset - starting_offset;
+        let data_size =
+            self.parent_state.value_builder.offset() - self.parent_state.saved_value_builder_offset;
         let offset_size = int_size(data_size);
 
         let num_fields = self.fields.len();
@@ -303,13 +289,7 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
             (num_fields * id_size as usize) + // field IDs
             ((num_fields + 1) * offset_size as usize); // field offsets + data_size
 
-        let buffer = value_builder.inner_mut();
-        buffer.resize(current_offset + header_size, 0);
-        buffer.copy_within(
-            starting_offset..current_offset,
-            starting_offset + header_size,
-        );
-        let header = &mut buffer[starting_offset..starting_offset + header_size];
+        let header = self.parent_state.insert_header(header_size);
 
         macro_rules! write_header {
             ($offset_size:expr, $id_size:expr) => {

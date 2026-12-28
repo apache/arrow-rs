@@ -266,6 +266,15 @@ pub(crate) fn parquet_metadata_with_encryption(
     let (mut file_metadata, row_groups) = file_metadata_and_row_groups_from_bytes(buf, options)
         .map_err(|e| general_err!("Could not parse metadata: {}", e))?;
 
+    if !encrypted_footer
+        && file_metadata.encryption_algorithm.is_none()
+        && file_decryption_properties.is_some_and(|p| !p.plaintext_files_allowed)
+    {
+        return Err(general_err!(
+            "Decryption properties were provided but the Parquet file is not encrypted"
+        ));
+    }
+
     // Take the encryption algorithm and footer signing key metadata as they are no longer
     // needed after this.
     if let (Some(algo), Some(file_decryption_properties)) = (

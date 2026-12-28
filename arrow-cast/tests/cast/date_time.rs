@@ -354,7 +354,7 @@ fn test_cast_string_to_time32second() {
         let b = cast(array, &to_type).unwrap();
         let c = b.as_primitive::<Time32SecondType>();
         assert_eq!(29315, c.value(0));
-        assert_eq!(29340, c.value(1));
+        assert!(c.is_null(1));
         assert!(c.is_null(2));
         assert!(c.is_null(3));
         assert!(c.is_null(4));
@@ -366,7 +366,7 @@ fn test_cast_string_to_time32second() {
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cast error: Cannot cast string '08:08:61.091323414' to value of Time32(s) type"
+            "Cast error: Cannot cast string '08:08:60.091323414' to value of Time32(s) type"
         );
     }
 }
@@ -399,7 +399,7 @@ fn test_cast_string_to_time32millisecond() {
         let b = cast(array, &to_type).unwrap();
         let c = b.as_primitive::<Time32MillisecondType>();
         assert_eq!(29315091, c.value(0));
-        assert_eq!(29340091, c.value(1));
+        assert!(c.is_null(1));
         assert!(c.is_null(2));
         assert!(c.is_null(3));
         assert!(c.is_null(4));
@@ -411,7 +411,7 @@ fn test_cast_string_to_time32millisecond() {
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cast error: Cannot cast string '08:08:61.091323414' to value of Time32(ms) type"
+            "Cast error: Cannot cast string '08:08:60.091323414' to value of Time32(ms) type"
         );
     }
 }
@@ -420,16 +420,19 @@ fn test_cast_string_to_time32millisecond() {
 fn test_cast_string_to_time64microsecond() {
     let a0 = Arc::new(StringViewArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
     let a1 = Arc::new(StringArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
     let a2 = Arc::new(LargeStringArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
@@ -440,6 +443,7 @@ fn test_cast_string_to_time64microsecond() {
         assert_eq!(29315091323, c.value(0));
         assert!(c.is_null(1));
         assert!(c.is_null(2));
+        assert!(c.is_null(3));
 
         let options = CastOptions {
             safe: false,
@@ -448,7 +452,7 @@ fn test_cast_string_to_time64microsecond() {
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cast error: Cannot cast string 'Not a valid time' to value of Time64(µs) type"
+            "Cast error: Cannot cast string '23:59:60' to value of Time64(µs) type"
         );
     }
 }
@@ -457,16 +461,19 @@ fn test_cast_string_to_time64microsecond() {
 fn test_cast_string_to_time64nanosecond() {
     let a0 = Arc::new(StringViewArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
     let a1 = Arc::new(StringArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
     let a2 = Arc::new(LargeStringArray::from(vec![
         Some("08:08:35.091323414"),
+        Some("23:59:60"), // leap second
         Some("Not a valid time"),
         None,
     ])) as ArrayRef;
@@ -477,6 +484,7 @@ fn test_cast_string_to_time64nanosecond() {
         assert_eq!(29315091323414, c.value(0));
         assert!(c.is_null(1));
         assert!(c.is_null(2));
+        assert!(c.is_null(3));
 
         let options = CastOptions {
             safe: false,
@@ -485,7 +493,7 @@ fn test_cast_string_to_time64nanosecond() {
         let err = cast_with_options(array, &to_type, &options).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cast error: Cannot cast string 'Not a valid time' to value of Time64(ns) type"
+            "Cast error: Cannot cast string '23:59:60' to value of Time64(ns) type"
         );
     }
 }
@@ -2357,6 +2365,108 @@ fn test_cast_timestamp_to_strings() {
     assert_cast!(array, DataType::Utf8View, StringViewArray, expected);
     assert_cast!(array, DataType::Utf8, StringArray, expected);
     assert_cast!(array, DataType::LargeUtf8, LargeStringArray, expected);
+}
+
+fn assert_cast_to_strings(array: &dyn Array, options: &CastOptions, expected: &[Option<&str>]) {
+    for to_type in [Utf8, LargeUtf8, Utf8View] {
+        let out = cast_with_options(array, &to_type, options).unwrap();
+        out.to_data().validate_full().unwrap();
+        let out = cast(&out, &Utf8).unwrap();
+        let actual: Vec<_> = out.as_string::<i32>().iter().collect();
+        assert_eq!(actual, expected, "{} to {to_type}", array.data_type());
+    }
+}
+
+#[test]
+fn test_cast_out_of_range_temporal_to_strings() {
+    let epoch = "1970-01-01T00:00:00";
+    let seconds = TimestampSecondArray::from(vec![Some(i64::MAX), Some(0), None, Some(i64::MIN)]);
+    let cases: Vec<(ArrayRef, &str)> = vec![
+        (
+            Arc::new(Date32Array::from(vec![
+                Some(i32::MAX),
+                Some(0),
+                None,
+                Some(i32::MIN),
+            ])),
+            "1970-01-01",
+        ),
+        (
+            Arc::new(Date64Array::from(vec![
+                Some(i64::MAX),
+                Some(0),
+                None,
+                Some(i64::MIN),
+            ])),
+            epoch,
+        ),
+        (
+            Arc::new(Time32SecondArray::from(vec![
+                Some(86_400),
+                Some(0),
+                None,
+                Some(-1),
+            ])),
+            "00:00:00",
+        ),
+        (
+            Arc::new(Time64NanosecondArray::from(vec![
+                Some(86_400_000_000_000),
+                Some(0),
+                None,
+                Some(-1),
+            ])),
+            "00:00:00",
+        ),
+        (
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(i64::MAX),
+                Some(0),
+                None,
+                Some(i64::MIN),
+            ])),
+            epoch,
+        ),
+        (Arc::new(seconds.clone()), epoch),
+        (
+            Arc::new(seconds.with_timezone("+00:00")),
+            "1970-01-01T00:00:00Z",
+        ),
+    ];
+
+    let strict = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    for (array, valid) in cases {
+        let expected = [None, Some(valid), None, None];
+        assert_cast_to_strings(&array, &CastOptions::default(), &expected);
+
+        let dict_type = Dictionary(Box::new(Int32), Box::new(array.data_type().clone()));
+        let dict = cast(&array, &dict_type).unwrap();
+        assert_cast_to_strings(&dict, &CastOptions::default(), &expected);
+
+        for to_type in [Utf8, LargeUtf8, Utf8View] {
+            let err = cast_with_options(&array, &to_type, &strict).unwrap_err();
+            assert!(err.to_string().contains("Failed to convert"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn test_cast_temporal_to_strings_invalid_format() {
+    // An invalid format is not a failure to convert a value, so it is always an error
+    let array = TimestampSecondArray::from(vec![0]);
+    for safe in [true, false] {
+        let options = CastOptions {
+            safe,
+            format_options: FormatOptions::default().with_timestamp_format(Some("%Y-%!")),
+        };
+        for to_type in [Utf8, LargeUtf8, Utf8View] {
+            let err = cast_with_options(&array, &to_type, &options).unwrap_err();
+            assert_eq!(err.to_string(), "Cast error: Format error");
+        }
+    }
 }
 
 #[test]

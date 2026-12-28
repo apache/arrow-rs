@@ -18,7 +18,7 @@ use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
 use arrow_data::ArrayData;
-use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, TimeUnit};
 use half::f16;
 use std::collections::HashMap;
 
@@ -233,6 +233,25 @@ fn test_can_cast_fsl_to_fsl() {
 }
 
 #[test]
+fn test_cast_fixed_size_lists_with_different_widths() {
+    let pair = DataType::new_fixed_size_list(DataType::Int32, 2, true);
+    let nested = DataType::new_fixed_size_list(pair.clone(), 1, true);
+
+    for (from, to) in [(&pair, &nested), (&nested, &pair)] {
+        assert!(!can_cast_types(from, to), "{from} -> {to}");
+        let array = new_empty_array(from);
+        for safe in [true, false] {
+            let options = CastOptions {
+                safe,
+                ..Default::default()
+            };
+            let error = cast_with_options(&array, to, &options).unwrap_err();
+            assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        }
+    }
+}
+
+#[test]
 fn test_can_cast_types_fixed_size_list_to_list() {
     // DataType::List
     let array1 = make_fixed_size_list_array();
@@ -428,6 +447,7 @@ fn test_cast_single_element_fixed_size_list() {
     let casted_array = cast(&from_array, &DataType::Int32).unwrap();
     let actual: &Int32Array = casted_array.as_primitive();
     let expected = Int32Array::from(vec![Some(5)]);
+    assert!(can_cast_types(from_array.data_type(), expected.data_type()));
     assert_eq!(&expected, actual);
 
     // FixedSizeList<T>[1] => FixedSizeList<U>[1]
@@ -443,6 +463,7 @@ fn test_cast_single_element_fixed_size_list() {
         Arc::new(Float32Array::from(vec![Some(5.0)])) as ArrayRef,
         None,
     )) as ArrayRef;
+    assert!(can_cast_types(from_array.data_type(), expected.data_type()));
     assert_eq!(*expected, *actual);
 
     // FixedSizeList<T>[1] => FixedSizeList<FixdSizedList<U>[1]>[1]
@@ -481,6 +502,7 @@ fn test_cast_single_element_fixed_size_list() {
         Arc::new(Float32Array::from(vec![Some(5.0)])) as ArrayRef,
         None,
     )) as ArrayRef;
+    assert!(can_cast_types(from_array.data_type(), expected.data_type()));
     assert_eq!(expected.as_ref(), actual);
 
     // T => FixedSizeList<T>[1] (nullable)

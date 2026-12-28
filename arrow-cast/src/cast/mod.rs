@@ -429,8 +429,8 @@ pub fn can_cast_types(from_type: &DataType, to_type: &DataType) -> bool {
             List(list_from) | LargeList(list_from) | ListView(list_from) | LargeListView(list_from),
             FixedSizeList(list_to, _),
         ) => can_cast_types(list_from.data_type(), list_to.data_type()),
-        (FixedSizeList(inner, size), FixedSizeList(inner_to, size_to)) if size == size_to => {
-            can_cast_types(inner.data_type(), inner_to.data_type())
+        (FixedSizeList(inner, size), FixedSizeList(inner_to, size_to)) => {
+            size == size_to && can_cast_types(inner.data_type(), inner_to.data_type())
         }
         (_, List(list_to) | LargeList(list_to) | ListView(list_to) | LargeListView(list_to)) => {
             can_cast_types(from_type, list_to.data_type())
@@ -510,21 +510,24 @@ pub fn can_cast_types(from_type: &DataType, to_type: &DataType) -> bool {
                 });
             }
 
-            // slow path, we match the fields by name
-            if to_fields.iter().all(|to_field| {
+            // slow path, if all the target names exist in the source, the cast kernel matches
+            // the fields by name
+            let find_by_name = |to_field: &Field| {
                 from_fields
                     .iter()
                     .find(|from_field| from_field.name() == to_field.name())
-                    .is_some_and(|from_field| {
+            };
+            if to_fields.iter().all(|f| find_by_name(f).is_some()) {
+                return to_fields.iter().all(|to_field| {
+                    find_by_name(to_field).is_some_and(|from_field| {
                         // Assume that nullability between two structs are compatible, if not,
                         // cast kernel will return error.
                         can_cast_types(from_field.data_type(), to_field.data_type())
                     })
-            }) {
-                return true;
+                });
             }
 
-            // if we couldn't match by name, we try to see if they can be matched by position
+            // if the names don't all match, the cast kernel matches the fields by position
             from_fields
                 .iter()
                 .zip(to_fields.iter())

@@ -661,7 +661,7 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
         let projection_len = projection.mask.as_ref().map_or(usize::MAX, |m| m.len());
         let projected_fields = schema
             .fields
-            .filter_leaves(|idx, _| idx < projection_len && projection.leaf_included(idx));
+            .filter_leaves(|idx, _| idx >= projection_len || projection.leaf_included(idx));
         let projected_schema = Arc::new(Schema::new(projected_fields));
 
         let decoder = ParquetPushDecoderBuilder {
@@ -1012,7 +1012,7 @@ mod tests {
     use crate::file::metadata::page_index::PageIndex;
     use crate::file::properties::WriterProperties;
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, ArrayRef, BinaryArray, StringArray};
+    use arrow_array::{Array, ArrayRef, BinaryArray, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
     use std::sync::{Arc, Mutex};
@@ -1261,6 +1261,77 @@ mod tests {
 
         let result = reader.try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(result.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_projected_stream_schema_includes_virtual_columns() {
+        let col: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_from_iter([("a", col.clone()), ("b", col)]).unwrap();
+        let mut file = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let row_number = Arc::new(
+            Field::new("row_number", DataType::Int64, false).with_extension_type(RowNumber),
+        );
+        let options = ArrowReaderOptions::new()
+            .with_virtual_columns(vec![row_number])
+            .unwrap();
+        let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+            TestReader::new(Bytes::from(file)),
+            options,
+        )
+        .await
+        .unwrap();
+        let mask = ProjectionMask::columns(builder.parquet_schema(), ["a"]);
+        let stream = builder.with_projection(mask).build().unwrap();
+        let schema = stream.schema().clone();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).name(), "a");
+        assert_eq!(schema.field(1).name(), "row_number");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), schema);
+        let row_numbers = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(row_numbers.values(), &[0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_projected_stream_excludes_stored_column_with_virtual_extension_metadata() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("stored_row_number", DataType::Int64, false).with_extension_type(RowNumber),
+        ]));
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_new(schema, vec![values.clone(), values]).unwrap();
+        let mut file = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let builder = ParquetRecordBatchStreamBuilder::new(TestReader::new(Bytes::from(file)))
+            .await
+            .unwrap();
+        let mask = ProjectionMask::columns(builder.parquet_schema(), ["a"]);
+        let stream = builder.with_projection(mask).build().unwrap();
+        let stream_schema = stream.schema().clone();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+
+        assert_eq!(stream_schema.fields().len(), 1);
+        assert_eq!(stream_schema.field(0).name(), "a");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), stream_schema);
+        assert_eq!(batches[0].num_columns(), 1);
     }
 
     #[test]

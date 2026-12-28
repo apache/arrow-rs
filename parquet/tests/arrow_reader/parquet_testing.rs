@@ -722,3 +722,36 @@ fn test_read_old_nested_list() {
     let r0arr = r0.as_any().downcast_ref::<ListArray>().unwrap();
     assert_eq!(r0arr, &a);
 }
+
+/// Written by a parquet-mr fork that sets `dictionary_page_offset` to 0 in a
+/// column chunk that has no dictionary page (its one page, at `data_page_offset`,
+/// is a PLAIN data page), and that uses `ColumnMetaData`
+/// field 15 for a list instead of an i32 (ARROW-5322).
+#[test]
+fn test_read_dict_page_offset_zero() {
+    let testdata = arrow::util::test_util::parquet_test_data();
+    let path = format!("{testdata}/dict-page-offset-zero.parquet");
+    let file = File::open(path).unwrap();
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let column = builder.metadata().row_group(0).column(0);
+    assert_eq!(column.dictionary_page_offset(), None);
+    assert_eq!(column.bloom_filter_length(), None);
+    assert_eq!(column.byte_range(), (4, 40));
+
+    let batches = builder
+        .build()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let values: Vec<i32> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<types::Int32Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(values, vec![1552; 39]);
+}

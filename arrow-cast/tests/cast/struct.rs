@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, StringArray, StructArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int32Array, StringArray, StructArray, new_empty_array,
+};
 use arrow_cast::{can_cast_types, cast};
 use arrow_schema::{DataType, Field};
 
@@ -242,6 +244,40 @@ fn test_cast_struct_with_different_field_order() {
         b_column.into_iter().flatten().collect::<Vec<_>>(),
         vec!["42", "28", "19", "31"]
     );
+}
+
+#[test]
+fn test_can_cast_struct_with_different_field_order() {
+    let struct_type = |fields: [(&str, DataType); 2]| {
+        DataType::Struct(
+            fields
+                .into_iter()
+                .map(|(name, data_type)| Field::new(name, data_type, true))
+                .collect(),
+        )
+    };
+
+    // "a" can't be cast from Date32 to Boolean, even though the types could be cast by position.
+    let from_type = struct_type([("a", DataType::Date32), ("b", DataType::Int32)]);
+    let to_type = struct_type([("b", DataType::Int32), ("a", DataType::Boolean)]);
+    assert!(!can_cast_types(&from_type, &to_type));
+    let err = cast(&new_empty_array(&from_type), &to_type).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Invalid argument error: Casting from Date32 to Boolean not supported"
+    );
+
+    // The same applies to nested structs.
+    let nested_from = struct_type([("s", from_type.clone()), ("c", DataType::Int32)]);
+    let nested_to = struct_type([("s", to_type), ("c", DataType::Int32)]);
+    assert!(!can_cast_types(&nested_from, &nested_to));
+    assert!(cast(&new_empty_array(&nested_from), &nested_to).is_err());
+
+    // Both fields can be cast by name, even though the types can't be cast by position.
+    let to_type = struct_type([("b", DataType::Boolean), ("a", DataType::Int32)]);
+    assert!(can_cast_types(&from_type, &to_type));
+    let result = cast(&new_empty_array(&from_type), &to_type).unwrap();
+    assert_eq!(result.data_type(), &to_type);
 }
 
 #[test]

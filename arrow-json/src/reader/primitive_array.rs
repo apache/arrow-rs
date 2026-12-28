@@ -23,9 +23,9 @@ use crate::reader::{ArrayDecoder, DecoderContext};
 /// floating point numbers, including scientific representation such as `2e3`
 ///
 /// In practice, it is common to serialize numbers outside the range of an `f64` and expect
-/// them to round-trip correctly. As such when parsing integers we first parse as the integer
-/// and fallback to parsing as a floating point if this fails
-trait ParseJsonNumber: Sized + NumCast {
+/// them to round-trip correctly. Parse integers directly and allow a floating-point
+/// fallback for fractional and scientific notation.
+pub(super) trait ParseJsonNumber: Sized + NumCast {
     fn parse(s: &str) -> Option<Self>;
 
     fn from_f64(v: f64) -> Option<Self> {
@@ -39,6 +39,10 @@ macro_rules! primitive_parse {
             fn parse(s: &str) -> Option<Self> {
                 match lexical_core::parse::<Self>(s.as_bytes()) {
                     Ok(f) => Some(f),
+                    Err(e) if e.is_underflow() && memchr::memchr3(b'.', b'e', b'E', s.as_bytes()).is_none() => {
+                        // An integer just below i64::MIN would round back into range as f64.
+                        None
+                    }
                     Err(_) => lexical_core::parse::<f64>(s.as_bytes()).ok().and_then(NumCast::from),
                 }
             }
