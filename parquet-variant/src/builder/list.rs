@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use super::{append_packed_u32, write_offsets};
 use crate::{
     BASIC_TYPE_BITS, BuilderSpecificState, ParentState, ValueBuilder, Variant, VariantBuilderExt,
     builder::{metadata::MetadataBuilder, object::ObjectBuilder},
@@ -15,13 +16,6 @@ fn array_header(large: bool, offset_size: u8) -> u8 {
     (large_bit << (BASIC_TYPE_BITS + 2))
         | ((offset_size - 1) << BASIC_TYPE_BITS)
         | VariantBasicType::Array as u8
-}
-
-/// Append `value_size` bytes of given `value` into `dest`.
-fn append_packed_u32(dest: &mut Vec<u8>, value: u32, value_size: usize) {
-    let n = dest.len() + value_size;
-    dest.extend(value.to_le_bytes());
-    dest.truncate(n);
 }
 
 /// A builder for creating [`Variant::List`] values.
@@ -152,29 +146,25 @@ impl<'a, S: BuilderSpecificState> ListBuilder<'a, S> {
         let offset_size = int_size(data_size);
 
         let num_elements_size = if is_large { 4 } else { 1 }; // is_large: 4 bytes, else 1 byte.
-        let num_elements = self.offsets.len();
-        let header_size = 1 +      // header (i.e., `array_header`)
-            num_elements_size +  // num_element_size
+        let header_size = 1 + // header (i.e., `array_header`)
+            num_elements_size + // num_elements
             (num_elements + 1) * offset_size as usize; // offsets and data size
+        let header = self.parent_state.insert_header(header_size);
+        header[0] = array_header(is_large, offset_size as u8);
+        let dst = if is_large {
+            append_packed_u32::<4>(&mut header[1..], num_elements)
+        } else {
+            append_packed_u32::<1>(&mut header[1..], num_elements)
+        };
 
-        // Calculated header size becomes a hint; being wrong only risks extra allocations.
-        // Make sure to reserve enough capacity to handle the extra bytes we'll truncate.
-        let mut bytes_to_splice = Vec::with_capacity(header_size + 3);
-        // Write header
-        let header = array_header(is_large, offset_size as _);
-        bytes_to_splice.push(header);
-
-        append_packed_u32(&mut bytes_to_splice, num_elements as u32, num_elements_size);
-
-        for offset in &self.offsets {
-            append_packed_u32(&mut bytes_to_splice, *offset as u32, offset_size as usize);
+        let offsets = self.offsets.iter().copied();
+        use crate::decoder::OffsetSizeBytes::*;
+        match offset_size {
+            One => write_offsets::<1>(dst, offsets, data_size),
+            Two => write_offsets::<2>(dst, offsets, data_size),
+            Three => write_offsets::<3>(dst, offsets, data_size),
+            Four => write_offsets::<4>(dst, offsets, data_size),
         }
-
-        append_packed_u32(&mut bytes_to_splice, data_size as u32, offset_size as usize);
-
-        value_builder
-            .inner_mut()
-            .splice(starting_offset..starting_offset, bytes_to_splice);
 
         self.parent_state.finish();
     }
@@ -345,6 +335,26 @@ mod tests {
             ],
             inner_list.iter().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_nested_list_header_widths() {
+        // Each boolean takes one byte. The preceding sibling must not affect the offset width.
+        for (len, header) in [(255, array_header(false, 1)), (256, array_header(true, 2))] {
+            let mut builder = VariantBuilder::new();
+            let mut outer = builder.new_list().with_value(42);
+            let mut inner = outer.new_list();
+            inner.extend(std::iter::repeat_n(true, len));
+            inner.finish();
+            outer.finish();
+
+            let (metadata, value) = builder.finish();
+            let outer = Variant::try_new(&metadata, &value).unwrap();
+            let inner = outer.get_list_element(1).unwrap();
+            let inner = inner.as_list().unwrap();
+            assert_eq!(inner.len(), len);
+            assert_eq!(inner.value[0], header);
+        }
     }
 
     #[test]

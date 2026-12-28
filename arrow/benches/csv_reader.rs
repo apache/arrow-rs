@@ -41,6 +41,24 @@ fn do_bench(c: &mut Criterion, name: &str, cols: Vec<ArrayRef>) {
     }
 }
 
+fn do_infer_bench(c: &mut Criterion, name: &str, cols: Vec<ArrayRef>) {
+    let batch = RecordBatch::try_from_iter(cols.into_iter().map(|a| ("col", a))).unwrap();
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut csv = csv::Writer::new(&mut buf);
+    csv.write(&batch).unwrap();
+    drop(csv);
+
+    c.bench_function(&format!("infer {name}"), |b| {
+        b.iter(|| {
+            let format = csv::reader::Format::default().with_header(true);
+            format
+                .infer_schema(Cursor::new(buf.as_slice()), None)
+                .unwrap()
+        });
+    });
+}
+
 /// Creates a decimal array of `size` random values with `digits` significant
 /// digits (no leading zero) for the given `precision` and `scale`
 fn create_decimal_array<T: DecimalType>(
@@ -225,6 +243,23 @@ fn criterion_benchmark(c: &mut Criterion) {
         "4096 decimal128(10, 2), decimal128(18, 6), decimal128(10, 1)(0)",
         cols,
     );
+    let cols = vec![Arc::new(create_string_array_with_len::<i32>(4096, 0., 10)) as ArrayRef];
+    do_infer_bench(c, "4096 string(10, 0)", cols);
+
+    let values = Int64Array::from_iter_values((0..4096).map(|_| rng.random()));
+    let cols = vec![Arc::new(values) as ArrayRef];
+    do_infer_bench(c, "4096 i64(0)", cols);
+
+    let values = Float64Array::from_iter_values((0..4096).map(|_| rng.random()));
+    let cols = vec![Arc::new(values) as ArrayRef];
+    do_infer_bench(c, "4096 f64(0)", cols);
+
+    let cols = vec![
+        Arc::new(create_string_array_with_len::<i32>(4096, 0., 10)) as ArrayRef,
+        Arc::new(create_primitive_array::<Int64Type>(4096, 0.)) as ArrayRef,
+        Arc::new(create_primitive_array::<Float64Type>(4096, 0.)) as ArrayRef,
+    ];
+    do_infer_bench(c, "4096 string(10, 0), i64(0), f64(0)", cols);
 }
 
 criterion_group!(benches, criterion_benchmark);

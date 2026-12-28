@@ -1173,3 +1173,31 @@ fn test_dictionary_preservation() {
     assert_eq!(get_dict(&batches[3]), get_dict(&batches[4]));
     assert_eq!(get_dict(&batches[4]), get_dict(&batches[5]));
 }
+
+#[test]
+fn test_boolean_dictionary_roundtrip() {
+    // pandas writes a boolean categorical column with this type
+    let values = BooleanArray::from(vec![Some(true), None, Some(false)]);
+    let keys = Int8Array::from(vec![Some(1), Some(0), None, Some(2), Some(1)]);
+    let dictionary = DictionaryArray::new(keys, Arc::new(values));
+    let batch =
+        RecordBatch::try_from_iter([("b", Arc::new(dictionary.slice(1, 4)) as ArrayRef)]).unwrap();
+
+    let mut buffer = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let mut reader = ParquetRecordBatchReader::try_new(Bytes::from(buffer), 1024).unwrap();
+    let actual = reader.next().unwrap().unwrap();
+    assert!(reader.next().is_none());
+
+    assert_eq!(actual.schema(), batch.schema());
+    let actual = actual.column(0).as_dictionary::<types::Int8Type>();
+    let actual: Vec<_> = actual
+        .downcast_dict::<BooleanArray>()
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(actual, [Some(true), None, Some(false), None]);
+}

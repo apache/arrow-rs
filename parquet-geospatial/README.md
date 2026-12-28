@@ -7,7 +7,7 @@
 # Apache Parquet Geometry/Geography Rust Implementation Details
 
 [![crates.io](https://img.shields.io/crates/v/parquet-geospatial.svg)](https://crates.io/crates/parquet-geospatial)
-[![docs.rs](https://img.shields.io/docsrs/parquet-geospatial.svg)](https://docs.rs/parquet/latest/parquet-geospatial/)
+[![docs.rs](https://img.shields.io/docsrs/parquet-geospatial.svg)](https://docs.rs/parquet-geospatial/latest/parquet_geospatial/)
 
 This crate contains implementation details for the [Geometry and Geography Encoding] from
 [Apache Parquet], including utilities for calculating geospatial column statistics and writing

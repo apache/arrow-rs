@@ -17,6 +17,7 @@ use crate::column::reader::decoder::ColumnValueDecoder;
 use crate::file::metadata::ParquetMetaData;
 use crate::file::reader::{FilePageIterator, FileReader};
 
+mod boolean_values;
 mod builder;
 mod byte_array;
 mod byte_array_dictionary;

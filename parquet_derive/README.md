@@ -11,7 +11,11 @@ generate readers or writers for arbitrarily nested structures. It only works for
 generic structures and various levels of reference. Please see features checklist for what is currently
 supported.
 
-Derive also has some support for the chrono time library. You must enable the `chrono` feature to get this support.
+Derive also has some support for the chrono time library. To use it, add `chrono` as a dependency of your own crate; the generated code refers to `::chrono` directly.
+
+Derive also has some support for the jiff time library, currently only `jiff::civil::Date`. To use it, add `jiff` as a dependency of your own crate; the generated code refers to `::jiff` directly.
+
+The macros only see the type as written in the struct, so a bare `Date` is assumed to be `jiff::civil::Date`. Other `Date` types, such as `time::Date`, are not supported.
 
 ## Usage
 
@@ -84,6 +88,7 @@ struct ACompleteRecord {
     pub double: f64,
     pub now: chrono::NaiveDateTime,
     pub byte_vec: Vec<u8>,
+    pub jiff_date: jiff::civil::Date,
 }
 
 // Initialize your parquet file

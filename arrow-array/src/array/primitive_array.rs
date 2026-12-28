@@ -1096,8 +1096,13 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
 
         let nulls = null_builder.finish();
         let values = values.into();
-        let nulls = unsafe { NullBuffer::new_unchecked(nulls, out_null_count) };
-        PrimitiveArray::new(values, Some(nulls))
+        let nulls = if out_null_count == 0 {
+            None
+        } else {
+            // SAFETY: `out_null_count` counts the input's nulls and each valid slot cleared above
+            Some(unsafe { NullBuffer::new_unchecked(nulls, out_null_count) })
+        };
+        PrimitiveArray::new(values, nulls)
     }
 
     /// Applies a unary infallible function to each value in an array, producing a
@@ -1843,6 +1848,7 @@ mod tests {
     use crate::cast::downcast_array;
     use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano};
     use arrow_schema::TimeUnit;
+    use rstest::rstest;
 
     #[test]
     fn test_primitive_array_from_vec() {
@@ -2621,54 +2627,74 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_decimal_validate_precision_with_negative_scale() {
-        fn check<T: DecimalType>()
-        where
-            T::Native: From<i32>,
-        {
-            for scale in [i8::MIN, -2, -1, 0, 2] {
-                let array = PrimitiveArray::<T>::from_iter(
-                    [Some(-99), Some(0), Some(1), Some(99), None]
-                        .into_iter()
-                        .map(|v| v.map(T::Native::from)),
-                )
-                .with_precision_and_scale(2, scale)
-                .unwrap();
-                array.validate_decimal_precision(2).unwrap();
+    #[rstest]
+    #[case::decimal32(Decimal32Type {})]
+    #[case::decimal64(Decimal64Type {})]
+    #[case::decimal128(Decimal128Type {})]
+    #[case::decimal256(Decimal256Type {})]
+    fn test_decimal_validate_precision_with_negative_scale<T: DecimalType>(
+        #[case] decimal_type: T,
+        #[values(i8::MIN, -2, -1, 0, 2)] scale: i8,
+    ) where
+        T::Native: From<i32>,
+    {
+        let _ = decimal_type;
+        let array = PrimitiveArray::<T>::from_iter(
+            [Some(-99), Some(0), Some(1), Some(99), None]
+                .into_iter()
+                .map(|v| v.map(T::Native::from)),
+        )
+        .with_precision_and_scale(2, scale)
+        .unwrap();
+        array.validate_decimal_precision(2).unwrap();
 
-                for value in [-100, 100] {
-                    let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(value)])
-                        .with_precision_and_scale(3, scale)
-                        .unwrap();
-                    assert!(array.validate_decimal_precision(2).is_err());
-                }
-            }
-
-            let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(100)])
-                .with_precision_and_scale(3, -2)
+        for value in [-100, 100] {
+            let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(value)])
+                .with_precision_and_scale(3, scale)
                 .unwrap();
-            assert_eq!(
-                array.validate_decimal_precision(2).unwrap_err().to_string(),
-                format!(
-                    "Invalid argument error: 10000 is too large to store in a {} of precision 2. Max is 9900",
-                    T::PREFIX
-                )
-            );
-
-            let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(0)])
-                .with_precision_and_scale(2, 2)
-                .unwrap();
-            assert_eq!(
-                array.validate_decimal_precision(1).unwrap_err().to_string(),
-                "Invalid argument error: Decimal precision 1 is less than scale 2"
-            );
+            assert!(array.validate_decimal_precision(2).is_err());
         }
+    }
 
-        check::<Decimal32Type>();
-        check::<Decimal64Type>();
-        check::<Decimal128Type>();
-        check::<Decimal256Type>();
+    #[rstest]
+    #[case::decimal32(Decimal32Type {})]
+    #[case::decimal64(Decimal64Type {})]
+    #[case::decimal128(Decimal128Type {})]
+    #[case::decimal256(Decimal256Type {})]
+    fn test_decimal_negative_scale_error_message<T: DecimalType>(#[case] decimal_type: T)
+    where
+        T::Native: From<i32>,
+    {
+        let _ = decimal_type;
+        let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(100)])
+            .with_precision_and_scale(3, -2)
+            .unwrap();
+        assert_eq!(
+            array.validate_decimal_precision(2).unwrap_err().to_string(),
+            format!(
+                "Invalid argument error: 10000 is too large to store in a {} of precision 2. Max is 9900",
+                T::PREFIX
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::decimal32(Decimal32Type {})]
+    #[case::decimal64(Decimal64Type {})]
+    #[case::decimal128(Decimal128Type {})]
+    #[case::decimal256(Decimal256Type {})]
+    fn test_decimal_precision_less_than_scale<T: DecimalType>(#[case] decimal_type: T)
+    where
+        T::Native: From<i32>,
+    {
+        let _ = decimal_type;
+        let array = PrimitiveArray::<T>::from_iter_values([T::Native::from(0)])
+            .with_precision_and_scale(2, 2)
+            .unwrap();
+        assert_eq!(
+            array.validate_decimal_precision(1).unwrap_err().to_string(),
+            "Invalid argument error: Decimal precision 1 is less than scale 2"
+        );
     }
 
     #[test]
@@ -2968,6 +2994,31 @@ mod tests {
         assert!(array.is_null(1));
         assert_eq!(value2, array.value(2));
         assert!(!array.is_null(2));
+    }
+
+    #[test]
+    fn test_unary_opt_null_buffer() {
+        // The result has no nulls, so it has no null buffer
+        for array in [
+            Int32Array::from(Vec::<i32>::new()),
+            Int32Array::from(vec![1]),
+            Int32Array::new(vec![1, 2, 3].into(), Some(NullBuffer::new_valid(3))),
+            Int32Array::from(vec![None, Some(1), Some(2), Some(3)]).slice(1, 3),
+        ] {
+            let r = array.unary_opt::<_, Int32Type>(Some);
+            assert_eq!(r.values(), array.values());
+            assert!(r.nulls().is_none(), "{array:?}");
+        }
+
+        // One null, from the input or from `op`
+        for array in [
+            Int32Array::from(vec![Some(1), None, Some(3)]),
+            Int32Array::from(vec![1, 2, 3]),
+        ] {
+            let r = array.unary_opt::<_, Int32Type>(|x| (x != 2).then_some(x));
+            assert_eq!(r, Int32Array::from(vec![Some(1), None, Some(3)]));
+            assert_eq!(r.null_count(), 1);
+        }
     }
 
     #[test]

@@ -16,8 +16,8 @@ use parquet_variant::{
     VariantPath, VariantPathElement,
 };
 use parquet_variant_compute::{
-    GetOptions, VariantArray, VariantArrayBuilder, json_to_variant, shred_variant, unshred_variant,
-    variant_get, variant_to_json,
+    GetOptions, VariantArray, VariantArrayBuilder, VariantType, json_to_variant, shred_variant,
+    unshred_variant, variant_get, variant_to_json,
 };
 use parquet_variant_json::append_json;
 use rand::RngExt;
@@ -285,6 +285,16 @@ pub fn variant_get_list_index_bench(c: &mut Criterion) {
     c.bench_function("variant_get_list_index_shredded", |b| {
         b.iter(|| variant_get(&input, options.clone()).unwrap())
     });
+
+    let options =
+        GetOptions::new().with_as_type(Some(Arc::new(Field::new("value", list_type, true))));
+    assert_eq!(
+        variant_get(&input, options.clone()).unwrap().null_count(),
+        0
+    );
+    c.bench_function("variant_get_list_from_shredded_list", |b| {
+        b.iter(|| variant_get(&input, options.clone()).unwrap())
+    });
 }
 
 pub fn variant_get_list_index_all_oob_int64_bench(c: &mut Criterion) {
@@ -398,6 +408,46 @@ pub fn variant_get_object_path_metadata_bench(c: &mut Criterion) {
         assert_eq!(result.len(), size);
         assert!(result.iter().all(|value| value == Some(140)));
 
+        group.bench_function(case, |b| {
+            b.iter(|| variant_get(&input, options.clone()).unwrap())
+        });
+    }
+    group.finish();
+}
+
+/// Gets a field that the shredding schema leaves in the leftover `value` column. Rows whose fields
+/// are all shredded have a null leftover `value`, so it cannot be reused as unshredded storage.
+pub fn variant_get_partial_object_bench(c: &mut Criterion) {
+    // The canonical storage that SQL engines request to fix the output type.
+    let variant_type: FieldRef = Arc::new(
+        Field::new(
+            "result",
+            DataType::Struct(Fields::from(vec![
+                Field::new("metadata", DataType::BinaryView, false),
+                Field::new("value", DataType::BinaryView, false),
+            ])),
+            true,
+        )
+        .with_extension_type(VariantType),
+    );
+    let path = VariantPath::from(vec![VariantPathElement::field("attr.140")]);
+    let unshredded = create_partially_covered_object_variant_array(VARIANT_BATCH_ROWS);
+    let expected = unshredded
+        .iter()
+        .map(|row| row?.get_object_field("attr.140"))
+        .collect::<Vec<_>>();
+    let input = shred_variant(&unshredded, &partial_object_shredding_type()).unwrap();
+    assert!(input.value_column().null_count() > 0);
+    let input = ArrayRef::from(input);
+
+    let mut group = c.benchmark_group("variant_get_partial_object");
+    for (case, as_type) in [
+        ("as_type_variant", Some(variant_type)),
+        ("as_type_none", None),
+    ] {
+        let options = GetOptions::new_with_path(path.clone()).with_as_type(as_type);
+        let result = VariantArray::try_new(&variant_get(&input, options.clone()).unwrap()).unwrap();
+        assert!(result.iter().eq(expected.iter().cloned()));
         group.bench_function(case, |b| {
             b.iter(|| variant_get(&input, options.clone()).unwrap())
         });
@@ -923,6 +973,7 @@ criterion_group!(
     variant_get_shredded_utf8_bench,
     variant_get_unshredded_object_path_bench,
     variant_get_object_path_metadata_bench,
+    variant_get_partial_object_bench,
     shred_variant_partial_object_bench,
     shred_variant_unmatched_object_bench,
     unshred_variant_bench,
@@ -1097,6 +1148,23 @@ fn create_unshredded_object_variant_array_with_names(
 
     VariantArray::try_new(input.as_ref())
         .expect("created struct should be a valid unshredded variant")
+}
+
+/// Objects with the 15 fields of [`create_unshredded_object_variant_array`], except that a random
+/// half of the rows hold only the 5 fields that [`partial_object_shredding_type`] shreds. Each row
+/// has its own metadata with only its field names, as writers produce.
+fn create_partially_covered_object_variant_array(size: usize) -> VariantArray {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut builder = VariantArrayBuilder::new(size);
+    for _ in 0..size {
+        let num_fields = if rng.random() { 15 } else { 5 };
+        let mut object = builder.new_object();
+        for index in (0..300).step_by(20).take(num_fields) {
+            object.insert(&format!("attr.{index:03}"), index);
+        }
+        object.finish();
+    }
+    builder.build()
 }
 
 fn partial_object_shredding_type() -> DataType {

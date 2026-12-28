@@ -20,9 +20,14 @@ use std::sync::Arc;
 pub use crate::arrow::array_reader::RowGroups;
 use crate::arrow::array_reader::{ArrayReader, ArrayReaderBuilder};
 use crate::arrow::schema::{
+    ArrowBinaryType, ArrowListType, ArrowSchemaOptions, ArrowStringType, ParquetFileSchema,
+    ParquetToArrowSchemaOptions, ReadProjection,
+    parquet_to_arrow_field_levels_with_virtual_with_options,
+};
+use crate::arrow::schema::{
     ParquetField, parquet_to_arrow_schema_and_fields, virtual_type::is_virtual_column,
 };
-use crate::arrow::{FieldLevels, ProjectionMask, parquet_to_arrow_field_levels_with_virtual};
+use crate::arrow::{FieldLevels, ProjectionMask};
 use crate::bloom_filter::Sbbf;
 use crate::column::page::{PageIterator, PageReader};
 #[cfg(feature = "encryption")]
@@ -577,6 +582,10 @@ pub struct ArrowReaderOptions {
     /// [ARROW_SCHEMA_META_KEY]: crate::arrow::ARROW_SCHEMA_META_KEY
     supplied_schema: Option<SchemaRef>,
 
+    arrow_string_type: Option<ArrowStringType>,
+    arrow_binary_type: Option<ArrowBinaryType>,
+    arrow_list_type: Option<ArrowListType>,
+
     column_index: PageIndexPolicy,
     offset_index: PageIndexPolicy,
     column_index_mask: ColumnChunkMask,
@@ -724,6 +733,39 @@ impl ArrowReaderOptions {
             skip_arrow_metadata: true,
             ..self
         }
+    }
+
+    /// Specifies which Arrow string array variant to use when reading Parquet
+    /// columns that decode to Arrow string arrays.
+    ///
+    /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
+    ///
+    /// Takes precedence over any embedded Arrow schema in the metadata.
+    pub fn with_arrow_string_type(mut self, string_type: Option<ArrowStringType>) -> Self {
+        self.arrow_string_type = string_type;
+        self
+    }
+
+    /// Specifies which Arrow binary array variant to use when reading Parquet
+    /// columns that decode to Arrow binary arrays.
+    ///
+    /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
+    ///
+    /// Takes precedence over any embedded Arrow schema in the metadata.
+    pub fn with_arrow_binary_type(mut self, binary_type: Option<ArrowBinaryType>) -> Self {
+        self.arrow_binary_type = binary_type;
+        self
+    }
+
+    /// Specifies which Arrow list array variant to use when reading Parquet
+    /// columns that decode to Arrow list arrays.
+    ///
+    /// Ignored if an Arrow schema hint is provided via [`ArrowReaderOptions::with_schema`].
+    ///
+    /// Takes precedence over any embedded Arrow schema in the metadata.
+    pub fn with_arrow_list_type(mut self, list_type: Option<ArrowListType>) -> Self {
+        self.arrow_list_type = list_type;
+        self
     }
 
     /// Sets the [`PageIndexPolicy`] for both the column and offset indexes.
@@ -1113,11 +1155,22 @@ impl ArrowReaderMetadata {
                     false => metadata.file_metadata().key_value_metadata(),
                 };
 
-                let (schema, fields) = parquet_to_arrow_schema_and_fields(
+                let parquet_file_schema = ParquetFileSchema::new_with_metadata(
                     metadata.file_metadata().schema_descr(),
-                    ProjectionMask::all(),
                     kv_metadata,
+                );
+                let read_projection = ReadProjection::new_with_virtual_columns(
+                    ProjectionMask::all(),
                     &options.virtual_columns,
+                );
+
+                let (schema, fields) = parquet_to_arrow_schema_and_fields(
+                    &parquet_file_schema,
+                    read_projection,
+                    &ArrowSchemaOptions::default()
+                        .with_string_override(options.arrow_string_type)
+                        .with_binary_override(options.arrow_binary_type)
+                        .with_list_override(options.arrow_list_type),
                 )?;
 
                 Ok(Self {
@@ -1135,11 +1188,12 @@ impl ArrowReaderMetadata {
         virtual_columns: &[FieldRef],
     ) -> Result<Self> {
         let parquet_schema = metadata.file_metadata().schema_descr();
-        let field_levels = parquet_to_arrow_field_levels_with_virtual(
+        let field_levels = parquet_to_arrow_field_levels_with_virtual_with_options(
             parquet_schema,
             ProjectionMask::all(),
-            Some(supplied_schema.fields()),
             virtual_columns,
+            &ParquetToArrowSchemaOptions::default()
+                .with_fields_hint(Some(supplied_schema.fields())),
         )?;
         let fields = field_levels.fields;
         let inferred_len = fields.len();
@@ -1373,6 +1427,15 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
         let (row_groups, selection) = row_group_plan.into_global()?;
 
         let row_groups = row_groups.unwrap_or_else(|| (0..metadata.num_row_groups()).collect());
+        if let Some(idx) = row_groups
+            .iter()
+            .find(|idx| **idx >= metadata.num_row_groups())
+        {
+            return Err(general_err!(
+                "Row group index {idx} out of bounds for file with {} row groups",
+                metadata.num_row_groups()
+            ));
+        }
 
         let reader = ReaderRowGroups {
             reader: Arc::new(input.0),

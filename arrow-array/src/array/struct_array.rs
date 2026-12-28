@@ -420,7 +420,7 @@ impl From<ArrayData> for StructArray {
         let parent_offset = offset;
         let parent_len = len;
 
-        let fields = child_data
+        let mut fields: Vec<ArrayRef> = child_data
             .into_iter()
             .map(|cd| {
                 if parent_offset != 0 || parent_len != cd.len() {
@@ -430,6 +430,8 @@ impl From<ArrayData> for StructArray {
                 }
             })
             .collect();
+        // `collect` can reuse `child_data`'s allocation, sized for `ArrayData`
+        fields.shrink_to_fit();
 
         Self {
             len,
@@ -875,6 +877,24 @@ mod tests {
         assert!(err.contains(
             "child array #0 for field x has length smaller than expected for struct array (5 < 6)"
         ));
+    }
+
+    #[test]
+    fn test_struct_array_from_data_allocates_fields_by_count() {
+        let columns = (0..7)
+            .map(|i| {
+                let field = Arc::new(Field::new(format!("f{i}"), DataType::Int32, false));
+                (field, Arc::new(Int32Array::from(vec![i])) as ArrayRef)
+            })
+            .collect::<Vec<_>>();
+        let data = StructArray::from(columns).into_data();
+
+        let (_, fields, _) = StructArray::from(data).into_parts();
+        assert_eq!(7, fields.len());
+        assert_eq!(
+            Vec::<ArrayRef>::with_capacity(7).capacity(),
+            fields.capacity()
+        );
     }
 
     /// validates that struct can be accessed using `column_name` as index i.e. `struct_array["column_name"]`.

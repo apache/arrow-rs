@@ -18,7 +18,8 @@ use arrow::datatypes::{
 };
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
+    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array, DurationMicrosecondArray,
+    DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray, FixedSizeBinaryArray,
     Float16Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
     LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, StringViewArray,
     Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
@@ -34,10 +35,15 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderBuilder, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
 use parquet::basic::ColumnOrder;
+use parquet::basic::SortOrder;
+use parquet::data_type::{Int32Type, Int96Type};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::statistics::{Statistics, ValueStatistics};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::Type as ParquetType;
 use parquet::schema::types::{SchemaDescPtr, SchemaDescriptor};
 
 #[derive(Debug, Default, Clone)]
@@ -373,10 +379,6 @@ fn int96_from_nanos(nanos: i128) -> parquet::data_type::Int96 {
 
 #[test]
 fn test_int96_timestamp_statistics() {
-    use parquet::data_type::Int96Type;
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::parser::parse_message_type;
-
     let min = i128::from(i64::MIN);
     let max = i128::from(i64::MAX);
     let nanos_per_day = 86_400_000_000_000;
@@ -563,11 +565,6 @@ fn test_int96_timestamp_statistics() {
 
 #[test]
 fn test_int96_statistics_column_orders() {
-    use parquet::basic::SortOrder;
-    use parquet::data_type::{Int32Type, Int96Type};
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::parser::parse_message_type;
-
     let file = tempfile::NamedTempFile::new().unwrap();
     let schema = Arc::new(
         parse_message_type(
@@ -733,8 +730,6 @@ fn test_int96_statistics_column_orders() {
 
 #[test]
 fn test_int96_unusable_statistics() {
-    use parquet::schema::parser::parse_message_type;
-
     let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(
         parse_message_type("message test { OPTIONAL INT96 ts; }").unwrap(),
     )));
@@ -797,8 +792,6 @@ fn test_int96_unusable_statistics() {
 
 #[test]
 fn test_int64_timestamp_one_sided_statistics() {
-    use parquet::schema::parser::parse_message_type;
-
     let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(
         parse_message_type("message test { OPTIONAL INT64 ts; }").unwrap(),
     )));
@@ -1996,6 +1989,45 @@ async fn test_time64_nanosecond_diff_rg_sizes() {
 }
 
 #[tokio::test]
+async fn test_duration() {
+    // A file of 4 columns, one Duration column per time unit, all holding the same
+    // values. The values straddle zero so the signed ordering of the underlying
+    // INT64 statistics is exercised.
+    //
+    // 4 record batches of 4 rows become 4 row groups.
+    let reader = TestReader {
+        scenario: Scenario::Duration,
+        row_per_group: 4,
+    }
+    .build()
+    .await;
+
+    // Only row group statistics are checked: the data page arm of the converter
+    // still returns nulls for Duration.
+    macro_rules! check_duration_column {
+        ($array_type:ident, $column_name:expr) => {
+            Test {
+                reader: &reader,
+                expected_min: Arc::new($array_type::from(vec![-10, -1, 10, 100])),
+                expected_max: Arc::new($array_type::from(vec![-7, 2, 13, 103])),
+                expected_null_counts: UInt64Array::from(vec![0, 0, 0, 0]),
+                expected_row_counts: Some(UInt64Array::from(vec![4, 4, 4, 4])),
+                expected_max_value_exact: BooleanArray::from(vec![true, true, true, true]),
+                expected_min_value_exact: BooleanArray::from(vec![true, true, true, true]),
+                column_name: $column_name,
+                check: Check::RowGroup,
+            }
+            .run();
+        };
+    }
+
+    check_duration_column!(DurationSecondArray, "second");
+    check_duration_column!(DurationMillisecondArray, "millisecond");
+    check_duration_column!(DurationMicrosecondArray, "microsecond");
+    check_duration_column!(DurationNanosecondArray, "nanosecond");
+}
+
+#[tokio::test]
 async fn test_dates_64_diff_rg_sizes() {
     // The file is created by 4 record batches (each has a null row), each has 5 rows but then will be split into 2 row groups with size 13, 7
     let reader = TestReader {
@@ -3010,7 +3042,6 @@ fn missing_null_counts_as_zero() {
 /// a schema with a single boolean column "b"
 fn bool_arrow_and_parquet_schema() -> (SchemaRef, SchemaDescPtr) {
     let arrow_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)]));
-    use parquet::schema::types::Type as ParquetType;
     let parquet_schema = ParquetType::group_type_builder("schema")
         .with_fields(vec![Arc::new(
             ParquetType::primitive_type_builder("a", parquet::basic::Type::INT32)

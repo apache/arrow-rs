@@ -94,7 +94,17 @@ impl<T: ArrowNativeType> ScalarBuffer<T> {
     }
 
     /// Free up unused memory.
+    ///
+    /// This is a no-op if the buffer is not empty and its allocation has a smaller
+    /// alignment than `T`, for example if it was created from a `Vec<u8>`.
     pub fn shrink_to_fit(&mut self) {
+        // `realloc` only preserves the alignment of the original allocation
+        if let Deallocation::Standard(layout) = self.buffer.deallocation()
+            && layout.align() < std::mem::align_of::<T>()
+            && !self.buffer.is_empty()
+        {
+            return;
+        }
         self.buffer.shrink_to_fit();
     }
 
@@ -149,7 +159,7 @@ impl<T: ArrowNativeType> Deref for ScalarBuffer<T> {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        // SAFETY: Verified alignment in From<Buffer>
+        // SAFETY: Verified alignment in From<Buffer>, preserved by shrink_to_fit
         unsafe {
             std::slice::from_raw_parts(
                 self.buffer.as_ptr().cast::<T>(),
@@ -404,5 +414,21 @@ mod tests {
             ),
             "ScalarBuffer should implement Eq if the inner type does"
         );
+    }
+
+    #[test]
+    fn test_shrink_to_fit_under_aligned_allocation() {
+        let mut bytes: Vec<u8> = Vec::with_capacity(64);
+        bytes.extend_from_slice(&[1; 16]);
+        let buffer = Buffer::from_vec(bytes);
+        // skip to an aligned address, the `Vec<u8>` allocation may be unaligned
+        let offset = buffer.as_ptr().align_offset(std::mem::align_of::<u16>());
+        let mut values = ScalarBuffer::<u16>::from(buffer.slice_with_length(offset, 8));
+        drop(buffer); // shrink_to_fit does nothing on a shared buffer
+
+        values.shrink_to_fit();
+        // `realloc` with an alignment of 1 may return a misaligned address
+        assert_eq!(values.inner().capacity(), 64);
+        assert_eq!(&values, &[0x0101; 4]);
     }
 }
