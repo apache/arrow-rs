@@ -2079,4 +2079,57 @@ mod tests {
         assert!(TimestampMicrosecondType::from_naive_datetime(naive, Some(&tz)).is_none());
         assert!(TimestampNanosecondType::from_naive_datetime(naive, Some(&tz)).is_none());
     }
+    #[test]
+    #[cfg(any(feature = "chrono-tz", feature = "jiff"))]
+    fn timestamp_interval_across_dst() {
+        let tz: Tz = "America/New_York".parse().unwrap();
+        let utc = |s: &str| s.parse::<NaiveDateTime>().unwrap().and_utc().timestamp();
+        let hour = 3_600_000_000_000;
+
+        // The expected values are what PostgreSQL returns
+        for (timestamp, months, days, nanos, expected) in [
+            // 02:30 does not exist on 2024-03-10, so it becomes 03:30 EDT
+            ("2024-03-09T07:30:00", 0, 1, 0, "2024-03-10T07:30:00"),
+            ("2024-03-11T06:30:00", 0, -1, 0, "2024-03-10T07:30:00"),
+            ("2024-02-10T07:30:00", 1, 0, 0, "2024-03-10T07:30:00"),
+            ("2024-04-10T06:30:00", -1, 0, 0, "2024-03-10T07:30:00"),
+            ("2024-02-09T07:30:00", 1, 1, 0, "2024-03-10T07:30:00"),
+            ("2024-03-09T07:30:00", 0, 1, hour, "2024-03-10T08:30:00"),
+            // The day is added to 03:30, not to 02:30
+            ("2024-02-10T07:30:00", 1, 1, 0, "2024-03-11T07:30:00"),
+            // 01:30 occurs twice on 2024-11-03, and the later one is used
+            ("2024-11-02T05:30:00", 0, 1, 0, "2024-11-03T06:30:00"),
+            ("2024-11-04T06:30:00", 0, -1, 0, "2024-11-03T06:30:00"),
+            ("2024-10-03T05:30:00", 1, 0, 0, "2024-11-03T06:30:00"),
+            ("2024-12-03T06:30:00", -1, 0, 0, "2024-11-03T06:30:00"),
+            // The earlier 01:30 is kept if there are no months or days to add
+            ("2024-11-03T05:30:00", 0, 0, 0, "2024-11-03T05:30:00"),
+        ] {
+            let (ts, expected) = (utc(timestamp), Some(utc(expected)));
+            let case = format!("{timestamp} {months} {days} {nanos}");
+
+            let add = IntervalMonthDayNano::new(months, days, nanos);
+            let sub = IntervalMonthDayNano::new(-months, -days, -nanos);
+            let actual = TimestampSecondType::add_month_day_nano(ts, add, tz);
+            assert_eq!(actual, expected, "{case}");
+            let actual = TimestampSecondType::subtract_month_day_nano(ts, sub, tz);
+            assert_eq!(actual, expected, "{case}");
+
+            if months == 0 {
+                let millis = (nanos / 1_000_000) as i32;
+                let add = IntervalDayTime::new(days, millis);
+                let sub = IntervalDayTime::new(-days, -millis);
+                let actual = TimestampSecondType::add_day_time(ts, add, tz);
+                assert_eq!(actual, expected, "{case}");
+                let actual = TimestampSecondType::subtract_day_time(ts, sub, tz);
+                assert_eq!(actual, expected, "{case}");
+            }
+            if days == 0 && nanos == 0 {
+                let actual = TimestampSecondType::add_year_months(ts, months, tz);
+                assert_eq!(actual, expected, "{case}");
+                let actual = TimestampSecondType::subtract_year_months(ts, -months, tz);
+                assert_eq!(actual, expected, "{case}");
+            }
+        }
+    }
 }

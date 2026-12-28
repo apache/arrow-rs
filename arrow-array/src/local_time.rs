@@ -6,9 +6,8 @@
 //!
 //! Reading a [`NaiveDateTime`] as a wall clock time in an IANA timezone does not
 //! always identify a unique instant, because of daylight savings transitions.
-//! Everything that has to make that choice -- the cast kernel and the string
-//! parser -- goes through [`resolve_local_offset`] so that the two cannot drift
-//! apart.
+//! The cast kernel, the string parser and interval arithmetic all make that
+//! choice through [`resolve_local_offset`] so that they cannot drift apart.
 
 use chrono::{DateTime, LocalResult, NaiveDateTime, Offset, TimeDelta, TimeZone};
 
@@ -44,10 +43,7 @@ use chrono::{DateTime, LocalResult, NaiveDateTime, Offset, TimeDelta, TimeZone};
 ///
 /// See <https://github.com/apache/arrow-rs/issues/11037> for the PostgreSQL and
 /// ICU (DuckDB) sources these rules are taken from.
-pub(crate) fn resolve_local_offset<T: TimeZone>(
-    tz: &T,
-    local: &NaiveDateTime,
-) -> Option<T::Offset> {
+pub fn resolve_local_offset<T: TimeZone>(tz: &T, local: &NaiveDateTime) -> Option<T::Offset> {
     match tz.offset_from_local_datetime(local) {
         LocalResult::Single(offset) => Some(offset),
         LocalResult::Ambiguous(_earlier, later) => Some(later),
@@ -72,8 +68,8 @@ pub(crate) fn resolve_local_offset<T: TimeZone>(
             // Property 1 is what makes the probe resolvable; property 2 is what
             // makes the answer correct. If the probe is still unresolvable, give
             // up and let the caller apply the usual error / null handling.
-            tz.offset_from_local_datetime(&(*local - TimeDelta::hours(24)))
-                .earliest()
+            let probe = local.checked_sub_signed(TimeDelta::hours(24))?;
+            tz.offset_from_local_datetime(&probe).earliest()
         }
     }
 }
@@ -83,10 +79,7 @@ pub(crate) fn resolve_local_offset<T: TimeZone>(
 ///
 /// This is [`TimeZone::from_local_datetime`] with the two unresolvable
 /// [`LocalResult`] cases decided rather than rejected.
-pub(crate) fn resolve_local_datetime<T: TimeZone>(
-    tz: &T,
-    local: &NaiveDateTime,
-) -> Option<DateTime<T>> {
+pub fn resolve_local_datetime<T: TimeZone>(tz: &T, local: &NaiveDateTime) -> Option<DateTime<T>> {
     let offset = resolve_local_offset(tz, local)?;
     let utc = local.checked_sub_offset(offset.fix())?;
     Some(DateTime::from_naive_utc_and_offset(utc, offset))
