@@ -2267,6 +2267,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_cast_to_variant_sliced_run_end_encoded() {
+        let mut builder = StringRunBuilder::<Int32Type>::new();
+        builder.append_value("apple");
+        builder.append_value("apple");
+        builder.append_null();
+        builder.append_value("banana");
+        builder.append_value("banana");
+        builder.append_value("cherry");
+        let run_array = builder.finish();
+
+        // Starts in the middle of a run
+        run_test(
+            Arc::new(run_array.slice(1, 3)),
+            vec![
+                Some(Variant::from("apple")),
+                None,
+                Some(Variant::from("banana")),
+            ],
+        );
+        // Starts at a run boundary
+        run_test(
+            Arc::new(run_array.slice(3, 3)),
+            vec![
+                Some(Variant::from("banana")),
+                Some(Variant::from("banana")),
+                Some(Variant::from("cherry")),
+            ],
+        );
+    }
+
     fn json_variants(values: &[Option<&str>]) -> VariantArray {
         let json: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
         json_to_variant(&json).unwrap()
