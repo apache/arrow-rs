@@ -885,8 +885,8 @@ fn add_benchmark(c: &mut Criterion) {
             modes,
         );
     }
-    // The existing kernels visit only the valid slots, so they catch up as nulls
-    // increase, at a rate that depends on the width of the types.
+    // The cast switches to a kernel that visits only the valid slots at a null
+    // density in this range. The break-even point depends on the types.
     for percent in [50, 60, 70, 80, 90] {
         let nulls = percent as f32 / 100.0;
         let int64 = |rows| create_primitive_array_range::<Int64Type>(rows, nulls, 0..100);

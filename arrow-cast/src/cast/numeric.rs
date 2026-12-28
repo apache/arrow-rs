@@ -26,12 +26,12 @@ where
     let input = from.values();
     let fits = |v: FROM::Native| num_cast::<_, TO::Native>(v).is_some();
 
-    // The range of an integer type ends at a power of two, so a value fits if it
-    // sets no bit above the target's range, and the OR of all values shows whether
-    // any does. A flag per value would be narrowed from the width of the source on
-    // every iteration of the vector loop. Between signed types, flipping the bits
-    // of a negative value gives a non-negative one that fits the same types, such
-    // as 127 for -128.
+    // The maximum of an integer type is one less than a power of two, so the OR of
+    // non-negative values fits only if each of them does. A negative value makes the
+    // OR negative, which no unsigned type holds. Between signed types, flipping the
+    // bits of a negative value gives a non-negative one that fits the same types,
+    // such as 127 for -128. A flag per value would be narrowed from the width of the
+    // source on every iteration of the vector loop.
     let zero = FROM::Native::ZERO;
     let minus_one = zero.sub_wrapping(FROM::Native::ONE);
     let both_signed = const {
@@ -45,16 +45,15 @@ where
         v.as_()
     }));
     if fits(used_bits) {
-        return Some(PrimitiveArray::new(values.into(), from.nulls().cloned()));
+        let nulls = from.nulls().filter(|n| n.null_count() > 0).cloned();
+        return Some(PrimitiveArray::new(values.into(), nulls));
     }
 
-    let fits = BooleanBuffer::collect_bool(input.len(), |i| fits(input[i]));
-    let valid = NullBuffer::new(match from.nulls() {
-        Some(nulls) => nulls.inner() & &fits,
-        None => fits,
-    });
-    let only_null_slots_overflow = valid.null_count() == from.null_count();
-    (safe || only_null_slots_overflow).then(|| PrimitiveArray::new(values.into(), Some(valid)))
+    let fits = NullBuffer::new(BooleanBuffer::collect_bool(input.len(), |i| fits(input[i])));
+    let nulls = NullBuffer::union(from.nulls(), Some(&fits));
+    let array = PrimitiveArray::new(values.into(), nulls);
+    let only_null_slots_overflow = array.null_count() == from.null_count();
+    (safe || only_null_slots_overflow).then_some(array)
 }
 
 /// Convert Array into a PrimitiveArray of type, and apply numeric cast

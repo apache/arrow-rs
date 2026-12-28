@@ -1724,6 +1724,14 @@ fn test_cast_between_integers() {
 }
 
 #[test]
+fn test_cast_between_integers_drops_empty_null_buffer() {
+    let array = Int64Array::from(vec![None, Some(1), Some(2)]).slice(1, 2);
+    assert!(array.nulls().is_some());
+    let cast = cast(&array, &DataType::Int32).unwrap();
+    assert!(cast.nulls().is_none());
+}
+
+#[test]
 #[cfg_attr(miri, ignore)] // Checks the lanes of vectorized loops, which Miri doesn't run
 fn test_cast_between_integers_overflow_positions() {
     check_integer_pairs!(check_integer_overflow_positions);
