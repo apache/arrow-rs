@@ -11,8 +11,9 @@ use half::slice::HalfFloatSliceExt;
 use num_traits::AsPrimitive;
 use std::ops::BitOr;
 
-/// Casts every slot of an integer array, including null slots, without
-/// branching on the range check, so that the loop vectorizes.
+/// Casts every slot of an integer array. Skipping null slots or stopping at a
+/// value that is out of range would need a branch per value, which keeps the loop
+/// from vectorizing.
 ///
 /// Returns `None` if `safe` is false and a valid value is out of range, so that
 /// the caller reruns the checked kernel to report the error.

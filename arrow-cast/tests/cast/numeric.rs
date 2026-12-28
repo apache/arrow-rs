@@ -1598,7 +1598,11 @@ where
     v
 }
 
-/// Checks an integer cast in both modes against a conversion through `i128`.
+/// Asserts that casting `array` to `T` nulls the values that don't fit with
+/// `safe: true`, and returns an error for the first of them with `safe: false`.
+///
+/// `i128` holds every value of both types, so `try_from` on it decides what fits
+/// without using the cast under test.
 fn check_integer_cast<F, T>(array: &PrimitiveArray<F>)
 where
     F: ArrowPrimitiveType<Native: Into<i128>>,
