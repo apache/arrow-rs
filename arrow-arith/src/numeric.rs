@@ -21,7 +21,7 @@ use arrow_buffer::{
     DivisorU64, IntervalDayTime, IntervalMonthDayNano, NullBuffer, i256,
 };
 use arrow_schema::{ArrowError, DataType, IntervalUnit, TimeUnit};
-use num_traits::{CheckedMul, ToPrimitive};
+use num_traits::{CheckedMul, Float, One, ToPrimitive};
 
 use crate::arity::{binary, try_binary};
 
@@ -71,6 +71,26 @@ pub fn div(lhs: &dyn Datum, rhs: &dyn Datum) -> Result<ArrayRef, ArrowError> {
 /// `signed_integer::MIN % -1` will not result in an error but return 0
 pub fn rem(lhs: &dyn Datum, rhs: &dyn Datum) -> Result<ArrayRef, ArrowError> {
     arithmetic_op(Op::Rem, lhs, rhs)
+}
+
+/// Perform `base ^ exponent`, returning an error on integer overflow
+///
+/// Both inputs must have the same integer or floating point type.
+///
+/// A negative integer exponent will result in an error. Floating point numbers
+/// instead follow the IEEE 754 rules, and also support fractional exponents.
+///
+/// `0 ^ 0` is `1` for all types
+pub fn pow(base: &dyn Datum, exponent: &dyn Datum) -> Result<ArrayRef, ArrowError> {
+    pow_op(false, base, exponent)
+}
+
+/// Perform `base ^ exponent`, wrapping on overflow for [`DataType::is_integer`]
+///
+/// This is otherwise the same as [`pow`]. In particular, a negative integer
+/// exponent will still result in an error, as it has no integer result to wrap
+pub fn pow_wrapping(base: &dyn Datum, exponent: &dyn Datum) -> Result<ArrayRef, ArrowError> {
+    pow_op(true, base, exponent)
 }
 
 macro_rules! neg_checked {
@@ -794,6 +814,149 @@ fn float_op<T: ArrowPrimitiveType>(
         Op::Div => op!(l, l_s, r, r_s, l.div_wrapping(r)),
         Op::Rem => op!(l, l_s, r, r_s, l.mod_wrapping(r)),
     };
+    Ok(Arc::new(array))
+}
+
+/// Dispatch `base ^ exponent` to the appropriate specialized kernel
+fn pow_op(wrapping: bool, base: &dyn Datum, exponent: &dyn Datum) -> Result<ArrayRef, ArrowError> {
+    use DataType::*;
+
+    macro_rules! integer_helper {
+        ($t:ty, $wrapping:ident, $l:ident, $l_scalar:ident, $r:ident, $r_scalar:ident) => {
+            integer_pow::<$t>($wrapping, $l, $l_scalar, $r, $r_scalar)
+        };
+    }
+
+    let (l, l_scalar) = base.get();
+    let (r, r_scalar) = exponent.get();
+    downcast_integer! {
+        l.data_type(), r.data_type() => (integer_helper, wrapping, l, l_scalar, r, r_scalar),
+        (Float16, Float16) => float_pow::<Float16Type>(l, l_scalar, r, r_scalar),
+        (Float32, Float32) => float_pow::<Float32Type>(l, l_scalar, r, r_scalar),
+        (Float64, Float64) => float_pow::<Float64Type>(l, l_scalar, r, r_scalar),
+        (l_t, r_t) => Err(ArrowError::InvalidArgumentError(
+            format!("Invalid arithmetic operation: {l_t} ^ {r_t}")
+        )),
+    }
+}
+
+/// Perform `l ^ r` on integers
+fn integer_pow<T>(
+    wrapping: bool,
+    l: &dyn Array,
+    l_s: bool,
+    r: &dyn Array,
+    r_s: bool,
+) -> Result<ArrayRef, ArrowError>
+where
+    T: ArrowPrimitiveType,
+    T::Native: CheckedMul + One + ToPrimitive,
+{
+    let l = l.as_primitive::<T>();
+    let r = r.as_primitive::<T>();
+    let array: PrimitiveArray<T> = if !wrapping {
+        try_op!(l, l_s, r, r_s, integer_pow_checked(l, r))
+    } else if T::DATA_TYPE.is_signed_integer() {
+        try_op!(l, l_s, r, r_s, {
+            match r.to_u32() {
+                Some(exp) => Ok(l.pow_wrapping(exp)),
+                None => integer_pow_wrapping_slow(l, r),
+            }
+        })
+    } else {
+        // `to_u64` always returns `Some` for unsigned integers
+        op!(l, l_s, r, r_s, {
+            integer_pow_wrapping(l, r.to_u64().unwrap_or_default())
+        })
+    };
+    Ok(Arc::new(array))
+}
+
+#[inline]
+fn integer_pow_checked<N: ArrowNativeTypeOp + CheckedMul + One + ToPrimitive>(
+    base: N,
+    exponent: N,
+) -> Result<N, ArrowError> {
+    let result = exponent
+        .to_u32()
+        .and_then(|exp| num_traits::checked_pow(base, exp as usize));
+    match result {
+        Some(result) => Ok(result),
+        None => integer_pow_checked_slow(base, exponent),
+    }
+}
+
+/// [`integer_pow_checked`] for an overflow, or an exponent that is negative or above `u32::MAX`
+///
+/// Kept out of line, as otherwise the per-element code is too large to be inlined
+#[cold]
+#[inline(never)]
+fn integer_pow_checked_slow<N: ArrowNativeTypeOp + ToPrimitive>(
+    base: N,
+    exponent: N,
+) -> Result<N, ArrowError> {
+    let exp = integer_exponent(base, exponent)?;
+    // Only the parity of an exponent above `u32::MAX` matters: it decides the sign for a base
+    // of -1, 0 and 1 are unaffected by it, and any other base overflows.
+    let reduced = u32::try_from(exp).unwrap_or((u32::MAX - 1) | (exp & 1) as u32);
+    // The error from `pow_checked` would name the reduced exponent
+    base.pow_checked(reduced).map_err(|_| {
+        ArrowError::ArithmeticOverflow(format!("Overflow happened on: {base:?} ^ {exponent:?}"))
+    })
+}
+
+/// Wrapping `base ^ exponent` for an exponent that is negative or above `u32::MAX`
+#[cold]
+#[inline(never)]
+fn integer_pow_wrapping_slow<N: ArrowNativeTypeOp + ToPrimitive>(
+    base: N,
+    exponent: N,
+) -> Result<N, ArrowError> {
+    integer_exponent(base, exponent).map(|exp| integer_pow_wrapping(base, exp))
+}
+
+/// Returns `exponent` as a `u64`, or an error if it is negative
+fn integer_exponent<N: ArrowNativeTypeOp + ToPrimitive>(
+    base: N,
+    exponent: N,
+) -> Result<u64, ArrowError> {
+    exponent.to_u64().ok_or_else(|| {
+        ArrowError::ComputeError(format!(
+            "Negative exponent is not supported for integers: {base:?} ^ {exponent:?}"
+        ))
+    })
+}
+
+#[inline]
+fn integer_pow_wrapping<N: ArrowNativeTypeOp>(base: N, exp: u64) -> N {
+    match u32::try_from(exp) {
+        Ok(exp) => base.pow_wrapping(exp),
+        Err(_) => integer_pow_wrapping_large(base, exp),
+    }
+}
+
+/// [`integer_pow_wrapping`] for an exponent above `u32::MAX`
+#[cold]
+#[inline(never)]
+fn integer_pow_wrapping_large<N: ArrowNativeTypeOp>(base: N, exp: u64) -> N {
+    // base ^ exp = (base ^ 2^32) ^ high * base ^ low
+    let (high, low) = ((exp >> 32) as u32, exp as u32);
+    let base_2_31 = base.pow_wrapping(1 << 31);
+    let base_2_32 = base_2_31.mul_wrapping(base_2_31);
+    base_2_32
+        .pow_wrapping(high)
+        .mul_wrapping(base.pow_wrapping(low))
+}
+
+/// Perform `l ^ r` on floats
+fn float_pow<T>(l: &dyn Array, l_s: bool, r: &dyn Array, r_s: bool) -> Result<ArrayRef, ArrowError>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Float,
+{
+    let l = l.as_primitive::<T>();
+    let r = r.as_primitive::<T>();
+    let array: PrimitiveArray<T> = op!(l, l_s, r, r_s, l.powf(r));
     Ok(Arc::new(array))
 }
 
@@ -4628,6 +4791,553 @@ mod tests {
                 expected,
                 "{n}"
             );
+        }
+    }
+
+    type PowKernel = fn(&dyn Datum, &dyn Datum) -> Result<ArrayRef, ArrowError>;
+    const POW_KERNELS: [(&str, PowKernel); 2] = [("pow", pow), ("pow_wrapping", pow_wrapping)];
+
+    /// `base ^ exp` by repeated multiplication, or `None` once it leaves `min..=max`
+    fn pow_checked_oracle(base: i128, exp: u64, min: i128, max: i128) -> Option<i128> {
+        // These bases never leave the range, so shorten the loop, keeping the parity of `exp`
+        let exp = match base {
+            -1..=1 if exp > 255 => 2 + (exp & 1),
+            _ => exp,
+        };
+        (0..exp).try_fold(1_i128, |acc, _| {
+            acc.checked_mul(base).filter(|v| (min..=max).contains(v))
+        })
+    }
+
+    /// `base ^ exp` modulo 2^64 by square-and-multiply
+    fn pow_wrapping_oracle(mut base: u64, mut exp: u64) -> u64 {
+        let mut result = 1_u64;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                result = result.wrapping_mul(base);
+            }
+            base = base.wrapping_mul(base);
+            exp >>= 1;
+        }
+        result
+    }
+
+    fn pow_scalars<T: ArrowPrimitiveType>(
+        kernel: PowKernel,
+        base: T::Native,
+        exponent: T::Native,
+    ) -> Result<T::Native, ArrowError> {
+        let base = PrimitiveArray::<T>::new_scalar(base);
+        let exponent = PrimitiveArray::<T>::new_scalar(exponent);
+        kernel(&base, &exponent).map(|array| {
+            assert_eq!(array.len(), 1);
+            array.as_primitive::<T>().value(0)
+        })
+    }
+
+    #[track_caller]
+    fn assert_pow_overflow<T: std::fmt::Debug>(result: Result<T, ArrowError>) {
+        assert!(
+            matches!(result, Err(ArrowError::ArithmeticOverflow(_))),
+            "{result:?}"
+        );
+    }
+
+    #[track_caller]
+    fn assert_pow_negative_exponent<T: std::fmt::Debug>(result: Result<T, ArrowError>) {
+        match result {
+            Err(ArrowError::ComputeError(message)) => {
+                assert!(message.contains("Negative exponent"), "{message}")
+            }
+            result => panic!("expected a negative exponent error, got {result:?}"),
+        }
+    }
+
+    macro_rules! pow_exhaustive {
+        ($t:ty) => {{
+            type Native = <$t as ArrowPrimitiveType>::Native;
+            let mut pairs = 0;
+            let mut checked = (vec![], vec![], vec![]);
+            let mut wrapped = (vec![], vec![], vec![]);
+            for base in Native::MIN..=Native::MAX {
+                for exp in Native::MIN..=Native::MAX {
+                    pairs += 1;
+                    let actual = pow_scalars::<$t>(pow, base, exp);
+                    let actual_wrapping = pow_scalars::<$t>(pow_wrapping, base, exp);
+                    let Some(e) = exp.to_u64() else {
+                        assert_pow_negative_exponent(actual);
+                        assert_pow_negative_exponent(actual_wrapping);
+                        continue;
+                    };
+
+                    let (min, max) = (Native::MIN.into(), Native::MAX.into());
+                    match pow_checked_oracle(base.into(), e, min, max) {
+                        Some(expected) => {
+                            assert_eq!(i128::from(actual.unwrap()), expected, "{base} ^ {exp}");
+                            checked.0.push(base);
+                            checked.1.push(exp);
+                            checked.2.push(expected as Native);
+                        }
+                        None => assert_pow_overflow(actual),
+                    }
+
+                    let expected = (0..e).fold(1, |acc: Native, _| acc.wrapping_mul(base));
+                    assert_eq!(actual_wrapping.unwrap(), expected, "{base} ^ {exp}");
+                    wrapped.0.push(base);
+                    wrapped.1.push(exp);
+                    wrapped.2.push(expected);
+                }
+            }
+            assert_eq!(pairs, 65536);
+
+            for (kernel, (bases, exponents, expected)) in
+                [(pow as PowKernel, checked), (pow_wrapping, wrapped)]
+            {
+                let bases = PrimitiveArray::<$t>::from_iter_values(bases);
+                let exponents = PrimitiveArray::<$t>::from_iter_values(exponents);
+                let actual = kernel(&bases, &exponents).unwrap();
+                assert_eq!(actual.as_primitive::<$t>().values(), &expected);
+            }
+        }};
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
+    fn pow_exhaustive_i8() {
+        pow_exhaustive!(Int8Type);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
+    fn pow_exhaustive_u8() {
+        pow_exhaustive!(UInt8Type);
+    }
+
+    #[test]
+    fn pow_integer_boundaries() {
+        macro_rules! signed {
+            ($($t:ty),*) => {$({
+                type Native = <$t as ArrowPrimitiveType>::Native;
+                let exp = (Native::BITS - 1) as Native;
+                assert_eq!(pow_scalars::<$t>(pow, -2, exp).unwrap(), Native::MIN);
+                assert_eq!(pow_scalars::<$t>(pow_wrapping, -2, exp).unwrap(), Native::MIN);
+                assert_eq!(pow_scalars::<$t>(pow, 2, exp - 1).unwrap(), Native::MAX / 2 + 1);
+                assert_pow_overflow(pow_scalars::<$t>(pow, 2, exp));
+                assert_eq!(pow_scalars::<$t>(pow_wrapping, 2, exp).unwrap(), Native::MIN);
+                assert_eq!(pow_scalars::<$t>(pow, -1, Native::MAX).unwrap(), -1);
+                assert_eq!(pow_scalars::<$t>(pow, 0, 0).unwrap(), 1);
+                assert_eq!(pow_scalars::<$t>(pow_wrapping, 0, 0).unwrap(), 1);
+            })*};
+        }
+        macro_rules! unsigned {
+            ($($t:ty),*) => {$({
+                type Native = <$t as ArrowPrimitiveType>::Native;
+                let exp = Native::usize_as(Native::BITS as usize);
+                assert_eq!(pow_scalars::<$t>(pow, 2, exp - 1).unwrap(), Native::MAX / 2 + 1);
+                assert_pow_overflow(pow_scalars::<$t>(pow, 2, exp));
+                assert_eq!(pow_scalars::<$t>(pow_wrapping, 2, exp).unwrap(), 0);
+                assert_eq!(pow_scalars::<$t>(pow, 1, Native::MAX).unwrap(), 1);
+                assert_eq!(pow_scalars::<$t>(pow, 0, 0).unwrap(), 1);
+                assert_eq!(pow_scalars::<$t>(pow_wrapping, 0, 0).unwrap(), 1);
+            })*};
+        }
+        signed!(Int8Type, Int16Type, Int32Type, Int64Type);
+        unsigned!(UInt8Type, UInt16Type, UInt32Type, UInt64Type);
+    }
+
+    const POW_LARGE_EXPONENTS: [u64; 8] = [
+        0,
+        1,
+        62,
+        63,
+        64,
+        u32::MAX as u64,
+        u32::MAX as u64 + 1,
+        u32::MAX as u64 + 2,
+    ];
+
+    #[test]
+    fn pow_i64_large_exponents() {
+        let (min, max) = (i64::MIN.into(), i64::MAX.into());
+        for base in [0, 1, -1, 2, -2, 3, i64::MIN, i64::MAX] {
+            for exp in POW_LARGE_EXPONENTS.into_iter().chain([i64::MAX as u64]) {
+                let context = format!("{base} ^ {exp}");
+                let actual = pow_scalars::<Int64Type>(pow, base, exp as i64);
+                match pow_checked_oracle(base.into(), exp, min, max) {
+                    Some(expected) => {
+                        assert_eq!(i128::from(actual.unwrap()), expected, "{context}")
+                    }
+                    None => assert_pow_overflow(actual),
+                }
+                let actual = pow_scalars::<Int64Type>(pow_wrapping, base, exp as i64).unwrap();
+                assert_eq!(
+                    actual as u64,
+                    pow_wrapping_oracle(base as u64, exp),
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pow_u64_large_exponents() {
+        for base in [0, 1, 2, 3, u64::MAX] {
+            for exp in POW_LARGE_EXPONENTS.into_iter().chain([u64::MAX]) {
+                let context = format!("{base} ^ {exp}");
+                let actual = pow_scalars::<UInt64Type>(pow, base, exp);
+                match pow_checked_oracle(base.into(), exp, 0, u64::MAX.into()) {
+                    Some(expected) => {
+                        assert_eq!(i128::from(actual.unwrap()), expected, "{context}")
+                    }
+                    None => assert_pow_overflow(actual),
+                }
+                let actual = pow_scalars::<UInt64Type>(pow_wrapping, base, exp).unwrap();
+                assert_eq!(actual, pow_wrapping_oracle(base, exp), "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn pow_overflow_error_names_original_exponent() {
+        let error = pow_scalars::<Int64Type>(pow, 2, u32::MAX as i64 + 1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Arithmetic overflow: Overflow happened on: 2 ^ 4294967296"
+        );
+    }
+
+    #[test]
+    fn pow_negative_exponents() {
+        macro_rules! check {
+            ($($t:ty),*) => {$({
+                type Native = <$t as ArrowPrimitiveType>::Native;
+                for (_, kernel) in POW_KERNELS {
+                    for exp in [-1, Native::MIN] {
+                        let bases = PrimitiveArray::<$t>::from_iter_values([0, 1, -1, 2]);
+                        let exponents = PrimitiveArray::<$t>::from_iter_values([0, 1, 2, exp]);
+                        let exponent = PrimitiveArray::<$t>::new_scalar(exp);
+                        assert_pow_negative_exponent(kernel(&bases, &exponents));
+                        assert_pow_negative_exponent(kernel(&bases, &exponent));
+                        for base in [0, 1, -1, 2] {
+                            let base = PrimitiveArray::<$t>::new_scalar(base);
+                            assert_pow_negative_exponent(kernel(&base, &exponents));
+                            assert_pow_negative_exponent(kernel(&base, &exponent));
+                        }
+                    }
+                }
+            })*};
+        }
+        check!(Int8Type, Int16Type, Int32Type, Int64Type);
+    }
+
+    #[test]
+    fn pow_nulls_hide_overflow() {
+        let nulls = Some(NullBuffer::from(vec![true, false, true]));
+        let expected = Int64Array::from(vec![Some(8), None, Some(9)]);
+
+        let bases = Int64Array::from(vec![2, i64::MAX, 3]);
+        let exponents = Int64Array::from(vec![3, 2, 2]);
+        let null_bases = Int64Array::new(bases.values().clone(), nulls.clone());
+        let null_exponents = Int64Array::new(exponents.values().clone(), nulls.clone());
+        assert_eq!(pow(&null_bases, &exponents).unwrap().as_ref(), &expected);
+        assert_eq!(pow(&bases, &null_exponents).unwrap().as_ref(), &expected);
+        assert_pow_overflow(pow(&bases, &exponents));
+
+        let exponent = Int64Array::new_scalar(2);
+        let actual = pow(&null_bases, &exponent).unwrap();
+        assert_eq!(
+            actual.as_ref(),
+            &Int64Array::from(vec![Some(4), None, Some(9)])
+        );
+        assert_pow_overflow(pow(&bases, &exponent));
+
+        let base = Int64Array::new_scalar(2);
+        let exponents = Int64Array::from(vec![3, 63, 1]);
+        let null_exponents = Int64Array::new(exponents.values().clone(), nulls.clone());
+        let actual = pow(&base, &null_exponents).unwrap();
+        assert_eq!(
+            actual.as_ref(),
+            &Int64Array::from(vec![Some(8), None, Some(2)])
+        );
+        assert_pow_overflow(pow(&base, &exponents));
+
+        let bases = UInt8Array::from(vec![2, 255, 3]);
+        let exponents = UInt8Array::from(vec![3, 2, 2]);
+        let null_bases = UInt8Array::new(bases.values().clone(), nulls);
+        let expected = UInt8Array::from(vec![Some(8), None, Some(9)]);
+        for (name, kernel) in POW_KERNELS {
+            let actual = kernel(&null_bases, &exponents).unwrap();
+            assert_eq!(actual.as_ref(), &expected, "{name}");
+        }
+        assert_pow_overflow(pow(&bases, &exponents));
+        let actual = pow_wrapping(&bases, &exponents).unwrap();
+        assert_eq!(actual.as_ref(), &UInt8Array::from(vec![8, 1, 9]));
+    }
+
+    #[test]
+    fn pow_nulls_hide_negative_exponents() {
+        let nulls = Some(NullBuffer::from(vec![true, false, true]));
+        let bases = Int32Array::from(vec![2, 5, 3]);
+        let exponents = Int32Array::from(vec![3, -1, 2]);
+        let null_bases = Int32Array::new(bases.values().clone(), nulls.clone());
+        let null_exponents = Int32Array::new(exponents.values().clone(), nulls);
+        let base = Int32Array::new_scalar(2);
+        let negative = Int32Array::new_scalar(-1);
+        for (name, kernel) in POW_KERNELS {
+            let expected = Int32Array::from(vec![Some(8), None, Some(9)]);
+            let actual = kernel(&null_bases, &exponents).unwrap();
+            assert_eq!(actual.as_ref(), &expected, "{name}");
+            let actual = kernel(&bases, &null_exponents).unwrap();
+            assert_eq!(actual.as_ref(), &expected, "{name}");
+            assert_pow_negative_exponent(kernel(&bases, &exponents));
+
+            let expected = Int32Array::from(vec![Some(8), None, Some(4)]);
+            let actual = kernel(&base, &null_exponents).unwrap();
+            assert_eq!(actual.as_ref(), &expected, "{name}");
+            assert_pow_negative_exponent(kernel(&base, &exponents));
+
+            // A negative scalar exponent only fails if there is a valid base to apply it to
+            let all_null = Int32Array::new(bases.values().clone(), Some(NullBuffer::new_null(3)));
+            let actual = kernel(&all_null, &negative).unwrap();
+            assert_eq!(actual.as_ref(), &Int32Array::new_null(3), "{name}");
+            assert_pow_negative_exponent(kernel(&null_bases, &negative));
+        }
+    }
+
+    #[test]
+    fn pow_shapes() {
+        for (name, kernel) in POW_KERNELS {
+            let bases = Int32Array::from(vec![Some(2), None, Some(-3), Some(5)]);
+            let exponents = Int32Array::from(vec![Some(10), Some(1), Some(3), None]);
+            let check = |base: &dyn Datum, exponent: &dyn Datum, expected: Vec<Option<i32>>| {
+                let actual = kernel(base, exponent).unwrap();
+                assert_eq!(actual.as_ref(), &Int32Array::from(expected), "{name}");
+            };
+
+            let two = Int32Array::new_scalar(2);
+            let three = Int32Array::new_scalar(3);
+            check(&bases, &exponents, vec![Some(1024), None, Some(-27), None]);
+            check(&bases, &two, vec![Some(4), None, Some(9), Some(25)]);
+            check(&two, &exponents, vec![Some(1024), Some(2), Some(8), None]);
+            check(&two, &three, vec![Some(8)]);
+
+            let null = Scalar::new(Int32Array::new_null(1));
+            check(&bases, &null, vec![None; 4]);
+            check(&null, &exponents, vec![None; 4]);
+            check(&null, &two, vec![None]);
+            check(&two, &null, vec![None]);
+
+            let empty = Int32Array::from(Vec::<i32>::new());
+            check(&empty, &empty, vec![]);
+            check(&empty, &two, vec![]);
+            check(&two, &empty, vec![]);
+
+            check(
+                &bases.slice(2, 2),
+                &exponents.slice(1, 2),
+                vec![Some(-3), Some(125)],
+            );
+            check(&bases.slice(1, 3), &two, vec![None, Some(9), Some(25)]);
+            check(&two, &exponents.slice(1, 3), vec![Some(2), Some(8), None]);
+        }
+    }
+
+    #[test]
+    fn pow_mismatched_lengths() {
+        fn check<T: ArrowPrimitiveType>() {
+            let long = PrimitiveArray::<T>::from_iter_values([T::Native::ONE; 3]);
+            let short = long.slice(0, 2);
+            for (name, kernel) in POW_KERNELS {
+                for (base, exponent) in [(&long, &short), (&short, &long)] {
+                    let result = kernel(base, exponent);
+                    assert!(
+                        matches!(&result, Err(ArrowError::ComputeError(m)) if m.contains("different length")),
+                        "{name}: {result:?}"
+                    );
+                }
+            }
+        }
+        check::<Int32Type>();
+        check::<UInt32Type>();
+        check::<Float64Type>();
+    }
+
+    #[test]
+    fn pow_unsupported_types() {
+        let types = [
+            (DataType::Int64, DataType::UInt32),
+            (DataType::Int32, DataType::Int64),
+            (DataType::Float64, DataType::Int32),
+            (DataType::Int32, DataType::Float64),
+            (DataType::Float32, DataType::Float64),
+            (DataType::Decimal128(10, 2), DataType::Decimal128(10, 2)),
+            (DataType::Decimal128(10, 2), DataType::Int32),
+            (DataType::Date32, DataType::Date32),
+            (
+                DataType::Duration(TimeUnit::Second),
+                DataType::Duration(TimeUnit::Second),
+            ),
+            (DataType::Utf8, DataType::Utf8),
+        ];
+        for (name, kernel) in POW_KERNELS {
+            for (base, exponent) in &types {
+                let error =
+                    kernel(&new_null_array(base, 1), &new_null_array(exponent, 1)).unwrap_err();
+                assert!(
+                    matches!(error, ArrowError::InvalidArgumentError(_)),
+                    "{name}: {error:?}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "Invalid argument error: Invalid arithmetic operation: {base} ^ {exponent}"
+                    )
+                );
+            }
+        }
+    }
+
+    /// Checks both kernels for `base ^ exponent` in every combination of array and scalar
+    fn check_float_pow<T: ArrowPrimitiveType>(
+        base: f64,
+        exponent: f64,
+        check: impl Fn(T::Native) -> bool,
+    ) where
+        T::Native: Float,
+    {
+        let base: T::Native = num_traits::cast(base).unwrap();
+        let exponent: T::Native = num_traits::cast(exponent).unwrap();
+        let bases = PrimitiveArray::<T>::from_value(base, 3);
+        let exponents = PrimitiveArray::<T>::from_value(exponent, 3);
+        let base_scalar = PrimitiveArray::<T>::new_scalar(base);
+        let exponent_scalar = PrimitiveArray::<T>::new_scalar(exponent);
+        for (name, kernel) in POW_KERNELS {
+            for (l, r, len) in [
+                (&bases as &dyn Datum, &exponents as &dyn Datum, 3),
+                (&bases, &exponent_scalar, 3),
+                (&base_scalar, &exponents, 3),
+                (&base_scalar, &exponent_scalar, 1),
+            ] {
+                let actual = kernel(l, r).unwrap();
+                let actual = actual.as_primitive::<T>();
+                assert_eq!(actual.len(), len);
+                assert_eq!(actual.null_count(), 0);
+                for &v in actual.values() {
+                    assert!(
+                        check(v),
+                        "{name} {}: {base:?} ^ {exponent:?} = {v:?}",
+                        T::DATA_TYPE
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_float_pow_special_values<T: ArrowPrimitiveType>()
+    where
+        T::Native: Float,
+    {
+        const NAN: f64 = f64::NAN;
+        const INF: f64 = f64::INFINITY;
+        let max = Float::max_value();
+        let max: f64 = <T::Native as ToPrimitive>::to_f64(&max).unwrap();
+        for (base, exponent, expected) in [
+            (0.0, 0.0, 1.0),
+            (-0.0, 0.0, 1.0),
+            (INF, 0.0, 1.0),
+            (NAN, 0.0, 1.0),
+            (NAN, -0.0, 1.0),
+            (1.0, NAN, 1.0),
+            (1.0, INF, 1.0),
+            (-1.0, INF, 1.0),
+            (-1.0, -INF, 1.0),
+            (NAN, 1.0, NAN),
+            (2.0, NAN, NAN),
+            (0.0, 3.0, 0.0),
+            (-0.0, 3.0, -0.0),
+            (-0.0, 2.0, 0.0),
+            (0.0, -1.0, INF),
+            (-0.0, -1.0, -INF),
+            (-0.0, -2.0, INF),
+            (INF, 2.0, INF),
+            (INF, -1.0, 0.0),
+            (-INF, 3.0, -INF),
+            (-INF, 2.0, INF),
+            (-INF, -1.0, -0.0),
+            (-INF, -2.0, 0.0),
+            (2.0, INF, INF),
+            (2.0, -INF, 0.0),
+            (0.5, INF, 0.0),
+            (0.5, -INF, INF),
+            (-2.0, 0.5, NAN),
+            (-8.0, 1.0 / 3.0, NAN),
+            (max, 2.0, INF),
+            (-max, 3.0, -INF),
+        ] {
+            let expected: T::Native = num_traits::cast(expected).unwrap();
+            check_float_pow::<T>(base, exponent, |v| {
+                (v.is_nan() && expected.is_nan())
+                    || (v == expected && v.is_sign_negative() == expected.is_sign_negative())
+            });
+        }
+    }
+
+    fn check_float_pow_finite<T: ArrowPrimitiveType>()
+    where
+        T::Native: Float,
+    {
+        let epsilon: T::Native = Float::epsilon();
+        let tolerance = epsilon + epsilon;
+        for (base, exponent, expected) in [
+            (2.0, 0.5, std::f64::consts::SQRT_2),
+            (9.0, 0.5, 3.0),
+            (4.0, -0.5, 0.5),
+            (8.0, 1.0 / 3.0, 2.0),
+            (2.0, 10.0, 1024.0),
+            (2.0, -2.0, 0.25),
+            (-2.0, 3.0, -8.0),
+            (-2.0, 2.0, 4.0),
+            (-2.0, -1.0, -0.5),
+            (1.5, 2.0, 2.25),
+        ] {
+            let expected: T::Native = num_traits::cast(expected).unwrap();
+            check_float_pow::<T>(base, exponent, |v| {
+                Float::abs(v - expected) <= Float::abs(expected) * tolerance
+            });
+        }
+    }
+
+    #[test]
+    fn pow_float_special_values() {
+        check_float_pow_special_values::<Float16Type>();
+        check_float_pow_special_values::<Float32Type>();
+        check_float_pow_special_values::<Float64Type>();
+    }
+
+    #[test]
+    fn pow_float_finite() {
+        check_float_pow_finite::<Float16Type>();
+        check_float_pow_finite::<Float32Type>();
+        check_float_pow_finite::<Float64Type>();
+    }
+
+    #[test]
+    fn pow_float_nulls() {
+        let bases = Float64Array::from(vec![Some(1.0), None, Some(0.0)]);
+        let exponents = Float64Array::from(vec![Some(3.0), Some(1.0), None]);
+        let exponent = Float64Array::new_scalar(2.0);
+        let null = Scalar::new(Float64Array::new_null(1));
+        for (name, kernel) in POW_KERNELS {
+            let actual = kernel(&bases, &exponents).unwrap();
+            let expected = Float64Array::from(vec![Some(1.0), None, None]);
+            assert_eq!(actual.as_ref(), &expected, "{name}");
+            let actual = kernel(&bases, &exponent).unwrap();
+            let expected = Float64Array::from(vec![Some(1.0), None, Some(0.0)]);
+            assert_eq!(actual.as_ref(), &expected, "{name}");
+            let actual = kernel(&bases, &null).unwrap();
+            assert_eq!(actual.as_ref(), &Float64Array::new_null(3), "{name}");
+            let actual = kernel(&null, &exponents).unwrap();
+            assert_eq!(actual.as_ref(), &Float64Array::new_null(3), "{name}");
         }
     }
 }
