@@ -398,6 +398,7 @@ impl ReaderBuilder {
             struct_mode: self.struct_mode,
             ignore_type_conflicts: self.ignore_type_conflicts,
             decoder_factory: self.decoder_factory,
+            boolean_map_key: None,
         };
         let decoder = ctx.make_decoder(&field, nullable)?;
 
@@ -1043,6 +1044,8 @@ pub struct DecoderContext {
     ignore_type_conflicts: bool,
     /// An optional hook for customizing decoding behavior
     decoder_factory: Option<Arc<dyn DecoderFactory>>,
+    // A factory may ask for other Boolean decoders while building the key decoder.
+    boolean_map_key: Option<FieldRef>,
 }
 
 impl DecoderContext {
@@ -1071,6 +1074,20 @@ impl DecoderContext {
         self.decoder_factory.as_ref()
     }
 
+    fn make_map_key_decoder(&self, key: &FieldRef) -> Result<Box<dyn ArrayDecoder>, ArrowError> {
+        if !matches!(key.data_type(), DataType::Boolean) {
+            return self.make_decoder(key, key.is_nullable());
+        }
+
+        // Keep the key context when a factory delegates to make_builtin_decoder.
+        let ctx = Self {
+            boolean_map_key: Some(Arc::clone(key)),
+            decoder_factory: self.decoder_factory.clone(),
+            ..*self
+        };
+        ctx.make_decoder(key, key.is_nullable())
+    }
+
     /// Create a decoder for a type.
     ///
     /// This is the standard way to create child decoders from within a decoder
@@ -1080,9 +1097,7 @@ impl DecoderContext {
         field: &FieldRef,
         is_nullable: bool,
     ) -> Result<Box<dyn ArrayDecoder>, ArrowError> {
-        make_decoder_with_fallback(self, field, is_nullable, || {
-            self.make_builtin_decoder(field, is_nullable)
-        })
+        make_decoder(self, field, is_nullable)
     }
 
     /// Create the decoder the reader would use for `field`, ignoring any
@@ -1099,11 +1114,10 @@ impl DecoderContext {
     }
 }
 
-fn make_decoder_with_fallback(
+fn make_decoder(
     ctx: &DecoderContext,
     field: &FieldRef,
     is_nullable: bool,
-    fallback: impl FnOnce() -> Result<Box<dyn ArrayDecoder>, ArrowError>,
 ) -> Result<Box<dyn ArrayDecoder>, ArrowError> {
     if let Some(factory) = ctx.decoder_factory()
         && let Some(decoder) = factory.make_default_decoder(ctx, field, is_nullable)?
@@ -1114,7 +1128,7 @@ fn make_decoder_with_fallback(
         }));
     }
 
-    fallback()
+    make_builtin_decoder(ctx, field, is_nullable)
 }
 
 fn make_builtin_decoder(
@@ -1190,7 +1204,13 @@ fn make_builtin_decoder(
         DataType::Decimal64(p, s) => decimal_decoder!(Decimal64Type, p, s),
         DataType::Decimal128(p, s) => decimal_decoder!(Decimal128Type, p, s),
         DataType::Decimal256(p, s) => decimal_decoder!(Decimal256Type, p, s),
-        DataType::Boolean => Ok(Box::new(BooleanArrayDecoder::<false>::new(ctx))),
+        DataType::Boolean => {
+            if ctx.boolean_map_key.as_ref().is_some_and(|key| Arc::ptr_eq(key, field)) {
+                Ok(Box::new(BooleanArrayDecoder::<true>::new(ctx)))
+            } else {
+                Ok(Box::new(BooleanArrayDecoder::<false>::new(ctx)))
+            }
+        }
         DataType::Utf8 => Ok(Box::new(StringArrayDecoder::<i32>::new(ctx))),
         DataType::Utf8View => Ok(Box::new(StringViewArrayDecoder::new(ctx))),
         DataType::LargeUtf8 => Ok(Box::new(StringArrayDecoder::<i64>::new(ctx))),
@@ -1720,20 +1740,69 @@ mod tests {
         assert_eq!(values.values(), &[2, 3]);
     }
 
+    fn boolean_map_readers(value_type: DataType) -> [ReaderBuilder; 3] {
+        #[derive(Debug)]
+        struct Decline;
+        impl DecoderFactory for Decline {}
+
+        #[derive(Debug)]
+        struct Delegate;
+        impl DecoderFactory for Delegate {
+            fn make_default_decoder(
+                &self,
+                ctx: &DecoderContext,
+                field: &FieldRef,
+                is_nullable: bool,
+            ) -> Result<Option<Box<dyn ArrayDecoder>>, ArrowError> {
+                Ok(Some(ctx.make_builtin_decoder(field, is_nullable)?))
+            }
+        }
+
+        let builder = ReaderBuilder::new_with_field(boolean_key_map(value_type));
+        [
+            builder.clone(),
+            builder.clone().with_decoder_factory(Arc::new(Decline)),
+            builder.with_decoder_factory(Arc::new(Delegate)),
+        ]
+    }
+
+    #[test]
+    fn test_map_boolean_key_decoders() {
+        for builder in boolean_map_readers(DataType::Int64) {
+            let batches = do_read_config(r#"{"true":1}"#, builder);
+            let map = batches[0].column(0).as_map();
+            assert_eq!(map.keys().as_boolean(), &BooleanArray::from(vec![true]));
+            assert_eq!(map.values().as_primitive::<Int64Type>().values(), &[1]);
+        }
+
+        let inner = boolean_key_map(DataType::Int64);
+        for builder in boolean_map_readers(inner.data_type().clone()) {
+            let batches = do_read_config(r#"{"false":{"true":2}}"#, builder);
+            let map = batches[0].column(0).as_map();
+            assert_eq!(map.keys().as_boolean(), &BooleanArray::from(vec![false]));
+            let nested = map.values().as_map();
+            assert_eq!(nested.keys().as_boolean(), &BooleanArray::from(vec![true]));
+            assert_eq!(nested.values().as_primitive::<Int64Type>().values(), &[2]);
+        }
+    }
+
     #[test]
     fn test_map_boolean_invalid_keys() {
-        for key in ["True", "1", "0", "", " true "] {
-            let buf = format!(r#"{{"{key}":1}}"#);
-            for ignore in [false, true] {
-                let mut reader = ReaderBuilder::new_with_field(boolean_key_map(DataType::Int32))
-                    .with_ignore_type_conflicts(ignore)
-                    .build(buf.as_bytes())
-                    .unwrap();
-                let err = reader.read().unwrap_err();
-                assert!(
-                    err.to_string().contains("expected boolean map key"),
-                    "{err}"
-                );
+        for builder in boolean_map_readers(DataType::Int32) {
+            for key in ["True", "1", "0", "", " true "] {
+                let buf = format!(r#"{{"{key}":1}}"#);
+                for ignore in [false, true] {
+                    let mut reader = builder
+                        .clone()
+                        .with_ignore_type_conflicts(ignore)
+                        .build(buf.as_bytes())
+                        .unwrap();
+                    let err = reader.read().unwrap_err();
+                    assert!(
+                        err.to_string().contains("expected boolean map key"),
+                        "{err}"
+                    );
+                }
             }
         }
     }
@@ -1741,33 +1810,35 @@ mod tests {
     #[test]
     fn test_map_boolean_values() {
         let input = r#"{"true":false,"false":"true"}"#;
-        let builder = ReaderBuilder::new_with_field(boolean_key_map(DataType::Boolean));
-        let mut reader = builder.clone().build(input.as_bytes()).unwrap();
-        let err = reader.read().unwrap_err();
-        assert!(
-            err.to_string().contains("expected boolean got \"true\""),
-            "{err}"
-        );
+        for builder in boolean_map_readers(DataType::Boolean) {
+            let mut reader = builder.clone().build(input.as_bytes()).unwrap();
+            let err = reader.read().unwrap_err();
+            assert!(
+                err.to_string().contains("expected boolean got \"true\""),
+                "{err}"
+            );
 
-        let batches = do_read_config(input, builder.with_ignore_type_conflicts(true));
-        let map = batches[0].column(0).as_map();
-        assert_eq!(
-            map.values().as_boolean(),
-            &BooleanArray::from(vec![Some(false), None])
-        );
+            let batches = do_read_config(input, builder.with_ignore_type_conflicts(true));
+            let map = batches[0].column(0).as_map();
+            assert_eq!(
+                map.values().as_boolean(),
+                &BooleanArray::from(vec![Some(false), None])
+            );
+        }
     }
 
     #[test]
     fn test_map_boolean_serialized_keys() {
         use std::collections::BTreeMap;
 
-        let builder = ReaderBuilder::new_with_field(boolean_key_map(DataType::Int64));
-        let mut decoder = builder.clone().build_decoder().unwrap();
-        decoder
-            .serialize(&[BTreeMap::from([(false, 2_i64), (true, 3)])])
-            .unwrap();
-        let batches = do_read_config(r#"{"false":2,"true":3}"#, builder);
-        assert_eq!(decoder.flush().unwrap().unwrap(), batches[0]);
+        for builder in boolean_map_readers(DataType::Int64) {
+            let mut decoder = builder.clone().build_decoder().unwrap();
+            decoder
+                .serialize(&[BTreeMap::from([(false, 2_i64), (true, 3)])])
+                .unwrap();
+            let batches = do_read_config(r#"{"false":2,"true":3}"#, builder);
+            assert_eq!(decoder.flush().unwrap().unwrap(), batches[0]);
+        }
     }
 
     #[test]

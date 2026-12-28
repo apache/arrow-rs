@@ -9,9 +9,7 @@ use arrow_buffer::{ArrowNativeType, NullBufferBuilder, OffsetBuffer, ScalarBuffe
 use arrow_schema::{ArrowError, DataType, FieldRef, Fields};
 
 use crate::reader::tape::{Tape, TapeElement};
-use crate::reader::{
-    ArrayDecoder, BooleanArrayDecoder, DecoderContext, make_decoder_with_fallback,
-};
+use crate::reader::{ArrayDecoder, DecoderContext};
 
 pub struct MapArrayDecoder {
     entries_field: FieldRef,
@@ -48,14 +46,7 @@ impl MapArrayDecoder {
             }
         };
 
-        let key = &key_value_fields[0];
-        let keys = make_decoder_with_fallback(ctx, key, key.is_nullable(), || {
-            // JSON object keys are always strings, even for a Boolean key field.
-            match key.data_type() {
-                DataType::Boolean => Ok(Box::new(BooleanArrayDecoder::<true>::new(ctx))),
-                _ => ctx.make_builtin_decoder(key, key.is_nullable()),
-            }
-        })?;
+        let keys = ctx.make_map_key_decoder(&key_value_fields[0])?;
         let values = ctx.make_decoder(&key_value_fields[1], key_value_fields[1].is_nullable())?;
 
         Ok(Self {
