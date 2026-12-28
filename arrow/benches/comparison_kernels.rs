@@ -707,6 +707,119 @@ fn add_benchmark(c: &mut Criterion) {
     }
 
     group.finish();
+
+    // FixedSizeBinary comparison benchmarks (#9152).
+    // Every array is built with an explicit value width and checked with
+    // `value_size()`, so the width-16 cases really are 16-byte values.
+    {
+        use arrow_buffer::Buffer;
+        use rand::SeedableRng;
+
+        fn fsb_from_values(values: Vec<Option<Vec<u8>>>, width: usize) -> FixedSizeBinaryArray {
+            let arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                values.into_iter(),
+                width as i32,
+            )
+            .unwrap();
+            assert_eq!(arr.value_size(), width);
+            arr
+        }
+
+        // pattern: "random", "prefix" (all values share the first width-1 bytes), "equal"
+        fn make_fsb(
+            size: usize,
+            width: usize,
+            null_density: f32,
+            pattern: &str,
+            seed: u64,
+        ) -> FixedSizeBinaryArray {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let base: Vec<u8> = (0..width).map(|_| rng.random::<u8>()).collect();
+            let values = (0..size)
+                .map(|i| {
+                    if rng.random::<f32>() < null_density {
+                        return None;
+                    }
+                    Some(match pattern {
+                        "random" => (0..width).map(|_| rng.random::<u8>()).collect::<Vec<u8>>(),
+                        "prefix" => {
+                            let mut v = base.clone();
+                            v[width - 1] = (i % 251) as u8;
+                            v
+                        }
+                        "equal" => base.clone(),
+                        _ => unreachable!(),
+                    })
+                })
+                .collect();
+            fsb_from_values(values, width)
+        }
+
+        let mut group = c.benchmark_group("fixed_size_binary");
+
+        // Width 16 (UUID-sized) is the specialization target; 4, 8 and 20 are controls.
+        for width in [16usize, 4, 8, 20] {
+            for pattern in ["random", "prefix", "equal"] {
+                for null_density in [0.0f32, 0.5] {
+                    if width != 16 && (pattern != "random" || null_density != 0.0) {
+                        continue;
+                    }
+                    let a = make_fsb(SIZE, width, null_density, pattern, 42);
+                    let b_arr = make_fsb(SIZE, width, null_density, pattern, 43);
+                    let scalar_val: Vec<u8> = a.value(0).to_vec();
+                    let scalar = Scalar::new(fsb_from_values(vec![Some(scalar_val)], width));
+                    let nulls = (null_density * 100.0) as u32;
+                    let tag = format!("w{width}/{pattern}/nulls{nulls}");
+
+                    group.throughput(Throughput::Elements(SIZE as u64));
+                    group.bench_function(format!("eq/array_array/{tag}"), |b| {
+                        b.iter(|| eq(hint::black_box(&a), hint::black_box(&b_arr)).unwrap())
+                    });
+                    group.bench_function(format!("lt/array_array/{tag}"), |b| {
+                        b.iter(|| lt(hint::black_box(&a), hint::black_box(&b_arr)).unwrap())
+                    });
+                    if width == 16 {
+                        group.bench_function(format!("eq/array_scalar/{tag}"), |b| {
+                            b.iter(|| eq(hint::black_box(&a), hint::black_box(&scalar)).unwrap())
+                        });
+                        group.bench_function(format!("lt/array_scalar/{tag}"), |b| {
+                            b.iter(|| lt(hint::black_box(&a), hint::black_box(&scalar)).unwrap())
+                        });
+                    }
+                }
+            }
+        }
+
+        // Width-16 array whose value buffer starts at an odd address (alignment 1).
+        {
+            let a = make_fsb(SIZE, 16, 0.0, "random", 42);
+            let b_arr = make_fsb(SIZE, 16, 0.0, "random", 43);
+            let unaligned = |arr: &FixedSizeBinaryArray| {
+                let mut bytes = vec![0u8];
+                bytes.extend_from_slice(arr.values());
+                let data = arr
+                    .to_data()
+                    .into_builder()
+                    .buffers(vec![Buffer::from_slice_ref(&bytes).slice(1)])
+                    .build()
+                    .unwrap();
+                let out = FixedSizeBinaryArray::from(data);
+                assert_eq!(out.value_size(), 16);
+                assert_eq!(out.values().as_ptr() as usize % 2, 1);
+                out
+            };
+            let ua = unaligned(&a);
+            let ub = unaligned(&b_arr);
+            group.bench_function("eq/array_array/w16/random/nulls0/unaligned", |b| {
+                b.iter(|| eq(hint::black_box(&ua), hint::black_box(&ub)).unwrap())
+            });
+            group.bench_function("lt/array_array/w16/random/nulls0/unaligned", |b| {
+                b.iter(|| lt(hint::black_box(&ua), hint::black_box(&ub)).unwrap())
+            });
+        }
+
+        group.finish();
+    }
 }
 
 criterion_group!(benches, add_benchmark);

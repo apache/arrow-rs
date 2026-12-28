@@ -310,6 +310,7 @@ fn compare_op(op: Op, lhs: &dyn Datum, rhs: &dyn Datum) -> Result<BooleanArray, 
             (Binary, Binary) => apply(op, l.as_binary::<i32>(), &l_side, r.as_binary::<i32>(), &r_side),
             (BinaryView, BinaryView) => apply(op, l.as_binary_view(), &l_side, r.as_binary_view(), &r_side),
             (LargeBinary, LargeBinary) => apply(op, l.as_binary::<i64>(), &l_side, r.as_binary::<i64>(), &r_side),
+            (FixedSizeBinary(16), FixedSizeBinary(16)) => apply(op, FixedWidthBinary::<16>::new(l.as_fixed_size_binary()), &l_side, FixedWidthBinary::<16>::new(r.as_fixed_size_binary()), &r_side),
             (FixedSizeBinary(_), FixedSizeBinary(_)) => apply(op, l.as_fixed_size_binary(), &l_side, r.as_fixed_size_binary(), &r_side),
             (Null, Null) => None,
             _ => unreachable!(),
@@ -921,6 +922,41 @@ impl<'a> ArrayOrd for &'a FixedSizeBinaryArray {
 
     fn is_lt(l: Self::Item, r: Self::Item) -> bool {
         l < r
+    }
+}
+
+/// Values of a [`FixedSizeBinaryArray`] whose width is known to be `W`
+struct FixedWidthBinary<'a, const W: usize>(&'a [[u8; W]]);
+
+impl<'a, const W: usize> FixedWidthBinary<'a, W> {
+    fn new(array: &'a FixedSizeBinaryArray) -> Self {
+        debug_assert_eq!(array.value_size(), W);
+        // `value_data` starts at the first logical value, even for sliced arrays
+        let (values, remainder) = array.value_data()[..array.len() * W].as_chunks::<W>();
+        debug_assert!(remainder.is_empty());
+        Self(values)
+    }
+}
+
+impl ArrayOrd for FixedWidthBinary<'_, 16> {
+    type Item = [u8; 16];
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    unsafe fn value_unchecked(&self, idx: usize) -> Self::Item {
+        // SAFETY: the caller guarantees `idx < self.len()`
+        unsafe { *self.0.get_unchecked(idx) }
+    }
+
+    fn is_eq(l: Self::Item, r: Self::Item) -> bool {
+        u128::from_ne_bytes(l) == u128::from_ne_bytes(r)
+    }
+
+    fn is_lt(l: Self::Item, r: Self::Item) -> bool {
+        // Big-endian integer order is lexicographic byte order
+        u128::from_be_bytes(l) < u128::from_be_bytes(r)
     }
 }
 
@@ -1622,5 +1658,416 @@ mod tests {
         assert_eq!(compare_byte_view(&a, 1, &b, 1), Ordering::Greater);
         assert_eq!(compare_byte_view(&a, 2, &b, 2), Ordering::Equal);
         assert_eq!(compare_byte_view(&a, 3, &b, 3), Ordering::Greater);
+    }
+
+    /// Differential tests of `FixedSizeBinary(16)` against a per-row `&[u8]` oracle
+    mod fsb16 {
+        use super::*;
+        use arrow_array::{ArrayRef, RunArray};
+        use arrow_data::ArrayData;
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        type Row<const W: usize> = Option<[u8; W]>;
+        type Kernel = fn(&dyn Datum, &dyn Datum) -> Result<BooleanArray, ArrowError>;
+
+        const KERNELS: [(Op, Kernel); 8] = [
+            (Op::Equal, eq),
+            (Op::NotEqual, neq),
+            (Op::Less, lt),
+            (Op::LessEqual, lt_eq),
+            (Op::Greater, gt),
+            (Op::GreaterEqual, gt_eq),
+            (Op::Distinct, distinct),
+            (Op::NotDistinct, not_distinct),
+        ];
+
+        fn oracle(op: Op, l: Option<&[u8]>, r: Option<&[u8]>) -> Option<bool> {
+            match op {
+                Op::Distinct => return Some(l != r),
+                Op::NotDistinct => return Some(l == r),
+                _ => {}
+            }
+            let (l, r) = (l?, r?);
+            Some(match op {
+                Op::Equal => l == r,
+                Op::NotEqual => l != r,
+                Op::Less => l < r,
+                Op::LessEqual => l <= r,
+                Op::Greater => l > r,
+                Op::GreaterEqual => l >= r,
+                Op::Distinct | Op::NotDistinct => unreachable!(),
+            })
+        }
+
+        /// Checks all kernels, where `l_rows` and `r_rows` are the logical values of `l` and `r`
+        #[track_caller]
+        fn check<const W: usize>(
+            l: &dyn Datum,
+            l_rows: &[Row<W>],
+            r: &dyn Datum,
+            r_rows: &[Row<W>],
+        ) {
+            let (l_scalar, r_scalar) = (l.get().1, r.get().1);
+            let len = if l_scalar { r_rows.len() } else { l_rows.len() };
+            for (op, kernel) in KERNELS {
+                let actual: Vec<_> = kernel(l, r).unwrap().iter().collect();
+                let expected: Vec<_> = (0..len)
+                    .map(|i| {
+                        let l = &l_rows[if l_scalar { 0 } else { i }];
+                        let r = &r_rows[if r_scalar { 0 } else { i }];
+                        oracle(
+                            op,
+                            l.as_ref().map(|v| v.as_slice()),
+                            r.as_ref().map(|v| v.as_slice()),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "{op} l_scalar={l_scalar} r_scalar={r_scalar}"
+                );
+            }
+        }
+
+        /// Checks array-array, array-scalar and scalar-array, taking scalars from the
+        /// first row, the last row and the first null row of each side
+        #[track_caller]
+        fn check_shapes<const W: usize>(
+            l: &ArrayRef,
+            l_rows: &[Row<W>],
+            r: &ArrayRef,
+            r_rows: &[Row<W>],
+        ) {
+            assert_eq!(l.len(), l_rows.len());
+            assert_eq!(r.len(), r_rows.len());
+            check(l, l_rows, r, r_rows);
+
+            let scalar_rows = |rows: &[Row<W>]| {
+                let first = (!rows.is_empty()).then_some(0);
+                let null = rows.iter().position(|v| v.is_none());
+                [first, rows.len().checked_sub(1), null]
+            };
+            for i in scalar_rows(r_rows).into_iter().flatten() {
+                check(l, l_rows, &Scalar::new(r.slice(i, 1)), &r_rows[i..=i]);
+            }
+            for i in scalar_rows(l_rows).into_iter().flatten() {
+                check(&Scalar::new(l.slice(i, 1)), &l_rows[i..=i], r, r_rows);
+            }
+        }
+
+        fn nulls<const W: usize>(rows: &[Row<W>]) -> Option<NullBuffer> {
+            rows.iter()
+                .any(|v| v.is_none())
+                .then(|| rows.iter().map(|v| v.is_some()).collect())
+        }
+
+        /// Null slots hold a pattern that varies by row, so reading one is noticeable
+        fn value_bytes<const W: usize>(rows: &[Row<W>]) -> Vec<u8> {
+            rows.iter()
+                .enumerate()
+                .flat_map(|(i, v)| v.unwrap_or([i as u8; W]))
+                .collect()
+        }
+
+        fn fsb<const W: usize>(rows: &[Row<W>]) -> ArrayRef {
+            let values = Buffer::from_vec(value_bytes(rows));
+            Arc::new(FixedSizeBinaryArray::new(W as i32, values, nulls(rows)))
+        }
+
+        /// Draws bytes from a small alphabet, so that prefixes often match and the top bit varies
+        fn random_value<const W: usize>(rng: &mut StdRng) -> [u8; W] {
+            const ALPHABET: [u8; 5] = [0x00, 0x01, 0x7F, 0x80, 0xFF];
+            std::array::from_fn(|_| ALPHABET[rng.random_range(0..ALPHABET.len())])
+        }
+
+        /// Pairs that are equal, differ in one byte, or are independent, in equal proportion
+        fn random_pairs<const W: usize>(
+            rng: &mut StdRng,
+            len: usize,
+            null_density: f64,
+        ) -> (Vec<Row<W>>, Vec<Row<W>>) {
+            (0..len)
+                .map(|_| {
+                    let l = random_value::<W>(rng);
+                    let r = match rng.random_range(0..3) {
+                        0 => l,
+                        1 => {
+                            let mut r = l;
+                            r[rng.random_range(0..W)] ^= rng.random_range(1..=u8::MAX);
+                            r
+                        }
+                        _ => random_value(rng),
+                    };
+                    (
+                        (!rng.random_bool(null_density)).then_some(l),
+                        (!rng.random_bool(null_density)).then_some(r),
+                    )
+                })
+                .unzip()
+        }
+
+        fn boundary_patterns() -> Vec<[u8; 16]> {
+            let with_byte = |mut base: [u8; 16], idx: usize, v: u8| {
+                base[idx] = v;
+                base
+            };
+            let mut patterns = vec![
+                [0x00; 16],
+                [0xFF; 16],
+                with_byte([0x00; 16], 15, 0xFF),
+                with_byte([0x00; 16], 0, 0x01),
+                with_byte([0x00; 16], 0, 0x80),
+                with_byte([0xFF; 16], 0, 0x7F),
+                with_byte([0x00; 16], 7, 0xFF),
+                with_byte([0x00; 16], 8, 0xFF),
+            ];
+            patterns.extend((0..16).map(|k| with_byte([0x55; 16], k, 0x56)));
+            patterns.push([0x55; 16]);
+            patterns
+        }
+
+        #[test]
+        fn array_ord() {
+            type Ord16<'a> = FixedWidthBinary<'a, 16>;
+
+            let patterns = boundary_patterns();
+            for l in &patterns {
+                for r in &patterns {
+                    assert_eq!(Ord16::is_eq(*l, *r), l[..] == r[..], "{l:?} {r:?}");
+                    assert_eq!(Ord16::is_lt(*l, *r), l[..] < r[..], "{l:?} {r:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn boundary() {
+            let patterns = boundary_patterns();
+            let (l, r): (Vec<_>, Vec<_>) = patterns
+                .iter()
+                .flat_map(|l| patterns.iter().map(|r| (Some(*l), Some(*r))))
+                .unzip();
+            check(&fsb(&l), &l, &fsb(&r), &r);
+
+            let rows: Vec<_> = patterns.iter().copied().map(Some).collect();
+            let array = fsb(&rows);
+            for row in &rows {
+                let scalar_row = [*row];
+                let scalar = Scalar::new(fsb(&scalar_row));
+                check(&array, &rows, &scalar, &scalar_row);
+                check(&scalar, &scalar_row, &array, &rows);
+            }
+        }
+
+        #[test]
+        fn random() {
+            let mut rng = StdRng::seed_from_u64(9152);
+            for len in [0, 1, 63, 64, 65, 300] {
+                for null_density in [0.0, 0.2] {
+                    let (l, r) = random_pairs::<16>(&mut rng, len, null_density);
+                    check_shapes(&fsb(&l), &l, &fsb(&r), &r);
+
+                    // Nulls on one side only
+                    let (no_nulls, _) = random_pairs::<16>(&mut rng, len, 0.0);
+                    check_shapes(&fsb(&l), &l, &fsb(&no_nulls), &no_nulls);
+                    check_shapes(&fsb(&no_nulls), &no_nulls, &fsb(&r), &r);
+                }
+            }
+        }
+
+        #[test]
+        fn scalar_scalar() {
+            let rows: [Row<16>; 3] = [Some([0x7F; 16]), Some([0x80; 16]), None];
+            for l in rows {
+                for r in rows {
+                    let l_scalar = Scalar::new(fsb(&[l]));
+                    let r_scalar = Scalar::new(fsb(&[r]));
+                    check(&l_scalar, &[l], &r_scalar, &[r]);
+                }
+            }
+        }
+
+        #[test]
+        fn null_scalar() {
+            let mut rng = StdRng::seed_from_u64(1);
+            let null_row: [Row<16>; 1] = [None];
+            let null = Scalar::new(fsb(&null_row));
+            for null_density in [0.0, 0.3] {
+                let (rows, _) = random_pairs::<16>(&mut rng, 65, null_density);
+                let array = fsb(&rows);
+                check(&array, &rows, &null, &null_row);
+                check(&null, &null_row, &array, &rows);
+            }
+        }
+
+        #[test]
+        fn all_null() {
+            let rows: Vec<Row<16>> = vec![None; 5];
+            let array = FixedSizeBinaryArray::new_null(16, 5);
+            let (other, _) = random_pairs::<16>(&mut StdRng::seed_from_u64(2), 5, 0.0);
+            check_shapes(&(Arc::new(array) as _), &rows, &fsb(&other), &other);
+        }
+
+        #[test]
+        fn sliced() {
+            let mut rng = StdRng::seed_from_u64(3);
+            for null_density in [0.0, 0.2] {
+                let (l, r) = random_pairs::<16>(&mut rng, 200, null_density);
+                let (l_array, r_array) = (fsb(&l), fsb(&r));
+                for (l_offset, r_offset, len) in [(1, 1, 199), (3, 70, 65), (64, 0, 64), (5, 9, 0)]
+                {
+                    check_shapes(
+                        &l_array.slice(l_offset, len),
+                        &l[l_offset..l_offset + len],
+                        &r_array.slice(r_offset, len),
+                        &r[r_offset..r_offset + len],
+                    );
+                }
+            }
+        }
+
+        /// Builds an array with an odd value pointer from `rows[offset..]`
+        fn unaligned(rows: &[Row<16>], offset: usize) -> ArrayRef {
+            let mut bytes = vec![0xAB];
+            bytes.extend(value_bytes(rows));
+            // Copies into an allocation with Arrow's alignment, so skipping one byte
+            // always gives an odd address
+            let values = Buffer::from_slice_ref(&bytes).slice(1);
+
+            let data = ArrayData::builder(FixedSizeBinary(16))
+                .len(rows.len() - offset)
+                .offset(offset)
+                .add_buffer(values)
+                .nulls(nulls(&rows[offset..]))
+                .build()
+                .unwrap();
+            let array = FixedSizeBinaryArray::from(data);
+            assert_eq!(array.value_data().as_ptr() as usize % 2, 1);
+            Arc::new(array)
+        }
+
+        #[test]
+        fn unaligned_values() {
+            let mut rng = StdRng::seed_from_u64(4);
+            for null_density in [0.0, 0.2] {
+                for offset in [0, 3] {
+                    let (l, r) = random_pairs::<16>(&mut rng, 100, null_density);
+                    let l_array = unaligned(&l, offset);
+                    let r_array = unaligned(&r, offset);
+                    let (l, r) = (&l[offset..], &r[offset..]);
+                    check_shapes(&l_array, l, &r_array, r);
+                    check_shapes(&l_array, l, &fsb(r), r);
+                }
+            }
+        }
+
+        /// Random keys, some null, into `values`, along with the logical rows
+        fn random_dict(
+            rng: &mut StdRng,
+            values: &[Row<16>],
+            len: usize,
+        ) -> (ArrayRef, Vec<Row<16>>) {
+            let keys: Vec<Option<i32>> = (0..len)
+                .map(|_| {
+                    let key = rng.random_range(0..values.len() as i32);
+                    (!rng.random_bool(0.2)).then_some(key)
+                })
+                .collect();
+            let rows = keys.iter().map(|k| values[(*k)? as usize]).collect();
+            let dict = DictionaryArray::new(Int32Array::from(keys), fsb(values));
+            (Arc::new(dict), rows)
+        }
+
+        #[test]
+        fn dictionary() {
+            let mut rng = StdRng::seed_from_u64(5);
+            let (l_values, r_values) = random_pairs::<16>(&mut rng, 10, 0.2);
+            assert!(l_values.contains(&None) || r_values.contains(&None));
+
+            let (l, l_rows) = random_dict(&mut rng, &l_values, 130);
+            let (r, r_rows) = random_dict(&mut rng, &r_values, 130);
+            let (plain_rows, _) = random_pairs::<16>(&mut rng, 130, 0.2);
+            let plain = fsb(&plain_rows);
+
+            check_shapes(&l, &l_rows, &r, &r_rows);
+            check_shapes(&l, &l_rows, &plain, &plain_rows);
+            check_shapes(&plain, &plain_rows, &r, &r_rows);
+            check_shapes(
+                &l.slice(7, 66),
+                &l_rows[7..73],
+                &r.slice(20, 66),
+                &r_rows[20..86],
+            );
+        }
+
+        /// One run of random length per value, along with the logical rows
+        fn random_runs(
+            rng: &mut StdRng,
+            values: &[Row<16>],
+            len: usize,
+        ) -> (ArrayRef, Vec<Row<16>>) {
+            let mut rows = Vec::with_capacity(len);
+            let mut run_ends = Vec::with_capacity(values.len());
+            for (i, value) in values.iter().enumerate() {
+                let end = match values.len() - 1 - i {
+                    0 => len,
+                    runs_left => (rows.len() + rng.random_range(1..=6)).min(len - runs_left),
+                };
+                rows.resize(end, *value);
+                run_ends.push(end as i32);
+            }
+            let runs = RunArray::try_new(&Int32Array::from(run_ends), &fsb(values)).unwrap();
+            (Arc::new(runs), rows)
+        }
+
+        #[test]
+        fn run_end_encoded() {
+            let mut rng = StdRng::seed_from_u64(6);
+            let (l_values, r_values) = random_pairs::<16>(&mut rng, 30, 0.2);
+            let (l, l_rows) = random_runs(&mut rng, &l_values, 130);
+            let (r, r_rows) = random_runs(&mut rng, &r_values, 130);
+            let (plain_rows, _) = random_pairs::<16>(&mut rng, 130, 0.2);
+            let plain = fsb(&plain_rows);
+            let (dict, dict_rows) = random_dict(&mut rng, &l_values, 130);
+
+            check_shapes(&l, &l_rows, &r, &r_rows);
+            check_shapes(&l, &l_rows, &plain, &plain_rows);
+            check_shapes(&plain, &plain_rows, &r, &r_rows);
+            check_shapes(&dict, &dict_rows, &r, &r_rows);
+            check_shapes(
+                &l.slice(7, 66),
+                &l_rows[7..73],
+                &r.slice(20, 66),
+                &r_rows[20..86],
+            );
+        }
+
+        #[test]
+        fn other_widths() {
+            fn check_width<const W: usize>(rng: &mut StdRng) {
+                let (l, r) = random_pairs::<W>(rng, 100, 0.2);
+                check_shapes(&fsb(&l), &l, &fsb(&r), &r);
+            }
+
+            let mut rng = StdRng::seed_from_u64(7);
+            check_width::<8>(&mut rng);
+            check_width::<20>(&mut rng);
+        }
+
+        #[test]
+        fn mismatched_widths() {
+            let a = fsb(&[Some([0; 16])]);
+            for b in [fsb(&[Some([0; 8])]), fsb(&[Some([0; 20])])] {
+                for (_, kernel) in KERNELS {
+                    for result in [kernel(&a, &b), kernel(&b, &a)] {
+                        let err = result.unwrap_err();
+                        assert!(
+                            matches!(err, ArrowError::InvalidArgumentError(_)),
+                            "unexpected error: {err}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
