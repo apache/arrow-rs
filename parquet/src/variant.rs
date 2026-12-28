@@ -2,11 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! ⚠️ Experimental Support for reading and writing [`Variant`]s to / from Parquet files ⚠️
+//! Support for reading and writing [`Variant`]s to / from Parquet files
 //!
-//! This is a 🚧 Work In Progress
-//!
-//! Note: Requires the `variant_experimental` feature of the `parquet` crate to be enabled.
+//! Note: Requires the `variant` feature of the `parquet` crate to be enabled.
 //!
 //! # Features
 //! * Representation of [`Variant`], and [`VariantArray`] for working with

@@ -34,7 +34,7 @@ pub(crate) fn try_add_extension_type(
         return Ok(arrow_field);
     };
     Ok(match parquet_logical_type {
-        #[cfg(feature = "variant_experimental")]
+        #[cfg(feature = "variant")]
         LogicalType::Variant(_) => {
             let mut arrow_field = arrow_field;
             arrow_field.try_with_extension_type(parquet_variant_compute::VariantType)?;
@@ -101,7 +101,7 @@ pub(crate) fn has_extension_type(parquet_type: &Type) -> bool {
         return false;
     };
     match parquet_logical_type {
-        #[cfg(feature = "variant_experimental")]
+        #[cfg(feature = "variant")]
         LogicalType::Variant { .. } => true,
         #[cfg(feature = "file_experimental")]
         LogicalType::File => true,
@@ -119,9 +119,9 @@ pub(crate) fn has_extension_type(parquet_type: &Type) -> bool {
 
 /// Return the Parquet logical type to use for the specified Arrow Struct field, if any:
 /// `VARIANT` for the Variant extension type and `FILE` for `FileType`.
-#[cfg(any(feature = "variant_experimental", feature = "file_experimental"))]
+#[cfg(any(feature = "variant", feature = "file_experimental"))]
 pub(crate) fn logical_type_for_struct(field: &Field) -> Option<LogicalType> {
-    #[cfg(feature = "variant_experimental")]
+    #[cfg(feature = "variant")]
     if field.has_valid_extension_type::<parquet_variant_compute::VariantType>() {
         // The Parquet specification requires the annotation to carry the version
         // (`VARIANT(1)`), and readers such as Apache Spark reject files without it.
@@ -138,7 +138,7 @@ pub(crate) fn logical_type_for_struct(field: &Field) -> Option<LogicalType> {
     None
 }
 
-#[cfg(not(any(feature = "variant_experimental", feature = "file_experimental")))]
+#[cfg(not(any(feature = "variant", feature = "file_experimental")))]
 pub(crate) fn logical_type_for_struct(_field: &Field) -> Option<LogicalType> {
     None
 }

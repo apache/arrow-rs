@@ -101,7 +101,7 @@
 //! [`AsyncWrite`]: https://docs.rs/tokio/latest/tokio/io/trait.AsyncWrite.html
 //! [`ParquetRecordBatchStreamBuilder`]: arrow::async_reader::ParquetRecordBatchStreamBuilder
 //!
-//! ## Variant Logical Type (`variant_experimental` feature)
+//! ## Variant Logical Type (`variant` feature)
 //!
 //! The [`variant`] module supports reading and writing Parquet files
 //! with the [Variant Binary Encoding] logical type, which can represent
@@ -225,5 +225,5 @@ pub enum DecodeResult<T: Debug> {
 
 #[cfg_attr(feature = "experimental", doc(hidden))]
 pub mod geospatial;
-#[cfg(feature = "variant_experimental")]
+#[cfg(feature = "variant")]
 pub mod variant;
