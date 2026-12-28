@@ -526,10 +526,22 @@ impl Iterator for RecordBatchStreamReader {
                 from_ffi_and_data_type(array, DataType::Struct(self.schema().fields().clone()))
             };
             Some(result.and_then(|data| {
-                let len = data.len();
+                let struct_array = StructArray::from(data);
+                // A RecordBatch has no row level validity, so struct nulls
+                // cannot be represented. Reject them instead of silently
+                // dropping the validity buffer. Callers that need row level
+                // nulls can use `ArrayStreamReader`.
+                if struct_array.null_count() > 0 {
+                    return Err(ArrowError::CDataInterface(
+                        "Cannot convert nullable StructArray to RecordBatch, \
+                         see StructArray documentation"
+                            .to_string(),
+                    ));
+                }
+                let len = struct_array.len();
                 RecordBatch::try_new_with_options(
                     self.schema.clone(),
-                    StructArray::from(data).into_parts().1,
+                    struct_array.into_parts().1,
                     &RecordBatchOptions::new().with_row_count(Some(len)),
                 )
             }))
@@ -994,7 +1006,7 @@ mod tests {
     // `RecordBatchReader`. See <https://github.com/apache/arrow-rs/issues/6586>.
     struct ArrayStreamPrivateData {
         field: Field,
-        arrays: std::vec::IntoIter<Int32Array>,
+        arrays: std::vec::IntoIter<ArrayRef>,
     }
 
     unsafe extern "C" fn array_stream_get_schema(
@@ -1038,7 +1050,7 @@ mod tests {
         unsafe { std::ptr::write(stream, FFI_ArrowArrayStream::empty()) };
     }
 
-    fn array_stream(field: Field, arrays: Vec<Int32Array>) -> FFI_ArrowArrayStream {
+    fn array_stream(field: Field, arrays: Vec<ArrayRef>) -> FFI_ArrowArrayStream {
         let private_data = Box::new(ArrayStreamPrivateData {
             field,
             arrays: arrays.into_iter(),
@@ -1062,7 +1074,14 @@ mod tests {
             Int32Array::from(vec![1, 2, 3]),
             Int32Array::from(vec![4, 5]),
         ];
-        let mut stream = array_stream(field.clone(), arrays.clone());
+        let mut stream = array_stream(
+            field.clone(),
+            arrays
+                .iter()
+                .cloned()
+                .map(|a| Arc::new(a) as ArrayRef)
+                .collect(),
+        );
 
         // Drive the stream through the callbacks the constructor stored, so a
         // field the constructor put in the wrong place would surface here.
@@ -1115,7 +1134,15 @@ mod tests {
             Int32Array::from(vec![1, 2, 3]),
             Int32Array::from(vec![4, 5]),
         ];
-        let reader = ArrayStreamReader::try_new(array_stream(field, arrays.clone())).unwrap();
+        let reader = ArrayStreamReader::try_new(array_stream(
+            field,
+            arrays
+                .iter()
+                .cloned()
+                .map(|a| Arc::new(a) as ArrayRef)
+                .collect(),
+        ))
+        .unwrap();
 
         let produced = reader
             .map(|array| Int32Array::from(array.unwrap().to_data()))
@@ -1187,6 +1214,66 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "C Data interface error: Unable to interpret C data struct as a Schema"
+        );
+    }
+
+    #[test]
+    fn test_import_record_batch_stream_rejects_struct_with_nulls() {
+        use arrow_buffer::NullBuffer;
+
+        // A RecordBatch has no row level validity, so a struct array with
+        // null rows cannot be imported as one. The nulls must not be
+        // silently dropped, exposing the values hidden under the mask.
+        let fields: arrow_schema::Fields = vec![Field::new("a", DataType::Int32, true)].into();
+        let struct_array = StructArray::new(
+            fields.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let field = Field::new("", DataType::Struct(fields), true);
+
+        let err = RecordBatchStreamReader::try_new(array_stream(
+            field,
+            vec![Arc::new(struct_array) as ArrayRef],
+        ))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "C Data interface error: Cannot convert nullable StructArray to RecordBatch, \
+             see StructArray documentation"
+        );
+    }
+
+    #[test]
+    fn test_import_record_batch_stream_accepts_struct_without_nulls() {
+        use arrow_buffer::NullBuffer;
+
+        // A validity buffer with no null rows is fine to import.
+        let fields: arrow_schema::Fields = vec![Field::new("a", DataType::Int32, true)].into();
+        let struct_array = StructArray::new(
+            fields.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef],
+            Some(NullBuffer::from(vec![true, true, true])),
+        );
+        let field = Field::new("", DataType::Struct(fields), true);
+
+        let batch = RecordBatchStreamReader::try_new(array_stream(
+            field,
+            vec![Arc::new(struct_array) as ArrayRef],
+        ))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(
+            batch.column(0).as_ref(),
+            &Int32Array::from(vec![1, 2, 3]) as &dyn Array
         );
     }
 }
