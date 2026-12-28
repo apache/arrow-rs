@@ -278,16 +278,24 @@ fn count_list_children<OffsetSize: OffsetSizeTrait>(
 mod tests {
     use super::*;
     use crate::arrow::array_reader::ArrayReaderBuilder;
+    use crate::arrow::array_reader::PrimitiveArrayReader;
     use crate::arrow::array_reader::list_array::ListArrayReader;
     use crate::arrow::array_reader::test_util::make_int32_page_reader;
     use crate::arrow::arrow_reader::DEFAULT_BATCH_SIZE;
     use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
-    use crate::arrow::schema::parquet_to_arrow_schema_and_fields;
+    use crate::arrow::schema::{
+        ArrowSchemaOptions, ParquetFileSchema, ReadProjection, parquet_to_arrow_schema_and_fields,
+    };
     use crate::arrow::{ArrowWriter, ProjectionMask, parquet_to_arrow_schema};
+    use crate::basic::{Encoding, Type as PhysicalType};
+    use crate::data_type::Int32Type as ParquetInt32;
     use crate::file::properties::WriterProperties;
     use crate::file::reader::{FileReader, SerializedFileReader};
     use crate::schema::parser::parse_message_type;
     use crate::schema::types::SchemaDescriptor;
+    use crate::schema::types::{ColumnDescriptor, ColumnPath, Type};
+    use crate::util::InMemoryPageIterator;
+    use crate::util::test_common::page_util::{DataPageBuilder, DataPageBuilderImpl};
     use arrow::datatypes::{Field, Int32Type};
     use arrow_array::{Array, PrimitiveArray};
     use arrow_data::ArrayDataBuilder;
@@ -504,13 +512,6 @@ mod tests {
 
     #[test]
     fn test_list_multi_row_group_selective_padding() {
-        use crate::arrow::array_reader::PrimitiveArrayReader;
-        use crate::basic::{Encoding, Type as PhysicalType};
-        use crate::data_type::Int32Type as ParquetInt32;
-        use crate::schema::types::{ColumnDescriptor, ColumnPath, Type};
-        use crate::util::InMemoryPageIterator;
-        use crate::util::test_common::page_util::{DataPageBuilder, DataPageBuilderImpl};
-
         // Schema: OPTIONAL GROUP my_list (LIST) {
         //     repeated group list { optional INT32 element; }
         // }
@@ -660,17 +661,19 @@ mod tests {
         writer.close().unwrap();
 
         let file_reader: Arc<dyn FileReader> = Arc::new(SerializedFileReader::new(file).unwrap());
-
         let file_metadata = file_reader.metadata().file_metadata();
         let schema = file_metadata.schema_descr();
-        let mask = ProjectionMask::leaves(schema, vec![0]);
+        let parquet_file_schema =
+            ParquetFileSchema::new_with_metadata(schema, file_metadata.key_value_metadata());
+        let read_projection = ReadProjection::new(ProjectionMask::all());
         let (_, fields) = parquet_to_arrow_schema_and_fields(
-            schema,
-            ProjectionMask::all(),
-            file_metadata.key_value_metadata(),
-            &[],
+            &parquet_file_schema,
+            read_projection,
+            &ArrowSchemaOptions::default(),
         )
         .unwrap();
+
+        let mask = ProjectionMask::leaves(schema, vec![0]);
 
         let metrics = ArrowReaderMetrics::disabled();
         let mut array_reader = ArrayReaderBuilder::new(&file_reader, &metrics)

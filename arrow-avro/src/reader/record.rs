@@ -1422,6 +1422,9 @@ impl Decoder {
                     NullablePlan::FromSingle { .. } => true,
                     NullablePlan::ReadTag { nullability, .. } => {
                         let branch = buf.read_vlq()?;
+                        if branch != 0 && branch != 2 {
+                            return Err(invalid_nullable_branch(branch));
+                        }
                         match *nullability {
                             Nullability::NullFirst => branch != 0,
                             Nullability::NullSecond => branch == 0,
@@ -1837,6 +1840,15 @@ impl Decoder {
             Self::Union(u) => u.flush(nulls)?,
         })
     }
+}
+
+/// Error for a nullable union tag other than 0 or 2, the zigzag encodings of branches 0 and 1.
+#[cold]
+fn invalid_nullable_branch(raw: u64) -> AvroError {
+    let idx = (raw >> 1) as i64 ^ -((raw & 1) as i64);
+    AvroError::ParseError(format!(
+        "Union branch index {idx} out of range (2 branches)"
+    ))
 }
 
 /// Runtime plan for decoding reader-side `["null", T]` types.
@@ -2830,6 +2842,9 @@ impl Skipper {
             }
             Self::Nullable(order, inner) => {
                 let branch = buf.read_vlq()?;
+                if branch != 0 && branch != 2 {
+                    return Err(invalid_nullable_branch(branch));
+                }
                 let is_not_null = match *order {
                     Nullability::NullFirst => branch != 0,
                     Nullability::NullSecond => branch == 0,
@@ -2849,11 +2864,16 @@ impl Skipper {
 mod tests {
     use super::*;
     use crate::codec::AvroFieldBuilder;
+    use crate::schema::Array as AvroArray;
     use crate::schema::{Attributes, ComplexType, Field, PrimitiveType, Record, Schema, TypeName};
+    use arrow_array::Array;
+    #[cfg(feature = "avro_custom_types")]
+    use arrow_array::RunArray;
     use arrow_array::cast::AsArray;
     use indexmap::IndexMap;
     use rstest::rstest;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn encode_avro_int(value: i32) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -2952,17 +2972,6 @@ mod tests {
 
     fn make_avro_dt(codec: Codec, nullability: Option<Nullability>) -> AvroDataType {
         AvroDataType::new(codec, HashMap::new(), nullability)
-    }
-
-    #[cfg(feature = "avro_custom_types")]
-    fn encode_vlq_u64(mut x: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(10);
-        while x >= 0x80 {
-            out.push((x as u8) | 0x80);
-            x >>= 7;
-        }
-        out.push(x as u8);
-        out
     }
 
     #[test]
@@ -3646,12 +3655,11 @@ mod tests {
 
     #[test]
     fn test_array_decoding_writer_nonunion_items_reader_nullable_items() {
-        use crate::schema::Array;
-        let writer_schema = Schema::Complex(ComplexType::Array(Array {
+        let writer_schema = Schema::Complex(ComplexType::Array(AvroArray {
             items: Box::new(Schema::TypeName(TypeName::Primitive(PrimitiveType::Int))),
             attributes: Attributes::default(),
         }));
-        let reader_schema = Schema::Complex(ComplexType::Array(Array {
+        let reader_schema = Schema::Complex(ComplexType::Array(AvroArray {
             items: Box::new(Schema::Union(vec![
                 Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)),
                 Schema::TypeName(TypeName::Primitive(PrimitiveType::Int)),
@@ -4119,6 +4127,26 @@ mod tests {
         let int_array = array.as_any().downcast_ref::<Int32Array>().unwrap();
         assert!(int_array.is_null(0)); // row1 is null
         assert_eq!(int_array.value(1), 42); // row3 value is 42
+    }
+
+    #[test]
+    fn test_nullable_invalid_branch_index_errors() {
+        for nullability in [Nullability::NullFirst, Nullability::NullSecond] {
+            let data_type = make_avro_dt(Codec::Int32, Some(nullability));
+            for branch in [-1, 2] {
+                let mut data = encode_avro_long(branch);
+                data.extend_from_slice(&encode_avro_int(42));
+                let expected = format!("Union branch index {branch} out of range");
+
+                let mut decoder = Decoder::try_new(&data_type).unwrap();
+                let err = decoder.decode(&mut AvroCursor::new(&data)).unwrap_err();
+                assert!(err.to_string().contains(&expected), "{err}");
+
+                let skipper = Skipper::from_avro(&data_type).unwrap();
+                let err = skipper.skip(&mut AvroCursor::new(&data)).unwrap_err();
+                assert!(err.to_string().contains(&expected), "{err}");
+            }
+        }
     }
 
     #[test]
@@ -5396,13 +5424,13 @@ mod tests {
             other => panic!("expected Nullable(NullFirst, Int64), got {other:?}"),
         }
         {
-            let buf = encode_vlq_u64(0);
+            let buf = encode_avro_long(0);
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
             assert_eq!(cursor.position(), 1, "expected to consume only tag=0");
         }
         {
-            let mut buf = encode_vlq_u64(1);
+            let mut buf = encode_avro_long(1);
             buf.extend(encode_avro_long(0));
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
@@ -5425,13 +5453,13 @@ mod tests {
             other => panic!("expected Nullable(NullSecond, Int64), got {other:?}"),
         }
         {
-            let buf = encode_vlq_u64(1);
+            let buf = encode_avro_long(1);
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
             assert_eq!(cursor.position(), 1, "expected to consume only tag=1");
         }
         {
-            let mut buf = encode_vlq_u64(0);
+            let mut buf = encode_avro_long(0);
             buf.extend(encode_avro_long(-1));
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
@@ -5462,8 +5490,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_width16_int32_basic_grouping() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Int32);
         let ree = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 16),
@@ -5494,8 +5520,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_width32_nullable_values_group_nulls() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = AvroDataType::new(
             Codec::Int32,
             Default::default(),
@@ -5520,9 +5544,9 @@ mod tests {
         for item in seq {
             let mut bytes = Vec::new();
             match item {
-                None => bytes.extend_from_slice(&encode_vlq_u64(1)),
+                None => bytes.extend_from_slice(&encode_avro_long(1)),
                 Some(v) => {
-                    bytes.extend_from_slice(&encode_vlq_u64(0));
+                    bytes.extend_from_slice(&encode_avro_long(0));
                     bytes.extend_from_slice(&encode_avro_int(v));
                 }
             }
@@ -5551,7 +5575,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_decode_with_promotion_int_to_double_via_nullable_from_single() {
-        use arrow_array::RunArray;
         let inner_values = Decoder::Float64(Vec::with_capacity(DEFAULT_CAPACITY));
         let ree = Decoder::RunEndEncoded(
             8, /* bytes => Int64 run-ends */
@@ -5587,7 +5610,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_unsupported_run_end_width_errors() {
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Int32);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 3),
@@ -5606,8 +5628,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_empty_input_is_empty_runarray() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Utf8);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 4),
@@ -5628,8 +5648,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_strings_grouping_width32_bits() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Utf8);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 32),

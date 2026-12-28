@@ -7,8 +7,14 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types;
 use arrow_schema::ArrowError;
+#[cfg(feature = "async")]
+use futures::{StreamExt, TryStreamExt};
+#[cfg(feature = "async")]
+use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+#[cfg(feature = "async")]
+use parquet::errors::ParquetError;
 use std::fs::File;
 
 pub fn read_plaintext_footer_file_without_decryption_properties() {
@@ -69,11 +75,6 @@ pub fn read_plaintext_footer_file_without_decryption_properties() {
 
 #[cfg(feature = "async")]
 pub async fn read_plaintext_footer_file_without_decryption_properties_async() {
-    use futures::StreamExt;
-    use futures::TryStreamExt;
-    use parquet::arrow::ParquetRecordBatchStreamBuilder;
-    use parquet::errors::ParquetError;
-
     let test_data = arrow::util::test_util::parquet_test_data();
     let path = format!("{test_data}/encrypt_columns_plaintext_footer.parquet.encrypted");
     let mut file = tokio::fs::File::open(&path).await.unwrap();

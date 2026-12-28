@@ -10,8 +10,12 @@ mod test {
     use std::{fs::File, iter::zip, sync::Arc};
 
     use arrow_array::{ArrayRef, BinaryArray, RecordBatch, create_array};
+    use arrow_array::{DictionaryArray, Int32Array};
     use arrow_schema::{DataType, Field, Schema, SchemaRef, extension::ExtensionType as _};
     use bytes::Bytes;
+    use parquet::arrow::parquet_to_arrow_schema;
+    use parquet::basic::Type as PhysicalType;
+    use parquet::schema::types::Type;
     use parquet::{
         arrow::{
             ArrowSchemaConverter, ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder,
@@ -30,7 +34,9 @@ mod test {
         schema::types::SchemaDescriptor,
     };
     use parquet_geospatial::{WkbEdges, WkbMetadata, WkbType, testing::wkb_point_xy};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
     use serde_json::Value;
+    use std::collections::HashMap;
 
     fn read_metadata(geospatial_test_file: &str) -> (Arc<ParquetMetaData>, SchemaRef) {
         let path = format!(
@@ -311,9 +317,6 @@ mod test {
 
     #[test]
     fn test_write_statistics_arrow_dictionary() {
-        use arrow_array::{DictionaryArray, Int32Array};
-        use rand::{RngExt, SeedableRng, rngs::StdRng};
-
         let mut rng = StdRng::seed_from_u64(42);
         let values = wkb_array_xy((0..50).map(|i| (i % 7 != 3).then_some((i as f64, -i as f64))));
         let keys: Int32Array = (0..2000)
@@ -455,10 +458,6 @@ mod test {
 
     #[test]
     fn test_logical_type_to_field_conversion() {
-        use parquet::arrow::parquet_to_arrow_schema;
-        use parquet::basic::Type as PhysicalType;
-        use parquet::schema::types::{SchemaDescriptor, Type};
-
         // Test cases: (LogicalType, expected metadata JSON)
         let test_cases = [
             // Geometry with default CRS (defaults to OGC:CRS84 per Parquet spec)
@@ -560,8 +559,6 @@ mod test {
 
     #[test]
     fn test_field_to_logical_type_conversion() {
-        use std::collections::HashMap;
-
         // Test cases: (extension metadata JSON, expected LogicalType)
         let test_cases = [
             // Geometry with no CRS should be GEOMETRY(srid:0)

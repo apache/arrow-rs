@@ -56,6 +56,7 @@ impl TryFrom<String> for SerializedFileReader<File> {
     }
 }
 
+#[expect(clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for SerializedFileReader<File> {
     type Error = ParquetError;
 

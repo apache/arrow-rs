@@ -473,6 +473,16 @@ fn read_column_metadata(
         if field_ident.field_type == FieldType::Stop {
             break;
         }
+        // A field whose wire type differs from the one in parquet.thrift was
+        // written for another purpose (e.g. by an old fork reusing the id) and
+        // is skipped, as generated Thrift readers do.
+        if let Some(expected) = column_metadata_field_type(field_ident.id)
+            && expected != field_ident.field_type
+        {
+            prot.skip(field_ident.field_type)?;
+            last_field_id = field_ident.id;
+            continue;
+        }
         match field_ident.id {
             // 1: type is never used, we can use the column descriptor
             1 => {
@@ -510,7 +520,11 @@ fn read_column_metadata(
                 column.index_page_offset = Some(i64::read_thrift(&mut *prot)?);
             }
             11 => {
-                column.dictionary_page_offset = Some(i64::read_thrift(&mut *prot)?);
+                // Offset 0 holds the file's magic bytes, so it can't be a page.
+                // Some writers set it anyway (ARROW-5322, a chunk with no
+                // dictionary page); treat it as unset.
+                let offset = i64::read_thrift(&mut *prot)?;
+                column.dictionary_page_offset = (offset != 0).then_some(offset);
             }
             12 if !skip_col_stats => {
                 column.statistics =
@@ -552,6 +566,17 @@ fn read_column_metadata(
     }
 
     Ok(seen_mask)
+}
+
+/// Wire type of each `ColumnMetaData` field in parquet.thrift.
+fn column_metadata_field_type(id: i16) -> Option<FieldType> {
+    match id {
+        1 | 4 | 15 => Some(FieldType::I32),
+        2 | 3 | 8 | 13 => Some(FieldType::List),
+        5 | 6 | 7 | 9 | 10 | 11 | 14 => Some(FieldType::I64),
+        12 | 16 | 17 => Some(FieldType::Struct),
+        _ => None,
+    }
 }
 
 // using ThriftSliceInputProtocol rather than ThriftCompactInputProtocol trait because
@@ -1756,16 +1781,22 @@ write_thrift_field!(RustBoundingBox, FieldType::Struct);
 pub(crate) mod tests {
     use crate::basic::{Encoding, PageType, Type as PhysicalType};
     use crate::errors::Result;
+    use crate::file::metadata::thrift::parquet_metadata_from_bytes;
     use crate::file::metadata::thrift::{
         BoundingBox, DataPageHeaderV2, DictionaryPageHeader, PageHeader, SchemaElement,
         write_schema,
     };
-    use crate::file::metadata::{ColumnChunkMetaData, ParquetMetaDataOptions, RowGroupMetaData};
+    use crate::file::metadata::{
+        ColumnChunkMetaData, FileMetaData, ParquetMetaData, ParquetMetaDataOptions,
+        ParquetMetaDataReader, ParquetMetaDataWriter, RowGroupMetaData,
+    };
     use crate::parquet_thrift::tests::test_roundtrip;
     use crate::parquet_thrift::{
         ElementType, ThriftCompactOutputProtocol, ThriftSliceInputProtocol, WriteThrift,
         read_thrift_vec,
     };
+    use crate::parquet_thrift::{FieldType, WriteThriftField};
+    use crate::schema::types::Type as SchemaType;
     use crate::schema::types::{
         ColumnDescriptor, ColumnPath, SchemaDescriptor, TypePtr, num_nodes,
         parquet_schema_from_array,
@@ -2029,10 +2060,6 @@ pub(crate) mod tests {
     /// per-row-group ordinals through thrift encode → decode, returning the
     /// decoded ordinals. Exercises `ensure_row_group_ordinals`.
     fn roundtrip_rg_ordinals(ordinals: &[Option<i32>]) -> Vec<Option<i32>> {
-        use crate::file::metadata::ParquetMetaDataWriter;
-        use crate::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataReader};
-        use crate::schema::types::Type as SchemaType;
-
         let field = SchemaType::primitive_type_builder("c", PhysicalType::INT32)
             .build()
             .unwrap();
@@ -2136,10 +2163,6 @@ pub(crate) mod tests {
     /// Test row group on-wire size validation.
     #[test]
     fn row_group_count_exceeding_remaining_input_is_rejected() {
-        use crate::file::metadata::thrift::parquet_metadata_from_bytes;
-        use crate::parquet_thrift::{FieldType, WriteThriftField};
-        use crate::schema::types::Type as SchemaType;
-
         // Minimal valid schema: a group with one INT32 column.
         let field = SchemaType::primitive_type_builder("c", PhysicalType::INT32)
             .build()

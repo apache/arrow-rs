@@ -425,6 +425,7 @@ impl From<BooleanBufferBuilder> for NullBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::prelude::*;
 
     #[test]
     fn test_boolean_buffer_builder_write_bytes() {
@@ -562,8 +563,6 @@ mod tests {
 
     #[test]
     fn test_bool_buffer_fuzz() {
-        use rand::prelude::*;
-
         let mut buffer = BooleanBufferBuilder::new(12);
         let mut all_bools = vec![];
         let mut rng = rand::rng();
