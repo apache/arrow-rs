@@ -38,7 +38,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: $/.github/actions/setup-builder
       - name: Install cargo-semver-checks
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347  # v2.90.17
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02  # v2.91.1
         with:
           tool: cargo-semver-checks
       - name: Compare public APIs with the target commit

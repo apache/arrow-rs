@@ -34,7 +34,7 @@ type Result<T = (), E = Error> = std::result::Result<T, E>;
 
 /// Run a scenario that tests integration testing.
 pub async fn scenario_setup(port: u16) -> Result {
-    let addr = super::listen_on(port).await?;
+    let (incoming, addr) = super::listen_on(port).await?;
     let resolved_port = addr.port();
 
     let service = FlightServiceImpl {
@@ -46,7 +46,9 @@ pub async fn scenario_setup(port: u16) -> Result {
     };
     let svc = FlightServiceServer::new(service);
 
-    let server = Server::builder().add_service(svc).serve(addr);
+    let server = Server::builder()
+        .add_service(svc)
+        .serve_with_incoming(incoming);
 
     // NOTE: Log output used in tests to signal server is ready
     println!("Server listening on localhost:{}", addr.port());

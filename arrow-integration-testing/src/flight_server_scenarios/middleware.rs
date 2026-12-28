@@ -24,9 +24,11 @@ type Result<T = (), E = Error> = std::result::Result<T, E>;
 pub async fn scenario_setup(port: u16) -> Result {
     let service = MiddlewareScenarioImpl {};
     let svc = FlightServiceServer::new(service);
-    let addr = super::listen_on(port).await?;
+    let (incoming, addr) = super::listen_on(port).await?;
 
-    let server = Server::builder().add_service(svc).serve(addr);
+    let server = Server::builder()
+        .add_service(svc)
+        .serve_with_incoming(incoming);
 
     // NOTE: Log output used in tests to signal server is ready
     println!("Server listening on localhost:{}", addr.port());

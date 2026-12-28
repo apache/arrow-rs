@@ -36,7 +36,7 @@ arrow-data = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { version = "0.10.3", optional = true }
 # Timezones are built from jiff-tzdb, so jiff's own tzdb features are not needed
-jiff = { version = "1.0", default-features = false, features = ["std", "tz-fat", "perf-inline"], optional = true }
+jiff = { workspace = true, features = ["std", "tz-fat", "perf-inline"], optional = true }
 jiff-tzdb = { version = "1.0", optional = true }
 futures = { version = "0.3", optional = true }
 num-complex = { version = "0.4.6", default-features = false, features = ["std"] }

@@ -21,6 +21,10 @@ fn test_parse_timezone() {
             "2023-01-01T12:05:06.345+00:00",
         ),
         (
+            "2023-01-01 04:05:06.789 +07:30:00",
+            "2022-12-31T20:35:06.789+00:00",
+        ),
+        (
             "2023-01-01 04:05:06.789 -08",
             "2023-01-01T12:05:06.789+00:00",
         ),
@@ -54,16 +58,10 @@ fn test_parse_timezone() {
 
 #[test]
 fn test_parse_timezone_invalid() {
-    let cases = [
-        (
-            "2015-01-20T17:35:20-24:00",
-            "Parser error: Invalid timezone \"-24:00\": failed to parse timezone",
-        ),
-        (
-            "2023-01-01 04:05:06.789 +07:30:00",
-            "Parser error: Invalid timezone \"+07:30:00\": failed to parse timezone",
-        ),
-    ];
+    let cases = [(
+        "2015-01-20T17:35:20-24:00",
+        "Parser error: Invalid timezone \"-24:00\": failed to parse timezone",
+    )];
 
     for (s, expected) in cases {
         let actual = string_to_datetime(&Utc, s).unwrap_err().to_string();
