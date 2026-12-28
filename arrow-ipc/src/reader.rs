@@ -2097,7 +2097,7 @@ mod tests {
             DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int32, false)), 3);
 
         let union_fields = UnionFields::from_fields(vec![
-            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Int32, true),
             Field::new("b", DataType::Float64, true),
         ]);
 
