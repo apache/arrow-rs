@@ -264,6 +264,44 @@ impl Iterator for BitSliceIterator<'_> {
             }
         }
     }
+
+    #[inline]
+    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        if self.len == 0 {
+            return accum;
+        }
+
+        loop {
+            while self.current_chunk == 0 {
+                let Some(chunk) = self.iter.next() else {
+                    return accum;
+                };
+                self.current_chunk = chunk;
+                self.current_offset += 64;
+            }
+
+            let start_bit = self.current_chunk.trailing_zeros();
+            let start = (self.current_offset + start_bit as i64) as usize;
+            self.current_chunk |= (1u64 << start_bit) - 1;
+
+            while self.current_chunk == u64::MAX {
+                let Some(chunk) = self.iter.next() else {
+                    return f(accum, (start, self.len));
+                };
+                self.current_chunk = chunk;
+                self.current_offset += 64;
+            }
+
+            let end_bit = self.current_chunk.trailing_ones();
+            self.current_chunk &= !((1u64 << end_bit) - 1);
+            let end = (self.current_offset + end_bit as i64) as usize;
+            accum = f(accum, (start, end));
+        }
+    }
 }
 
 /// An iterator of `usize` whose index in a provided bitmask is true
@@ -309,6 +347,29 @@ impl Iterator for BitIndexIterator<'_> {
 
             self.current_chunk = self.iter.next()?;
             self.chunk_offset += 64;
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        loop {
+            let mut chunk = self.current_chunk;
+            while chunk != 0 {
+                let bit_pos = chunk.trailing_zeros();
+                chunk &= chunk - 1;
+                accum = f(accum, (self.chunk_offset + bit_pos as i64) as usize);
+            }
+            match self.iter.next() {
+                Some(next) => {
+                    self.current_chunk = next;
+                    self.chunk_offset += 64;
+                }
+                None => return accum,
+            }
         }
     }
 }
@@ -362,6 +423,29 @@ impl Iterator for BitIndexU32Iterator<'_> {
             // Move offset forward by 64 bits
             self.chunk_offset += 64;
             self.curr = next_chunk;
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        loop {
+            let mut curr = self.curr;
+            while curr != 0 {
+                let tz = curr.trailing_zeros();
+                curr &= curr - 1;
+                accum = f(accum, (self.chunk_offset + tz as i64) as u32);
+            }
+            match self.iter.next() {
+                Some(next_chunk) => {
+                    self.chunk_offset += 64;
+                    self.curr = next_chunk;
+                }
+                None => return accum,
+            }
         }
     }
 }
@@ -1324,5 +1408,59 @@ mod tests {
     #[should_panic(expected = "offset + len out of bounds")]
     fn test_set_bit_counter_new_buffer_too_short() {
         SetBitCounter::new(&[0xFF], 3, 6);
+    }
+
+    #[test]
+    fn test_bit_iterators_fold_matches_next() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let cases: Vec<(Vec<u8>, usize, usize)> = vec![
+            (vec![], 0, 0),
+            (vec![0xFF; 16], 0, 0),
+            (vec![0x00; 32], 0, 200),
+            (vec![0xFF; 32], 0, 200),
+            (vec![0xFF; 32], 7, 193),
+            (vec![0xAA; 32], 3, 180),
+            ((0..32).map(|_| rng.random::<u8>()).collect(), 5, 211),
+        ];
+
+        for (buf, offset, len) in &cases {
+            for skip in [0, 1, 3] {
+                let mut slice_next = BitSliceIterator::new(buf, *offset, *len);
+                let mut slice_fold = BitSliceIterator::new(buf, *offset, *len);
+                for _ in 0..skip {
+                    assert_eq!(slice_next.next(), slice_fold.next());
+                }
+                let expected: Vec<_> = std::iter::from_fn(|| slice_next.next()).collect();
+                let actual = slice_fold.fold(Vec::new(), |mut acc, item| {
+                    acc.push(item);
+                    acc
+                });
+                assert_eq!(actual, expected);
+
+                let mut idx_next = BitIndexIterator::new(buf, *offset, *len);
+                let mut idx_fold = BitIndexIterator::new(buf, *offset, *len);
+                for _ in 0..skip {
+                    assert_eq!(idx_next.next(), idx_fold.next());
+                }
+                let expected: Vec<_> = std::iter::from_fn(|| idx_next.next()).collect();
+                let actual = idx_fold.fold(Vec::new(), |mut acc, item| {
+                    acc.push(item);
+                    acc
+                });
+                assert_eq!(actual, expected);
+
+                let mut idx32_next = BitIndexU32Iterator::new(buf, *offset, *len);
+                let mut idx32_fold = BitIndexU32Iterator::new(buf, *offset, *len);
+                for _ in 0..skip {
+                    assert_eq!(idx32_next.next(), idx32_fold.next());
+                }
+                let expected: Vec<_> = std::iter::from_fn(|| idx32_next.next()).collect();
+                let actual = idx32_fold.fold(Vec::new(), |mut acc, item| {
+                    acc.push(item);
+                    acc
+                });
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }
