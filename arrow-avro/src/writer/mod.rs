@@ -789,8 +789,6 @@ mod tests {
     use arrow::util::pretty::pretty_format_batches;
     #[cfg(not(feature = "avro_custom_types"))]
     use arrow_array::Float32Array;
-    #[cfg(feature = "avro_custom_types")]
-    use arrow_array::RunArray;
     use arrow_array::builder::{Int32Builder, ListBuilder};
     use arrow_array::cast::AsArray;
     #[cfg(feature = "avro_custom_types")]
@@ -802,13 +800,13 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
         Decimal128Array, Float16Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, PrimitiveArray,
-        RecordBatch, StringArray, StructArray, Time32MillisecondArray, Time32SecondArray,
-        Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array, UnionArray,
+        IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeListArray,
+        ListArray, MapArray, PrimitiveArray, RecordBatch, RunArray, StringArray, StructArray,
+        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array, UnionArray,
     };
-    use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer};
+    use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer, OffsetBuffer};
     #[cfg(not(feature = "avro_custom_types"))]
     use arrow_schema::{DataType, Field, Schema};
     #[cfg(feature = "avro_custom_types")]
@@ -2403,7 +2401,6 @@ mod tests {
     #[test]
     fn test_run_end_encoded_nullable_struct_child_roundtrip_writer_feature_off()
     -> Result<(), AvroError> {
-        use arrow_schema::{DataType, Field, Fields, Schema};
         let run_ends = Int32Array::from(vec![2, 3, 5]);
         let run_values = StringArray::from(vec![Some("a"), None, Some("c")]);
         let ree = arrow_array::RunArray::<Int32Type>::try_new(&run_ends, &run_values)?;
@@ -2418,12 +2415,52 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "avro_custom_types"))]
+    #[test]
+    fn test_run_end_encoded_list_items_revisited_roundtrip_writer_feature_off()
+    -> Result<(), AvroError> {
+        let items = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 2, 3, 4]),
+            &Int32Array::from(vec![10, 20, 10, 20]),
+        )?;
+        let lists = ListArray::new(
+            Arc::new(Field::new("item", items.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([0, 2, 2]),
+            Arc::new(items),
+            None,
+        );
+        // Sliced inside a nullable struct: the null row is skipped, so the
+        // rows after it visit physical lists 2, 2 and item indices 2, 3, 2, 3.
+        let sliced =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 3, 5]), &lists)?.slice(1, 4);
+        let fields = Fields::from(vec![Field::new("r", sliced.data_type().clone(), false)]);
+        let nested = StructArray::new(
+            fields,
+            vec![Arc::new(sliced) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        // Unsliced, one outer run repeating the same list twice.
+        let repeated = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 3, 4]), &lists)?;
+        let batch = RecordBatch::try_from_iter([
+            ("s", Arc::new(nested) as ArrayRef),
+            ("r", Arc::new(repeated) as ArrayRef),
+        ])?;
+        let out = roundtrip_ocf(&batch)?;
+        let expected_list = Int32Array::from(vec![10, 20]);
+        let sliced_out = out.column(0).as_struct().column(0).as_list::<i32>();
+        let repeated_out = out.column(1).as_list::<i32>();
+        for list in [
+            sliced_out.value(2),
+            sliced_out.value(3),
+            repeated_out.value(2),
+        ] {
+            assert_eq!(list.as_primitive::<Int32Type>(), &expected_list);
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_sliced_list_and_map_values_roundtrip_writer() -> Result<(), AvroError> {
-        use arrow::util::display::array_value_to_string;
-        use arrow_array::{LargeListArray, ListArray, MapArray};
-        use arrow_buffer::OffsetBuffer;
-        use arrow_schema::Fields;
         let run_ends = Int32Array::from(vec![2, 3, 6, 8]);
         let run_values = StringArray::from(vec!["x", "y", "z", "w"]);
         let ree: ArrayRef = Arc::new(arrow_array::RunArray::<Int32Type>::try_new(
@@ -2471,14 +2508,13 @@ mod tests {
                 ("m", Arc::new(map) as ArrayRef),
             ])?;
             let out = roundtrip_ocf(&batch)?;
-            for (input, output) in batch.columns().iter().zip(out.columns()) {
-                for row in 0..batch.num_rows() {
-                    assert_eq!(
-                        array_value_to_string(output, row)?,
-                        array_value_to_string(input, row)?
-                    );
-                }
-            }
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(out.columns())
+                .map(|(input, output)| arrow::compute::cast(input, output.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(out, RecordBatch::try_new(out.schema(), columns)?);
         }
         Ok(())
     }
