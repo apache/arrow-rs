@@ -13,6 +13,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use std::sync::Arc;
 
 use arrow::array::*;
+use arrow::buffer::NullBuffer;
 use arrow::compute::{CastOptions, cast, cast_with_options};
 use arrow::datatypes::*;
 use arrow::util::bench_util::*;
@@ -124,6 +125,38 @@ macro_rules! build_array_with_samples {
         }
         Arc::new($builder.finish())
     }};
+}
+
+/// `valid_overflow` is the share of valid values that `Int32` can't hold.
+/// `null_overflow` puts such a value in every null slot.
+fn build_int64_array_for_cast_to_int32(
+    size: usize,
+    null_density: f64,
+    valid_overflow: f64,
+    null_overflow: bool,
+) -> ArrayRef {
+    let mut rng = seedable_rng();
+    let (values, valid): (Vec<i64>, Vec<bool>) = (0..size)
+        .map(|_| {
+            let valid = !rng.random_bool(null_density);
+            let overflow = if valid {
+                rng.random_bool(valid_overflow)
+            } else {
+                null_overflow
+            };
+            (
+                if overflow {
+                    i64::MAX
+                } else {
+                    rng.random_range(0..100)
+                },
+                valid,
+            )
+        })
+        .unzip();
+    let nulls = NullBuffer::from(valid);
+    let nulls = (nulls.null_count() > 0).then_some(nulls);
+    Arc::new(Int64Array::new(values.into(), nulls))
 }
 
 fn build_float64_array_invalid_items(size: usize, null_density: f32) -> ArrayRef {
@@ -804,6 +837,73 @@ fn add_benchmark(c: &mut Criterion) {
             });
         }
     };
+
+    // Integer casts that can fail, from 8:1 to 1:8 in source to target width.
+    macro_rules! small_integers {
+        ($t:ty) => {
+            Arc::new(create_primitive_array_range::<$t>(ROWS, 0.0, 0..100))
+        };
+    }
+    let pairs: [(ArrayRef, DataType); 13] = [
+        (small_integers!(Int64Type), DataType::Int8),
+        (small_integers!(Int64Type), DataType::Int16),
+        (small_integers!(Int64Type), DataType::Int32),
+        (small_integers!(Int64Type), DataType::UInt64),
+        (small_integers!(UInt64Type), DataType::Int32),
+        (small_integers!(Int32Type), DataType::Int8),
+        (small_integers!(Int32Type), DataType::Int16),
+        (small_integers!(Int32Type), DataType::UInt32),
+        (small_integers!(Int16Type), DataType::Int8),
+        (small_integers!(Int8Type), DataType::UInt16),
+        (small_integers!(Int8Type), DataType::UInt32),
+        (small_integers!(Int8Type), DataType::UInt64),
+        (small_integers!(UInt8Type), DataType::Int8),
+    ];
+    for (input, target) in pairs {
+        let name = format!("cast {} to {target} 8192 fits", input.data_type()).to_lowercase();
+        bench(&name, input, target, &[true, false]);
+    }
+    for (name, null_density, valid_overflow, null_overflow) in [
+        ("fits 10% nulls", 0.1, 0.0, false),
+        ("fits 99% nulls", 0.99, 0.0, false),
+        ("null slot overflow", 0.1, 0.0, true),
+        ("1% overflow", 0.0, 0.01, false),
+        ("all null", 1.0, 0.0, false),
+    ] {
+        let input =
+            build_int64_array_for_cast_to_int32(ROWS, null_density, valid_overflow, null_overflow);
+        // A strict cast of a valid value that overflows fails.
+        let modes: &[bool] = if valid_overflow > 0.0 {
+            &[true]
+        } else {
+            &[true, false]
+        };
+        bench(
+            &format!("cast int64 to int32 8192 {name}"),
+            input,
+            DataType::Int32,
+            modes,
+        );
+    }
+    // The existing kernels visit only the valid slots, so they catch up as nulls
+    // increase, at a rate that depends on the width of the types.
+    for percent in [50, 60, 70, 80, 90] {
+        let nulls = percent as f32 / 100.0;
+        let int64 = |rows| create_primitive_array_range::<Int64Type>(rows, nulls, 0..100);
+        let int32 = create_primitive_array_range::<Int32Type>(ROWS, nulls, 0..100);
+        let casts: [(ArrayRef, DataType); 4] = [
+            (Arc::new(int64(1024)), DataType::Int32),
+            (Arc::new(int64(ROWS)), DataType::Int32),
+            (Arc::new(int64(ROWS)), DataType::Int16),
+            (Arc::new(int32), DataType::Int16),
+        ];
+        for (input, target) in casts {
+            let (from, rows) = (input.data_type(), input.len());
+            let name =
+                format!("cast {from} to {target} {rows} fits {percent}% nulls").to_lowercase();
+            bench(&name, input, target, &[true, false]);
+        }
+    }
 
     // Choose fixtures for distinct conversion paths, rather than every type pair.
     let int32: ArrayRef = Arc::new(create_primitive_array_range::<Int32Type>(
