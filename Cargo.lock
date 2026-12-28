@@ -607,6 +607,7 @@ dependencies = [
  "num-traits",
  "regex",
  "regex-syntax",
+ "rstest",
 ]
 
 [[package]]
