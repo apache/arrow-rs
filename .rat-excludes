@@ -1,3 +1,31 @@
-# TODO: fill this in
-# example: https://github.com/apache/superset/blob/master/.rat-excludes
-# documentation: https://releases.apache.org/docs/license-checks
+# Documentation: https://releases.apache.org/docs/license-checks
+# Any changes to this file should also change licenserc.toml
+# (This file is for RAT in ATR; licenserc.toml is for hawkeye during CI)
+# RAT already excludes LICENSE & NOTICE files
+.rat-excludes
+**/.gitignore
+.gitattributes
+.gitmodules
+.gitmodules-commits
+**/Cargo.lock
+arrow-avro/test/data/*.avro
+arrow-avro/test/data/*.avro.gz
+arrow-csv/test/data/**/*.csv
+arrow-json/test/data/*.json
+arrow-json/test/data/*.json.gz
+arrow-integration-test/data/*.json
+parquet/tests/arrow_reader/*.bin
+parquet/tests/arrow_reader/*.parquet
+parquet/src/bin/parquet-fromcsv-help.txt
+arrow-flight/examples/data/*.pem
+arrow-flight/examples/data/*.key
+format/Flight.proto
+format/FlightSql.proto
+format/README.rst
+arrow-flight/src/arrow.flight.protocol.rs
+arrow-flight/src/sql/arrow.flight.protocol.sql.rs
+arrow-flight/src/flight_descriptor.bin
+.github/pull_request_template.md
+.github/ISSUE_TEMPLATE/bug_report.yml
+.github/ISSUE_TEMPLATE/config.yml
+.github/ISSUE_TEMPLATE/feature_request.yml

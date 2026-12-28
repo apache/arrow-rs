@@ -577,7 +577,7 @@ mod tests_to_then_from_ffi {
     use std::mem::ManuallyDrop;
 
     use arrow_buffer::{ArrowNativeType, NullBuffer};
-    use arrow_schema::Field;
+    use arrow_schema::{Field, UnionFields};
 
     use crate::builder::UnionBuilder;
     use crate::cast::AsArray;
@@ -1329,6 +1329,21 @@ mod tests_to_then_from_ffi {
     }
 
     #[test]
+    fn test_union_without_fields_round_trip() -> Result<()> {
+        for (mode, format) in [(UnionMode::Sparse, "+us:"), (UnionMode::Dense, "+ud:")] {
+            let data_type = DataType::Union(UnionFields::empty(), mode);
+            let union = new_empty_array(&data_type);
+            let (array, schema) = to_ffi(&union.to_data())?;
+            assert_eq!(schema.format(), format);
+
+            let data = unsafe { from_ffi(array, &schema) }?;
+            assert_eq!(data.data_type(), &data_type);
+            assert!(data.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_run_array() -> Result<()> {
         let value_data =
             PrimitiveArray::<Int8Type>::from_iter_values([10_i8, 11, 12, 13, 14, 15, 16, 17]);
@@ -1413,7 +1428,10 @@ mod tests_from_ffi {
 
     use super::Result;
 
+    #[cfg(not(feature = "force_validate"))]
+    use super::ImportedArrowArray;
     use crate::builder::GenericByteViewBuilder;
+    use crate::builder::{Int32Builder, LargeListBuilder, ListBuilder, MapBuilder, StringBuilder};
     use crate::types::{BinaryViewType, ByteViewType, Int32Type, StringViewType};
     use crate::{
         ArrayRef, GenericByteViewArray, ListArray,
@@ -1425,6 +1443,8 @@ mod tests_from_ffi {
         ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi, to_ffi},
         make_array,
     };
+    #[cfg(not(feature = "force_validate"))]
+    use arrow_buffer::{MutableBuffer, OffsetBuffer};
 
     fn test_round_trip(expected: &ArrayData) -> Result<()> {
         // here we export the array
@@ -1679,9 +1699,6 @@ mod tests_from_ffi {
     #[test]
     #[cfg(not(feature = "force_validate"))]
     fn test_empty_string_with_non_zero_offset() -> Result<()> {
-        use super::ImportedArrowArray;
-        use arrow_buffer::{MutableBuffer, OffsetBuffer};
-
         // Simulate an empty string array with a non-zero offset from a producer
         let data: Buffer = MutableBuffer::new(0).into();
         let offsets = OffsetBuffer::new(vec![123].into());
@@ -1902,10 +1919,6 @@ mod tests_from_ffi {
     /// own length, so the lone offset of an empty slice stays within it.
     #[test]
     fn test_empty_slice_of_lists() -> Result<()> {
-        use crate::builder::{
-            Int32Builder, LargeListBuilder, ListBuilder, MapBuilder, StringBuilder,
-        };
-
         let mut list = ListBuilder::new(Int32Builder::new());
         list.append_value([Some(1), Some(2)]);
         list.append_value([Some(3)]);

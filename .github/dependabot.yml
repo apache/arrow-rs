@@ -47,18 +47,6 @@ updates:
           - "github/codeql-action/*"
     cooldown:
       default-days: 7
-  - package-ecosystem: "docker"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 10
-    labels: [dependencies, development-process]
-    groups:
-      all:
-        patterns:
-          - "*"
-    cooldown:
-      default-days: 7
   - package-ecosystem: "rust-toolchain"
     directory: "/"
     schedule:

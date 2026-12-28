@@ -49,6 +49,8 @@ struct ACompleteRecord<'a> {
     pub borrowed_byte_vec: &'a [u8],
     pub borrowed_maybe_byte_vec: &'a Option<Vec<u8>>,
     pub borrowed_maybe_borrowed_byte_vec: &'a Option<&'a [u8]>,
+    pub jiff_date: jiff::civil::Date,
+    pub maybe_jiff_date: Option<jiff::civil::Date>,
 }
 
 #[derive(PartialEq, ParquetRecordWriter, ParquetRecordReader, Debug)]
@@ -65,6 +67,7 @@ struct APartiallyCompleteRecord {
     pub date: chrono::NaiveDate,
     pub uuid: uuid::Uuid,
     pub byte_vec: Vec<u8>,
+    pub jiff_date: jiff::civil::Date,
 }
 
 // This struct has OPTIONAL columns
@@ -84,6 +87,7 @@ struct APartiallyOptionalRecord {
     pub date: chrono::NaiveDate,
     pub uuid: uuid::Uuid,
     pub byte_vec: Vec<u8>,
+    pub jiff_date: jiff::civil::Date,
 }
 
 // This struct removes several fields from the "APartiallyCompleteRecord",
@@ -118,11 +122,13 @@ mod tests {
     use chrono::SubsecRound;
     use std::{env, fs, io::Write, sync::Arc};
 
+    use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
     use parquet::{
         file::writer::SerializedFileWriter,
         record::{RecordReader, RecordWriter},
         schema::parser::parse_message_type,
     };
+    use parquet_derive::{ParquetRecordReader, ParquetRecordWriter};
 
     #[test]
     fn test_parquet_derive_hello() {
@@ -160,6 +166,8 @@ mod tests {
             REQUIRED BINARY          borrowed_byte_vec;
             OPTIONAL BINARY          borrowed_maybe_byte_vec;
             OPTIONAL BINARY          borrowed_maybe_borrowed_byte_vec;
+            REQUIRED INT32           jiff_date (DATE);
+            OPTIONAL INT32           maybe_jiff_date (DATE);
         }";
 
         let schema = Arc::new(parse_message_type(schema_str).unwrap());
@@ -173,6 +181,8 @@ mod tests {
         let borrowed_byte_vec = vec![0x68, 0x69, 0x70];
         let borrowed_maybe_byte_vec = Some(vec![0x71, 0x72]);
         let borrowed_maybe_borrowed_byte_vec = Some(&borrowed_byte_vec[..]);
+        let jiff_date = jiff::civil::date(2026, 12, 24);
+        let maybe_jiff_date = Some(jiff_date);
 
         let drs: Vec<ACompleteRecord> = vec![ACompleteRecord {
             a_bool: true,
@@ -204,6 +214,8 @@ mod tests {
             borrowed_byte_vec: &borrowed_byte_vec,
             borrowed_maybe_byte_vec: &borrowed_maybe_byte_vec,
             borrowed_maybe_borrowed_byte_vec: &borrowed_maybe_borrowed_byte_vec,
+            jiff_date,
+            maybe_jiff_date,
         }];
 
         let generated_schema = drs.as_slice().schema().unwrap();
@@ -222,6 +234,7 @@ mod tests {
     #[test]
     fn test_parquet_derive_read_write_combined() {
         let file = get_temp_file("test_parquet_derive_combined", &[]);
+        let jiff_date = jiff::civil::date(2026, 12, 24);
 
         let mut drs: Vec<APartiallyCompleteRecord> = vec![APartiallyCompleteRecord {
             bool: true,
@@ -236,11 +249,10 @@ mod tests {
             date: chrono::naive::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap(),
             uuid: uuid::Uuid::new_v4(),
             byte_vec: vec![0x65, 0x66, 0x67],
+            jiff_date,
         }];
 
         let mut out: Vec<APartiallyCompleteRecord> = Vec::new();
-
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
 
         let generated_schema = drs.as_slice().schema().unwrap();
 
@@ -285,6 +297,7 @@ mod tests {
             date: chrono::naive::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap(),
             uuid: uuid::Uuid::new_v4(),
             byte_vec: vec![0x65, 0x66, 0x67],
+            jiff_date: jiff::civil::date(2026, 12, 24),
         }];
 
         let generated_schema = drs.as_slice().schema().unwrap();
@@ -298,7 +311,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<APartiallyCompleteRecord> = Vec::new();
 
@@ -326,6 +338,7 @@ mod tests {
             date: chrono::naive::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap(),
             uuid: uuid::Uuid::new_v4(),
             byte_vec: vec![0x65, 0x66, 0x67],
+            jiff_date: jiff::civil::date(2026, 12, 24),
         }];
 
         let generated_schema = drs.as_slice().schema().unwrap();
@@ -339,7 +352,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<APrunedRecord> = Vec::new();
 
@@ -388,7 +400,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out: Vec<ARecordWithRawIdentifiers> = Vec::new();
 
@@ -417,7 +428,6 @@ mod tests {
         row_group.close().unwrap();
         writer.close().unwrap();
 
-        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
         let reader = SerializedFileReader::new(file).unwrap();
         let mut out = vec![ARecord { id: 7 }];
         out.read_from_row_group(&mut *reader.get_row_group(0).unwrap(), 1)
@@ -432,8 +442,6 @@ mod tests {
         // a collision with the macro internals of derive ParquetRecordReader
 
         mod aliased_result {
-            use parquet_derive::{ParquetRecordReader, ParquetRecordWriter};
-
             // This is the normal pattern that raised this issue
             // pub type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -441,7 +449,9 @@ mod tests {
             // Used here only to make the harder.
             pub type Result = ();
 
-            #[derive(ParquetRecordReader, ParquetRecordWriter, Debug)]
+            #[derive(
+                parquet_derive::ParquetRecordReader, parquet_derive::ParquetRecordWriter, Debug,
+            )]
             pub struct ARecord {
                 pub bool: bool,
                 pub string: String,
@@ -455,8 +465,7 @@ mod tests {
             }
         }
 
-        use aliased_result::ARecord;
-        let foo = ARecord {
+        let foo = aliased_result::ARecord {
             bool: true,
             string: "test".to_string(),
         };
@@ -483,5 +492,94 @@ mod tests {
             .open(path_buf.as_path());
         assert!(file.is_ok());
         file.unwrap()
+    }
+
+    #[test]
+    fn test_parquet_derive_jiff_date_limits() {
+        #[derive(PartialEq, ParquetRecordWriter, ParquetRecordReader, Debug)]
+        struct AJiffDateRecord {
+            date: jiff::civil::Date,
+        }
+        // Same column as `AJiffDateRecord`, but gives access to the stored value
+        #[derive(PartialEq, ParquetRecordWriter, ParquetRecordReader, Debug)]
+        struct ARawDateRecord {
+            date: i32,
+        }
+        let file = get_temp_file("test_parquet_derive_jiff_date_limits", &[]);
+        let drs = [
+            AJiffDateRecord {
+                date: jiff::civil::Date::MIN,
+            },
+            AJiffDateRecord {
+                date: jiff::civil::Date::MAX,
+            },
+        ];
+
+        let schema = drs.as_slice().schema().unwrap();
+        let mut writer =
+            SerializedFileWriter::new(file.try_clone().unwrap(), schema, Default::default())
+                .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        drs.as_slice().write_to_row_group(&mut row_group).unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let reader = SerializedFileReader::new(file).unwrap();
+
+        // the stored values are the number of days since the unix epoch
+        let mut raw: Vec<ARawDateRecord> = Vec::new();
+        raw.read_from_row_group(&mut *reader.get_row_group(0).unwrap(), 2)
+            .unwrap();
+        assert_eq!(
+            raw,
+            [
+                ARawDateRecord { date: -4_371_587 },
+                ARawDateRecord { date: 2_932_896 },
+            ]
+        );
+
+        let mut out: Vec<AJiffDateRecord> = Vec::new();
+        out.read_from_row_group(&mut *reader.get_row_group(0).unwrap(), 2)
+            .unwrap();
+        assert_eq!(out, drs);
+    }
+
+    #[test]
+    fn test_parquet_derive_jiff_date_out_of_range() {
+        #[derive(PartialEq, ParquetRecordWriter, ParquetRecordReader, Debug)]
+        struct AJiffDateRecord {
+            date: jiff::civil::Date,
+        }
+        // Same column as `AJiffDateRecord`, but gives access to the stored value
+        #[derive(PartialEq, ParquetRecordWriter, ParquetRecordReader, Debug)]
+        struct ARawDateRecord {
+            date: i32,
+        }
+        // one day before `Date::MIN` and one day after `Date::MAX`,
+        // then values which do not even fit in a `jiff::Span`
+        for date in [-4_371_588, 2_932_897, i32::MIN, i32::MAX] {
+            let file = get_temp_file("test_parquet_derive_jiff_date_out_of_range", &[]);
+            let drs = [ARawDateRecord { date }];
+
+            let schema = drs.as_slice().schema().unwrap();
+            let mut writer =
+                SerializedFileWriter::new(file.try_clone().unwrap(), schema, Default::default())
+                    .unwrap();
+            let mut row_group = writer.next_row_group().unwrap();
+            drs.as_slice().write_to_row_group(&mut row_group).unwrap();
+            row_group.close().unwrap();
+            writer.close().unwrap();
+
+            let reader = SerializedFileReader::new(file).unwrap();
+            let mut out: Vec<AJiffDateRecord> = Vec::new();
+            let err = out
+                .read_from_row_group(&mut *reader.get_row_group(0).unwrap(), 1)
+                .unwrap_err();
+
+            assert!(
+                err.to_string().contains("invalid date in column date"),
+                "unexpected error for {date}: {err}"
+            );
+        }
     }
 }

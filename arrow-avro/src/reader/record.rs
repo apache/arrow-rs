@@ -1422,6 +1422,9 @@ impl Decoder {
                     NullablePlan::FromSingle { .. } => true,
                     NullablePlan::ReadTag { nullability, .. } => {
                         let branch = buf.read_vlq()?;
+                        if branch != 0 && branch != 2 {
+                            return Err(invalid_nullable_branch(branch));
+                        }
                         match *nullability {
                             Nullability::NullFirst => branch != 0,
                             Nullability::NullSecond => branch == 0,
@@ -1837,6 +1840,15 @@ impl Decoder {
             Self::Union(u) => u.flush(nulls)?,
         })
     }
+}
+
+/// Error for a nullable union tag other than 0 or 2, the zigzag encodings of branches 0 and 1.
+#[cold]
+fn invalid_nullable_branch(raw: u64) -> AvroError {
+    let idx = (raw >> 1) as i64 ^ -((raw & 1) as i64);
+    AvroError::ParseError(format!(
+        "Union branch index {idx} out of range (2 branches)"
+    ))
 }
 
 /// Runtime plan for decoding reader-side `["null", T]` types.
@@ -2830,6 +2842,9 @@ impl Skipper {
             }
             Self::Nullable(order, inner) => {
                 let branch = buf.read_vlq()?;
+                if branch != 0 && branch != 2 {
+                    return Err(invalid_nullable_branch(branch));
+                }
                 let is_not_null = match *order {
                     Nullability::NullFirst => branch != 0,
                     Nullability::NullSecond => branch == 0,
@@ -2849,10 +2864,16 @@ impl Skipper {
 mod tests {
     use super::*;
     use crate::codec::AvroFieldBuilder;
+    use crate::schema::Array as AvroArray;
     use crate::schema::{Attributes, ComplexType, Field, PrimitiveType, Record, Schema, TypeName};
+    use arrow_array::Array;
+    #[cfg(feature = "avro_custom_types")]
+    use arrow_array::RunArray;
     use arrow_array::cast::AsArray;
     use indexmap::IndexMap;
+    use rstest::rstest;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn encode_avro_int(value: i32) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -2951,17 +2972,6 @@ mod tests {
 
     fn make_avro_dt(codec: Codec, nullability: Option<Nullability>) -> AvroDataType {
         AvroDataType::new(codec, HashMap::new(), nullability)
-    }
-
-    #[cfg(feature = "avro_custom_types")]
-    fn encode_vlq_u64(mut x: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(10);
-        while x >= 0x80 {
-            out.push((x as u8) | 0x80);
-            x >>= 7;
-        }
-        out.push(x as u8);
-        out
     }
 
     #[test]
@@ -3645,12 +3655,11 @@ mod tests {
 
     #[test]
     fn test_array_decoding_writer_nonunion_items_reader_nullable_items() {
-        use crate::schema::Array;
-        let writer_schema = Schema::Complex(ComplexType::Array(Array {
+        let writer_schema = Schema::Complex(ComplexType::Array(AvroArray {
             items: Box::new(Schema::TypeName(TypeName::Primitive(PrimitiveType::Int))),
             attributes: Attributes::default(),
         }));
-        let reader_schema = Schema::Complex(ComplexType::Array(Array {
+        let reader_schema = Schema::Complex(ComplexType::Array(AvroArray {
             items: Box::new(Schema::Union(vec![
                 Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)),
                 Schema::TypeName(TypeName::Primitive(PrimitiveType::Int)),
@@ -3743,77 +3752,52 @@ mod tests {
         assert_eq!(dec.value_as_string(1), "-1.23");
     }
 
-    #[test]
-    fn test_decimal_decoding_fixed32_from_32byte_fixed_storage() {
-        let dt = avro_from_codec(Codec::Decimal(5, Some(2), Some(32)));
-        let mut decoder = Decoder::try_new(&dt).unwrap();
-        let row1 = [
+    #[rstest]
+    #[case::fixed_32_bytes(
+        32,
+        &[
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x30, 0x39,
-        ];
-        let row2 = [
+        ],
+        &[
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
             0xFF, 0xFF, 0xFF, 0x85,
-        ];
-        let mut data = Vec::new();
-        data.extend_from_slice(&row1);
-        data.extend_from_slice(&row2);
-        let mut cursor = AvroCursor::new(&data);
-        decoder.decode(&mut cursor).unwrap();
-        decoder.decode(&mut cursor).unwrap();
-        let arr = decoder.flush(None).unwrap();
-        #[cfg(feature = "small_decimals")]
-        {
-            let dec = arr.as_any().downcast_ref::<Decimal32Array>().unwrap();
-            assert_eq!(dec.len(), 2);
-            assert_eq!(dec.value_as_string(0), "123.45");
-            assert_eq!(dec.value_as_string(1), "-1.23");
-        }
-        #[cfg(not(feature = "small_decimals"))]
-        {
-            let dec = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
-            assert_eq!(dec.len(), 2);
-            assert_eq!(dec.value_as_string(0), "123.45");
-            assert_eq!(dec.value_as_string(1), "-1.23");
-        }
-    }
-
-    #[test]
-    fn test_decimal_decoding_fixed32_from_16byte_fixed_storage() {
-        let dt = avro_from_codec(Codec::Decimal(5, Some(2), Some(16)));
-        let mut decoder = Decoder::try_new(&dt).unwrap();
-        let row1 = [
+        ]
+    )]
+    #[case::fixed_16_bytes(
+        16,
+        &[
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x30, 0x39,
-        ];
-        let row2 = [
+        ],
+        &[
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
             0xFF, 0x85,
-        ];
+        ]
+    )]
+    fn test_decimal_decoding_narrow_from_fixed_storage(
+        #[case] width: usize,
+        #[case] row1: &[u8],
+        #[case] row2: &[u8],
+    ) {
+        let dt = avro_from_codec(Codec::Decimal(5, Some(2), Some(width)));
+        let mut decoder = Decoder::try_new(&dt).unwrap();
         let mut data = Vec::new();
-        data.extend_from_slice(&row1);
-        data.extend_from_slice(&row2);
+        data.extend_from_slice(row1);
+        data.extend_from_slice(row2);
         let mut cursor = AvroCursor::new(&data);
         decoder.decode(&mut cursor).unwrap();
         decoder.decode(&mut cursor).unwrap();
-
         let arr = decoder.flush(None).unwrap();
         #[cfg(feature = "small_decimals")]
-        {
-            let dec = arr.as_any().downcast_ref::<Decimal32Array>().unwrap();
-            assert_eq!(dec.len(), 2);
-            assert_eq!(dec.value_as_string(0), "123.45");
-            assert_eq!(dec.value_as_string(1), "-1.23");
-        }
+        let dec = arr.as_any().downcast_ref::<Decimal32Array>().unwrap();
         #[cfg(not(feature = "small_decimals"))]
-        {
-            let dec = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
-            assert_eq!(dec.len(), 2);
-            assert_eq!(dec.value_as_string(0), "123.45");
-            assert_eq!(dec.value_as_string(1), "-1.23");
-        }
+        let dec = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(dec.len(), 2);
+        assert_eq!(dec.value_as_string(0), "123.45");
+        assert_eq!(dec.value_as_string(1), "-1.23");
     }
 
     #[test]
@@ -4082,89 +4066,31 @@ mod tests {
         assert_eq!(array.len(), 0);
     }
 
-    #[test]
     #[cfg(feature = "avro_custom_types")]
-    fn test_duration_seconds_decoding() {
-        let avro_type = AvroDataType::new(Codec::DurationSeconds, Default::default(), None);
+    #[rstest]
+    #[case::seconds(Codec::DurationSeconds, DurationSecondType {}, [0, -1, 2])]
+    #[case::milliseconds(Codec::DurationMillis, DurationMillisecondType {}, [1, 0, -2])]
+    #[case::microseconds(Codec::DurationMicros, DurationMicrosecondType {}, [5, -6, 7])]
+    #[case::nanoseconds(Codec::DurationNanos, DurationNanosecondType {}, [8, 9, -10])]
+    fn test_duration_decoding<T: ArrowPrimitiveType<Native = i64>>(
+        #[case] codec: Codec,
+        #[case] duration_type: T,
+        #[case] values: [i64; 3],
+    ) {
+        let _ = duration_type;
+        let avro_type = AvroDataType::new(codec, Default::default(), None);
         let mut decoder = Decoder::try_new(&avro_type).unwrap();
         let mut data = Vec::new();
-        // Three values: 0, -1, 2
-        data.extend_from_slice(&encode_avro_long(0));
-        data.extend_from_slice(&encode_avro_long(-1));
-        data.extend_from_slice(&encode_avro_long(2));
-        let mut cursor = AvroCursor::new(&data);
-        decoder.decode(&mut cursor).unwrap();
-        decoder.decode(&mut cursor).unwrap();
-        decoder.decode(&mut cursor).unwrap();
-        let array = decoder.flush(None).unwrap();
-        let dur = array
-            .as_any()
-            .downcast_ref::<DurationSecondArray>()
-            .unwrap();
-        assert_eq!(dur.values(), &[0, -1, 2]);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn test_duration_milliseconds_decoding() {
-        let avro_type = AvroDataType::new(Codec::DurationMillis, Default::default(), None);
-        let mut decoder = Decoder::try_new(&avro_type).unwrap();
-        let mut data = Vec::new();
-        for v in [1i64, 0, -2] {
-            data.extend_from_slice(&encode_avro_long(v));
+        for value in values {
+            data.extend_from_slice(&encode_avro_long(value));
         }
         let mut cursor = AvroCursor::new(&data);
-        for _ in 0..3 {
+        for _ in 0..values.len() {
             decoder.decode(&mut cursor).unwrap();
         }
         let array = decoder.flush(None).unwrap();
-        let dur = array
-            .as_any()
-            .downcast_ref::<DurationMillisecondArray>()
-            .unwrap();
-        assert_eq!(dur.values(), &[1, 0, -2]);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn test_duration_microseconds_decoding() {
-        let avro_type = AvroDataType::new(Codec::DurationMicros, Default::default(), None);
-        let mut decoder = Decoder::try_new(&avro_type).unwrap();
-        let mut data = Vec::new();
-        for v in [5i64, -6, 7] {
-            data.extend_from_slice(&encode_avro_long(v));
-        }
-        let mut cursor = AvroCursor::new(&data);
-        for _ in 0..3 {
-            decoder.decode(&mut cursor).unwrap();
-        }
-        let array = decoder.flush(None).unwrap();
-        let dur = array
-            .as_any()
-            .downcast_ref::<DurationMicrosecondArray>()
-            .unwrap();
-        assert_eq!(dur.values(), &[5, -6, 7]);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn test_duration_nanoseconds_decoding() {
-        let avro_type = AvroDataType::new(Codec::DurationNanos, Default::default(), None);
-        let mut decoder = Decoder::try_new(&avro_type).unwrap();
-        let mut data = Vec::new();
-        for v in [8i64, 9, -10] {
-            data.extend_from_slice(&encode_avro_long(v));
-        }
-        let mut cursor = AvroCursor::new(&data);
-        for _ in 0..3 {
-            decoder.decode(&mut cursor).unwrap();
-        }
-        let array = decoder.flush(None).unwrap();
-        let dur = array
-            .as_any()
-            .downcast_ref::<DurationNanosecondArray>()
-            .unwrap();
-        assert_eq!(dur.values(), &[8, 9, -10]);
+        let dur = array.as_primitive::<T>();
+        assert_eq!(dur.values(), &values);
     }
 
     #[test]
@@ -4201,6 +4127,26 @@ mod tests {
         let int_array = array.as_any().downcast_ref::<Int32Array>().unwrap();
         assert!(int_array.is_null(0)); // row1 is null
         assert_eq!(int_array.value(1), 42); // row3 value is 42
+    }
+
+    #[test]
+    fn test_nullable_invalid_branch_index_errors() {
+        for nullability in [Nullability::NullFirst, Nullability::NullSecond] {
+            let data_type = make_avro_dt(Codec::Int32, Some(nullability));
+            for branch in [-1, 2] {
+                let mut data = encode_avro_long(branch);
+                data.extend_from_slice(&encode_avro_int(42));
+                let expected = format!("Union branch index {branch} out of range");
+
+                let mut decoder = Decoder::try_new(&data_type).unwrap();
+                let err = decoder.decode(&mut AvroCursor::new(&data)).unwrap_err();
+                assert!(err.to_string().contains(&expected), "{err}");
+
+                let skipper = Skipper::from_avro(&data_type).unwrap();
+                let err = skipper.skip(&mut AvroCursor::new(&data)).unwrap_err();
+                assert!(err.to_string().contains(&expected), "{err}");
+            }
+        }
     }
 
     #[test]
@@ -5478,13 +5424,13 @@ mod tests {
             other => panic!("expected Nullable(NullFirst, Int64), got {other:?}"),
         }
         {
-            let buf = encode_vlq_u64(0);
+            let buf = encode_avro_long(0);
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
             assert_eq!(cursor.position(), 1, "expected to consume only tag=0");
         }
         {
-            let mut buf = encode_vlq_u64(1);
+            let mut buf = encode_avro_long(1);
             buf.extend(encode_avro_long(0));
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
@@ -5507,13 +5453,13 @@ mod tests {
             other => panic!("expected Nullable(NullSecond, Int64), got {other:?}"),
         }
         {
-            let buf = encode_vlq_u64(1);
+            let buf = encode_avro_long(1);
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
             assert_eq!(cursor.position(), 1, "expected to consume only tag=1");
         }
         {
-            let mut buf = encode_vlq_u64(0);
+            let mut buf = encode_avro_long(0);
             buf.extend(encode_avro_long(-1));
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
@@ -5544,8 +5490,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_width16_int32_basic_grouping() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Int32);
         let ree = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 16),
@@ -5576,8 +5520,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_width32_nullable_values_group_nulls() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = AvroDataType::new(
             Codec::Int32,
             Default::default(),
@@ -5602,9 +5544,9 @@ mod tests {
         for item in seq {
             let mut bytes = Vec::new();
             match item {
-                None => bytes.extend_from_slice(&encode_vlq_u64(1)),
+                None => bytes.extend_from_slice(&encode_avro_long(1)),
                 Some(v) => {
-                    bytes.extend_from_slice(&encode_vlq_u64(0));
+                    bytes.extend_from_slice(&encode_avro_long(0));
                     bytes.extend_from_slice(&encode_avro_int(v));
                 }
             }
@@ -5633,7 +5575,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_decode_with_promotion_int_to_double_via_nullable_from_single() {
-        use arrow_array::RunArray;
         let inner_values = Decoder::Float64(Vec::with_capacity(DEFAULT_CAPACITY));
         let ree = Decoder::RunEndEncoded(
             8, /* bytes => Int64 run-ends */
@@ -5669,7 +5610,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_unsupported_run_end_width_errors() {
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Int32);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 3),
@@ -5688,8 +5628,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_empty_input_is_empty_runarray() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Utf8);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 4),
@@ -5710,8 +5648,6 @@ mod tests {
     #[cfg(feature = "avro_custom_types")]
     #[test]
     fn test_run_end_encoded_strings_grouping_width32_bits() {
-        use arrow_array::RunArray;
-        use std::sync::Arc;
         let inner = avro_from_codec(Codec::Utf8);
         let dt = AvroDataType::new(
             Codec::RunEndEncoded(Arc::new(inner), 32),
@@ -5758,9 +5694,12 @@ mod tests {
         assert_eq!(a.values(), &[1, 2, 3]);
     }
 
-    #[test]
-    fn test_timestamp_nanos_decoding_offset_zero() {
-        let avro_type = avro_from_codec(Codec::TimestampNanos(Some(Tz::OffsetZero)));
+    #[rstest]
+    #[case::offset_zero(Some(Tz::OffsetZero), Some("+00:00"))]
+    #[case::utc(Some(Tz::Utc), Some("UTC"))]
+    #[case::local(None, None)]
+    fn test_timestamp_nanos_decoding(#[case] timezone: Option<Tz>, #[case] tz_deref: Option<&str>) {
+        let avro_type = avro_from_codec(Codec::TimestampNanos(timezone));
         let mut decoder = Decoder::try_new(&avro_type).expect("create TimestampNanos decoder");
         let mut data = Vec::new();
         for v in [0_i64, 1_i64, -1_i64, 1_234_567_890_i64] {
@@ -5778,61 +5717,9 @@ mod tests {
         assert_eq!(ts.values(), &[0, 1, -1, 1_234_567_890]);
         match ts.data_type() {
             DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, tz) => {
-                assert_eq!(tz.as_deref(), Some("+00:00"));
+                assert_eq!(tz.as_deref(), tz_deref);
             }
-            other => panic!("expected Timestamp(Nanosecond, Some(\"+00:00\")), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_timestamp_nanos_decoding_utc() {
-        let avro_type = avro_from_codec(Codec::TimestampNanos(Some(Tz::Utc)));
-        let mut decoder = Decoder::try_new(&avro_type).expect("create TimestampNanos decoder");
-        let mut data = Vec::new();
-        for v in [0_i64, 1_i64, -1_i64, 1_234_567_890_i64] {
-            data.extend_from_slice(&encode_avro_long(v));
-        }
-        let mut cur = AvroCursor::new(&data);
-        for _ in 0..4 {
-            decoder.decode(&mut cur).expect("decode nanos ts");
-        }
-        let array = decoder.flush(None).expect("flush nanos ts");
-        let ts = array
-            .as_any()
-            .downcast_ref::<TimestampNanosecondArray>()
-            .expect("TimestampNanosecondArray");
-        assert_eq!(ts.values(), &[0, 1, -1, 1_234_567_890]);
-        match ts.data_type() {
-            DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, tz) => {
-                assert_eq!(tz.as_deref(), Some("UTC"));
-            }
-            other => panic!("expected Timestamp(Nanosecond, Some(\"UTC\")), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_timestamp_nanos_decoding_local() {
-        let avro_type = avro_from_codec(Codec::TimestampNanos(None));
-        let mut decoder = Decoder::try_new(&avro_type).expect("create TimestampNanos decoder");
-        let mut data = Vec::new();
-        for v in [10_i64, 20_i64, -30_i64] {
-            data.extend_from_slice(&encode_avro_long(v));
-        }
-        let mut cur = AvroCursor::new(&data);
-        for _ in 0..3 {
-            decoder.decode(&mut cur).expect("decode nanos ts");
-        }
-        let array = decoder.flush(None).expect("flush nanos ts");
-        let ts = array
-            .as_any()
-            .downcast_ref::<TimestampNanosecondArray>()
-            .expect("TimestampNanosecondArray");
-        assert_eq!(ts.values(), &[10, 20, -30]);
-        match ts.data_type() {
-            DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, tz) => {
-                assert_eq!(tz.as_deref(), None);
-            }
-            other => panic!("expected Timestamp(Nanosecond, None), got {other:?}"),
+            other => panic!("expected Timestamp(Nanosecond, {tz_deref:?}), got {other:?}"),
         }
     }
 

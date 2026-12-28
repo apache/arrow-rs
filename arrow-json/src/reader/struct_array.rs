@@ -33,6 +33,7 @@ impl FieldTapePositions {
                 "FieldTapePositions buffer size overflow for rows={row_count} fields={field_count}"
             ))
         })?;
+        super::check_capacity::<u32>(total_len)?;
         self.data.clear();
         self.data.resize(total_len, 0);
         self.row_count = row_count;
@@ -275,4 +276,19 @@ fn build_field_index(fields: &Fields) -> Option<HashMap<String, usize>> {
         }
     }
     Some(map)
+}
+
+#[cfg(all(test, target_pointer_width = "32"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_field_positions_capacity_overflow() {
+        let mut positions = FieldTapePositions::new();
+        positions.resize(2, 3).unwrap();
+        positions.set(0, 0, 42);
+        assert!(positions.resize(128, 1 << 24).is_err());
+        assert_eq!(positions.row_count, 3);
+        assert_eq!(positions.data, [42, 0, 0, 0, 0, 0]);
+    }
 }

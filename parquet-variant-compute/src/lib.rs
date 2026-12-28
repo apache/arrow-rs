@@ -16,15 +16,9 @@
 //! - [`shred_variant()`]: Shred a `VariantArray` according to the provided shredding schema
 //! - [`unshred_variant()`]: Unshred a `VariantArray` to pure binary variant.
 //!
-//! ## 🚧 Work In Progress
-//!
-//! This crate is under active development and is not yet ready for production use.
-//! If you are interested in helping, you can find more information on the GitHub [Variant issue]
-//!
 //! [Variant Binary Encoding]: https://github.com/apache/parquet-format/blob/master/VariantEncoding.md
 //! [Apache Parquet]: https://parquet.apache.org/
 //! [`VariantPath`]: parquet_variant::VariantPath
-//! [Variant issue]: https://github.com/apache/arrow-rs/issues/6736
 //!
 //! # Platform Support
 //!
@@ -50,7 +44,7 @@ pub use variant_array::{ShreddingState, VariantArray, VariantArrayIter};
 pub use variant_array_builder::{VariantArrayBuilder, VariantValueArrayBuilder};
 
 pub use cast_to_variant::{cast_to_variant, cast_to_variant_with_options};
-pub use from_json::json_to_variant;
+pub use from_json::{json_to_variant, json_to_variant_with_options};
 pub use shred_variant::{IntoShreddingField, ShreddedSchemaBuilder, shred_variant};
 pub use to_json::variant_to_json;
 pub use unshred_variant::unshred_variant;

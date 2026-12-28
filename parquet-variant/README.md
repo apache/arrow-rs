@@ -7,7 +7,7 @@
 # Apache Parquet Variant Rust Implementation
 
 [![crates.io](https://img.shields.io/crates/v/parquet-variant.svg)](https://crates.io/crates/parquet-variant)
-[![docs.rs](https://img.shields.io/docsrs/parquet-variant.svg)](https://docs.rs/parquet/latest/parquet-variant/)
+[![docs.rs](https://img.shields.io/docsrs/parquet-variant.svg)](https://docs.rs/parquet-variant/latest/parquet_variant/)
 
 This crate contains an implementation of [Variant Binary Encoding] from
 [Apache Parquet]. This software is developed as part of the [Apache Arrow] project.
@@ -17,14 +17,6 @@ This crate contains an implementation of [Variant Binary Encoding] from
 [Apache Arrow]: https://arrow.apache.org/
 
 Please see the [API documentation](https://docs.rs/parquet-variant/latest) for more details.
-
-## 🚧 Work In Progress
-
-NOTE: This crate is under active development and is not yet ready for production use. 
-If you are interested in helping, you can find more information on the GitHub [Variant issue]
-
-[Variant issue]: https://github.com/apache/arrow-rs/issues/6736
-
 
 ## License
 

@@ -16,7 +16,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: amd64/rust@sha256:5b5938cbb2951fc2869eaf891a6616f722ef5bf28c90dc6a074c35c141e31537 # v1.99.1
+      image: amd64/rust:1
       env:
         RUSTDOCFLAGS: "-Dwarnings --enable-index-page -Zunstable-options"
     steps:

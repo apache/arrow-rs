@@ -404,6 +404,8 @@ fn convert_array_to_json(buffer: &mut impl Write, arr: &VariantList) -> Result<(
 mod tests {
     use super::*;
     use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+    use parquet_variant::ShortString;
+    use parquet_variant::VariantBuilder;
     use parquet_variant::{VariantDecimal4, VariantDecimal8, VariantDecimal16};
 
     #[test]
@@ -582,7 +584,6 @@ mod tests {
 
     #[test]
     fn test_short_string_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::ShortString;
         let short_string = ShortString::try_new("short")?;
         let variant = Variant::ShortString(short_string);
         let json = variant.to_json_string()?;
@@ -709,8 +710,6 @@ mod tests {
 
     #[test]
     fn test_primitive_json_conversion() {
-        use parquet_variant::ShortString;
-
         // Null
         JsonTest {
             variant: Variant::Null,
@@ -968,8 +967,6 @@ mod tests {
 
     #[test]
     fn test_simple_object_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         // Create a simple object with various field types
         let mut builder = VariantBuilder::new();
 
@@ -1003,8 +1000,6 @@ mod tests {
 
     #[test]
     fn test_empty_object_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         {
@@ -1025,8 +1020,6 @@ mod tests {
 
     #[test]
     fn test_object_with_special_characters_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         builder
@@ -1054,8 +1047,6 @@ mod tests {
 
     #[test]
     fn test_simple_list_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         builder
@@ -1083,8 +1074,6 @@ mod tests {
 
     #[test]
     fn test_empty_list_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         {
@@ -1105,8 +1094,6 @@ mod tests {
 
     #[test]
     fn test_mixed_type_list_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         builder
@@ -1136,8 +1123,6 @@ mod tests {
 
     #[test]
     fn test_object_field_ordering_in_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         {
@@ -1166,8 +1151,6 @@ mod tests {
 
     #[test]
     fn test_list_with_various_primitive_types_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         builder
@@ -1201,8 +1184,6 @@ mod tests {
 
     #[test]
     fn test_object_with_various_primitive_types_to_json() -> Result<(), ArrowError> {
-        use parquet_variant::VariantBuilder;
-
         let mut builder = VariantBuilder::new();
 
         {

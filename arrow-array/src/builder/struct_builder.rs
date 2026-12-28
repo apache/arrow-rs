@@ -605,6 +605,14 @@ mod tests {
                 DataType::Timestamp(TimeUnit::Millisecond, Some("+00:00".into())),
                 false,
             ),
+            Field::new_map(
+                "f3",
+                "entries",
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::Int32, true),
+                true,
+                false,
+            ),
         ]);
         let mut builder = StructBuilder::from_fields(fields.clone(), 1);
         builder
@@ -615,12 +623,18 @@ mod tests {
             .field_builder::<TimestampMillisecondBuilder>(1)
             .unwrap()
             .append_value(1);
+        builder
+            .field_builder::<MapBuilder<Box<dyn ArrayBuilder>, Box<dyn ArrayBuilder>>>(2)
+            .unwrap()
+            .append(true)
+            .unwrap();
         builder.append(true);
         let array = builder.finish();
 
         assert_eq!(array.data_type(), &DataType::Struct(fields.clone()));
         assert_eq!(array.column(0).data_type(), fields[0].data_type());
         assert_eq!(array.column(1).data_type(), fields[1].data_type());
+        assert_eq!(array.column(2).data_type(), fields[2].data_type());
     }
 
     #[test]

@@ -83,3 +83,84 @@ github:
 publish:
   whoami: asf-site
   subdir: rust
+
+# Apache Trusted Releases
+project:
+  metadata:
+    key: arrow-rs
+    committee: arrow
+    name: Apache Arrow Rust
+    description: Official Rust implementation of Apache Arrow
+    homepage: https://arrow.apache.org/
+    download_page: https://downloads.apache.org/arrow/arrow-rs-{{VERSION}}/
+    bug_database: https://github.com/apache/arrow-rs/issues
+    security_contact: security@apache.org
+    threat_model_link: https://github.com/apache/arrow-rs/blob/main/SECURITY.md
+    repositories:
+    - https://github.com/apache/arrow-rs/
+    version_method: semver
+    version_pattern: \d+\.\d+\.\d+.*
+    cycle_match: (\d+)\..*
+  policy:
+    announce_release_template: |-
+      The Apache {{COMMITTEE}} project team is pleased to announce the release of {{PROJECT_NAME}} {{VERSION}}.
+
+      This is a stable release available for production use.
+
+      Downloads are available from the following URL:
+
+      {{DOWNLOAD_URL}}
+
+      And has also been published to crates.io.
+
+      On behalf of the Apache {{COMMITTEE}} project team,
+
+      {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
+    start_vote_subject: '[VOTE][RUST] Release {{PROJECT_NAME}} {{VERSION}}'
+    start_vote_template: |-
+      Hello {{COMMITTEE}},
+
+      I'd like to call a vote on releasing the following artifacts as Apache {{PROJECT_NAME}} {{VERSION}}. This vote is being conducted using the Apache Trusted Releases (ATR) platform.
+
+      The page of the release candidate from ATR revision {{REVISION}}, which includes downloads, can be found at:
+
+        {{REVIEW_URL}}
+
+      The file manifest for ATR revision {{REVISION}}, including file digests, can be found at:
+
+        {{MANIFEST_URL}}
+
+      The release artifacts are signed with one or more OpenPGP keys from:
+
+        {{KEYS_FILE}}
+      {{FIRST_ROUND_THREAD}}
+      Please review the release candidate and vote accordingly.
+
+      [ ] +1 Release this package
+      [ ] +0 Abstain
+      [ ] -1 Do not release this package (please provide specific comments)
+
+      {{VOTE_INSTRUCTIONS}}
+
+      The vote is open for {{DURATION}} hours.
+
+      {{RELEASE_CHECKLIST}}
+      Thanks,
+      {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
+    finish_vote_subject: '[RESULT][VOTE][RUST] Release {{PROJECT_NAME}} {{VERSION}}
+      {{RESOLUTION}}'
+    release_checklist: |-
+      Please download, verify checksums and signatures, run the unit tests, and vote on the release.
+
+      There is a script that automates some of the verification:
+
+        https://github.com/apache/arrow-rs/blob/main/dev/release/verify-release-candidate.sh
+    auto_archive_prior_release: true
+    vote_recipients:
+      to: dev@arrow.apache.org
+    announce_recipients:
+      to: announce@apache.org
+      cc:
+      - user@arrow.apache.org
+  features:
+    atr_sync: true

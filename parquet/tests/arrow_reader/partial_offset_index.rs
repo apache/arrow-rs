@@ -8,7 +8,11 @@ use arrow::compute::kernels::cmp::{gt_eq, lt};
 use arrow::compute::{and, concat_batches};
 use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use bytes::Bytes;
+#[cfg(feature = "async")]
+use futures::TryStreamExt;
 use parquet::DecodeResult;
+#[cfg(feature = "async")]
+use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{
     ArrowPredicateFn, ArrowReaderBuilder, ArrowReaderMetadata, ArrowReaderOptions,
     ParquetRecordBatchReaderBuilder, RowFilter, RowSelection, RowSelector,
@@ -148,9 +152,6 @@ fn read_async(
     trigger: Trigger,
     options: ArrowReaderOptions,
 ) -> Result<Vec<RecordBatch>> {
-    use futures::TryStreamExt;
-    use parquet::arrow::ParquetRecordBatchStreamBuilder;
-
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

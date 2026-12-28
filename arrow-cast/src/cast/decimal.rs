@@ -2,8 +2,12 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::marker::PhantomData;
+use std::ops::{BitXor, Shr};
+
 use crate::cast::*;
 use crate::parse::{DecimalParseError, parse_decimal_checked};
+use arrow_buffer::{DivisorI32, DivisorI64, DivisorI128, DivisorI256};
 
 /// A utility trait that provides checked conversions between
 /// decimal types inspired by [`NumCast`]
@@ -164,6 +168,159 @@ impl DecimalCast for i256 {
     }
 }
 
+/// Code that divides many values by one divisor, given the function that divides by it
+pub(crate) trait DivRemVisitor<T> {
+    type Output;
+
+    /// Runs with `div_rem`, which returns `(n / divisor, n % divisor)`
+    fn visit(self, div_rem: impl Fn(T) -> (T, T) + Copy) -> Self::Output;
+}
+
+/// Divides the values of an array by a scalar with a divisor from arrow-buffer, precomputed once
+pub(crate) trait ScalarDivRem: Sized {
+    /// Calls `visitor` with a function that returns `n.div_rem_wrapping(divisor)` for every `n`
+    /// of `values`, and returns its result. The function divides in a narrower type when
+    /// `divisor` is positive and it and every value of `values` fit in it, so that the quotient
+    /// and remainder are the same. Like `div_rem_wrapping`, the function panics if `divisor` is 0
+    fn visit_div_rem<V: DivRemVisitor<Self>>(
+        divisor: Self,
+        values: &[Self],
+        visitor: V,
+    ) -> V::Output;
+}
+
+/// Calls `$visitor` with a function that divides by `$d` with a `$divisor`. It matches on the
+/// variant once, outside the loop, and moves it into the function, so the loop doesn't branch on
+/// the variant. A power of ten above 1 is never a power of two, so only `AddIndicator` gets its
+/// own arm
+macro_rules! visit_divisor {
+    ($visitor:expr, $d:expr, $divisor:ident) => {{
+        let plain = $d;
+        match $divisor::new(plain) {
+            Some($divisor::AddIndicator(d)) => $visitor.visit(
+                #[inline(always)]
+                move |n| d.wrapping_div_rem(n),
+            ),
+            // A downscale never gets here. This arm keeps the result correct for other divisors,
+            // and for a variant that arrow-buffer may add later
+            _ => $visitor.visit(move |n| n.div_rem_wrapping(plain)),
+        }
+    }};
+}
+
+/// Implements [`ScalarDivRem`] for `$t` with `$divisor`, and with `narrow`, divides an array in
+/// `$narrow` with `$narrow_divisor` when it fits. `$as_narrow` converts a value of `$t` that fits,
+/// and `$from_narrow` converts back
+macro_rules! impl_scalar_div_rem {
+    ($t:ty, $divisor:ident) => {
+        impl ScalarDivRem for $t {
+            fn visit_div_rem<V: DivRemVisitor<Self>>(
+                divisor: Self,
+                _values: &[Self],
+                visitor: V,
+            ) -> V::Output {
+                visit_divisor!(visitor, divisor, $divisor)
+            }
+        }
+    };
+    (
+        $t:ty,
+        $divisor:ident,
+        narrow: $narrow_divisor:ident($narrow:ty),
+        $as_narrow:expr,
+        $from_narrow:expr
+    ) => {
+        impl ScalarDivRem for $t {
+            fn visit_div_rem<V: DivRemVisitor<Self>>(
+                divisor: Self,
+                values: &[Self],
+                visitor: V,
+            ) -> V::Output {
+                let max = $from_narrow(<$narrow>::MAX);
+                // ORs `v ^ (v >> sign)` over every value, null slots included, so it doesn't read
+                // the null buffer. A large value in a null slot only sends the array to the wider
+                // divisor. Every `v` is then between `-magnitude - 1` and `magnitude`, so
+                // `magnitude <= max` puts every `v` in `$narrow`. An OR needs no comparison per
+                // value, but can exceed the largest value by up to 2x, so an array close to the
+                // bound takes the wider divisor. A divisor of -1 would overflow for `$narrow::MIN`,
+                // and isn't positive
+                if Self::ZERO < divisor && divisor <= max {
+                    let sign = (size_of::<$t>() * 8 - 1) as u8;
+                    let magnitude = values
+                        .iter()
+                        .fold(Self::ZERO, |acc, &v| acc | (v ^ (v >> sign)));
+                    if magnitude <= max {
+                        // The checks above make `$as_narrow` exact
+                        let narrow = $narrow_divisor::new($as_narrow(divisor));
+                        // Any other variant takes the wider divisor, so that only
+                        // `visit_divisor!` compiles a fallback
+                        if let Some($narrow_divisor::AddIndicator(d)) = narrow {
+                            return visitor.visit(
+                                #[inline(always)]
+                                move |n| {
+                                    let (q, r) = d.wrapping_div_rem($as_narrow(n));
+                                    ($from_narrow(q), $from_narrow(r))
+                                },
+                            );
+                        }
+                    }
+                }
+                visit_divisor!(visitor, divisor, $divisor)
+            }
+        }
+    };
+}
+
+impl_scalar_div_rem!(i32, DivisorI32);
+impl_scalar_div_rem!(i64, DivisorI64);
+impl_scalar_div_rem!(
+    i128,
+    DivisorI128,
+    narrow: DivisorI64(i64),
+    |v: i128| v as i64,
+    <i128 as From<i64>>::from
+);
+impl_scalar_div_rem!(
+    i256,
+    DivisorI256,
+    narrow: DivisorI128(i128),
+    i256::as_i128,
+    i256::from_i128
+);
+
+/// The bit operations that [`round_half_away`] needs, which every decimal native type has
+pub(crate) trait SignBits:
+    ArrowNativeTypeOp + Shr<u8, Output = Self> + BitXor<Output = Self>
+{
+}
+
+impl<T> SignBits for T where T: ArrowNativeTypeOp + Shr<u8, Output = T> + BitXor<Output = T> {}
+
+/// -1 if `v` is negative, otherwise 0
+#[inline]
+fn sign_mask<T: SignBits>(v: T) -> T {
+    // Below 256, so it fits the `u8` that `i256` shifts by
+    v >> (size_of::<T>() * 8 - 1) as u8
+}
+
+/// Rounds `q`, the quotient of a division by a positive divisor truncated toward zero, half away
+/// from zero, given the remainder `r` and `max_down`, which is `(divisor - 1) / 2`, the largest
+/// `|r|` that rounds toward zero.
+///
+/// Whether a value rounds depends on the data, so this uses only arithmetic and bit operations.
+/// An `if` on the sign of the dividend compiles to a branch on each value for `i128` on x86_64.
+/// `r` has the sign of the dividend or is 0, so with `s = sign_mask(r)`, `(r ^ s) - s` is `|r|`,
+/// and `m = sign_mask(max_down - |r|)` is -1 when `|r|` is above `max_down` and 0 otherwise.
+/// `(m ^ s) - s` gives `m` the sign of `-r`, so subtracting it steps away from zero. Neither the
+/// step nor `|r|`, which is below the divisor, can overflow
+#[inline]
+fn round_half_away<T: SignBits>(q: T, r: T, max_down: T) -> T {
+    let s = sign_mask(r);
+    let abs_r = (r ^ s).sub_wrapping(s);
+    let m = sign_mask(max_down.sub_wrapping(abs_r));
+    q.sub_wrapping((m ^ s).sub_wrapping(s))
+}
+
 /// Construct closures to upscale decimals from `(input_precision, input_scale)` to
 /// `(output_precision, output_scale)`.
 ///
@@ -211,32 +368,16 @@ where
     Some((f_fallible, f_infallible))
 }
 
-/// Construct closures to downscale decimals from `(input_precision, input_scale)` to
-/// `(output_precision, output_scale)`.
-///
-/// Returns `(f_fallible, f_infallible)` where:
-/// * `f_fallible` yields `None` when the requested cast would overflow
-/// * `f_infallible` is present only when every input is guaranteed to succeed; otherwise it is `None`
-///   and callers must fall back to `f_fallible`
+/// Returns the divisor `10^(input_scale - output_scale)` of a downscale.
 ///
 /// Returns `None` if the required scale reduction `delta_scale = input_scale - output_scale`
 /// exceeds the supported precomputed precision table `I::MAX_FOR_EACH_PRECISION`.
 /// In this scenario, any value would round to zero (e.g., dividing by 10^k where k exceeds the
 /// available precision). Callers should therefore produce zero values (preserving nulls) rather
 /// than returning an error.
-#[expect(clippy::type_complexity)]
-fn make_downscaler<I: DecimalType, O: DecimalType>(
-    input_precision: u8,
-    input_scale: i8,
-    output_precision: u8,
-    output_scale: i8,
-) -> Option<(
-    impl Fn(I::Native) -> Option<O::Native>,
-    Option<impl Fn(I::Native) -> O::Native>,
-)>
+fn downscale_divisor<I: DecimalType>(input_scale: i8, output_scale: i8) -> Option<I::Native>
 where
-    I::Native: DecimalCast + ArrowNativeTypeOp,
-    O::Native: DecimalCast + ArrowNativeTypeOp,
+    I::Native: ArrowNativeTypeOp,
 {
     let delta_scale = input_scale as i16 - output_scale as i16;
 
@@ -247,24 +388,34 @@ where
     // (e.g. 1/10000000000) or larger delta_scale (e.g. 999999999/10000000000000) produce even
     // smaller results, which also round to zero. In that case, just return an array of zeros.
     let max = I::MAX_FOR_EACH_PRECISION.get(delta_scale as usize)?;
+    Some(max.add_wrapping(I::Native::ONE))
+}
 
-    let div = max.add_wrapping(I::Native::ONE);
-    let half = div.div_wrapping(I::Native::ONE.add_wrapping(I::Native::ONE));
-    let half_neg = half.neg_wrapping();
-
-    let f_fallible = move |x: I::Native| {
-        // div is >= 10 and so this cannot overflow
-        let (d, r) = x.div_rem_wrapping(div);
-
-        // Round half away from zero. Whether a value rounds depends on the
-        // data, so select the result instead of branching on it.
-        let adjusted = if x >= I::Native::ZERO {
-            std::hint::select_unpredictable(r >= half, d.add_wrapping(I::Native::ONE), d)
-        } else {
-            std::hint::select_unpredictable(r <= half_neg, d.sub_wrapping(I::Native::ONE), d)
-        };
-        O::Native::from_decimal(adjusted)
-    };
+/// Construct closures to downscale decimals from `(input_precision, input_scale)` to
+/// `(output_precision, output_scale)`, with `div_round`, which divides by the divisor from
+/// [`downscale_divisor`] and rounds half away from zero.
+///
+/// Returns `(f_fallible, f_infallible)` where:
+/// * `f_fallible` yields `None` when the requested cast would overflow
+/// * `f_infallible` is present only when every input is guaranteed to succeed; otherwise it is `None`
+///   and callers must fall back to `f_fallible`
+#[expect(clippy::type_complexity)]
+fn make_downscaler<I: DecimalType, O: DecimalType>(
+    input_precision: u8,
+    input_scale: i8,
+    output_precision: u8,
+    output_scale: i8,
+    div_round: impl Fn(I::Native) -> I::Native + Copy,
+) -> (
+    impl Fn(I::Native) -> Option<O::Native> + Copy,
+    Option<impl Fn(I::Native) -> O::Native>,
+)
+where
+    I::Native: DecimalCast + ArrowNativeTypeOp,
+    O::Native: DecimalCast + ArrowNativeTypeOp,
+{
+    let delta_scale = input_scale as i16 - output_scale as i16;
+    let f_fallible = move |x: I::Native| O::Native::from_decimal(div_round(x));
 
     // if the reduction of the input number through scaling (dividing) is greater
     // than a possible precision loss (plus potential increase via rounding)
@@ -278,7 +429,7 @@ where
     // [99999] -> [99] + 1 = [100], a cast to Decimal(2, 0) would not be possible
     let is_infallible_cast = (input_precision as i16) - delta_scale < (output_precision as i16);
     let f_infallible = is_infallible_cast.then_some(move |x| f_fallible(x).unwrap());
-    Some((f_fallible, f_infallible))
+    (f_fallible, f_infallible)
 }
 
 /// Apply the rescaler function to the value.
@@ -340,12 +491,30 @@ where
             (value == I::Native::ZERO).then_some(O::Native::ZERO)
         }
     } else {
-        let Some((f, f_infallible)) =
-            make_downscaler::<I, O>(input_precision, input_scale, output_precision, output_scale)
-        else {
+        let Some(div) = downscale_divisor::<I>(input_scale, output_scale) else {
             // Scale reduction exceeds supported precision; result mathematically rounds to zero
             return Some(O::Native::ZERO);
         };
+        let half = div.div_wrapping(I::Native::ONE.add_wrapping(I::Native::ONE));
+        let half_neg = half.neg_wrapping();
+        // This divides one value, so a precomputed divisor wouldn't pay off. The bounds of this
+        // function don't give `round_half_away` the bit operations it needs
+        let div_round = move |x: I::Native| {
+            // div is >= 10 and so this cannot overflow
+            let (d, r) = x.div_rem_wrapping(div);
+            if x >= I::Native::ZERO {
+                std::hint::select_unpredictable(r >= half, d.add_wrapping(I::Native::ONE), d)
+            } else {
+                std::hint::select_unpredictable(r <= half_neg, d.sub_wrapping(I::Native::ONE), d)
+            }
+        };
+        let (f, f_infallible) = make_downscaler::<I, O>(
+            input_precision,
+            input_scale,
+            output_precision,
+            output_scale,
+            div_round,
+        );
         apply_rescaler::<I, O>(value, output_precision, f, f_infallible)
     }
 }
@@ -410,24 +579,73 @@ fn convert_to_smaller_scale_decimal<I, O>(
 where
     I: DecimalType,
     O: DecimalType,
-    I::Native: DecimalCast + ArrowNativeTypeOp,
+    I::Native: DecimalCast + ScalarDivRem + SignBits,
     O::Native: DecimalCast + ArrowNativeTypeOp,
 {
-    if let Some((f_fallible, f_infallible)) =
-        make_downscaler::<I, O>(input_precision, input_scale, output_precision, output_scale)
-    {
-        apply_decimal_cast(
-            array,
-            output_precision,
-            output_scale,
-            f_fallible,
-            f_infallible,
-            cast_options,
-        )
-    } else {
+    let Some(div) = downscale_divisor::<I>(input_scale, output_scale) else {
         // Scale reduction exceeds supported precision; result mathematically rounds to zero
         let zeros = vec![O::Native::ZERO; array.len()];
-        Ok(PrimitiveArray::new(zeros.into(), array.nulls().cloned()))
+        return Ok(PrimitiveArray::new(zeros.into(), array.nulls().cloned()));
+    };
+    let downscale = Downscale::<I, O> {
+        array,
+        input_precision,
+        input_scale,
+        output_precision,
+        output_scale,
+        max_down: div
+            .sub_wrapping(I::Native::ONE)
+            .div_wrapping(I::Native::ONE.add_wrapping(I::Native::ONE)),
+        cast_options,
+        output: PhantomData,
+    };
+    I::Native::visit_div_rem(div, array.values(), downscale)
+}
+
+/// Downscales an array as [`convert_to_smaller_scale_decimal`] does, once it has the function that
+/// divides by the divisor
+struct Downscale<'a, I: DecimalType, O> {
+    array: &'a PrimitiveArray<I>,
+    input_precision: u8,
+    input_scale: i8,
+    output_precision: u8,
+    output_scale: i8,
+    max_down: I::Native,
+    cast_options: &'a CastOptions<'a>,
+    output: PhantomData<O>,
+}
+
+impl<I: DecimalType, O: DecimalType> DivRemVisitor<I::Native> for Downscale<'_, I, O>
+where
+    I::Native: DecimalCast + SignBits,
+    O::Native: DecimalCast + ArrowNativeTypeOp,
+{
+    type Output = Result<PrimitiveArray<O>, ArrowError>;
+
+    fn visit(self, div_rem: impl Fn(I::Native) -> (I::Native, I::Native) + Copy) -> Self::Output {
+        let max_down = self.max_down;
+        let (f_fallible, f_infallible) = make_downscaler::<I, O>(
+            self.input_precision,
+            self.input_scale,
+            self.output_precision,
+            self.output_scale,
+            // Without the attribute, LLVM keeps the `i256` division out of line in the `unary`
+            // loop. The `unary_opt` and `try_unary` loops still call a closure for each `i256`
+            // value, which no attribute here removes
+            #[inline(always)]
+            move |x| {
+                let (q, r) = div_rem(x);
+                round_half_away(q, r, max_down)
+            },
+        );
+        apply_decimal_cast(
+            self.array,
+            self.output_precision,
+            self.output_scale,
+            f_fallible,
+            f_infallible,
+            self.cast_options,
+        )
     }
 }
 
@@ -482,7 +700,7 @@ pub(crate) fn cast_decimal_to_decimal_same_type<T>(
 ) -> Result<ArrayRef, ArrowError>
 where
     T: DecimalType,
-    T::Native: DecimalCast + ArrowNativeTypeOp,
+    T::Native: DecimalCast + ScalarDivRem + SignBits,
 {
     let array: PrimitiveArray<T> =
         if input_scale == output_scale && input_precision <= output_precision {
@@ -526,7 +744,7 @@ pub(crate) fn cast_decimal_to_decimal<I, O>(
 where
     I: DecimalType,
     O: DecimalType,
-    I::Native: DecimalCast + ArrowNativeTypeOp,
+    I::Native: DecimalCast + ScalarDivRem + SignBits,
     O::Native: DecimalCast + ArrowNativeTypeOp,
 {
     let array: PrimitiveArray<O> = if input_scale > output_scale {
@@ -919,23 +1137,6 @@ where
     Ok(Arc::new(value_builder.finish()))
 }
 
-/// Cast a decimal array to a floating point array.
-///
-/// Conversion is lossy and follows standard floating point semantics. Values
-/// that exceed the representable range become `INFINITY` or `-INFINITY` without
-/// returning an error.
-pub(crate) fn cast_decimal_to_float<D: DecimalType, T: ArrowPrimitiveType, F>(
-    array: &dyn Array,
-    op: F,
-) -> Result<ArrayRef, ArrowError>
-where
-    F: Fn(D::Native) -> T::Native,
-{
-    let array = array.as_primitive::<D>();
-    let array = array.unary::<_, T>(op);
-    Ok(Arc::new(array))
-}
-
 /// Convert an integer to a decimal native value without wrapping.
 ///
 /// `AsPrimitive` / `as` silently truncates when the source is wider than `M`
@@ -1109,13 +1310,7 @@ where
         Int16 => cast_decimal_to_integer::<D, Int16Type>(array, *scale, cast_options),
         Int32 => cast_decimal_to_integer::<D, Int32Type>(array, *scale, cast_options),
         Int64 => cast_decimal_to_integer::<D, Int64Type>(array, *scale, cast_options),
-        Float16 => cast_decimal_to_float::<D, Float16Type, _>(array, |x| {
-            half::f16::from_f64(single_decimal_to_float_lossy::<D, F>(
-                &as_float,
-                x,
-                <i32 as From<i8>>::from(*scale),
-            ))
-        }),
+        Float16 => cast_decimal_to_f16::<D, F>(array, &as_float, *scale),
         Float32 => cast_decimal_to_f32::<D, F>(array, &as_float, *scale),
         Float64 => cast_decimal_to_f64::<D, F>(array, &as_float, *scale),
         Utf8View => value_to_string_view(array, cast_options),
@@ -1223,6 +1418,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_buffer::NullBuffer;
 
     #[test]
     fn test_float_to_decimal() {
@@ -1432,5 +1628,220 @@ mod tests {
 
         let non_zero_d32 = rescale_decimal::<Decimal32Type, Decimal32Type>(1_i32, 3, -10, 9, 9);
         assert_eq!(non_zero_d32, None);
+    }
+
+    /// Casts `values` from `I(input_precision, input_scale)` to `O(output_precision, 0)` with
+    /// `safe` true and false, and checks each result against division and rounding written out
+    /// per value. It casts `values` as one array, sliced by one value at each end, with every
+    /// other value null, and one value at a time, because the cast picks its division per array
+    fn check_downscale<I: DecimalType, O: DecimalType>(
+        values: &[I::Native],
+        input_precision: u8,
+        input_scale: i8,
+        output_precision: u8,
+    ) where
+        I::Native: DecimalCast + ArrowNativeTypeOp,
+        O::Native: DecimalCast + ArrowNativeTypeOp,
+    {
+        let delta = input_scale as usize;
+        let div = I::MAX_FOR_EACH_PRECISION[delta].add_wrapping(I::Native::ONE);
+        let infallible = (input_precision as usize) - delta < output_precision as usize;
+        let expected = |x: I::Native| {
+            let (mut q, r) = (x.div_wrapping(div), x.mod_wrapping(div));
+            let abs_r = if r < I::Native::ZERO {
+                r.neg_wrapping()
+            } else {
+                r
+            };
+            if abs_r >= div.sub_wrapping(abs_r) {
+                q = if x < I::Native::ZERO {
+                    q.sub_wrapping(I::Native::ONE)
+                } else {
+                    q.add_wrapping(I::Native::ONE)
+                };
+            }
+            let q = O::Native::from_decimal(q);
+            if infallible {
+                q
+            } else {
+                q.filter(|q| O::is_valid_decimal_precision(*q, output_precision))
+            }
+        };
+        let to_type = O::TYPE_CONSTRUCTOR(output_precision, 0);
+
+        let check = |array: PrimitiveArray<I>| {
+            let array = array
+                .with_precision_and_scale(input_precision, input_scale)
+                .unwrap();
+            let want: Vec<_> = array.iter().map(|x| x.map(expected)).collect();
+            let context = format!("{array:?} to {to_type}");
+            for safe in [true, false] {
+                let options = CastOptions {
+                    safe,
+                    ..Default::default()
+                };
+                let result = cast_with_options(&array, &to_type, &options);
+                if !safe && want.iter().any(|w| matches!(w, Some(None))) {
+                    assert!(result.is_err(), "{context}: {result:?}");
+                    continue;
+                }
+                let result = result.unwrap();
+                let got: Vec<_> = result.as_primitive::<O>().iter().collect();
+                let want: Vec<_> = want.iter().map(|w| w.flatten()).collect();
+                assert_eq!(got, want, "{context}, safe: {safe}");
+            }
+        };
+
+        let array = PrimitiveArray::<I>::from_iter_values(values.iter().copied());
+        check(array.clone());
+        check(array.slice(1, array.len() - 2));
+        let nulls = NullBuffer::from_iter((0..values.len()).map(|i| i % 2 == 0));
+        check(PrimitiveArray::new(array.values().clone(), Some(nulls)));
+        for &value in values {
+            check(PrimitiveArray::from_iter_values([value]));
+        }
+    }
+
+    /// Returns, for a downscale by `10^delta`, the values next to each point where the rounding
+    /// or the result changes: 0, half of `10^delta`, `10^delta` itself, and the largest value
+    /// of the type's maximum precision, each with both signs
+    fn rounding_values<T: DecimalType>(delta: usize) -> Vec<T::Native>
+    where
+        T::Native: ArrowNativeTypeOp,
+    {
+        let one = T::Native::ONE;
+        let div = T::MAX_FOR_EACH_PRECISION[delta].add_wrapping(one);
+        let half = div.div_wrapping(one.add_wrapping(one));
+        let max = T::MAX_FOR_EACH_PRECISION[T::MAX_PRECISION as usize];
+        let positive = [
+            one,
+            half.sub_wrapping(one),
+            half,
+            half.add_wrapping(one),
+            div.sub_wrapping(one),
+            div,
+            div.add_wrapping(one),
+            max.sub_wrapping(half),
+            max,
+        ];
+        let mut values = vec![T::Native::ZERO];
+        for v in positive {
+            values.extend([v, v.neg_wrapping()]);
+        }
+        values
+    }
+
+    /// Checks downscales of `T` by every delta into a type with room for every result, into
+    /// one where rounding up the largest values overflows its precision, and into `Decimal32`.
+    /// `extra` holds values at the bounds of the narrower native type that `fits` tests for,
+    /// and values beyond `T`'s maximum precision. The casts are repeated on the values that
+    /// `fits`, so that the array can be divided in the narrower type
+    fn check_downscales<T: DecimalType>(extra: &[T::Native], fits: impl Fn(T::Native) -> bool)
+    where
+        T::Native: DecimalCast + ArrowNativeTypeOp,
+    {
+        let p = T::MAX_PRECISION;
+        for delta in 1..=p {
+            let scale = delta as i8;
+            let mut all = rounding_values::<T>(delta as usize);
+            all.extend_from_slice(extra);
+            let narrow: Vec<_> = all.iter().copied().filter(|v| fits(*v)).collect();
+            for values in [&all, &narrow] {
+                if values.len() > 2 {
+                    check_downscale::<T, T>(values, p, scale, p);
+                    check_downscale::<T, T>(values, p, scale, (p - delta).max(1));
+                }
+            }
+            check_downscale::<T, Decimal32Type>(&all, p, scale, DECIMAL32_MAX_PRECISION);
+        }
+    }
+
+    /// Returns `div_rem` of every value
+    struct Collect<'a, T>(&'a [T]);
+
+    impl<T: Copy> DivRemVisitor<T> for Collect<'_, T> {
+        type Output = Vec<(T, T)>;
+
+        fn visit(self, div_rem: impl Fn(T) -> (T, T) + Copy) -> Self::Output {
+            self.0.iter().map(|&n| div_rem(n)).collect()
+        }
+    }
+
+    fn check_visit_div_rem<T: ScalarDivRem + ArrowNativeTypeOp>(values: &[T], divisors: &[T]) {
+        for &d in divisors {
+            let want: Vec<_> = values.iter().map(|n| n.div_rem_wrapping(d)).collect();
+            let got = T::visit_div_rem(d, values, Collect(values));
+            assert_eq!(got, want, "divisor {d:?}");
+        }
+    }
+
+    /// Divisors that the downscale never passes: -1, whose quotient of `i64::MIN` wraps in `i64`
+    /// but not in `i128`, negative divisors, and powers of two, which take the fallback arm
+    #[test]
+    fn test_visit_div_rem() {
+        let divisors = [-1, -8, -7, 1, 7, 8, 10];
+        let values = [i64::MIN, -7, 0, 7, i64::MAX];
+        let (values, divisors) = (values.map(|v| v as i128), divisors.map(|v| v as i128));
+        check_visit_div_rem(&values, &divisors);
+        check_visit_div_rem(&values.map(i256::from_i128), &divisors.map(i256::from_i128));
+        check_visit_div_rem(&[i32::MIN, -7, 0, 7, i32::MAX], &[-1, -8, -7, 1, 7, 8, 10]);
+    }
+
+    #[test]
+    fn test_round_half_away_odd_and_even_divisors() {
+        for d in 1..=12_i64 {
+            for n in -50..=50_i64 {
+                let (q, r) = (n / d, n % d);
+                let want = if 2 * r.abs() >= d { q + n.signum() } else { q };
+                assert_eq!(round_half_away(q, r, (d - 1) / 2), want, "{n} / {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_downscale_decimal32() {
+        check_downscales::<Decimal32Type>(&[i32::MIN, i32::MAX], |_| false);
+    }
+
+    #[test]
+    fn test_downscale_decimal64() {
+        check_downscales::<Decimal64Type>(&[i64::MIN, i64::MAX], |_| false);
+    }
+
+    #[test]
+    fn test_downscale_decimal128() {
+        let (min, max) = (i64::MIN as i128, i64::MAX as i128);
+        check_downscales::<Decimal128Type>(
+            &[
+                min - 1,
+                min,
+                min + 1,
+                max - 1,
+                max,
+                max + 1,
+                i128::MIN,
+                i128::MAX,
+            ],
+            |v| i64::try_from(v).is_ok(),
+        );
+    }
+
+    #[test]
+    fn test_downscale_decimal256() {
+        let (min, max) = (i256::from_i128(i128::MIN), i256::from_i128(i128::MAX));
+        let one = i256::ONE;
+        check_downscales::<Decimal256Type>(
+            &[
+                min - one,
+                min,
+                min + one,
+                max - one,
+                max,
+                max + one,
+                i256::MIN,
+                i256::MAX,
+            ],
+            |v| v.to_i128().is_some(),
+        );
     }
 }

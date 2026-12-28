@@ -117,11 +117,15 @@ impl FixedSizeBinaryArrayDecoder {
 
 impl ArrayDecoder for FixedSizeBinaryArrayDecoder {
     fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
-        let mut builder = FixedSizeBinaryBuilder::with_capacity(pos.len(), self.len);
         // Preallocate for the decoded byte width (FixedSizeBinary len), not the hex string length.
         let capacity: usize = self.len.try_into().map_err(|_| {
             ArrowError::InvalidArgumentError(format!("Cannot convert size '{}' to usize", self.len))
         })?;
+        let values_capacity = pos.len().checked_mul(capacity).ok_or_else(|| {
+            ArrowError::JsonError("FixedSizeBinary capacity overflow".to_string())
+        })?;
+        super::check_capacity::<u8>(values_capacity)?;
+        let mut builder = FixedSizeBinaryBuilder::with_capacity(pos.len(), self.len);
         let mut scratch = Vec::with_capacity(capacity);
 
         for p in pos {

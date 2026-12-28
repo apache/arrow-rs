@@ -180,21 +180,29 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the length of [`Self::values`] exceeds `OffsetSize::MAX`
+    /// Panics if the child length is less than the last recorded offset or
+    /// exceeds `OffsetSize::MAX`.
     #[inline]
     pub fn append(&mut self, is_valid: bool) {
         self.offsets_builder.push(self.next_offset());
         self.null_buffer_builder.append(is_valid);
     }
 
-    /// Returns the next offset
+    /// Returns the current child length as the next list offset.
     ///
     /// # Panics
     ///
-    /// Panics if the length of [`Self::values`] exceeds `OffsetSize::MAX`
+    /// Panics if the child length is less than the last recorded offset or
+    /// exceeds `OffsetSize::MAX`.
     #[inline]
     fn next_offset(&self) -> OffsetSize {
-        OffsetSize::from_usize(self.values_builder.len()).unwrap()
+        let offset = OffsetSize::from_usize(self.values_builder.len()).unwrap();
+        let last_offset = *self.offsets_builder.last().unwrap();
+        assert!(
+            offset >= last_offset,
+            "ListBuilder values truncated unexpectedly: next offset {offset:?} is less than last offset {last_offset:?}"
+        );
+        offset
     }
 
     /// Append a value to this [`GenericListBuilder`]
@@ -255,6 +263,10 @@ where
     /// Append a null to this [`GenericListBuilder`]
     ///
     /// See [`Self::append_value`] for an example use.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same conditions as [`Self::append`].
     #[inline]
     pub fn append_null(&mut self) {
         self.offsets_builder.push(self.next_offset());
@@ -262,6 +274,10 @@ where
     }
 
     /// Appends `n` `null`s into the builder.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same conditions as [`Self::append`].
     #[inline]
     pub fn append_nulls(&mut self, n: usize) {
         let next_offset = self.next_offset();
@@ -290,13 +306,13 @@ where
     /// # Panics
     ///
     /// Panics if the field set with [`Self::with_field`] does not match the data type
-    /// of the values builder
+    /// of the values builder, or if the child length is less than the last recorded offset.
     pub fn finish(&mut self) -> GenericListArray<OffsetSize> {
         let values = self.values_builder.finish();
         let nulls = self.null_buffer_builder.finish();
 
         let offsets = Buffer::from_vec(std::mem::take(&mut self.offsets_builder));
-        // Safety: Safe by construction
+        // SAFETY: The buffer starts at zero and next_offset rejects decreasing offsets.
         let offsets = unsafe { OffsetBuffer::new_unchecked(offsets.into()) };
         self.offsets_builder.push(OffsetSize::zero());
 
@@ -313,13 +329,13 @@ where
     /// # Panics
     ///
     /// Panics if the field set with [`Self::with_field`] does not match the data type
-    /// of the values builder
+    /// of the values builder, or if the child length is less than the last recorded offset.
     pub fn finish_cloned(&self) -> GenericListArray<OffsetSize> {
         let values = self.values_builder.finish_cloned();
         let nulls = self.null_buffer_builder.finish_cloned();
 
         let offsets = Buffer::from_slice_ref(self.offsets_builder.as_slice());
-        // Safety: safe by construction
+        // SAFETY: The buffer starts at zero and next_offset rejects decreasing offsets.
         let offsets = unsafe { OffsetBuffer::new_unchecked(offsets.into()) };
 
         let field = match &self.field {
@@ -335,7 +351,7 @@ where
         let nulls = self.null_buffer_builder.finish();
 
         let offsets = Buffer::from_vec(std::mem::take(&mut self.offsets_builder));
-        // Safety: Safe by construction
+        // SAFETY: The buffer starts at zero and next_offset rejects decreasing offsets.
         let offsets = unsafe { OffsetBuffer::new_unchecked(offsets.into()) };
         self.offsets_builder.push(OffsetSize::zero());
 
@@ -379,6 +395,7 @@ where
         for v in iter {
             match v {
                 Some(elements) => {
+                    self.next_offset();
                     self.values_builder.extend(elements);
                     self.append(true);
                 }
@@ -396,6 +413,7 @@ mod tests {
     use crate::cast::AsArray;
     use crate::types::Int32Type;
     use arrow_schema::DataType;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn _test_generic_list_array_builder<O: OffsetSizeTrait>() {
         let values_builder = Int32Builder::with_capacity(10);
@@ -522,6 +540,66 @@ mod tests {
         arr = builder.finish();
         assert_eq!(3, arr.len());
         assert!(builder.is_empty());
+    }
+
+    fn list_builder_with_truncated_values() -> ListBuilder<crate::builder::StringBuilder> {
+        let mut builder = ListBuilder::new(crate::builder::StringBuilder::new());
+        builder.values().append_value("1");
+        builder.append(true);
+        builder.values().finish();
+        builder
+    }
+
+    #[test]
+    fn test_append_value_rejects_truncated_values_before_extend() {
+        let mut builder = list_builder_with_truncated_values();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            builder.append_value([Some("2"), Some("3")]);
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(builder.values_ref().len(), 0);
+        assert_eq!(builder.offsets_slice(), &[0, 1]);
+        assert_eq!(builder.len(), 1);
+    }
+
+    #[test]
+    fn test_append_rejects_decreasing_offsets() {
+        let mut builder = list_builder_with_truncated_values();
+        assert!(catch_unwind(AssertUnwindSafe(|| builder.append(true))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| builder.append_null())).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| builder.append_nulls(2))).is_err());
+        assert_eq!(builder.offsets_slice(), &[0, 1]);
+        assert_eq!(builder.len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Max offset of 1 exceeds length of values 0")]
+    fn test_finish_rejects_truncated_values() {
+        list_builder_with_truncated_values().finish();
+    }
+
+    #[test]
+    #[should_panic(expected = "Max offset of 1 exceeds length of values 0")]
+    fn test_finish_cloned_rejects_truncated_values() {
+        list_builder_with_truncated_values().finish_cloned();
+    }
+
+    #[test]
+    #[should_panic(expected = "Max offset of 1 exceeds length of values 0")]
+    fn test_finish_preserve_values_rejects_truncated_values() {
+        list_builder_with_truncated_values().finish_preserve_values();
+    }
+
+    #[test]
+    fn test_finish_allows_unappended_values() {
+        let mut builder = ListBuilder::new(Int32Builder::new());
+        builder.append_value([Some(1)]);
+        builder.values().append_value(2);
+
+        let array = builder.finish();
+        assert_eq!(array.value_offsets(), &[0, 1]);
+        assert_eq!(array.values().len(), 2);
     }
 
     #[test]

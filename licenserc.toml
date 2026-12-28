@@ -12,6 +12,7 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 """
 
 [files]
+# Any changes here should also go to .rat-excludes
 excludes = [
   # Exclusion file for ATR which runs its own header check
   ".rat-excludes",

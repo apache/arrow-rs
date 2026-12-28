@@ -575,8 +575,16 @@ struct DictEncoder {
     interner: ByteArrayInterner,
     indices: Vec<u64>,
     variable_length_bytes: i64,
-    /// The interned index of each value of the last arrow dictionary encoded
+    /// The interned index of each value of the last arrow dictionary encoded with the cache
     dictionary_cache: Option<DictionaryCache>,
+    /// The last arrow dictionary encoded without the cache, and how many rows referencing it
+    /// were, so a dictionary shared by many small writes still gets a cache
+    uncached: Option<(Weak<dyn Array>, usize)>,
+}
+
+/// Whether `values` refers to `dictionary`, by allocation.
+fn same_allocation(values: &Weak<dyn Array>, dictionary: &ArrayRef) -> bool {
+    std::ptr::addr_eq(values.as_ptr(), Arc::as_ptr(dictionary))
 }
 
 /// The interned index of each value of an arrow dictionary, so each value is hashed once
@@ -595,7 +603,7 @@ impl DictionaryCache {
     const NOT_INTERNED: u64 = u64::MAX;
 
     fn is_for(&self, dictionary: &ArrayRef) -> bool {
-        std::ptr::addr_eq(self.values.as_ptr(), Arc::as_ptr(dictionary))
+        same_allocation(&self.values, dictionary)
     }
 }
 
@@ -618,16 +626,42 @@ impl DictEncoder {
         Ok(())
     }
 
-    /// Whether to encode the rows of an arrow dictionary with `dictionary` as its values and
-    /// `num_rows` rows with [`Self::encode_dictionary`]
-    fn use_dictionary_cache(&self, dictionary: &ArrayRef, num_rows: usize) -> bool {
+    /// Whether to encode `rows` rows of an arrow dictionary with `dictionary` as its values
+    /// with [`Self::encode_dictionary`], in a write of `num_rows` rows
+    fn use_dictionary_cache(
+        &mut self,
+        dictionary: &ArrayRef,
+        rows: usize,
+        num_rows: usize,
+    ) -> bool {
+        if self
+            .dictionary_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_for(dictionary))
+        {
+            return true;
+        }
+        // No later write can reference a dictionary that has been dropped
+        self.dictionary_cache
+            .take_if(|cache| cache.values.strong_count() == 0);
+
         // A new cache has a slot per dictionary value, which only pays off if the values are
-        // referenced by enough rows
-        dictionary.len() <= num_rows
-            || self
-                .dictionary_cache
-                .as_ref()
-                .is_some_and(|cache| cache.is_for(dictionary))
+        // referenced by enough rows: in this write, or in this and earlier calls that encoded
+        // the same dictionary without the cache
+        if dictionary.len() <= num_rows {
+            self.uncached = None;
+            return true;
+        }
+        let counted = match &mut self.uncached {
+            Some((values, counted)) if same_allocation(values, dictionary) => counted,
+            uncached => &mut uncached.insert((Arc::downgrade(dictionary), 0)).1,
+        };
+        *counted += rows;
+        if dictionary.len() <= *counted {
+            self.uncached = None;
+            return true;
+        }
+        false
     }
 
     /// Encode the rows of an arrow dictionary at `indices` to the in-progress page
@@ -862,8 +896,8 @@ impl ColumnValueEncoder for ByteArrayEncoder {
     ) -> Result<()> {
         if let DataType::Dictionary(key, value) = values.data_type() {
             let dictionary = values.as_any_dictionary().values();
-            if self.dict_encoder.as_ref().is_some_and(|encoder| {
-                encoder.use_dictionary_cache(dictionary, num_values_in_batch)
+            if self.dict_encoder.as_mut().is_some_and(|encoder| {
+                encoder.use_dictionary_cache(dictionary, indices.len(), num_values_in_batch)
             }) {
                 return downcast_dict_values_op!(
                     key,
@@ -1376,14 +1410,39 @@ mod tests {
 
     #[test]
     fn use_dictionary_cache_new_dictionary() {
-        let encoder = DictEncoder::default();
+        let mut encoder = DictEncoder::default();
         let dictionary = string_values(3);
 
         // A new cache only pays off with at least one row per dictionary value
-        assert!(encoder.use_dictionary_cache(&dictionary, 4));
-        assert!(encoder.use_dictionary_cache(&dictionary, 3));
-        assert!(!encoder.use_dictionary_cache(&dictionary, 2));
-        assert!(!encoder.use_dictionary_cache(&dictionary, 0));
+        assert!(encoder.use_dictionary_cache(&dictionary, 4, 4));
+        assert!(encoder.use_dictionary_cache(&dictionary, 3, 3));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 3));
+        assert!(!DictEncoder::default().use_dictionary_cache(&dictionary, 2, 2));
+        assert!(!DictEncoder::default().use_dictionary_cache(&dictionary, 0, 0));
+    }
+
+    #[test]
+    fn use_dictionary_cache_dictionary_shared_by_writes() {
+        let mut encoder = DictEncoder::default();
+        let dictionary = string_values(3);
+
+        // Each write references too few rows, the writes together enough
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+
+        // The calls one write is split into count its rows once
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 2));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 2));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+
+        // Another dictionary in between starts the count again
+        let mut encoder = DictEncoder::default();
+        let other = string_values(3);
+        assert!(!encoder.use_dictionary_cache(&dictionary, 2, 2));
+        assert!(!encoder.use_dictionary_cache(&other, 2, 2));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 2, 2));
     }
 
     #[test]
@@ -1400,12 +1459,57 @@ mod tests {
             .unwrap();
 
         // An existing cache is reused however few rows reference it
-        assert!(encoder.use_dictionary_cache(&dictionary, 1));
-        assert!(encoder.use_dictionary_cache(&dictionary, 0));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 0, 0));
 
         // Equal values in a different allocation do not use the existing cache
         let other = string_values(3);
-        assert!(!encoder.use_dictionary_cache(&other, 2));
-        assert!(encoder.use_dictionary_cache(&other, 3));
+        assert!(!encoder.use_dictionary_cache(&other, 2, 2));
+        assert!(encoder.use_dictionary_cache(&other, 3, 3));
+    }
+
+    #[test]
+    fn use_dictionary_cache_dropped_dictionary() {
+        let mut encoder = DictEncoder::default();
+        let dictionary = string_values(3);
+        let array = DictionaryArray::new(Int32Array::from(vec![0, 1, 2]), dictionary.clone());
+        encoder
+            .encode_dictionary(
+                array.downcast_dict::<StringArray>().unwrap(),
+                &[0, 1, 2],
+                &dictionary,
+            )
+            .unwrap();
+        let other = string_values(3);
+
+        // A write of another dictionary keeps the cache while its dictionary is alive
+        assert!(!encoder.use_dictionary_cache(&other, 1, 1));
+        assert!(encoder.dictionary_cache.is_some());
+
+        // and frees it once the dictionary is dropped
+        drop(array);
+        drop(dictionary);
+        assert!(!encoder.use_dictionary_cache(&other, 1, 1));
+        assert!(encoder.dictionary_cache.is_none());
+    }
+
+    #[test]
+    fn use_dictionary_cache_releases_weak_reference() {
+        let dictionary = string_values(3);
+
+        // Counting rows across writes holds one weak reference to the dictionary, released
+        // once enough rows reference it
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert_eq!(Arc::weak_count(&dictionary), 1);
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert_eq!(Arc::weak_count(&dictionary), 0);
+
+        // or once one write references enough rows
+        let mut encoder = DictEncoder::default();
+        assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
+        assert!(encoder.use_dictionary_cache(&dictionary, 1, 3));
+        assert_eq!(Arc::weak_count(&dictionary), 0);
     }
 }
