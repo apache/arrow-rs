@@ -1316,6 +1316,10 @@ impl FileDecoder {
 pub struct FileReaderBuilder {
     /// Optional projection for which columns to load (zero-based column indices)
     projection: Option<Vec<usize>>,
+    /// Whether buffers stored uncompressed are copied into allocations of their own
+    ///
+    /// See [`RecordBatchDecoder::with_copy_buffers`] for details.
+    copy_buffers: bool,
     /// Passed through to construct [`VerifierOptions`]
     max_footer_fb_tables: usize,
     /// Passed through to construct [`VerifierOptions`]
@@ -1329,6 +1333,7 @@ impl Default for FileReaderBuilder {
             max_footer_fb_tables: verifier_options.max_tables,
             max_footer_fb_depth: verifier_options.max_depth,
             projection: None,
+            copy_buffers: false,
         }
     }
 }
@@ -1344,6 +1349,16 @@ impl FileReaderBuilder {
     /// Optional projection for which columns to load (zero-based column indices).
     pub fn with_projection(mut self, projection: Vec<usize>) -> Self {
         self.projection = Some(projection);
+        self
+    }
+
+    /// See [`RecordBatchDecoder::with_copy_buffers`] (default: false)
+    ///
+    /// The option belongs to the builder rather than to [`FileReader`] because
+    /// [`FileReaderBuilder::build`] reads the file's dictionaries, whose values outlive the
+    /// batch that uses them and so are the buffers that retain a body the longest.
+    pub fn with_copy_buffers(mut self, copy_buffers: bool) -> Self {
+        self.copy_buffers = copy_buffers;
         self
     }
 
@@ -1438,7 +1453,8 @@ impl FileReaderBuilder {
             }
         }
 
-        let mut decoder = FileDecoder::new(schema, footer.version());
+        let mut decoder =
+            FileDecoder::new(schema, footer.version()).with_copy_buffers(self.copy_buffers);
         if let Some(projection) = self.projection {
             decoder = decoder.with_projection(projection)
         }
@@ -1708,6 +1724,11 @@ pub struct StreamReader<R> {
     /// Optional projection: column indices and the resulting projected schema
     projection: Option<(Vec<usize>, SchemaRef)>,
 
+    /// Whether buffers stored uncompressed are copied into allocations of their own
+    ///
+    /// See [`RecordBatchDecoder::with_copy_buffers`] for details.
+    copy_buffers: bool,
+
     /// Should validation be skipped when reading data? Defaults to false.
     ///
     /// See [`FileDecoder::with_skip_validation`] for details.
@@ -1788,6 +1809,7 @@ impl<R: Read> StreamReader<R> {
             finished: false,
             dictionaries_by_id,
             projection,
+            copy_buffers: false,
             skip_validation: UnsafeFlag::new(),
         })
     }
@@ -1871,6 +1893,7 @@ impl<R: Read> StreamReader<R> {
                 )?
                 .with_projection(self.projection.as_ref().map(|x| x.0.as_ref()))
                 .with_require_alignment(false)
+                .with_copy_buffers(self.copy_buffers)
                 .with_skip_validation(self.skip_validation.clone())
                 .read_record_batch()?;
                 IpcMessage::RecordBatch(record_batch)
@@ -1890,7 +1913,7 @@ impl<R: Read> StreamReader<R> {
                     &self.dictionaries_by_id,
                     &version,
                     false,
-                    false,
+                    self.copy_buffers,
                     self.skip_validation.clone(),
                 )?;
 
@@ -1929,6 +1952,12 @@ impl<R: Read> StreamReader<R> {
     /// It is inadvisable to directly read from the underlying reader.
     pub fn get_mut(&mut self) -> &mut R {
         self.reader.inner_mut()
+    }
+
+    /// See [`RecordBatchDecoder::with_copy_buffers`] (default: false)
+    pub fn with_copy_buffers(mut self, copy_buffers: bool) -> Self {
+        self.copy_buffers = copy_buffers;
+        self
     }
 
     /// Specifies if validation should be skipped when reading data (defaults to `false`)
@@ -4839,6 +4868,63 @@ mod tests {
             .read_record_batch(block, &block_data(block))
             .unwrap()
             .unwrap();
+        check_copy_buffers(&decoded, &input, compression, copy_buffers);
+    }
+
+    /// The buffers of a batch read through [`StreamReader`] never slice the input, which the
+    /// reader copies into a body of its own, but they share that body unless `copy_buffers`.
+    #[rstest]
+    #[case::uncompressed(None)]
+    #[cfg_attr(feature = "lz4", case::lz4(Some(crate::CompressionType::LZ4_FRAME)))]
+    #[cfg_attr(feature = "zstd", case::zstd(Some(crate::CompressionType::ZSTD)))]
+    fn test_stream_reader_copy_buffers(
+        #[case] compression: Option<crate::CompressionType>,
+        #[values(false, true)] copy_buffers: bool,
+    ) {
+        let batch = copy_buffers_batch();
+        let mut out = Vec::new();
+        let options = copy_buffers_write_options(compression);
+        let mut writer =
+            crate::writer::StreamWriter::try_new_with_options(&mut out, &batch.schema(), options)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let input = Buffer::from_vec(out);
+        let mut reader = StreamReader::try_new(input.as_slice(), None)
+            .unwrap()
+            .with_copy_buffers(copy_buffers);
+        let decoded = reader.next().unwrap().unwrap();
+        check_copy_buffers(&decoded, &input, compression, copy_buffers);
+    }
+
+    /// As [`test_stream_reader_copy_buffers`], for [`FileReader`], which reads each block
+    /// into a body of its own as well.
+    #[rstest]
+    #[case::uncompressed(None)]
+    #[cfg_attr(feature = "lz4", case::lz4(Some(crate::CompressionType::LZ4_FRAME)))]
+    #[cfg_attr(feature = "zstd", case::zstd(Some(crate::CompressionType::ZSTD)))]
+    fn test_file_reader_copy_buffers(
+        #[case] compression: Option<crate::CompressionType>,
+        #[values(false, true)] copy_buffers: bool,
+    ) {
+        let batch = copy_buffers_batch();
+        let mut out = Vec::new();
+        let options = copy_buffers_write_options(compression);
+        let mut writer =
+            crate::writer::FileWriter::try_new_with_options(&mut out, &batch.schema(), options)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let input = Buffer::from_vec(out);
+        let mut reader = FileReaderBuilder::new()
+            .with_copy_buffers(copy_buffers)
+            .build(Cursor::new(input.as_slice()))
+            .unwrap();
+        let decoded = reader.next().unwrap().unwrap();
         check_copy_buffers(&decoded, &input, compression, copy_buffers);
     }
 
