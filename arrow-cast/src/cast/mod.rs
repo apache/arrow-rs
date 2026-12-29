@@ -42,8 +42,9 @@ use crate::cast::dictionary::*;
 use crate::cast::list::*;
 use crate::cast::map::*;
 pub(crate) use crate::cast::numeric::{
-    cast_bool_to_numeric, cast_f64_to_f16, cast_numeric_arrays, cast_numeric_to_bool,
-    cmp_decimal_to_f16_midpoint, f16_from_nearest_f64, round_to_f16_via_f64,
+    cast_bool_to_numeric, cast_f16_to_f32, cast_f16_to_f64, cast_f32_to_f16, cast_f64_to_f16,
+    cast_numeric_arrays, cast_numeric_to_bool, cmp_decimal_to_f16_midpoint, f16_from_nearest_f64,
+    round_to_f16_via_f64,
 };
 pub use crate::cast::numeric::{cast_num_to_bool, f64_to_f16, num_cast, single_bool_to_numeric};
 use crate::cast::run_array::*;
@@ -1699,7 +1700,13 @@ pub fn cast_with_options(
         (Float16, Int16) => cast_numeric_arrays::<Float16Type, Int16Type>(array, cast_options),
         (Float16, Int32) => cast_numeric_arrays::<Float16Type, Int32Type>(array, cast_options),
         (Float16, Int64) => cast_numeric_arrays::<Float16Type, Int64Type>(array, cast_options),
+        (Float16, Float32) if cfg!(target_feature = "fp16") => {
+            Ok(Arc::new(cast_f16_to_f32(array.as_primitive())))
+        }
         (Float16, Float32) => cast_numeric_arrays::<Float16Type, Float32Type>(array, cast_options),
+        (Float16, Float64) if cfg!(target_feature = "fp16") => {
+            Ok(Arc::new(cast_f16_to_f64(array.as_primitive())))
+        }
         (Float16, Float64) => cast_numeric_arrays::<Float16Type, Float64Type>(array, cast_options),
 
         (Float32, UInt8) => cast_numeric_arrays::<Float32Type, UInt8Type>(array, cast_options),
@@ -1710,6 +1717,9 @@ pub fn cast_with_options(
         (Float32, Int16) => cast_numeric_arrays::<Float32Type, Int16Type>(array, cast_options),
         (Float32, Int32) => cast_numeric_arrays::<Float32Type, Int32Type>(array, cast_options),
         (Float32, Int64) => cast_numeric_arrays::<Float32Type, Int64Type>(array, cast_options),
+        (Float32, Float16) if cfg!(any(target_feature = "f16c", target_feature = "fp16")) => {
+            Ok(Arc::new(cast_f32_to_f16(array.as_primitive())))
+        }
         (Float32, Float16) => cast_numeric_arrays::<Float32Type, Float16Type>(array, cast_options),
         (Float32, Float64) => cast_numeric_arrays::<Float32Type, Float64Type>(array, cast_options),
 
