@@ -273,6 +273,7 @@ class RoutingTests(unittest.TestCase):
             (["parquet_derive/src/lib.rs"], {"parquet"}),
             (["parquet_derive_test/src/lib.rs"], {"parquet"}),
             (["parquet-variant-json/src/lib.rs"], {"parquet"}),
+            (["parquet-bloom-filter/src/lib.rs"], {"parquet"}),
             (["parquet-geospatial/src/lib.rs"], {"parquet"}),
             (["arrow-row/Cargo.toml"], {"arrow", "parquet", "integration", "audit"}),
             (["some/nested/Cargo.lock"], {"audit"}),

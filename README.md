@@ -35,12 +35,13 @@ There is more information in the [contributing] guide and the [security] policy.
 
 This repository contains the following crates:
 
-| Crate              | Description                                                                  | Latest API Docs                                  | README                            |
-| ------------------ | ---------------------------------------------------------------------------- | ------------------------------------------------ | --------------------------------- |
-| [`arrow`]          | Core functionality (memory layout, arrays, low level computations)           | [docs.rs](https://docs.rs/arrow/latest)          | [(README)][arrow-readme]          |
-| [`arrow-flight`]   | Support for Arrow-Flight IPC protocol                                        | [docs.rs](https://docs.rs/arrow-flight/latest)   | [(README)][flight-readme]         |
-| [`parquet`]        | Support for the [Apache Parquet] columnar file format                        | [docs.rs](https://docs.rs/parquet/latest)        | [(README)][parquet-readme]        |
-| [`parquet_derive`] | A crate for deriving RecordWriter/RecordReader for arbitrary, simple structs | [docs.rs](https://docs.rs/parquet-derive/latest) | [(README)][parquet-derive-readme] |
+| Crate                    | Description                                                                  | Latest API Docs                                        | README                                  |
+| ------------------------ | ---------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------------- |
+| [`arrow`]                | Core functionality (memory layout, arrays, low level computations)           | [docs.rs](https://docs.rs/arrow/latest)                | [(README)][arrow-readme]                |
+| [`arrow-flight`]         | Support for Arrow-Flight IPC protocol                                        | [docs.rs](https://docs.rs/arrow-flight/latest)         | [(README)][flight-readme]               |
+| [`parquet`]              | Support for the [Apache Parquet] columnar file format                        | [docs.rs](https://docs.rs/parquet/latest)              | [(README)][parquet-readme]              |
+| [`parquet-bloom-filter`] | Split block bloom filters, as specified by [Apache Parquet]                  | [docs.rs](https://docs.rs/parquet-bloom-filter/latest) | [(README)][parquet-bloom-filter-readme] |
+| [`parquet_derive`]       | A crate for deriving RecordWriter/RecordReader for arbitrary, simple structs | [docs.rs](https://docs.rs/parquet-derive/latest)       | [(README)][parquet-derive-readme]       |
 
 The current development version the API documentation can be found [here](https://arrow.apache.org/rust).
 
@@ -51,6 +52,7 @@ but it has been moved to the [arrow-rs-object-store repository]
 [apache parquet]: https://parquet.apache.org/
 [`arrow`]: https://crates.io/crates/arrow
 [`parquet`]: https://crates.io/crates/parquet
+[`parquet-bloom-filter`]: https://crates.io/crates/parquet-bloom-filter
 [`parquet_derive`]: https://crates.io/crates/parquet-derive
 [`arrow-flight`]: https://crates.io/crates/arrow-flight
 [arrow-rs-object-store repository]: https://github.com/apache/arrow-rs-object-store
@@ -182,6 +184,7 @@ You can find more details about each crate in their respective READMEs.
 [arrow-readme]: arrow/README.md
 [contributing]: CONTRIBUTING.md
 [parquet-readme]: parquet/README.md
+[parquet-bloom-filter-readme]: parquet-bloom-filter/README.md
 [flight-readme]: arrow-flight/README.md
 [datafusion-readme]: https://github.com/apache/datafusion/blob/main/README.md
 [ballista-readme]: https://github.com/apache/datafusion-ballista/blob/main/README.md
