@@ -723,7 +723,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
     }
 
     /// Returns the total number of bytes used by all non inlined views in all
-    /// buffers.
+    /// buffers, saturating at [`usize::MAX`] on overflow.
     ///
     /// Note this does not account for views that point at the same underlying
     /// data in buffers
@@ -735,17 +735,14 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
     ///
     /// Then this method would report 48
     pub fn total_buffer_bytes_used(&self) -> usize {
-        self.views()
-            .iter()
-            .map(|v| {
-                let len = *v as u32;
-                if len > MAX_INLINE_VIEW_LEN {
-                    len as usize
-                } else {
-                    0
-                }
-            })
-            .sum()
+        self.views().iter().fold(0usize, |acc, v| {
+            let len = *v as u32;
+            if len > MAX_INLINE_VIEW_LEN {
+                acc.saturating_add(len as usize)
+            } else {
+                acc
+            }
+        })
     }
 
     /// Compare two [`GenericByteViewArray`] at index `left_idx` and `right_idx`
@@ -1997,5 +1994,17 @@ mod tests {
             Some(b"large payload over 12 bytes".as_ref()),
         ]);
         assert_eq!(array.total_bytes_len(), 2 + 27);
+    }
+
+    #[test]
+    fn test_total_buffer_bytes_used_saturates() {
+        // 256 views referencing a single 16 MiB buffer sum to 2^32 bytes,
+        // which wrapped to 0 on 32-bit targets before saturating_add.
+        let len = 1 << 24;
+        let data = Buffer::from_vec(vec![0u8; len]);
+        let views = vec![len as u128; 256];
+        let array = BinaryViewArray::try_new(views.into(), vec![data], None).unwrap();
+        let expected = usize::try_from(1u64 << 32).unwrap_or(usize::MAX);
+        assert_eq!(array.total_buffer_bytes_used(), expected);
     }
 }
