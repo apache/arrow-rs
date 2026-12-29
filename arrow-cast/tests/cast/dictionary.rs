@@ -14,9 +14,9 @@ use arrow_array::types::{
     UInt32Type,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, Date32Array, DictionaryArray,
-    FixedSizeBinaryArray, GenericByteViewArray, Int8Array, Int32Array, LargeStringArray,
-    StringArray, StringViewArray, StructArray, TimestampSecondArray,
+    Array, ArrayRef, BinaryViewArray, Date32Array, DictionaryArray, FixedSizeBinaryArray,
+    GenericByteViewArray, Int8Array, Int32Array, LargeStringArray, StringArray, StringViewArray,
+    StructArray, TimestampSecondArray, new_empty_array, new_null_array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -429,15 +429,10 @@ fn test_cast_struct_array_to_dict_struct_key_overflow() {
 }
 
 #[rstest]
-#[case::string(
-    Arc::new(StringArray::from(Vec::<Option<&str>>::new())) as ArrayRef,
-    DataType::Utf8View
-)]
-#[case::binary(
-    Arc::new(BinaryArray::from(Vec::<Option<&[u8]>>::new())) as ArrayRef,
-    DataType::BinaryView
-)]
-fn test_cast_empty_array_to_dict_view(#[case] array: ArrayRef, #[case] value_type: DataType) {
+#[case::string(DataType::Utf8, DataType::Utf8View)]
+#[case::binary(DataType::Binary, DataType::BinaryView)]
+fn test_cast_empty_array_to_dict_view(#[case] from_type: DataType, #[case] value_type: DataType) {
+    let array = new_empty_array(&from_type);
     let cast_type = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(value_type));
     assert!(can_cast_types(array.data_type(), &cast_type));
     let cast_array = cast(&array, &cast_type).unwrap();
@@ -446,22 +441,17 @@ fn test_cast_empty_array_to_dict_view(#[case] array: ArrayRef, #[case] value_typ
 }
 
 #[rstest]
-#[case::string(
-    Arc::new(StringArray::from(vec![None::<&str>, None, None])) as ArrayRef,
-    StringViewType {}
-)]
-#[case::binary(
-    Arc::new(BinaryArray::from(vec![None::<&[u8]>, None, None])) as ArrayRef,
-    BinaryViewType {}
-)]
+#[case::string(DataType::Utf8, StringViewType {})]
+#[case::binary(DataType::Binary, BinaryViewType {})]
 fn test_cast_all_null_array_to_dict_view<T: ByteViewType>(
-    #[case] array: ArrayRef,
+    #[case] from_type: DataType,
     #[case] value_type: T,
 ) where
     for<'a> &'a T::Native: Default,
     T::Native: PartialEq,
 {
     let _ = value_type;
+    let array = new_null_array(&from_type, 3);
     let cast_type = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(T::DATA_TYPE));
     assert!(can_cast_types(array.data_type(), &cast_type));
     let cast_array = cast(&array, &cast_type).unwrap();
