@@ -51,7 +51,7 @@ impl ParquetField {
     ///
     /// This is used to convert both repeated columns and [deprecated representations] (not in a list), into their arrow representation
     ///
-    /// [[deprecated representations]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L649-L650
+    /// [deprecated representations]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L649-L650
     fn into_list_with_arrow_list_hint(
         self,
         parquet_field_type: &Type,
