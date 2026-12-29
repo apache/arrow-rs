@@ -1247,7 +1247,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, UnionFields, UnionMode};
     #[cfg(feature = "arrow_canonical_extension_types")]
     use arrow_schema::extension::{Json, Uuid};
-    #[cfg(feature = "variant_experimental")]
+    #[cfg(feature = "variant")]
     use parquet_variant_compute::VariantType;
 
     #[test]
@@ -3072,7 +3072,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "variant_experimental")]
+    #[cfg(feature = "variant")]
     fn arrow_variant_to_parquet_variant() -> Result<()> {
         let variant_fields = Fields::from(vec![
             Field::new("metadata", DataType::BinaryView, false),
