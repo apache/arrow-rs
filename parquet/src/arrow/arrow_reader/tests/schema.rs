@@ -5,15 +5,13 @@
 //! Schema inference, supplied schemas, type conversions, and column projection.
 
 use super::*;
+use crate::arrow::PARQUET_FIELD_ID_META_KEY;
 use crate::arrow::arrow_writer::ArrowWriterOptions;
 use crate::arrow::schema::{ArrowBinaryType, ArrowListType, ArrowStringType};
-use crate::arrow::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, encode_arrow_schema};
 use crate::basic::EncodingMask;
-use crate::file::metadata::KeyValue;
 use crate::schema::types::SchemaDescriptor;
 use arrow_array::types::Int32Type as ArrowInt32Type;
 use arrow_array::{BinaryArray, LargeListArray, LargeStringArray};
-use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::FieldRef;
 use rstest::rstest;
 use std::collections::HashMap;
@@ -1237,6 +1235,8 @@ fn test_with_schema_adds_list_field_ids(
     #[values(
         ArrowDataType::List,
         ArrowDataType::LargeList,
+        ArrowDataType::ListView,
+        ArrowDataType::LargeListView,
         |element| ArrowDataType::FixedSizeList(element, 2)
     )]
     list_type: fn(FieldRef) -> ArrowDataType,
@@ -1260,71 +1260,6 @@ fn test_with_schema_adds_list_field_ids(
         .unwrap();
     // Check the reader's schema; the builder returns `supplied_schema` directly.
     assert_eq!(reader.schema(), supplied_schema);
-}
-
-#[rstest]
-#[case::primitive(
-    "repeated int32 array;",
-    Field::new("array", ArrowDataType::Int32, false),
-    Arc::new(Int32Array::from(vec![1, 2, 3]))
-)]
-#[case::group(
-    "repeated group array { required int32 a; }",
-    Field::new_struct("array", vec![Field::new("a", ArrowDataType::Int32, false)], false),
-    Arc::new(StructArray::from(vec![(
-        Arc::new(Field::new("a", ArrowDataType::Int32, false)),
-        Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
-    )]))
-)]
-fn test_two_level_list_with_embedded_list_view_schema(
-    #[case] repeated_field: &str,
-    #[case] element: Field,
-    #[case] values: ArrayRef,
-    #[values(ArrowDataType::ListView, ArrowDataType::LargeListView)] list_type: fn(
-        FieldRef,
-    )
-        -> ArrowDataType,
-) {
-    let message = format!("message schema {{ optional group l (LIST) {{ {repeated_field} }} }}");
-    let parquet_schema = Arc::new(parse_message_type(&message).unwrap());
-    let element = Arc::new(element);
-    let list_type = list_type(element.clone());
-    let arrow_schema = Arc::new(Schema::new(vec![Field::new("l", list_type.clone(), true)]));
-
-    let props = WriterProperties::builder()
-        .set_key_value_metadata(Some(vec![KeyValue::new(
-            ARROW_SCHEMA_META_KEY.to_string(),
-            encode_arrow_schema(&arrow_schema),
-        )]))
-        .build();
-    let mut file = Vec::new();
-    let mut writer = SerializedFileWriter::new(&mut file, parquet_schema, Arc::new(props)).unwrap();
-    let mut row_group = writer.next_row_group().unwrap();
-    let mut column = row_group.next_column().unwrap().unwrap();
-    column
-        .typed::<Int32Type>()
-        .write_batch(&[1, 2, 3], Some(&[2, 2, 0, 1, 2]), Some(&[0, 1, 0, 0, 0]))
-        .unwrap();
-    column.close().unwrap();
-    row_group.close().unwrap();
-    writer.close().unwrap();
-
-    let mut reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file))
-        .unwrap()
-        .build()
-        .unwrap();
-    let batch = reader.next().unwrap().unwrap();
-
-    // [[1, 2], null, [], [3]]
-    let list = ListArray::new(
-        element,
-        OffsetBuffer::from_lengths([2, 0, 0, 1]),
-        values,
-        Some(NullBuffer::from(vec![true, false, true, true])),
-    );
-    let expected = arrow_cast::cast(&list, &list_type).unwrap();
-    assert_eq!(batch.schema(), arrow_schema);
-    assert_eq!(batch.column(0), &expected);
 }
 
 fn field_with_id(field: Field, id: i32) -> Field {

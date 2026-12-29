@@ -462,7 +462,6 @@ impl Visitor {
                 def_level,
                 data_type: arrow_value.map(|x| x.data_type().clone()),
                 repeated_is_list_element: false,
-
                 arrow_schema_options: context.arrow_schema_options,
             };
 
@@ -1060,101 +1059,86 @@ mod tests {
     }
 
     #[test]
-    fn three_level_list_keeps_element_field_id() -> crate::errors::Result<()> {
+    fn list_elements_keep_field_id() -> crate::errors::Result<()> {
         test_expected_type(
             "
             message schema {
-                optional group my_list (LIST) = 1 {
+                optional group three_level (LIST) = 1 {
                     repeated group list {
                         optional int32 element = 2;
                     }
                 }
+                optional group two_level_primitive (LIST) = 3 {
+                    repeated int32 array = 4;
+                }
+                optional group two_level_group (LIST) = 5 {
+                    repeated group array = 6 {
+                        optional int32 a = 7;
+                        repeated int32 b = 8;
+                    }
+                }
+                optional group nested_two_level (LIST) = 9 {
+                    repeated group outer (LIST) = 10 {
+                        repeated int32 inner = 11;
+                    }
+                }
+                optional group three_level_repeated (LIST) = 12 {
+                    repeated group list {
+                        repeated int32 element = 13;
+                    }
+                }
             }
         ",
             Fields::from(vec![
                 Field::new_list(
-                    "my_list",
+                    "three_level",
                     Field::new("element", DataType::Int32, true).with_field_id(2),
                     true,
                 )
                 .with_field_id(1),
-            ]),
-        )
-    }
-
-    #[test]
-    fn two_level_primitive_list_keeps_element_field_id() -> crate::errors::Result<()> {
-        test_expected_type(
-            "
-            message schema {
-                optional group my_list (LIST) = 1 {
-                    repeated int32 array = 2;
-                }
-            }
-        ",
-            Fields::from(vec![
                 Field::new_list(
-                    "my_list",
-                    Field::new("array", DataType::Int32, false).with_field_id(2),
+                    "two_level_primitive",
+                    Field::new("array", DataType::Int32, false).with_field_id(4),
                     true,
                 )
-                .with_field_id(1),
-            ]),
-        )
-    }
-
-    #[test]
-    fn two_level_group_list_keeps_element_field_id() -> crate::errors::Result<()> {
-        test_expected_type(
-            "
-            message schema {
-                optional group my_list (LIST) = 1 {
-                    repeated group array = 2 {
-                        optional int32 a = 3;
-                    }
-                }
-            }
-        ",
-            Fields::from(vec![
+                .with_field_id(3),
                 Field::new_list(
-                    "my_list",
+                    "two_level_group",
                     Field::new_struct(
                         "array",
-                        vec![Field::new("a", DataType::Int32, true).with_field_id(3)],
+                        vec![
+                            Field::new("a", DataType::Int32, true).with_field_id(7),
+                            Field::new_list("b", Field::new("b", DataType::Int32, false), false)
+                                .with_field_id(8),
+                        ],
                         false,
                     )
-                    .with_field_id(2),
+                    .with_field_id(6),
                     true,
                 )
-                .with_field_id(1),
-            ]),
-        )
-    }
-
-    #[test]
-    fn nested_two_level_list_keeps_element_field_ids() -> crate::errors::Result<()> {
-        test_expected_type(
-            "
-            message schema {
-                optional group my_list (LIST) = 1 {
-                    repeated group outer (LIST) = 2 {
-                        repeated int32 inner = 3;
-                    }
-                }
-            }
-        ",
-            Fields::from(vec![
+                .with_field_id(5),
                 Field::new_list(
-                    "my_list",
+                    "nested_two_level",
                     Field::new_list(
                         "outer",
-                        Field::new("inner", DataType::Int32, false).with_field_id(3),
+                        Field::new("inner", DataType::Int32, false).with_field_id(11),
                         false,
                     )
-                    .with_field_id(2),
+                    .with_field_id(10),
                     true,
                 )
-                .with_field_id(1),
+                .with_field_id(9),
+                Field::new_list(
+                    "three_level_repeated",
+                    Field::new_list(
+                        "element",
+                        Field::new("element", DataType::Int32, false),
+                        false,
+                    )
+                    .with_field_id(13),
+                    true,
+                )
+                .with_field_id(12),
             ]),
         )
     }
