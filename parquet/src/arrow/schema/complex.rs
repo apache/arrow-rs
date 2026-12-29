@@ -63,9 +63,7 @@ impl ParquetField {
             Some(
                 DataType::List(field_hint)
                 | DataType::LargeList(field_hint)
-                | DataType::FixedSizeList(field_hint, _)
-                | DataType::ListView(field_hint)
-                | DataType::LargeListView(field_hint),
+                | DataType::FixedSizeList(field_hint, _),
             ) => Some(field_hint.as_ref()),
             Some(_) => {
                 return Err(general_err!(
@@ -86,8 +84,6 @@ impl ParquetField {
                 Some(DataType::FixedSizeList(_, len)) => {
                     DataType::FixedSizeList(Arc::new(arrow_field), len)
                 }
-                Some(DataType::ListView(_)) => DataType::ListView(Arc::new(arrow_field)),
-                Some(DataType::LargeListView(_)) => DataType::LargeListView(Arc::new(arrow_field)),
                 _ => DataType::List(Arc::new(arrow_field)),
             }
         };
