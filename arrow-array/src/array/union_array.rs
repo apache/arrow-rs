@@ -578,14 +578,14 @@ impl UnionArray {
 
         let chunks = chunks_exact
             .iter()
-            .map(|type_ids_chunk| mask_chunk(type_ids_chunk, &mut nulls_masks_iter));
+            .map(|type_ids_chunk| mask_chunk(type_ids_chunk, &mut nulls_masks_iter).to_le());
 
         // SAFETY:
         // chunks is a ChunksExact iterator, which implements TrustedLen, and correctly reports its length
         let mut buffer = unsafe { MutableBuffer::from_trusted_len_iter(chunks) };
 
         if !remainder.is_empty() {
-            buffer.push(mask_remainder(remainder, &bit_chunks));
+            buffer.push(mask_remainder(remainder, &bit_chunks).to_le());
         }
 
         BooleanBuffer::new(buffer.into(), 0, self.type_ids.len())

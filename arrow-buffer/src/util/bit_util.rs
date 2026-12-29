@@ -871,7 +871,8 @@ impl<'a> U64UnalignedSlice<'a> {
                 .to_le()
         };
 
-        let combined = map(current_input, right);
+        // Swap the bytes back, so that the least-significant byte is written first
+        let combined = map(current_input, right).to_le();
 
         // Write the result back
         //

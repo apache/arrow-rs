@@ -239,16 +239,17 @@ impl BooleanBuffer {
         match (prefix, suffix) {
             ([], []) => {
                 // the buffer is word (64 bit) aligned, so use optimized Vec code.
-                let result_u64s: Vec<u64> = aligned_u64s.iter().map(|l| op(*l)).collect();
+                let result_u64s: Vec<u64> =
+                    aligned_u64s.iter().map(|l| op(l.to_le()).to_le()).collect();
                 return BooleanBuffer::new(result_u64s.into(), offset_in_bits % 64, len_in_bits);
             }
             ([], suffix) => {
                 let suffix = read_u64(suffix);
                 let result_u64s: Vec<u64> = aligned_u64s
                     .iter()
-                    .copied()
+                    .map(|l| l.to_le())
                     .chain(std::iter::once(suffix))
-                    .map(&mut op)
+                    .map(|l| op(l).to_le())
                     .collect();
                 return BooleanBuffer::new(result_u64s.into(), offset_in_bits % 64, len_in_bits);
             }
@@ -260,9 +261,11 @@ impl BooleanBuffer {
         let (chunks, remainder) = aligned_start.as_chunks::<8>();
         let iter = chunks.iter().map(|c| u64::from_le_bytes(*c));
         let vec_u64s: Vec<u64> = if remainder.is_empty() {
-            iter.map(&mut op).collect()
+            iter.map(|l| op(l).to_le()).collect()
         } else {
-            iter.chain(Some(read_u64(remainder))).map(&mut op).collect()
+            iter.chain(Some(read_u64(remainder)))
+                .map(|l| op(l).to_le())
+                .collect()
         };
 
         BooleanBuffer::new(vec_u64s.into(), offset_in_bits % 64, len_in_bits)
@@ -358,21 +361,23 @@ impl BooleanBuffer {
                     let result_u64s: Vec<u64> = left_u64s
                         .iter()
                         .zip(right_u64s.iter())
-                        .map(|(l, r)| op(*l, *r))
+                        .map(|(l, r)| op(l.to_le(), r.to_le()).to_le())
                         .collect();
                     return BooleanBuffer::new(result_u64s.into(), bit_offset, len_in_bits);
                 }
                 ([], left_suf, [], right_suf) => {
                     let left_iter = left_u64s
                         .iter()
-                        .copied()
+                        .map(|l| l.to_le())
                         .chain((!left_suf.is_empty()).then(|| read_u64(left_suf)));
                     let right_iter = right_u64s
                         .iter()
-                        .copied()
+                        .map(|r| r.to_le())
                         .chain((!right_suf.is_empty()).then(|| read_u64(right_suf)));
-                    let result_u64s: Vec<u64> =
-                        left_iter.zip(right_iter).map(|(l, r)| op(l, r)).collect();
+                    let result_u64s: Vec<u64> = left_iter
+                        .zip(right_iter)
+                        .map(|(l, r)| op(l, r).to_le())
+                        .collect();
                     return BooleanBuffer::new(result_u64s.into(), bit_offset, len_in_bits);
                 }
                 _ => {}
@@ -386,12 +391,15 @@ impl BooleanBuffer {
             let right_iter = right_chunks.iter().map(|c| u64::from_le_bytes(*c));
 
             let result_u64s: Vec<u64> = if left_rem.is_empty() && right_rem.is_empty() {
-                left_iter.zip(right_iter).map(|(l, r)| op(l, r)).collect()
+                left_iter
+                    .zip(right_iter)
+                    .map(|(l, r)| op(l, r).to_le())
+                    .collect()
             } else {
                 left_iter
                     .chain(Some(read_u64(left_rem)))
                     .zip(right_iter.chain(Some(read_u64(right_rem))))
-                    .map(|(l, r)| op(l, r))
+                    .map(|(l, r)| op(l, r).to_le())
                     .collect()
             };
             return BooleanBuffer::new(result_u64s.into(), bit_offset, len_in_bits);
@@ -404,7 +412,7 @@ impl BooleanBuffer {
         let chunks = left_chunks
             .iter()
             .zip(right_chunks.iter())
-            .map(|(left, right)| op(left, right));
+            .map(|(left, right)| op(left, right).to_le());
         // Soundness: `BitChunks` is a `BitChunks` trusted length iterator which
         // correctly reports its upper bound
         let mut buffer = unsafe { MutableBuffer::from_trusted_len_iter(chunks) };

@@ -329,7 +329,7 @@ fn compare_op(op: Op, lhs: &dyn Datum, rhs: &dyn Datum) -> Result<BooleanArray, 
                     let r = r.inner().bit_chunks().iter_padded();
                     let ne = values.bit_chunks().iter_padded();
 
-                    let c = |((l, r), n)| (l ^ r) | (l & r & n);
+                    let c = |((l, r), n): ((u64, u64), u64)| ((l ^ r) | (l & r & n)).to_le();
                     let buffer = l.zip(r).zip(ne).map(c).collect();
                     BooleanBuffer::new(buffer, 0, len).into()
                 }
@@ -339,7 +339,8 @@ fn compare_op(op: Op, lhs: &dyn Datum, rhs: &dyn Datum) -> Result<BooleanArray, 
                     let r = r.inner().bit_chunks().iter_padded();
                     let e = values.bit_chunks().iter_padded();
 
-                    let c = |((l, r), e)| u64::not(l | r) | (l & r & e);
+                    let c =
+                        |((l, r), e): ((u64, u64), u64)| (u64::not(l | r) | (l & r & e)).to_le();
                     let buffer = l.zip(r).zip(e).map(c).collect();
                     BooleanBuffer::new(buffer, 0, len).into()
                 }
@@ -368,7 +369,7 @@ fn compare_op(op: Op, lhs: &dyn Datum, rhs: &dyn Datum) -> Result<BooleanArray, 
                         let values = values();
                         let l = nulls.inner().bit_chunks().iter_padded();
                         let ne = values.bit_chunks().iter_padded();
-                        let c = |(l, n)| u64::not(l) | n;
+                        let c = |(l, n): (u64, u64)| (u64::not(l) | n).to_le();
                         let buffer = l.zip(ne).map(c).collect();
                         BooleanBuffer::new(buffer, 0, len).into()
                     }

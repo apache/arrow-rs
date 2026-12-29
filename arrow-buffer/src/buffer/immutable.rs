@@ -348,11 +348,8 @@ impl Buffer {
 
         let chunks = self.bit_chunks(offset, len);
 
-        let buffer: Vec<u64> = if chunks.remainder_len() > 0 {
-            chunks.iter().chain(Some(chunks.remainder_bits())).collect()
-        } else {
-            chunks.iter().collect()
-        };
+        let remainder = (chunks.remainder_len() > 0).then(|| chunks.remainder_bits());
+        let buffer: Vec<u64> = chunks.iter().chain(remainder).map(u64::to_le).collect();
         let mut buffer = Buffer::from_vec(buffer);
         // Update length to be byte-aligned
         buffer.length = bit_util::ceil(len, 8);
@@ -1108,6 +1105,14 @@ mod tests {
     fn test_from_iter_overflow() {
         let iter_len = usize::MAX / std::mem::size_of::<u64>() + 1;
         let _ = Buffer::from_iter(std::iter::repeat_n(0_u64, iter_len));
+    }
+
+    #[test]
+    fn bit_slice_bit_order() {
+        let buf = Buffer::from([0b0000_1000, 0, 0, 0, 0, 0, 0, 0, 0b0001_1000, 0b10]);
+        // Bits 0, 64, 65 and 70 relative to an offset of 3
+        let expected = [1, 0, 0, 0, 0, 0, 0, 0, 0b0100_0011];
+        assert_eq!(buf.bit_slice(3, 71).as_slice(), &expected);
     }
 
     #[test]
