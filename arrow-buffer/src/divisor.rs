@@ -859,17 +859,11 @@ impl AddIndicatorDivisorI256 {
         // remainder is determined by the low 64 or 128 bits of `n - q * |divisor|`, avoiding
         // the full 256-bit multiply.
         let rem = if self.shift < 63 {
-            let r = (n.to_parts().0 as u64)
-                .wrapping_sub((q.to_parts().0 as u64).wrapping_mul(magnitude.to_parts().0 as u64))
-                as i64;
-            i256::from_i128(r as i128)
+            let product = (q.as_i128() as i64).wrapping_mul(magnitude.as_i128() as i64);
+            i256::from((n.as_i128() as i64).wrapping_sub(product))
         } else if self.shift < 127 {
-            let r = n
-                .to_parts()
-                .0
-                .wrapping_sub(q.to_parts().0.wrapping_mul(magnitude.to_parts().0))
-                as i128;
-            i256::from_i128(r)
+            let product = q.as_i128().wrapping_mul(magnitude.as_i128());
+            i256::from_i128(n.as_i128().wrapping_sub(product))
         } else {
             n.wrapping_sub(q.wrapping_mul(magnitude))
         };
