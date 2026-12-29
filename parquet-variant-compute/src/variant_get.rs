@@ -4903,6 +4903,7 @@ mod test {
                 "7-byte buffer",
             ),
             (Some(int8), Some(&int64), &root, "Utf8", "conflicting"),
+            (Some(&[0]), Some(&int64), &root, "Int64", "conflicting"),
             (None, Some(&time), &root, "Utf8", "Invalid microsecond"),
         ] {
             let metadata: &[u8] = &[0x11, 1, 0, 1, b'a'];
@@ -4938,6 +4939,20 @@ mod test {
         let result = variant_get(&variant_array, options).unwrap();
 
         assert!(Arc::ptr_eq(&typed_value_arc, &result));
+    }
+
+    #[test]
+    fn test_perfect_list_shredding_reuses_elements() {
+        let json: ArrayRef = Arc::new(StringArray::from(vec!["[1, null]", "null"]));
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+        let shredded = shred_variant(&json_to_variant(&json).unwrap(), &list).unwrap();
+        let elements = shredded.typed_value_column().unwrap().as_list::<i32>();
+        let elements = elements.values().as_struct();
+        let elements = elements.column_by_name("typed_value").unwrap().clone();
+
+        let options = GetOptions::new().with_as_type(Some(Arc::new(Field::new("r", list, true))));
+        let result = variant_get(&ArrayRef::from(shredded), options).unwrap();
+        assert!(Arc::ptr_eq(&elements, result.as_list::<i32>().values()));
     }
 
     #[test]
@@ -5249,6 +5264,13 @@ mod test {
                         .contains("Failed to extract primitive of type Int64")
                 );
             }
+
+            // A row that is not a list stays in `value`
+            let not_a_list: ArrayRef = Arc::new(StringArray::from(vec!["[1]", "\"x\""]));
+            let not_a_list = json_to_variant(&not_a_list).unwrap();
+            let shredded = shred_variant(&not_a_list, &request_type).unwrap();
+            let err = variant_get(&ArrayRef::from(shredded), options).unwrap_err();
+            assert!(err.to_string().contains("Failed to extract list"), "{err}");
         }
     }
 
