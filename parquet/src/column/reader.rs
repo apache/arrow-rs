@@ -676,20 +676,15 @@ where
 
     /// Check whether there is more data to read from this column,
     /// If the current page is fully decoded, this will load the next page
-    /// (if it exists) into the buffer
+    /// (if it exists) into the buffer. Pages without values are passed over.
     #[inline]
     pub(crate) fn has_next(&mut self) -> Result<bool> {
-        if self.num_buffered_values == 0 || self.num_buffered_values == self.num_decoded_values {
-            // TODO: should we return false if read_new_page() = true and
-            // num_buffered_values = 0?
+        while self.num_buffered_values == self.num_decoded_values {
             if !self.read_new_page()? {
-                Ok(false)
-            } else {
-                Ok(self.num_buffered_values != 0)
+                return Ok(false);
             }
-        } else {
-            Ok(true)
         }
+        Ok(true)
     }
 }
 
@@ -751,8 +746,41 @@ mod tests {
     use crate::encodings::rle::RleEncoder;
     use crate::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
     use crate::util::bit_util::BitWriter;
-    use crate::util::test_common::page_util::InMemoryPageReader;
+    use crate::util::test_common::page_util::{
+        DataPageBuilder, DataPageBuilderImpl, InMemoryPageReader,
+    };
     use crate::util::test_common::rand_gen::make_pages;
+
+    #[test]
+    fn test_read_records_pages_without_values() {
+        let desc = Arc::new(ColumnDescriptor::new(
+            Arc::new(
+                SchemaType::primitive_type_builder("a", PhysicalType::INT32)
+                    .build()
+                    .unwrap(),
+            ),
+            0,
+            0,
+            ColumnPath::from("a"),
+        ));
+        let pages: [&[i32]; 6] = [&[], &[1, 2], &[], &[], &[3, 4], &[]];
+        for datapage_v2 in [false, true] {
+            let pages = pages.map(|values| {
+                let mut page =
+                    DataPageBuilderImpl::new(desc.clone(), values.len() as u32, datapage_v2);
+                page.add_values::<Int32Type>(Encoding::PLAIN, values);
+                page.consume()
+            });
+            let page_reader = Box::new(InMemoryPageReader::new(pages));
+            let mut reader = ColumnReaderImpl::<Int32Type>::new(desc.clone(), page_reader);
+            let mut values = vec![];
+            let mut read = |n| reader.read_records(n, None, None, &mut values).unwrap();
+            assert_eq!(read(3), (3, 3, 3));
+            assert_eq!(read(3), (1, 1, 1));
+            assert_eq!(read(3), (0, 0, 0));
+            assert_eq!(values, [1, 2, 3, 4]);
+        }
+    }
 
     pub(super) fn nullable_fixed_page(def: &[i16], encoding: Encoding, payload: &[u8]) -> Page {
         let mut levels = LevelEncoder::v1_streaming(1);
