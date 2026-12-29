@@ -4294,8 +4294,7 @@ fn test_cast_decimal_to_float_keeps_digits_beyond_declared_precision() {
     }
 }
 
-// The longest text a decimal can have. The fallback division gives a different
-// float for it, so this fails if the text doesn't fit its buffer.
+// The longest text a decimal can have.
 #[test]
 fn test_single_decimal_to_float_lossy_longest_decimal() {
     let as_float = |x: i256| x.to_f64().unwrap();
