@@ -116,8 +116,10 @@ impl TimestampParser {
                     false => Some((time(hour, minute, second, 0)?, 19)),
                 }
             }
-            // 092656
-            0b111111 => {
+            // In 092656+04:00 the eighth bit belongs to the offset's first digit.
+            m if m == 0b00111111
+                || (m == 0b10111111 && (self.test(17, b'+') || self.test(17, b'-'))) =>
+            {
                 let hour = self.digits[11] * 10 + self.digits[12];
                 let minute = self.digits[13] * 10 + self.digits[14];
                 let second = self.digits[15] * 10 + self.digits[16];
@@ -1898,6 +1900,20 @@ mod tests {
             1599590549190855000,
             parse_timestamp("2020-09-08T13:42:29.190855-05:00").unwrap()
         );
+    }
+
+    #[test]
+    fn string_to_timestamp_compact_time_with_offset() {
+        for (input, utc) in [
+            ("1997-01-31 092656+04:00", "1997-01-31T05:26:56Z"),
+            ("2020-09-08T234229-0530", "2020-09-09T05:12:29Z"),
+        ] {
+            assert_eq!(
+                parse_timestamp(input).unwrap(),
+                parse_timestamp(utc).unwrap(),
+                "{input}"
+            );
+        }
     }
 
     #[test]
