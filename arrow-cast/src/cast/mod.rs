@@ -1700,8 +1700,14 @@ pub fn cast_with_options(
         (Float16, Int16) => cast_numeric_arrays::<Float16Type, Int16Type>(array, cast_options),
         (Float16, Int32) => cast_numeric_arrays::<Float16Type, Int32Type>(array, cast_options),
         (Float16, Int64) => cast_numeric_arrays::<Float16Type, Int64Type>(array, cast_options),
-        (Float16, Float32) => Ok(Arc::new(cast_f16_to_f32(array.as_primitive()))),
-        (Float16, Float64) => Ok(Arc::new(cast_f16_to_f64(array.as_primitive()))),
+        (Float16, Float32) if cfg!(target_feature = "fp16") => {
+            Ok(Arc::new(cast_f16_to_f32(array.as_primitive())))
+        }
+        (Float16, Float32) => cast_numeric_arrays::<Float16Type, Float32Type>(array, cast_options),
+        (Float16, Float64) if cfg!(target_feature = "fp16") => {
+            Ok(Arc::new(cast_f16_to_f64(array.as_primitive())))
+        }
+        (Float16, Float64) => cast_numeric_arrays::<Float16Type, Float64Type>(array, cast_options),
 
         (Float32, UInt8) => cast_numeric_arrays::<Float32Type, UInt8Type>(array, cast_options),
         (Float32, UInt16) => cast_numeric_arrays::<Float32Type, UInt16Type>(array, cast_options),
@@ -1711,7 +1717,10 @@ pub fn cast_with_options(
         (Float32, Int16) => cast_numeric_arrays::<Float32Type, Int16Type>(array, cast_options),
         (Float32, Int32) => cast_numeric_arrays::<Float32Type, Int32Type>(array, cast_options),
         (Float32, Int64) => cast_numeric_arrays::<Float32Type, Int64Type>(array, cast_options),
-        (Float32, Float16) => Ok(Arc::new(cast_f32_to_f16(array.as_primitive()))),
+        (Float32, Float16) if cfg!(any(target_feature = "f16c", target_feature = "fp16")) => {
+            Ok(Arc::new(cast_f32_to_f16(array.as_primitive())))
+        }
+        (Float32, Float16) => cast_numeric_arrays::<Float32Type, Float16Type>(array, cast_options),
         (Float32, Float64) => cast_numeric_arrays::<Float32Type, Float64Type>(array, cast_options),
 
         (Float64, UInt8) => cast_numeric_arrays::<Float64Type, UInt8Type>(array, cast_options),

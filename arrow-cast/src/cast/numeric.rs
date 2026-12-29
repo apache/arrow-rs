@@ -168,38 +168,25 @@ fn narrow_f64_to_f16(wide: &[f64]) -> Vec<f16> {
     values
 }
 
-/// Converts with one of `half`'s slice conversions, because LLVM doesn't always vectorize
-/// its single value conversions. The slice conversions need an initialized output, and a
-/// buffer that stays in the L1 cache is cheaper to initialize than the whole output.
-fn convert_slice<S, D: Copy + Default>(src: &[S], convert: impl Fn(&[S], &mut [D])) -> Vec<D> {
-    let mut out = Vec::with_capacity(src.len());
-    let mut converted = [D::default(); F16_CHUNK];
-    for chunk in src.chunks(F16_CHUNK) {
-        let converted = &mut converted[..chunk.len()];
-        convert(chunk, converted);
-        out.extend_from_slice(converted);
-    }
-    out
-}
+// These casts use `half`'s slice conversions, which need an initialized output. The zeroing
+// costs more than it saves where LLVM vectorizes `half`'s single value conversions, or where
+// `half` converts in software, so `cast_with_options` checks the target features first.
 
 pub(crate) fn cast_f16_to_f32(array: &PrimitiveArray<Float16Type>) -> PrimitiveArray<Float32Type> {
-    let values = convert_slice(array.values(), |src: &[f16], dst| {
-        src.convert_to_f32_slice(dst)
-    });
+    let mut values = vec![0f32; array.len()];
+    array.values().convert_to_f32_slice(&mut values);
     PrimitiveArray::new(values.into(), array.nulls().cloned())
 }
 
 pub(crate) fn cast_f16_to_f64(array: &PrimitiveArray<Float16Type>) -> PrimitiveArray<Float64Type> {
-    let values = convert_slice(array.values(), |src: &[f16], dst| {
-        src.convert_to_f64_slice(dst)
-    });
+    let mut values = vec![0f64; array.len()];
+    array.values().convert_to_f64_slice(&mut values);
     PrimitiveArray::new(values.into(), array.nulls().cloned())
 }
 
 pub(crate) fn cast_f32_to_f16(array: &PrimitiveArray<Float32Type>) -> PrimitiveArray<Float16Type> {
-    let values = convert_slice(array.values(), |src, dst: &mut [f16]| {
-        dst.convert_from_f32_slice(src)
-    });
+    let mut values = vec![f16::ZERO; array.len()];
+    values.convert_from_f32_slice(array.values());
     PrimitiveArray::new(values.into(), array.nulls().cloned())
 }
 

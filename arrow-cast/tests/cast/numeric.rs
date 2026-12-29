@@ -352,11 +352,11 @@ fn test_cast_f32_to_f16_at_every_midpoint() {
     assert!(nan.iter().all(|v| v.is_nan()));
 }
 
-// Lengths on both sides of the 4 and 8 value vectors `half` uses and of the 256 value
-// chunks, sliced, and with nulls.
+// Lengths on both sides of the 4 and 8 value vectors `half` uses, sliced, and with
+// nulls.
 #[test]
-fn test_cast_f16_to_and_from_wider_floats_sliced_arrays() {
-    let values = (0..300).map(|i| (i % 3 != 0).then_some(i as f64 - 20.5));
+fn test_cast_f16_to_and_from_wider_floats_short_sliced_arrays() {
+    let values = (0..40).map(|i| (i % 3 != 0).then_some(i as f64 - 20.5));
     let f64s: ArrayRef = Arc::new(Float64Array::from_iter(values));
     let f32s = cast(&f64s, &Float32).unwrap();
     let f16s = Float16Array::from_iter(
@@ -366,7 +366,7 @@ fn test_cast_f16_to_and_from_wider_floats_sliced_arrays() {
     );
     let f16s: ArrayRef = Arc::new(f16s);
     for (from, to) in [(&f16s, &f32s), (&f16s, &f64s), (&f32s, &f16s)] {
-        for len in (0..=33).chain(255..=257) {
+        for len in 0..=33 {
             let out = cast(&from.slice(5, len), to.data_type()).unwrap();
             assert_eq!(&out, &to.slice(5, len), "{len}");
         }
