@@ -551,12 +551,13 @@ fn interleave_nulls_ranges<A: Array>(
     let mut buffer = MutableBuffer::try_from_len_zeroed(bit_util::ceil(capacity, 8))
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     let mut offset = 0;
+    let mut null_count = 0;
     for (array, range) in ranges {
         let len = range.len();
         if len > 0 {
             match arrays[array].nulls() {
                 Some(nulls) => {
-                    set_bits(
+                    null_count += set_bits(
                         buffer.as_slice_mut(),
                         nulls.validity(),
                         offset,
@@ -572,8 +573,16 @@ fn interleave_nulls_ranges<A: Array>(
         }
         offset += len;
     }
-    let nulls = NullBuffer::new(BooleanBuffer::new(buffer.into(), 0, capacity));
-    Ok((nulls.null_count() > 0).then_some(nulls))
+    assert_eq!(offset, capacity);
+    if null_count == 0 {
+        return Ok(None);
+    }
+    let buffer = BooleanBuffer::new(buffer.into(), 0, capacity);
+    debug_assert_eq!(null_count, capacity - buffer.count_set_bits());
+    // SAFETY: The ranges partition the output. `set_bits` counts unset bits in
+    // each copied range, and ranges without a validity bitmap are all set.
+    let nulls = unsafe { NullBuffer::new_unchecked(buffer, null_count) };
+    Ok(Some(nulls))
 }
 
 fn can_interleave_struct_ranges(fields: &Fields) -> bool {
@@ -1716,13 +1725,24 @@ mod tests {
                 .map(|&(a, row)| input.arrays[a].is_valid(row))
                 .collect::<Vec<_>>()
         );
-        let expected =
-            interleave_list_like_child(&input, indices, *offsets.last().unwrap()).unwrap();
-        assert_eq!(list.values().as_ref(), expected.as_ref());
-        assert_range_validity(list.values().as_ref(), expected.as_ref());
+        let capacity = *offsets.last().unwrap();
+        let expected = interleave_list_like_child(&input, indices, capacity).unwrap();
+        assert_range_values(list.values().as_ref(), expected.as_ref());
+        // Exercise range copying even when the fixture falls below the dispatch cutoff.
+        if let DataType::Struct(fields) = expected.data_type()
+            && can_interleave_struct_ranges(fields)
+        {
+            let child = interleave_list_struct_child(&input, indices, capacity, fields).unwrap();
+            assert_range_values(child.as_ref(), expected.as_ref());
+        }
+        actual
+    }
+
+    fn assert_range_values(actual: &dyn Array, expected: &dyn Array) {
+        assert_eq!(actual, expected);
+        assert_range_validity(actual, expected);
         if let DataType::Struct(_) = expected.data_type() {
-            for (a, b) in list
-                .values()
+            for (a, b) in actual
                 .as_struct()
                 .columns()
                 .iter()
@@ -1734,12 +1754,8 @@ mod tests {
                 assert_eq!(a.to_data().buffers(), b.to_data().buffers());
             }
         } else {
-            assert_eq!(
-                list.values().to_data().buffers(),
-                expected.to_data().buffers()
-            );
+            assert_eq!(actual.to_data().buffers(), expected.to_data().buffers());
         }
-        actual
     }
 
     fn assert_range_validity(actual: &dyn Array, expected: &dyn Array) {
