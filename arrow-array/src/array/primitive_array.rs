@@ -807,17 +807,17 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
     }
 
     /// Creates a PrimitiveArray based on an iterator of values with provided nulls
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nulls` is `Some` and its length does not match the number of yielded values.
     pub fn from_iter_values_with_nulls<I: IntoIterator<Item = T::Native>>(
         iter: I,
         nulls: Option<NullBuffer>,
     ) -> Self {
         let val_buf: Buffer = iter.into_iter().collect();
         let len = val_buf.len() / std::mem::size_of::<T::Native>();
-        Self {
-            data_type: T::DATA_TYPE,
-            values: ScalarBuffer::new(val_buf, 0, len),
-            nulls,
-        }
+        Self::new(ScalarBuffer::new(val_buf, 0, len), nulls)
     }
 
     /// Creates a PrimitiveArray based on a constant value with `count` elements
@@ -3258,5 +3258,29 @@ mod tests {
         .into_iter()
         .collect();
         let _ = array.into_builder();
+    }
+
+    #[test]
+    #[should_panic(expected = "Incorrect length of null buffer for PrimitiveArray")]
+    fn test_from_iter_values_with_nulls_longer_nulls() {
+        let nulls: NullBuffer = (0..100).map(|n| n > 0).collect();
+        let _ = Int32Array::from_iter_values_with_nulls([7], Some(nulls));
+    }
+
+    #[test]
+    #[should_panic(expected = "Incorrect length of null buffer for PrimitiveArray")]
+    fn test_from_iter_values_with_nulls_shorter_nulls() {
+        let nulls: NullBuffer = std::iter::once(true).collect();
+        let _ = Int32Array::from_iter_values_with_nulls([1, 2, 3], Some(nulls));
+    }
+
+    #[test]
+    fn test_from_iter_values_with_nulls_matching_len() {
+        let nulls: NullBuffer = [true, false, true].into_iter().collect();
+        let array = Int32Array::from_iter_values_with_nulls([1, 2, 3], Some(nulls));
+        assert_eq!(array.len(), 3);
+        assert_eq!(array.value(0), 1);
+        assert!(array.is_null(1));
+        assert_eq!(array.value(2), 3);
     }
 }
