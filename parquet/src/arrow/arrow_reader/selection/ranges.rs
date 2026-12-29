@@ -12,6 +12,7 @@
 //! [`MaskRunIter`]: crate::arrow::arrow_reader::MaskRunIter
 
 use super::{RowSelection, RowSelector};
+use crate::arrow::in_memory_row_group::page_range;
 use crate::file::page_index::offset_index::PageLocation;
 use arrow_buffer::BooleanBuffer;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
@@ -97,6 +98,34 @@ where
     ranges
 }
 
+/// Adds the pages without rows directly before each page in `ranges`, and removes the others.
+///
+/// A page has no rows if the next page starts at the same row.
+#[inline]
+pub(super) fn include_pages_without_rows(
+    ranges: Vec<Range<u64>>,
+    page_locations: &[PageLocation],
+) -> Vec<Range<u64>> {
+    let same_row = |a: &PageLocation, b: &PageLocation| a.first_row_index == b.first_row_index;
+    if !page_locations.windows(2).any(|w| same_row(&w[0], &w[1])) {
+        return ranges;
+    }
+
+    let mut selected = ranges.iter().map(|range| range.start).peekable();
+    let mut result = Vec::with_capacity(ranges.len());
+    // Only the last page of a group can have rows
+    for group in page_locations.chunk_by(same_row) {
+        let mut last_selected = false;
+        for page in group {
+            last_selected = selected.next_if_eq(&(page.offset as u64)).is_some();
+        }
+        if last_selected {
+            result.extend(group.iter().map(page_range));
+        }
+    }
+    result
+}
+
 /// Grows each selected run to the batch boundaries containing it, merging
 /// overlapping or adjacent ranges.
 #[inline]
@@ -151,6 +180,30 @@ mod tests {
                 first_row_index: row as i64,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_scan_ranges_pages_without_rows() {
+        // Pages 0, 2, 3 and 6 have no rows, page 6 because the row group has 8 rows
+        let pages = page_locations([0, 0, 3, 3, 3, 6, 8]);
+        for (rows, expected) in [
+            (0..8, vec![0, 1, 2, 3, 4, 5]),
+            (0..1, vec![0, 1]),
+            (2..4, vec![0, 1, 2, 3, 4]),
+            (5..6, vec![2, 3, 4]),
+            (6..8, vec![5]),
+            (0..0, vec![]),
+        ] {
+            let selectors = RowSelection::from_consecutive_ranges(std::iter::once(rows.clone()), 8);
+            let mask = BooleanBuffer::from_iter((0..8).map(|row| rows.contains(&row)));
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|i| page_range(&pages[i]))
+                .collect();
+            assert_eq!(selectors.scan_ranges(&pages), expected, "{rows:?}");
+            let mask = RowSelection::from_boolean_buffer(mask);
+            assert_eq!(mask.scan_ranges(&pages), expected, "{rows:?}");
+        }
     }
 
     fn assert_mask_scan_ranges(

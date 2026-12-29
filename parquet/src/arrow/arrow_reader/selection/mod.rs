@@ -42,7 +42,8 @@ use boolean::{
 pub(crate) use cursor::{LoadedRowRanges, MaskCursor, RowSelectionStrategy};
 pub use cursor::{RowSelectionCursor, RowSelectionPolicy};
 use ranges::{
-    expand_to_batch_boundaries_from_selectors, scan_ranges_from_mask, scan_ranges_from_selectors,
+    expand_to_batch_boundaries_from_selectors, include_pages_without_rows, scan_ranges_from_mask,
+    scan_ranges_from_selectors,
 };
 pub use selector::RowSelector;
 use selector::{limit_selectors, offset_selectors, split_off_selectors};
@@ -422,18 +423,22 @@ impl RowSelection {
     ///
     /// This is useful for determining what byte ranges to fetch from underlying storage
     ///
+    /// A page without rows cannot be selected, but its range is returned if the next page with rows
+    /// is selected, because a reader that continues from the page before it reads it.
+    ///
     /// Note: this method does not make any effort to combine consecutive ranges, nor coalesce
     /// ranges that are close together. This is instead delegated to the IO subsystem to optimise,
     /// e.g. `ObjectStore::get_ranges` in the [`object_store`] crate
     ///
     /// [`object_store`]: https://crates.io/crates/object_store
     pub fn scan_ranges(&self, page_locations: &[PageLocation]) -> Vec<Range<u64>> {
-        match &self.inner {
+        let ranges = match &self.inner {
             RowSelectionInner::Selectors(selectors) => {
                 scan_ranges_from_selectors(selectors.iter().copied(), page_locations)
             }
             RowSelectionInner::Mask(mask) => scan_ranges_from_mask(mask.mask(), page_locations),
-        }
+        };
+        include_pages_without_rows(ranges, page_locations)
     }
 
     /// Returns the complete row ranges of the pages selected by [`Self::scan_ranges`].
