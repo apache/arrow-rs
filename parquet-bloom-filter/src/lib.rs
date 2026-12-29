@@ -2,8 +2,36 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Bloom filter implementation specific to Parquet, as described
-//! in the [spec][parquet-bf-spec].
+//! Split block bloom filters, as described in the [Parquet specification][parquet-bf-spec].
+//!
+//! [`Sbbf`] works on hashes and on the bytes of values. It does not depend on the
+//! [`parquet`] crate, so it can be used outside of Parquet files. To read and write
+//! the bloom filters of Parquet files, use [`parquet::bloom_filter`], which wraps
+//! this crate and adds the file header, I/O, and the conversion of values to bytes.
+//!
+//! ```
+//! # use parquet_bloom_filter::{Sbbf, SbbfError};
+//! # fn main() -> Result<(), SbbfError> {
+//! // Size the filter for 1000 distinct values and 1% false positives
+//! let mut filter = Sbbf::new_with_ndv_fpp(1000, 0.01)?;
+//!
+//! // Insert the bytes of a value, which are hashed with xxHash64
+//! filter.insert_bytes(b"hello");
+//! assert!(filter.check_bytes(b"hello"));
+//! assert!(!filter.check_bytes(b"world"));
+//!
+//! // Or insert a hash computed with any other hash function
+//! let mut filter = Sbbf::new_with_ndv_fpp(1000, 0.01)?;
+//! filter.insert_hash(0x0123_4567_89ab_cdef);
+//! assert!(filter.check_hash(0x0123_4567_89ab_cdef));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Feature Flags
+//!
+//! - `arrow`: adds `Sbbf::check_hashes`, which checks many hashes at once and
+//!   returns an Arrow `BooleanBuffer`
 //!
 //! # Bloom Filter Size
 //!
@@ -95,6 +123,8 @@
 //! After inserting all values into a bloom filter it can be "folded" to minimize it's size.
 //! See [`Sbbf::fold_to_target_fpp`] for details  on the algorithm and its mathematical basis.
 //!
+//! [`parquet`]: https://docs.rs/parquet/latest/parquet/
+//! [`parquet::bloom_filter`]: https://docs.rs/parquet/latest/parquet/bloom_filter/
 //! [parquet-bf-spec]: https://github.com/apache/parquet-format/blob/master/BloomFilter.md
 //! [sbbf-paper]: https://arxiv.org/pdf/2101.01719
 //! [bf-formulae]: http://tfk.mit.edu/pdf/bloom.pdf
@@ -424,7 +454,7 @@ impl Sbbf {
     /// The filter can hold hashes from any well-mixed 64-bit hash function,
     /// so values can be hashed in bulk with the caller's own hash function
     /// (for example, a columnar hash of a multi-column key). Check such a
-    /// filter with [`Self::check_hash`] or [`Self::check_hashes`] and the same
+    /// filter with [`Self::check_hash`] or `Self::check_hashes` and the same
     /// hash function. [`Self::check_bytes`] only finds values that were hashed
     /// with [`hash_bytes`].
     ///
@@ -509,7 +539,7 @@ impl Sbbf {
     /// # Example
     ///
     /// ```
-    /// # use parquet::bloom_filter::Sbbf;
+    /// # use parquet_bloom_filter::Sbbf;
     /// // One filter per partition, filled with precomputed hashes
     /// let mut a = Sbbf::new_with_num_of_bytes(1024);
     /// a.insert_hash(0x0123_4567_89ab_cdef);

@@ -5,99 +5,11 @@
 //! Bloom filter implementation specific to Parquet, as described
 //! in the [spec][parquet-bf-spec].
 //!
-//! # Bloom Filter Size
-//!
-//! Parquet uses the [Split Block Bloom Filter][sbbf-paper] (SBBF) as its bloom filter
-//! implementation. For each column upon which bloom filters are enabled, the offset and length of an SBBF
-//! is stored in  the metadata for each row group in the parquet file. The size of each filter is
-//! initialized using a calculation based on the desired number of distinct values (NDV) and false
-//! positive probability (FPP). The FPP for a SBBF can be approximated as<sup>[1][bf-formulae]</sup>:
-//!
-//! ```text
-//! f = (1 - e^(-k * n / m))^k
-//! ```
-//!
-//! Where, `f` is the FPP, `k` the number of hash functions, `n` the NDV, and `m` the total number
-//! of bits in the bloom filter. This can be re-arranged to determine the total number of bits
-//! required to achieve a given FPP and NDV:
-//!
-//! ```text
-//! m = -k * n / ln(1 - f^(1/k))
-//! ```
-//!
-//! SBBFs use eight hash functions to cleanly fit in SIMD lanes<sup>[2][sbbf-paper]</sup>, therefore
-//! `k` is set to 8. The SBBF will spread those `m` bits across a set of `b` blocks that
-//! are each 256 bits, i.e., 32 bytes, in size. The number of blocks is chosen as:
-//!
-//! ```text
-//! b = NP2(m/8) / 32
-//! ```
-//!
-//! Where, `NP2` denotes *the next power of two*, and `m` is divided by 8 to be represented as bytes.
-//!
-//! Here is a table of calculated sizes for various FPP and NDV:
-//!
-//! | NDV       | FPP       | b       | Size (KB) |
-//! |-----------|-----------|---------|-----------|
-//! | 10,000    | 0.1       | 256     | 8         |
-//! | 10,000    | 0.01      | 512     | 16        |
-//! | 10,000    | 0.001     | 1,024   | 32        |
-//! | 10,000    | 0.0001    | 1,024   | 32        |
-//! | 100,000   | 0.1       | 4,096   | 128       |
-//! | 100,000   | 0.01      | 4,096   | 128       |
-//! | 100,000   | 0.001     | 8,192   | 256       |
-//! | 100,000   | 0.0001    | 16,384  | 512       |
-//! | 100,000   | 0.00001   | 16,384  | 512       |
-//! | 1,000,000 | 0.1       | 32,768  | 1,024     |
-//! | 1,000,000 | 0.01      | 65,536  | 2,048     |
-//! | 1,000,000 | 0.001     | 65,536  | 2,048     |
-//! | 1,000,000 | 0.0001    | 131,072 | 4,096     |
-//! | 1,000,000 | 0.00001   | 131,072 | 4,096     |
-//! | 1,000,000 | 0.000001  | 262,144 | 8,192     |
-//!
-//! # Structure: Filter → Blocks → Words → Bits
-//!
-//! An SBBF is an array of **blocks**. Each block is 256 bits (32 bytes),
-//! divided into eight 32-bit **words**. A word is just a `u32` — an array of
-//! 32 individual bits that can each be "set" (1) or "not set" (0).
-//!
-//! ```text
-//!   Sbbf (the whole filter)
-//!   ┌──────────┬──────────┬──────────┬─── ─── ──┬──────────┐
-//!   │ Block 0  │ Block 1  │ Block 2  │   ...    │ Block N-1│
-//!   └──────────┴──────────┴──────────┴─── ─── ──┴──────────┘
-//!        │
-//!        ▼
-//!   One Block = 256 bits = 8 words
-//!   ┌────────┬────────┬────────┬────────┬────────┬────────┬────────┬────────┐
-//!   │ word 0 │ word 1 │ word 2 │ word 3 │ word 4 │ word 5 │ word 6 │ word 7 │
-//!   │ (u32)  │ (u32)  │ (u32)  │ (u32)  │ (u32)  │ (u32)  │ (u32)  │ (u32)  │
-//!   └────────┴────────┴────────┴────────┴────────┴────────┴────────┴────────┘
-//!        │
-//!        ▼
-//!   One Word = 32 individual bits
-//!   ┌─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┬─┐
-//!   │0│0│1│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│0│  ← bit 29 is set
-//!   └─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┴─┘
-//! ```
-//!
-//! **Inserting** a value hashes it to a 64-bit number, then:
-//!  1. The upper 32 bits pick which **block** (via `Sbbf::hash_to_block_index`).
-//!  2. The lower 32 bits pick one bit position in each of the 8 **words** (via `Block::mask`).
-//!     So each insert sets exactly **8 bits** (one per word) in a single block.
-//!
-//! **Checking** does the same two steps and returns `true` only if all 8 bits
-//! are already set — meaning the value was *probably* inserted (or is a false
-//! positive).
-//!
-//! # Bloom Filter Folding
-//!
-//! After inserting all values into a bloom filter it can be "folded" to minimize it's size.
-//! See [`Sbbf::fold_to_target_fpp`] for details  on the algorithm and its mathematical basis.
+//! [`Sbbf`] reads, writes and checks the bloom filters of Parquet files. It wraps
+//! [`parquet_bloom_filter::Sbbf`], which can be used without the `parquet` crate.
+//! See [`parquet_bloom_filter`] for the structure and the size of the filters.
 //!
 //! [parquet-bf-spec]: https://github.com/apache/parquet-format/blob/master/BloomFilter.md
-//! [sbbf-paper]: https://arxiv.org/pdf/2101.01719
-//! [bf-formulae]: http://tfk.mit.edu/pdf/bloom.pdf
 
 #[cfg(all(feature = "arrow", feature = "async"))]
 use crate::arrow::async_reader::{AsyncFileReader, MetadataFetch};
@@ -114,13 +26,12 @@ use crate::{DecodeResult, thrift_struct};
 use bytes::Bytes;
 #[cfg(all(feature = "arrow", feature = "async"))]
 use futures::future::BoxFuture;
+use parquet_bloom_filter::{Sbbf as CoreSbbf, SbbfError};
 use std::io::Write;
 use std::ops::Range;
 
-mod core;
 mod push;
-pub use core::{BITSET_MAX_LENGTH, BITSET_MIN_LENGTH};
-use core::{Sbbf as CoreSbbf, SbbfError};
+pub use parquet_bloom_filter::{BITSET_MAX_LENGTH, BITSET_MIN_LENGTH};
 pub use push::SbbfPushDecoder;
 
 thrift_struct!(
@@ -414,38 +325,8 @@ impl Sbbf {
     /// number of folds whose estimated FPP stays within `target_fpp`. The filter stops
     /// at a minimum size of 1 block (32 bytes).
     ///
-    /// ## How it works
-    ///
-    /// SBBFs use multiplicative hashing for block selection:
-    ///
-    /// ```text
-    /// block_index = ((hash >> 32) * num_blocks) >> 32
-    /// ```
-    ///
-    /// A single fold halves the block count: when `num_blocks` is halved, the new index
-    /// becomes `floor(original_index / 2)`, so blocks `2i` and `2i+1` map to the same
-    /// position. More generally, `k` folds reduce the block count by `2^k`, merging
-    /// groups of `2^k` adjacent blocks in a single pass:
-    ///
-    /// ```text
-    /// folded[i] = blocks[i*2^k] | blocks[i*2^k + 1] | ... | blocks[i*2^k + 2^k - 1]
-    /// ```
-    ///
-    /// This differs from standard Bloom filter folding, which merges the two halves
-    /// (`B[i] | B[i + m/2]`) because standard filters use modular hashing where
-    /// `h(x) mod (m/2)` maps indices `i` and `i + m/2` to the same position.
-    ///
-    /// ## Correctness
-    ///
-    /// Folding **never introduces false negatives**. Every bit that was set in the original
-    /// filter remains set in the folded filter (via bitwise OR). The only effect is a controlled
-    /// increase in FPP as set bits from different blocks are merged together.
-    /// This is was originally proven in [Sailhan & Stehr 2012] for standard bloom filters and is empirically
-    /// demonstrated for SBBFs in Lemma 1 and Lemma 2 of the tests.
-    ///
-    /// ## References
-    ///
-    /// [Sailhan & Stehr 2012]: https://doi.org/10.1109/GreenCom.2012.16
+    /// Folding never introduces false negatives. See
+    /// [`parquet_bloom_filter::Sbbf::fold_to_target_fpp`] for the algorithm.
     pub fn fold_to_target_fpp(&mut self, target_fpp: f64) {
         self.0.fold_to_target_fpp(target_fpp);
     }
@@ -478,6 +359,22 @@ impl Sbbf {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ParquetError> {
         let range = bloom_filter_bitset_range(bytes, Some(bytes.len()))?;
         Ok(Self::new(&bytes[range]))
+    }
+}
+
+impl From<CoreSbbf> for Sbbf {
+    /// Wraps `filter` without copying its bitset
+    ///
+    /// See [`Sbbf::insert_hash`] for the hashes a filter in a Parquet file must hold.
+    fn from(filter: CoreSbbf) -> Self {
+        Self(filter)
+    }
+}
+
+impl From<Sbbf> for CoreSbbf {
+    /// Returns the wrapped filter without copying its bitset
+    fn from(filter: Sbbf) -> Self {
+        filter.0
     }
 }
 
@@ -646,6 +543,19 @@ mod tests {
                 "Value '{value}' should be present after round-trip"
             );
         }
+    }
+
+    #[test]
+    fn test_convert_to_and_from_core() {
+        let mut core = CoreSbbf::new_with_num_of_bytes(1024);
+        core.insert_bytes(b"core");
+        let mut filter = Sbbf::from(core);
+        assert!(filter.check("core"));
+        filter.insert("parquet");
+        let core = CoreSbbf::from(filter);
+        assert!(core.check_bytes(b"core"));
+        assert!(core.check_bytes(b"parquet"));
+        assert!(!core.check_bytes(b"absent"));
     }
 
     #[test]
