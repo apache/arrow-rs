@@ -1635,10 +1635,9 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
 
     copy_rows(out_slice, src, child_byte_offset, row_bytes, indices);
     // Expand the per-row null bitmap to per-element: each null row produces `list_size` null elements.
-    let child_null_buf = taken_row_nulls
+    let child_nulls = taken_row_nulls
         .map(|n| {
             n.try_expand(list_size)
-                .map(|n| n.buffer().clone())
                 .map_err(|e| ArrowError::MemoryError(e.to_string()))
         })
         .transpose()?;
@@ -1646,14 +1645,14 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
     // SAFETY:
     // - The data buffer has `indices.len() * row_bytes` bytes = `out_len` elements of a
     //   primitive type, matching `.len(out_len)`.
-    // - The null buffer (when present) is `ceil(out_len, 8)` bytes via
-    //   `try_expand(list_size).buffer()`.
+    // - Null buffer (when present) is same length as out_len since try_expand()
+    //   multiplies input null buffer by list_size
     // - Primitive types have exactly one value buffer.
     let array_data = unsafe {
         ArrayData::builder(child.data_type().clone())
             .len(out_len)
             .add_buffer(out.into())
-            .null_bit_buffer(child_null_buf)
+            .nulls(child_nulls)
             .build_unchecked()
     };
     Ok(make_array(array_data))
