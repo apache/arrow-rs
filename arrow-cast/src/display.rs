@@ -1413,19 +1413,12 @@ pub fn array_value_to_string(column: &dyn Array, row: usize) -> Result<String, A
 
 /// Converts numeric type to a `String`
 pub fn lexical_to_string<N: lexical_core::ToLexical>(n: N) -> String {
-    let mut buf = Vec::<u8>::with_capacity(N::FORMATTED_SIZE_DECIMAL);
-    unsafe {
-        // JUSTIFICATION
-        //  Benefit
-        //      Allows using the faster serializer lexical core and convert to string
-        //  Soundness
-        //      Length of buf is set as written length afterwards. lexical_core
-        //      creates a valid string, so doesn't need to be checked.
-        let slice = std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.capacity());
-        let len = lexical_core::write(n, slice).len();
-        buf.set_len(len);
-        String::from_utf8_unchecked(buf)
-    }
+    let mut buf = vec![0u8; N::FORMATTED_SIZE_DECIMAL];
+    let len = lexical_core::write(n, &mut buf).len();
+    buf.truncate(len);
+    debug_assert!(std::str::from_utf8(&buf).is_ok());
+    // SAFETY: lexical_core writes ASCII digits and symbols, which are valid UTF-8.
+    unsafe { String::from_utf8_unchecked(buf) }
 }
 
 #[cfg(test)]
@@ -1454,6 +1447,24 @@ mod tests {
         }
 
         assert_send_sync::<FormatOptions<'static>>();
+    }
+
+    #[test]
+    fn test_lexical_to_string() {
+        assert_eq!(lexical_to_string(0), "0");
+        assert_eq!(lexical_to_string(i8::MIN), "-128");
+        assert_eq!(lexical_to_string(i8::MAX), "127");
+        assert_eq!(lexical_to_string(i32::MIN), "-2147483648");
+        assert_eq!(lexical_to_string(i32::MAX), "2147483647");
+        assert_eq!(lexical_to_string(i64::MIN), "-9223372036854775808");
+        assert_eq!(lexical_to_string(i64::MAX), "9223372036854775807");
+        assert_eq!(lexical_to_string(u64::MAX), "18446744073709551615");
+        assert_eq!(lexical_to_string(1.25_f32), "1.25");
+        assert_eq!(lexical_to_string(-2.5_f64), "-2.5");
+        assert_eq!(lexical_to_string(-0.0), "-0.0");
+        assert_eq!(lexical_to_string(f32::NAN), "NaN");
+        assert_eq!(lexical_to_string(f64::INFINITY), "inf");
+        assert_eq!(lexical_to_string(f64::NEG_INFINITY), "-inf");
     }
 
     #[test]
