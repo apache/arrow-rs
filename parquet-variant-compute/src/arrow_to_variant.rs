@@ -824,6 +824,8 @@ impl<'a, R: RunEndIndexType> RunEndEncodedArrowToVariantBuilder<'a, R> {
     }
 
     fn set_run_for_index(&mut self, index: usize) -> Result<(), ArrowError> {
+        // Run ends are not adjusted when a `RunArray` is sliced
+        let index = index + self.run_array.run_ends().offset();
         if index >= self.run_start {
             let Some(run_end) = self.run_ends.get(self.run_number) else {
                 return Err(ArrowError::CastError(format!(

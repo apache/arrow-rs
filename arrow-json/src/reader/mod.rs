@@ -1233,6 +1233,7 @@ mod tests {
     use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_cast::display::{ArrayFormatter, FormatOptions};
     use arrow_schema::{Field, Fields};
+    use half::f16;
     use rstest::rstest;
     use serde_json::json;
     use std::fmt::Write;
@@ -2295,6 +2296,34 @@ mod tests {
         assert_eq!(u64.values(), &[u64::MAX, u64::MAX, u64::MIN, u64::MIN]);
     }
 
+    #[rstest]
+    #[case::int64(Int64Type {})]
+    #[case::timestamp(TimestampNanosecondType {})]
+    fn test_integer_below_i64_min<T: ArrowPrimitiveType<Native = i64>>(#[case] _ty: T) {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", T::DATA_TYPE, true)]));
+        let buf = br#"{"n": -9223372036854775809}
+                     {"n": -10000000000000000000e-19}"#;
+        let read = |ignore| {
+            ReaderBuilder::new(schema.clone())
+                .with_ignore_type_conflicts(ignore)
+                .build(Cursor::new(buf))
+                .unwrap()
+                .next()
+                .unwrap()
+        };
+
+        let err = read(false).unwrap_err().to_string();
+        assert!(
+            err.contains("failed to parse -9223372036854775809"),
+            "{err}"
+        );
+
+        let batch = read(true).unwrap();
+        let values = batch.column(0).as_primitive::<T>();
+        assert!(values.is_null(0));
+        assert_eq!(values.value(1), -1);
+    }
+
     #[test]
     fn test_timestamp_truncation() {
         let buf = r#"
@@ -3018,6 +3047,46 @@ mod tests {
         assert_eq!(values.value(1), 2);
         assert_eq!(values.value(4), 3);
         assert!(values.is_null(5));
+    }
+
+    #[test]
+    fn test_fixed_size_list_nullable_with_non_nullable_nested_child() {
+        let int = Arc::new(Field::new_list_field(DataType::Int32, false));
+        let cases = [
+            (
+                DataType::Struct(vec![Field::new("b", DataType::Int32, false)].into()),
+                r#"{"b": 1}"#,
+            ),
+            (DataType::List(int.clone()), "[1]"),
+            (DataType::ListView(int.clone()), "[1]"),
+            (DataType::FixedSizeList(int, 1), "[1]"),
+        ];
+
+        for (child_type, value) in cases {
+            let child = Arc::new(Field::new_list_field(child_type, false));
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                DataType::FixedSizeList(child, 2),
+                true,
+            )]));
+
+            let buf = format!(r#"{{"a": [{value}, {value}]}} {{"a": null}}"#);
+            let batches = do_read(&buf, 1024, false, false, schema.clone());
+            let col = batches[0].column(0).as_fixed_size_list();
+            assert!(col.is_valid(0));
+            assert!(col.is_null(1));
+            assert_eq!(col.values().len(), 4);
+
+            // A null inside a valid list is still rejected
+            let buf = format!(r#"{{"a": [{value}, null]}}"#);
+            let err = ReaderBuilder::new(schema)
+                .build(Cursor::new(buf.as_bytes()))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.to_string().contains("unmasked nulls"), "{err}");
+        }
     }
 
     #[test]
@@ -4825,5 +4894,29 @@ mod tests {
             assert!(values.is_null(2));
             assert_eq!(text.value(row), r#"NaN "Infinity""#);
         }
+    }
+
+    #[test]
+    fn test_float16_single_rounding() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Float16, true)]));
+
+        let x = 1.0 + 2f64.powi(-11) + 2f64.powi(-40);
+        let y = 1.0 + 3.0 * 2f64.powi(-11) - 2f64.powi(-40);
+        let z = 65520.0_f64.next_down();
+        let mut decoder = ReaderBuilder::new(schema).build_decoder().unwrap();
+        decoder
+            .serialize(&[
+                json!({"a": x}),
+                json!({"a": -x}),
+                json!({"a": y}),
+                json!({"a": z}),
+            ])
+            .unwrap();
+        let batch = decoder.flush().unwrap().unwrap();
+        let a = batch.column(0).as_primitive::<Float16Type>();
+        assert_eq!(a.value(0).to_bits(), 0x3c01);
+        assert_eq!(a.value(1).to_bits(), 0xbc01);
+        assert_eq!(a.value(2).to_bits(), 0x3c01);
+        assert_eq!(a.value(3).to_bits(), f16::MAX.to_bits());
     }
 }
