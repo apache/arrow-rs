@@ -5,12 +5,17 @@
 //! Schema inference, supplied schemas, type conversions, and column projection.
 
 use super::*;
+use crate::arrow::PARQUET_FIELD_ID_META_KEY;
 use crate::arrow::arrow_writer::ArrowWriterOptions;
-use crate::arrow::schema::{ArrowBinaryType, ArrowListType, ArrowStringType};
+use crate::arrow::schema::{
+    ArrowBinaryType, ArrowListType, ArrowStringType, parquet_to_arrow_schema,
+};
 use crate::basic::EncodingMask;
 use crate::schema::types::SchemaDescriptor;
 use arrow_array::types::Int32Type as ArrowInt32Type;
 use arrow_array::{BinaryArray, LargeListArray, LargeStringArray};
+use rstest::rstest;
+use std::collections::HashMap;
 
 #[test]
 fn test_arrow_reader_all_columns() {
@@ -1202,6 +1207,77 @@ fn test_with_schema() {
             .expect("value as datetime"),
         "1970-01-01 10:00:00.000000001 +10:00"
     );
+}
+
+#[rstest]
+#[case::three_level("repeated group list { optional int32 element = 2; }")]
+#[case::two_level_primitive("repeated int32 array = 2;")]
+#[case::two_level_group("repeated group array = 2 { optional int32 a = 3; }")]
+fn test_with_schema_list_element_metadata(#[case] repeated_field: &str) {
+    let message =
+        format!("message schema {{ optional group l (LIST) = 1 {{ {repeated_field} }} }}");
+    let parquet_schema = Arc::new(parse_message_type(&message).unwrap());
+    let inferred =
+        parquet_to_arrow_schema(&SchemaDescriptor::new(parquet_schema.clone()), None).unwrap();
+    let ArrowDataType::List(element) = inferred.field(0).data_type() else {
+        panic!("expected a list, got {}", inferred.field(0).data_type());
+    };
+
+    let mut metadata = element.metadata().clone();
+    metadata.insert("key".to_string(), "value".to_string());
+    let element = element.as_ref().clone().with_metadata(metadata);
+    let list = inferred
+        .field(0)
+        .clone()
+        .with_data_type(ArrowDataType::List(Arc::new(element)));
+    let supplied_schema = Arc::new(Schema::new(vec![list]));
+
+    let mut file = Vec::new();
+    SerializedFileWriter::new(&mut file, parquet_schema, Default::default())
+        .unwrap()
+        .close()
+        .unwrap();
+
+    let options = ArrowReaderOptions::new().with_schema(supplied_schema.clone());
+    let loaded = ArrowReaderMetadata::load(&Bytes::from(file), options).unwrap();
+    assert_eq!(loaded.schema(), &supplied_schema);
+}
+
+#[rstest]
+#[case::three_level(
+    "repeated group list { optional int32 element; }",
+    Field::new("element", ArrowDataType::Int32, true)
+)]
+#[case::two_level_primitive(
+    "repeated int32 array;",
+    Field::new("array", ArrowDataType::Int32, false)
+)]
+#[case::two_level_group(
+    "repeated group array { optional int32 a; }",
+    Field::new_struct("array", vec![field_with_id(Field::new("a", ArrowDataType::Int32, true), 3)], false)
+)]
+fn test_with_schema_adds_list_field_ids(#[case] repeated_field: &str, #[case] element: Field) {
+    let message = format!("message schema {{ optional group l (LIST) {{ {repeated_field} }} }}");
+    let parquet_schema = Arc::new(parse_message_type(&message).unwrap());
+    let list = Field::new_list("l", field_with_id(element, 2), true);
+    let supplied_schema = Arc::new(Schema::new(vec![field_with_id(list, 1)]));
+
+    let mut file = Vec::new();
+    SerializedFileWriter::new(&mut file, parquet_schema, Default::default())
+        .unwrap()
+        .close()
+        .unwrap();
+
+    let options = ArrowReaderOptions::new().with_schema(supplied_schema.clone());
+    let loaded = ArrowReaderMetadata::load(&Bytes::from(file), options).unwrap();
+    assert_eq!(loaded.schema(), &supplied_schema);
+}
+
+fn field_with_id(field: Field, id: i32) -> Field {
+    field.with_metadata(HashMap::from([(
+        PARQUET_FIELD_ID_META_KEY.to_string(),
+        id.to_string(),
+    )]))
 }
 
 #[test]

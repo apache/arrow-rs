@@ -51,7 +51,7 @@ impl ParquetField {
     ///
     /// This is used to convert both repeated columns and [deprecated representations] (not in a list), into their arrow representation
     ///
-    /// [deprecated repeated columns]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L649-L650
+    /// [[deprecated representations]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L649-L650
     fn into_list_with_arrow_list_hint(
         self,
         parquet_field_type: &Type,
@@ -1051,6 +1051,106 @@ mod tests {
                     DataType::List(Arc::new(Field::new("str", DataType::Utf8, true))),
                     true,
                 ),
+            ]),
+        )
+    }
+
+    #[test]
+    fn three_level_list_keeps_element_field_id() -> crate::errors::Result<()> {
+        test_expected_type(
+            "
+            message schema {
+                optional group my_list (LIST) = 1 {
+                    repeated group list {
+                        optional int32 element = 2;
+                    }
+                }
+            }
+        ",
+            Fields::from(vec![
+                Field::new_list(
+                    "my_list",
+                    Field::new("element", DataType::Int32, true).with_field_id(2),
+                    true,
+                )
+                .with_field_id(1),
+            ]),
+        )
+    }
+
+    #[test]
+    fn two_level_primitive_list_keeps_element_field_id() -> crate::errors::Result<()> {
+        test_expected_type(
+            "
+            message schema {
+                optional group my_list (LIST) = 1 {
+                    repeated int32 array = 2;
+                }
+            }
+        ",
+            Fields::from(vec![
+                Field::new_list(
+                    "my_list",
+                    Field::new("array", DataType::Int32, false).with_field_id(2),
+                    true,
+                )
+                .with_field_id(1),
+            ]),
+        )
+    }
+
+    #[test]
+    fn two_level_group_list_keeps_element_field_id() -> crate::errors::Result<()> {
+        test_expected_type(
+            "
+            message schema {
+                optional group my_list (LIST) = 1 {
+                    repeated group array = 2 {
+                        optional int32 a = 3;
+                    }
+                }
+            }
+        ",
+            Fields::from(vec![
+                Field::new_list(
+                    "my_list",
+                    Field::new_struct(
+                        "array",
+                        vec![Field::new("a", DataType::Int32, true).with_field_id(3)],
+                        false,
+                    )
+                    .with_field_id(2),
+                    true,
+                )
+                .with_field_id(1),
+            ]),
+        )
+    }
+
+    #[test]
+    fn nested_two_level_list_keeps_element_field_ids() -> crate::errors::Result<()> {
+        test_expected_type(
+            "
+            message schema {
+                optional group my_list (LIST) = 1 {
+                    repeated group outer (LIST) = 2 {
+                        repeated int32 inner = 3;
+                    }
+                }
+            }
+        ",
+            Fields::from(vec![
+                Field::new_list(
+                    "my_list",
+                    Field::new_list(
+                        "outer",
+                        Field::new("inner", DataType::Int32, false).with_field_id(3),
+                        false,
+                    )
+                    .with_field_id(2),
+                    true,
+                )
+                .with_field_id(1),
             ]),
         )
     }
