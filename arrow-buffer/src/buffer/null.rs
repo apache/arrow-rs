@@ -546,6 +546,9 @@ mod tests {
             assert!((count..2 * count).all(|i| expanded.is_null(i)));
             assert!((2 * count..3 * count).all(|i| expanded.is_valid(i)));
         }
+
+        let out = source.expand(1);
+        assert!(out.inner().ptr_eq(source.inner()));
     }
 
     #[test]
