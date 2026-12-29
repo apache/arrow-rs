@@ -168,9 +168,9 @@ fn narrow_f64_to_f16(wide: &[f64]) -> Vec<f16> {
     values
 }
 
-// These casts use `half`'s slice conversions, which need an initialized output. The zeroing
-// costs more than it saves where LLVM vectorizes `half`'s single value conversions, or where
-// `half` converts in software, so `cast_with_options` checks the target features first.
+// `half`'s slice conversions need an initialized output. Zeroing it is wasted where LLVM
+// already vectorizes `half`'s single value conversions, or where `half` converts in software,
+// so `cast_with_options` checks the target features first.
 
 pub(crate) fn cast_f16_to_f32(array: &PrimitiveArray<Float16Type>) -> PrimitiveArray<Float32Type> {
     let mut values = vec![0f32; array.len()];
