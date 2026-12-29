@@ -46,12 +46,12 @@ pub struct ParquetField {
 }
 
 impl ParquetField {
-    /// Converts `self` into an arrow list, with its current type as the field type
-    /// accept an optional `list_data_type` to specify the type of list to create
+    /// Converts `self` into an Arrow list, with its current type as the element type.
     ///
-    /// This is used to convert both repeated columns and [deprecated representations] (not in a list), into their arrow representation
+    /// Handles both [unannotated repeated fields] and the repeated field of a [2-level `LIST`].
     ///
-    /// [deprecated representations]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L649-L650
+    /// [unannotated repeated fields]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L640-L657
+    /// [2-level `LIST`]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L739-L806
     fn into_list_with_arrow_list_hint(
         self,
         parquet_field_type: &Type,
@@ -63,7 +63,9 @@ impl ParquetField {
             Some(
                 DataType::List(field_hint)
                 | DataType::LargeList(field_hint)
-                | DataType::FixedSizeList(field_hint, _),
+                | DataType::FixedSizeList(field_hint, _)
+                | DataType::ListView(field_hint)
+                | DataType::LargeListView(field_hint),
             ) => Some(field_hint.as_ref()),
             Some(_) => {
                 return Err(general_err!(
@@ -84,6 +86,8 @@ impl ParquetField {
                 Some(DataType::FixedSizeList(_, len)) => {
                     DataType::FixedSizeList(Arc::new(arrow_field), len)
                 }
+                Some(DataType::ListView(_)) => DataType::ListView(Arc::new(arrow_field)),
+                Some(DataType::LargeListView(_)) => DataType::LargeListView(Arc::new(arrow_field)),
                 _ => DataType::List(Arc::new(arrow_field)),
             }
         };
@@ -141,6 +145,8 @@ struct VisitorContext<'a> {
     /// An optional [`DataType`] sourced from the embedded arrow schema
     data_type: Option<DataType>,
 
+    /// True when a repeated field is the element of a 2-level `LIST`, so its
+    /// field id belongs to the element rather than the outer list.
     repeated_is_list_element: bool,
 
     arrow_schema_options: &'a ArrowSchemaOptions,
@@ -193,6 +199,8 @@ impl Visitor {
                     Some(DataType::List(f)) => Some(f.as_ref()),
                     Some(DataType::LargeList(f)) => Some(f.as_ref()),
                     Some(DataType::FixedSizeList(f, _)) => Some(f.as_ref()),
+                    Some(DataType::ListView(f)) => Some(f.as_ref()),
+                    Some(DataType::LargeListView(f)) => Some(f.as_ref()),
                     Some(d) => {
                         return Err(arrow_err!(
                             "incompatible arrow schema, expected list got {} for repeated primitive field",
@@ -254,6 +262,8 @@ impl Visitor {
                     Some(DataType::List(f)) => Some(f.as_ref()),
                     Some(DataType::LargeList(f)) => Some(f.as_ref()),
                     Some(DataType::FixedSizeList(f, _)) => Some(f.as_ref()),
+                    Some(DataType::ListView(f)) => Some(f.as_ref()),
+                    Some(DataType::LargeListView(f)) => Some(f.as_ref()),
                     Some(d) => {
                         return Err(arrow_err!(
                             "incompatible arrow schema, expected list got {} for repeated struct field",
@@ -346,7 +356,6 @@ impl Visitor {
                 list_type_override.as_ref(),
                 context.repeated_is_list_element,
             )?,
-
             _ => struct_field,
         }))
     }
@@ -607,7 +616,6 @@ impl Visitor {
         //     repeated int32 array;
         //   }
         // }
-        //
         let is_nested_two_level =
             repeated_field.is_list() && repeated_field.has_single_repeated_child();
         let element_type = if is_nested_two_level {
@@ -1147,6 +1155,44 @@ mod tests {
                     true,
                 )
                 .with_field_id(1),
+            ]),
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "arrow_canonical_extension_types")]
+    fn list_elements_keep_extension_type() -> crate::errors::Result<()> {
+        use arrow_schema::extension::Uuid;
+
+        let uuid = |name, nullable| {
+            Field::new(name, DataType::FixedSizeBinary(16), nullable).with_extension_type(Uuid)
+        };
+        test_expected_type(
+            "
+            message schema {
+                optional group three_level (LIST) {
+                    repeated group list {
+                        optional fixed_len_byte_array(16) element (UUID) = 1;
+                    }
+                }
+                optional group two_level (LIST) {
+                    repeated fixed_len_byte_array(16) array (UUID) = 2;
+                }
+                optional group nested_two_level (LIST) {
+                    repeated group outer (LIST) {
+                        repeated fixed_len_byte_array(16) inner (UUID) = 3;
+                    }
+                }
+            }
+        ",
+            Fields::from(vec![
+                Field::new_list("three_level", uuid("element", true).with_field_id(1), true),
+                Field::new_list("two_level", uuid("array", false).with_field_id(2), true),
+                Field::new_list(
+                    "nested_two_level",
+                    Field::new_list("outer", uuid("inner", false).with_field_id(3), false),
+                    true,
+                ),
             ]),
         )
     }
