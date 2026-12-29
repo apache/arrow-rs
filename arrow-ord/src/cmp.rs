@@ -584,7 +584,7 @@ fn collect_bool(len: usize, neg: bool, f: impl Fn(usize) -> bool) -> BooleanBuff
     let chunks = len / 64;
     let remainder = len % 64;
     buffer.extend((0..chunks).map(|chunk| {
-        let mut packed = 0;
+        let mut packed = 0_u64;
         for bit_idx in 0..64 {
             let i = bit_idx + chunk * 64;
             packed |= (f(i) as u64) << bit_idx;
@@ -593,11 +593,12 @@ fn collect_bool(len: usize, neg: bool, f: impl Fn(usize) -> bool) -> BooleanBuff
             packed = !packed
         }
 
-        packed
+        // Bitmaps store the lowest bits in the first byte
+        packed.to_le()
     }));
 
     if remainder != 0 {
-        let mut packed = 0;
+        let mut packed = 0_u64;
         for bit_idx in 0..remainder {
             let i = bit_idx + chunks * 64;
             packed |= (f(i) as u64) << bit_idx;
@@ -606,7 +607,7 @@ fn collect_bool(len: usize, neg: bool, f: impl Fn(usize) -> bool) -> BooleanBuff
             packed = !packed
         }
 
-        buffer.push(packed);
+        buffer.push(packed.to_le());
     }
     BooleanBuffer::new(buffer.into(), 0, len)
 }

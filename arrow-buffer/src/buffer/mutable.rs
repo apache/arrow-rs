@@ -770,23 +770,24 @@ impl MutableBuffer {
         let chunks = len / 64;
         let remainder = len % 64;
         buffer.extend((0..chunks).map(|chunk| {
-            let mut packed = 0;
+            let mut packed = 0_u64;
             for bit_idx in 0..64 {
                 let i = bit_idx + chunk * 64;
                 packed |= (f(i) as u64) << bit_idx;
             }
 
-            packed
+            // Bitmaps store the lowest bits in the first byte
+            packed.to_le()
         }));
 
         if remainder != 0 {
-            let mut packed = 0;
+            let mut packed = 0_u64;
             for bit_idx in 0..remainder {
                 let i = bit_idx + chunks * 64;
                 packed |= (f(i) as u64) << bit_idx;
             }
 
-            buffer.push(packed)
+            buffer.push(packed.to_le())
         }
 
         let mut buffer: MutableBuffer = buffer.into();
@@ -1443,6 +1444,12 @@ mod tests {
         let buf = unsafe { MutableBuffer::from_trusted_len_iter(iter) };
         assert_eq!(8, buf.len());
         assert_eq!(&[1u8, 0, 0, 0, 2, 0, 0, 0], buf.as_slice());
+    }
+
+    #[test]
+    fn test_collect_bool_bit_order() {
+        let buffer = MutableBuffer::collect_bool(74, |i| matches!(i, 0 | 9 | 63 | 64 | 73));
+        assert_eq!(buffer.as_slice(), &[1, 2, 0, 0, 0, 0, 0, 0x80, 1, 2]);
     }
 
     #[test]
