@@ -1286,18 +1286,16 @@ where
     Ok(Arc::new(array.with_precision_and_scale(precision, scale)?))
 }
 
-pub(crate) fn cast_from_decimal<D, F>(
+pub(crate) fn cast_from_decimal<D>(
     array: &dyn Array,
     scale: &i8,
     from_type: &DataType,
     to_type: &DataType,
-    as_float: F,
     cast_options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError>
 where
     D: DecimalType + ArrowPrimitiveType,
     <D as ArrowPrimitiveType>::Native: ToPrimitive,
-    F: Fn(D::Native) -> f64,
 {
     use DataType::*;
     // cast decimal to other type
@@ -1310,9 +1308,9 @@ where
         Int16 => cast_decimal_to_integer::<D, Int16Type>(array, *scale, cast_options),
         Int32 => cast_decimal_to_integer::<D, Int32Type>(array, *scale, cast_options),
         Int64 => cast_decimal_to_integer::<D, Int64Type>(array, *scale, cast_options),
-        Float16 => cast_decimal_to_f16::<D, F>(array, &as_float, *scale),
-        Float32 => cast_decimal_to_f32::<D, F>(array, &as_float, *scale),
-        Float64 => cast_decimal_to_f64::<D, F>(array, &as_float, *scale),
+        Float16 => cast_decimal_to_f16::<D>(array, *scale),
+        Float32 => cast_decimal_to_f32::<D>(array, *scale),
+        Float64 => cast_decimal_to_f64::<D>(array, *scale),
         Utf8View => value_to_string_view(array, cast_options),
         Utf8 => value_to_string::<i32>(array, cast_options),
         LargeUtf8 => value_to_string::<i64>(array, cast_options),
