@@ -3661,6 +3661,50 @@ mod tests {
     }
 
     #[test]
+    fn test_hidden_rows_with_own_nulls_and_runs() {
+        let nulls = |valid: &[bool]| Some(NullBuffer::from(valid.to_vec()));
+
+        // Row 1 is null in the child and row 2 is null in the parent
+        let (offsets, values, _) = padded_strings(3, 100)
+            .as_string::<i32>()
+            .clone()
+            .into_parts();
+        let child = StringArray::new(offsets, values, nulls(&[true, false, true]));
+        let s = wrap_struct(Arc::new(child), true, nulls(&[true, true, false]));
+        let m = assert_hidden_minify_roundtrip(&s);
+        let child = m.as_struct().column(0).as_string::<i32>();
+        assert_eq!(child.values().len(), 100);
+
+        // The visible rows end where the second run starts
+        let run_ends = Int32Array::from(vec![2, 4, 6]);
+        let runs = RunArray::try_new(&run_ends, padded_strings(3, 100).as_ref()).unwrap();
+        let visible = nulls(&[true, true, false, false, false, false]);
+        let m = assert_hidden_minify_roundtrip(&wrap_struct(Arc::new(runs), false, visible));
+        let runs = m.as_struct().column(0).as_run::<Int32Type>();
+        assert_eq!(runs.values().as_string::<i32>().values().len(), 100);
+
+        // All rows are hidden. Row 0 has a null key, row 1 a null value, and
+        // only row 2 has a value that the non-nullable field can keep.
+        let keys = Int16Array::new(vec![7, 0, 1].into(), nulls(&[false, true, true]));
+        let values = StringArray::from(vec![None, Some("a")]);
+        let dict = DictionaryArray::<Int16Type>::new(keys, Arc::new(values));
+        let s = wrap_struct(Arc::new(dict), false, nulls(&[false, false, true]));
+        let m = assert_hidden_minify_roundtrip(&sparse_union_hiding_second(Arc::new(s)));
+        let dict = m.as_union().child(1).as_struct().column(0);
+        let values = dict.as_dictionary::<Int16Type>().values();
+        assert!(values.len() == 1 && values.is_valid(0));
+
+        // The only non-null key has a null value
+        let keys = Int16Array::new(vec![7, 0].into(), nulls(&[false, true]));
+        let values = StringArray::from(vec![None::<&str>]);
+        let dict = DictionaryArray::<Int16Type>::new(keys, Arc::new(values));
+        let s = wrap_struct(Arc::new(dict), true, nulls(&[false, false]));
+        let m = assert_hidden_minify_roundtrip(&s);
+        let dict = m.as_struct().column(0).as_dictionary::<Int16Type>();
+        assert_eq!(dict.values().len(), 1);
+    }
+
+    #[test]
     fn test_no_hidden_rows_fast_path() {
         let strings: ArrayRef = Arc::new(StringArray::new(
             OffsetBuffer::from_lengths(std::iter::repeat_n(4, N)),
