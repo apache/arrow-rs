@@ -101,14 +101,19 @@ impl ArrayReader for StructArrayReader {
             return Err(general_err!("Not all children array length are the same!"));
         }
 
-        // Build struct null bitmap if the struct is nullable.
-        // We iterate def/rep levels and select entries that correspond to
-        // struct rows: skip parent-level padding (d < threshold) and
-        // inner-list continuations (r > struct_rep_level).
-        let nulls = if self.nullable {
-            let def_levels = self.children[0]
-                .get_def_levels()
-                .ok_or_else(|| general_err!("child def levels are None"))?;
+        // Build struct null bitmap if the struct is nullable, or if an ancestor
+        // is null for some rows. A required struct has no null of its own, but
+        // under a null list element its children are null, and those nulls are
+        // valid only when this struct is null at the same row.
+        //
+        // Def/rep levels select struct rows: skip parent-level padding
+        // (d < threshold) and inner-list continuations (r > struct_rep_level).
+        let def_levels = self.children[0].get_def_levels();
+        let rep_levels = self.children[0].get_rep_levels();
+        let masked_by_ancestor =
+            def_levels.is_some_and(|levels| self.rows_masked_by_ancestor(levels, rep_levels));
+        let nulls = if self.nullable || masked_by_ancestor {
+            let def_levels = def_levels.ok_or_else(|| general_err!("child def levels are None"))?;
             let rep_levels = self.children[0].get_rep_levels();
 
             let mut bitmap = BooleanBufferBuilder::new(item_count);
@@ -179,6 +184,20 @@ impl ArrayReader for StructArrayReader {
     }
 }
 
+impl StructArrayReader {
+    /// An included struct row whose definition level is below this struct was
+    /// null because an ancestor was null. Its children still occupy a slot.
+    fn rows_masked_by_ancestor(&self, def_levels: &[i16], rep_levels: Option<&[i16]>) -> bool {
+        def_levels.iter().enumerate().any(|(idx, &definition)| {
+            let included = self
+                .padding_threshold
+                .is_none_or(|threshold| definition >= threshold)
+                && rep_levels.is_none_or(|levels| levels[idx] <= self.struct_rep_level);
+            included && definition < self.struct_def_level
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,7 +207,7 @@ mod tests {
     use arrow::datatypes::Field;
     use arrow::datatypes::Int32Type;
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, ListArray};
+    use arrow_array::{Array, Int32Array, ListArray};
     use arrow_schema::Fields;
 
     #[test]
@@ -280,5 +299,48 @@ mod tests {
         let actual = struct_reader.next_batch(1024).unwrap();
         let actual = actual.as_struct();
         assert_eq!(actual, &expected)
+    }
+
+    #[test]
+    fn test_required_struct_under_null_list_element() {
+        // [[{data: {x: 1}}], [null], [{data: {x: 3}}]]
+        // `data` is required, so a null list element is the only reason `x` is null.
+        let x = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        let x_fields = Fields::from(vec![Field::new("x", ArrowType::Int32, false)]);
+        let data = Arc::new(StructArray::new(x_fields, vec![x], None)) as ArrayRef;
+        let data_fields = Fields::from(vec![Field::new("data", data.data_type().clone(), false)]);
+        let element = Arc::new(StructArray::new(
+            data_fields,
+            vec![data],
+            Some(NullBuffer::from(vec![true, false, true])),
+        ));
+        let field = Arc::new(Field::new("item", element.data_type().clone(), true));
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths([1, 1, 1]);
+        let list = Arc::new(arrow_array::ListArray::new(field, offsets, element, None)) as ArrayRef;
+        list.to_data().validate_full().unwrap();
+
+        let batch = arrow_array::RecordBatch::try_from_iter([("l", list)]).unwrap();
+        let mut file = Vec::new();
+        let mut writer =
+            crate::arrow::ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let mut reader = crate::arrow::arrow_reader::ParquetRecordBatchReader::try_new(
+            bytes::Bytes::from(file),
+            1024,
+        )
+        .unwrap();
+        let read = reader.next().unwrap().unwrap();
+        read.column(0).to_data().validate_full().unwrap();
+
+        let values = read.column(0).as_list::<i32>().values().as_struct();
+        let data = values.column_by_name("data").unwrap().as_struct();
+        assert_eq!(
+            data.nulls().map(|nulls| nulls.iter().collect::<Vec<_>>()),
+            Some(vec![true, false, true])
+        );
+        assert_eq!(data.column(0).as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(data.column(0).as_primitive::<Int32Type>().value(2), 3);
     }
 }
