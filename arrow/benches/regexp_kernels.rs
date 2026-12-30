@@ -74,6 +74,59 @@ fn bench_repeated_is_match(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_is_match_patterns(c: &mut Criterion) {
+    let size = 65536;
+    let haystacks = StringArray::from_iter_values(
+        (0..size).map(|i| format!("customer-{i:08}-region-{}-purchase", i % 8)),
+    );
+    let complex_pat = StringArray::from(vec![r"customer-[0-9]+-region-[0-7]"; size]);
+    let complex_flags = StringArray::from(vec!["i"; size]);
+    let alt_simple_pat = StringArray::from_iter_values(
+        (0..size).map(|i| if i % 2 == 0 { "^customer" } else { "purchase$" }),
+    );
+
+    let mut group = c.benchmark_group("regexp_is_match/patterns");
+    group.throughput(Throughput::Elements(size as u64));
+    group.bench_function("complex_repeated/no_flags", |b| {
+        b.iter(|| regexp_is_match(&haystacks, &complex_pat, None::<&StringArray>).unwrap())
+    });
+    group.bench_function("complex_repeated/flags", |b| {
+        b.iter(|| regexp_is_match(&haystacks, &complex_pat, Some(&complex_flags)).unwrap())
+    });
+    group.bench_function("alternating_simple/no_flags", |b| {
+        b.iter(|| regexp_is_match(&haystacks, &alt_simple_pat, None::<&StringArray>).unwrap())
+    });
+    group.finish();
+
+    let unique_size = 1024;
+    let unique_haystacks =
+        StringArray::from_iter_values((0..unique_size).map(|i| format!("p{i}-12345-suffix")));
+    let unique_simple_pat =
+        StringArray::from_iter_values((0..unique_size).map(|i| format!("^p{i}")));
+    let unique_complex_pat =
+        StringArray::from_iter_values((0..unique_size).map(|i| format!(r"p{i}-[0-9]+")));
+    let unique_flags = StringArray::from(vec!["i"; unique_size]);
+
+    let mut group = c.benchmark_group("regexp_is_match/unique");
+    group.throughput(Throughput::Elements(unique_size as u64));
+    group.bench_function("simple/no_flags", |b| {
+        b.iter(|| {
+            regexp_is_match(&unique_haystacks, &unique_simple_pat, None::<&StringArray>).unwrap()
+        })
+    });
+    group.bench_function("complex/no_flags", |b| {
+        b.iter(|| {
+            regexp_is_match(&unique_haystacks, &unique_complex_pat, None::<&StringArray>).unwrap()
+        })
+    });
+    group.bench_function("complex/flags", |b| {
+        b.iter(|| {
+            regexp_is_match(&unique_haystacks, &unique_complex_pat, Some(&unique_flags)).unwrap()
+        })
+    });
+    group.finish();
+}
+
 fn add_benchmark(c: &mut Criterion) {
     let size = 65536;
     let val_len = 1000;
@@ -96,6 +149,7 @@ criterion_group!(
     benches,
     add_benchmark,
     bench_scalar_captures,
-    bench_repeated_is_match
+    bench_repeated_is_match,
+    bench_is_match_patterns
 );
 criterion_main!(benches);
