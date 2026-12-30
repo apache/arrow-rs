@@ -6,7 +6,7 @@
 
 use crate::codec::{
     AvroDataType, AvroLiteral, Codec, EnumMapping, Promotion, ResolutionInfo, ResolvedField,
-    ResolvedRecord, ResolvedUnion, Tz,
+    ResolvedRecord, ResolvedUnion, Skipper, Tz,
 };
 use crate::errors::AvroError;
 use crate::reader::cursor::AvroCursor;
@@ -115,9 +115,7 @@ impl RecordDecoder {
                     }
                 }
                 let projector = match data_type.resolution.as_ref() {
-                    Some(ResolutionInfo::Record(rec)) => {
-                        Some(ProjectorBuilder::try_new(rec, &field_defaults).build()?)
-                    }
+                    Some(ResolutionInfo::Record(rec)) => Some(Projector::new(rec, &field_defaults)),
                     _ => None,
                 };
                 Ok(Self {
@@ -521,7 +519,7 @@ impl Decoder {
                 }
                 let projector =
                     if let Some(ResolutionInfo::Record(rec)) = data_type.resolution.as_ref() {
-                        Some(ProjectorBuilder::try_new(rec, &field_defaults).build()?)
+                        Some(Projector::new(rec, &field_defaults))
                     } else {
                         None
                     };
@@ -1891,9 +1889,7 @@ impl ResolutionPlan {
                     ..
                 },
                 ResolutionInfo::Record(r),
-            ) => Ok(ResolutionPlan::Record(
-                ProjectorBuilder::try_new(r, field_defaults).build()?,
-            )),
+            ) => Ok(ResolutionPlan::Record(Projector::new(r, field_defaults))),
             (_, ResolutionInfo::Record(_)) => Err(AvroError::SchemaError(
                 "record resolution on non-record decoder".into(),
             )),
@@ -2547,73 +2543,36 @@ fn values_equal_at(arr: &dyn Array, i: usize, j: usize) -> bool {
 
 #[derive(Debug)]
 struct Projector {
-    writer_projections: Vec<FieldProjection>,
+    writer_fields: Arc<[ResolvedField]>,
     default_injections: Arc<[(usize, AvroLiteral)]>,
 }
 
-#[derive(Debug)]
-enum FieldProjection {
-    ToReader(usize),
-    Skip(Skipper),
-}
-
-#[derive(Debug)]
-struct ProjectorBuilder<'a> {
-    rec: &'a ResolvedRecord,
-    field_defaults: &'a [Option<AvroLiteral>],
-}
-
-impl<'a> ProjectorBuilder<'a> {
-    #[inline]
-    fn try_new(rec: &'a ResolvedRecord, field_defaults: &'a [Option<AvroLiteral>]) -> Self {
-        Self {
-            rec,
-            field_defaults,
-        }
-    }
-
-    #[inline]
-    fn build(self) -> Result<Projector, AvroError> {
-        let mut default_injections: Vec<(usize, AvroLiteral)> =
-            Vec::with_capacity(self.rec.default_fields.len());
-        for &idx in self.rec.default_fields.as_ref() {
-            let lit = self
-                .field_defaults
+impl Projector {
+    fn new(rec: &ResolvedRecord, field_defaults: &[Option<AvroLiteral>]) -> Self {
+        let mut default_injections = Vec::with_capacity(rec.default_fields.len());
+        for &idx in rec.default_fields.as_ref() {
+            let lit = field_defaults
                 .get(idx)
                 .and_then(|lit| lit.clone())
                 .unwrap_or(AvroLiteral::Null);
             default_injections.push((idx, lit));
         }
-        let writer_projections = self
-            .rec
-            .writer_fields
-            .iter()
-            .map(|field| match field {
-                ResolvedField::ToReader(index, _) => Ok(FieldProjection::ToReader(*index)),
-                ResolvedField::Skip(datatype) => {
-                    let skipper = Skipper::from_avro(datatype)?;
-                    Ok(FieldProjection::Skip(skipper))
-                }
-            })
-            .collect::<Result<_, AvroError>>()?;
-        Ok(Projector {
-            writer_projections,
+        Self {
+            writer_fields: rec.writer_fields.clone(),
             default_injections: default_injections.into(),
-        })
+        }
     }
-}
 
-impl Projector {
     #[inline]
     fn project_record(
         &self,
         buf: &mut AvroCursor<'_>,
         encodings: &mut [Decoder],
     ) -> Result<(), AvroError> {
-        for field_proj in &self.writer_projections {
-            match field_proj {
-                FieldProjection::ToReader(index) => encodings[*index].decode(buf)?,
-                FieldProjection::Skip(skipper) => skipper.skip(buf)?,
+        for field in self.writer_fields.iter() {
+            match field {
+                ResolvedField::ToReader(index, _) => encodings[*index].decode(buf)?,
+                ResolvedField::Skip(skipper) => skipper.skip(buf)?,
             }
         }
         for (reader_index, lit) in self.default_injections.as_ref() {
@@ -2623,133 +2582,7 @@ impl Projector {
     }
 }
 
-/// Lightweight skipper for non‑projected writer fields
-/// (fields present in the writer schema but omitted by the reader/projection);
-/// per Avro 1.11.1 schema resolution these fields are ignored.
-///
-/// <https://avro.apache.org/docs/1.11.1/specification/#schema-resolution>
-#[derive(Debug)]
-enum Skipper {
-    Null,
-    Boolean,
-    Int32,
-    Int64,
-    Float32,
-    Float64,
-    Bytes,
-    String,
-    TimeMicros,
-    TimestampMillis,
-    TimestampMicros,
-    TimestampNanos,
-    Fixed(usize),
-    Decimal(Option<usize>),
-    UuidString,
-    Enum,
-    DurationFixed12,
-    List(Box<Skipper>),
-    Map(Box<Skipper>),
-    Struct(Vec<Skipper>),
-    Union(Vec<Skipper>),
-    Nullable(Nullability, Box<Skipper>),
-    #[cfg(feature = "avro_custom_types")]
-    RunEndEncoded(Box<Skipper>),
-}
-
 impl Skipper {
-    fn from_avro(dt: &AvroDataType) -> Result<Self, AvroError> {
-        let mut base = match dt.codec() {
-            Codec::Null => Self::Null,
-            Codec::Boolean => Self::Boolean,
-            Codec::Int32 | Codec::Date32 | Codec::TimeMillis => Self::Int32,
-            Codec::Int64 => Self::Int64,
-            Codec::TimeMicros => Self::TimeMicros,
-            Codec::TimestampMillis(_) => Self::TimestampMillis,
-            Codec::TimestampMicros(_) => Self::TimestampMicros,
-            Codec::TimestampNanos(_) => Self::TimestampNanos,
-            #[cfg(feature = "avro_custom_types")]
-            Codec::DurationNanos
-            | Codec::DurationMicros
-            | Codec::DurationMillis
-            | Codec::DurationSeconds => Self::Int64,
-            #[cfg(feature = "avro_custom_types")]
-            Codec::Int8 | Codec::Int16 | Codec::UInt8 | Codec::UInt16 | Codec::Time32Secs => {
-                Self::Int32
-            }
-            #[cfg(feature = "avro_custom_types")]
-            Codec::UInt32 | Codec::Date64 | Codec::TimeNanos | Codec::TimestampSecs(_) => {
-                Self::Int64
-            }
-            #[cfg(feature = "avro_custom_types")]
-            Codec::UInt64 => Self::Fixed(8),
-            #[cfg(feature = "avro_custom_types")]
-            Codec::Float16 => Self::Fixed(2),
-            #[cfg(feature = "avro_custom_types")]
-            Codec::IntervalYearMonth => Self::Fixed(4),
-            #[cfg(feature = "avro_custom_types")]
-            Codec::IntervalMonthDayNano => Self::Fixed(16),
-            #[cfg(feature = "avro_custom_types")]
-            Codec::IntervalDayTime => Self::Fixed(8),
-            Codec::Float32 => Self::Float32,
-            Codec::Float64 => Self::Float64,
-            Codec::Binary => Self::Bytes,
-            Codec::Utf8 | Codec::Utf8View => Self::String,
-            Codec::Fixed(sz) => Self::Fixed(*sz as usize),
-            Codec::Decimal(_, _, size) => Self::Decimal(*size),
-            Codec::Uuid => Self::UuidString, // encoded as string
-            Codec::Enum(_) => Self::Enum,
-            Codec::List(item) => Self::List(Box::new(Skipper::from_avro(item)?)),
-            Codec::Struct(fields) => {
-                if let Some(ResolutionInfo::Record(rec)) = dt.resolution.as_ref() {
-                    Self::Struct(
-                        rec.writer_fields
-                            .iter()
-                            .map(|wf| match wf {
-                                ResolvedField::ToReader(_, wdt) | ResolvedField::Skip(wdt) => {
-                                    Skipper::from_avro(wdt)
-                                }
-                            })
-                            .collect::<Result<_, _>>()?,
-                    )
-                } else {
-                    Self::Struct(
-                        fields
-                            .iter()
-                            .map(|f| Skipper::from_avro(f.data_type()))
-                            .collect::<Result<_, _>>()?,
-                    )
-                }
-            }
-            Codec::Map(values) => Self::Map(Box::new(Skipper::from_avro(values)?)),
-            Codec::Interval => Self::DurationFixed12,
-            Codec::Union(encodings, _, _) => {
-                let max_addr = (i32::MAX as usize) + 1;
-                if encodings.len() > max_addr {
-                    return Err(AvroError::SchemaError(format!(
-                        "Writer union has {} branches, which exceeds the maximum addressable \
-                         branches by an Avro int tag ({} + 1).",
-                        encodings.len(),
-                        i32::MAX
-                    )));
-                }
-                Self::Union(
-                    encodings
-                        .iter()
-                        .map(Skipper::from_avro)
-                        .collect::<Result<_, _>>()?,
-                )
-            }
-            #[cfg(feature = "avro_custom_types")]
-            Codec::RunEndEncoded(inner, _w) => {
-                Self::RunEndEncoded(Box::new(Skipper::from_avro(inner)?))
-            }
-        };
-        if let Some(n) = dt.nullability() {
-            base = Self::Nullable(n, Box::new(base));
-        }
-        Ok(base)
-    }
-
     fn skip(&self, buf: &mut AvroCursor<'_>) -> Result<(), AvroError> {
         match self {
             Self::Null => Ok(()),
@@ -2813,8 +2646,8 @@ impl Skipper {
                 Ok(())
             }
             Self::Struct(fields) => {
-                for f in fields {
-                    f.skip(buf)?
+                for field in fields.iter() {
+                    field.skipper().skip(buf)?;
                 }
                 Ok(())
             }
@@ -4252,7 +4085,7 @@ mod tests {
 
     fn make_record_resolved_decoder(
         reader_fields: &[(&str, DataType, bool)],
-        writer_projections: Vec<FieldProjection>,
+        writer_fields: Vec<ResolvedField>,
     ) -> Decoder {
         let mut field_refs: Vec<FieldRef> = Vec::with_capacity(reader_fields.len());
         let mut encodings: Vec<Decoder> = Vec::with_capacity(reader_fields.len());
@@ -4274,7 +4107,7 @@ mod tests {
             decoders: encodings,
             defaults: vec![None; reader_fields.len()],
             projector: Some(Projector {
-                writer_projections,
+                writer_fields: writer_fields.into(),
                 default_injections: Arc::from(Vec::<(usize, AvroLiteral)>::new()),
             }),
             row_count: 0,
@@ -4286,8 +4119,8 @@ mod tests {
         let mut dec = make_record_resolved_decoder(
             &[("id", arrow_schema::DataType::Int32, false)],
             vec![
-                FieldProjection::ToReader(0),
-                FieldProjection::Skip(super::Skipper::Int32),
+                ResolvedField::ToReader(0, Skipper::Int32),
+                ResolvedField::Skip(Skipper::Int32),
             ],
         );
         let mut data = Vec::new();
@@ -4316,9 +4149,9 @@ mod tests {
                 ("score", DataType::Int64, false),
             ],
             vec![
-                FieldProjection::ToReader(0),
-                FieldProjection::Skip(Skipper::String),
-                FieldProjection::ToReader(1),
+                ResolvedField::ToReader(0, Skipper::Int32),
+                ResolvedField::Skip(Skipper::String),
+                ResolvedField::ToReader(1, Skipper::Int64),
             ],
         );
         let mut data = Vec::new();
@@ -4351,8 +4184,8 @@ mod tests {
         let mut dec = make_record_resolved_decoder(
             &[("id", DataType::Int32, false)],
             vec![
-                FieldProjection::Skip(super::Skipper::List(Box::new(Skipper::Int32))),
-                FieldProjection::ToReader(0),
+                ResolvedField::Skip(Skipper::List(Box::new(Skipper::Int32))),
+                ResolvedField::ToReader(0, Skipper::Int32),
             ],
         );
         let mut array_payload = Vec::new();
@@ -4385,8 +4218,8 @@ mod tests {
         let mut dec = make_record_resolved_decoder(
             &[("id", DataType::Int32, false)],
             vec![
-                FieldProjection::Skip(Skipper::Map(Box::new(Skipper::Int32))),
-                FieldProjection::ToReader(0),
+                ResolvedField::Skip(Skipper::Map(Box::new(Skipper::Int32))),
+                ResolvedField::ToReader(0, Skipper::Int32),
             ],
         );
         let mut entries = Vec::new();
@@ -4420,11 +4253,11 @@ mod tests {
         let mut dec = make_record_resolved_decoder(
             &[("id", DataType::Int32, false)],
             vec![
-                FieldProjection::Skip(super::Skipper::Nullable(
+                ResolvedField::Skip(Skipper::Nullable(
                     Nullability::NullFirst,
-                    Box::new(super::Skipper::Int32),
+                    Box::new(Skipper::Int32),
                 )),
-                FieldProjection::ToReader(0),
+                ResolvedField::ToReader(0, Skipper::Int32),
             ],
         );
         let mut row1 = Vec::new();
@@ -4677,7 +4510,7 @@ mod tests {
         }
         let fields: Fields = field_refs.into();
         let projector = Projector {
-            writer_projections: vec![],
+            writer_fields: Arc::from([]),
             default_injections: Arc::from(default_injections),
         };
         Decoder::Record {
@@ -5261,7 +5094,7 @@ mod tests {
         encoders.push(enc_b);
         let field_defaults = vec![None, None]; // no defaults -> append_null
         let projector = Projector {
-            writer_projections: vec![],
+            writer_fields: Arc::from([]),
             default_injections: Arc::from(Vec::<(usize, AvroLiteral)>::new()),
         };
         let mut rec = Decoder::Record {

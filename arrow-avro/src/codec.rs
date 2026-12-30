@@ -81,12 +81,136 @@ pub(crate) struct ResolvedRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ResolvedField {
     /// Resolves to a field indexed in the reader schema.
-    /// The `AvroDataType` is the writer's type for this field, used by the Skipper
-    /// to correctly consume writer bytes when the whole record is being skipped.
-    ToReader(usize, AvroDataType),
-    /// For fields present in the writer's schema but not the reader's, this stores their data type.
-    /// This is needed to correctly skip over these fields during deserialization.
-    Skip(AvroDataType),
+    /// The `Skipper` uses the writer's type when the entire record is skipped.
+    ToReader(usize, Skipper),
+    /// Consumes the field without producing a value for the reader.
+    Skip(Skipper),
+}
+
+impl ResolvedField {
+    pub(crate) fn skipper(&self) -> &Skipper {
+        match self {
+            Self::ToReader(_, skipper) | Self::Skip(skipper) => skipper,
+        }
+    }
+}
+
+/// Describes how to skip a value using the writer's encoding.
+///
+/// <https://avro.apache.org/docs/1.11.1/specification/#schema-resolution>
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Skipper {
+    Null,
+    Boolean,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Bytes,
+    String,
+    TimeMicros,
+    TimestampMillis,
+    TimestampMicros,
+    TimestampNanos,
+    Fixed(usize),
+    Decimal(Option<usize>),
+    UuidString,
+    Enum,
+    DurationFixed12,
+    List(Box<Skipper>),
+    Map(Box<Skipper>),
+    Struct(Arc<[ResolvedField]>),
+    Union(Vec<Skipper>),
+    Nullable(Nullability, Box<Skipper>),
+    #[cfg(feature = "avro_custom_types")]
+    RunEndEncoded(Box<Skipper>),
+}
+
+impl Skipper {
+    pub(crate) fn from_avro(dt: &AvroDataType) -> Result<Self, ArrowError> {
+        let mut base = match dt.codec() {
+            Codec::Null => Self::Null,
+            Codec::Boolean => Self::Boolean,
+            Codec::Int32 | Codec::Date32 | Codec::TimeMillis => Self::Int32,
+            Codec::Int64 => Self::Int64,
+            Codec::TimeMicros => Self::TimeMicros,
+            Codec::TimestampMillis(_) => Self::TimestampMillis,
+            Codec::TimestampMicros(_) => Self::TimestampMicros,
+            Codec::TimestampNanos(_) => Self::TimestampNanos,
+            #[cfg(feature = "avro_custom_types")]
+            Codec::DurationNanos
+            | Codec::DurationMicros
+            | Codec::DurationMillis
+            | Codec::DurationSeconds => Self::Int64,
+            #[cfg(feature = "avro_custom_types")]
+            Codec::Int8 | Codec::Int16 | Codec::UInt8 | Codec::UInt16 | Codec::Time32Secs => {
+                Self::Int32
+            }
+            #[cfg(feature = "avro_custom_types")]
+            Codec::UInt32 | Codec::Date64 | Codec::TimeNanos | Codec::TimestampSecs(_) => {
+                Self::Int64
+            }
+            #[cfg(feature = "avro_custom_types")]
+            Codec::UInt64 => Self::Fixed(8),
+            #[cfg(feature = "avro_custom_types")]
+            Codec::Float16 => Self::Fixed(2),
+            #[cfg(feature = "avro_custom_types")]
+            Codec::IntervalYearMonth => Self::Fixed(4),
+            #[cfg(feature = "avro_custom_types")]
+            Codec::IntervalMonthDayNano => Self::Fixed(16),
+            #[cfg(feature = "avro_custom_types")]
+            Codec::IntervalDayTime => Self::Fixed(8),
+            Codec::Float32 => Self::Float32,
+            Codec::Float64 => Self::Float64,
+            Codec::Binary => Self::Bytes,
+            Codec::Utf8 | Codec::Utf8View => Self::String,
+            Codec::Fixed(sz) => Self::Fixed(*sz as usize),
+            Codec::Decimal(_, _, size) => Self::Decimal(*size),
+            Codec::Uuid => Self::UuidString,
+            Codec::Enum(_) => Self::Enum,
+            Codec::List(item) => Self::List(Box::new(Self::from_avro(item)?)),
+            Codec::Struct(fields) => {
+                if let Some(ResolutionInfo::Record(rec)) = &dt.resolution {
+                    // The reader schema may have reordered or omitted fields.
+                    Self::Struct(rec.writer_fields.clone())
+                } else {
+                    Self::Struct(
+                        fields
+                            .iter()
+                            .map(|f| Self::from_avro(f.data_type()).map(ResolvedField::Skip))
+                            .collect::<Result<_, _>>()?,
+                    )
+                }
+            }
+            Codec::Map(values) => Self::Map(Box::new(Self::from_avro(values)?)),
+            Codec::Interval => Self::DurationFixed12,
+            Codec::Union(encodings, _, _) => {
+                let max_addr = (i32::MAX as usize) + 1;
+                if encodings.len() > max_addr {
+                    return Err(ArrowError::SchemaError(format!(
+                        "Writer union has {} branches, which exceeds the maximum addressable \
+                         branches by an Avro int tag ({} + 1).",
+                        encodings.len(),
+                        i32::MAX
+                    )));
+                }
+                Self::Union(
+                    encodings
+                        .iter()
+                        .map(Self::from_avro)
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            #[cfg(feature = "avro_custom_types")]
+            Codec::RunEndEncoded(inner, _w) => {
+                Self::RunEndEncoded(Box::new(Self::from_avro(inner)?))
+            }
+        };
+        if let Some(n) = dt.nullability() {
+            base = Self::Nullable(n, Box::new(base));
+        }
+        Ok(base)
+    }
 }
 
 /// Defines the type of promotion to be applied during schema resolution.
@@ -2375,10 +2499,11 @@ impl<'a> Maker<'a> {
             .enumerate()
             .map(|(writer_index, writer_field)| {
                 let dt = self.parse_type(&writer_field.r#type, writer_ns)?;
+                let skipper = Skipper::from_avro(&dt)?;
                 if let Some(reader_index) = writer_to_reader[writer_index] {
-                    Ok(ResolvedField::ToReader(reader_index, dt))
+                    Ok(ResolvedField::ToReader(reader_index, skipper))
                 } else {
-                    Ok(ResolvedField::Skip(dt))
+                    Ok(ResolvedField::Skip(skipper))
                 }
             })
             .collect::<Result<_, ArrowError>>()?;
@@ -3886,19 +4011,15 @@ mod tests {
             Some(ResolutionInfo::Record(ref r)) => r.clone(),
             other => panic!("expected record resolution, got {other:?}"),
         };
-        assert!(matches!(
-            &rec.writer_fields[..],
+        assert_eq!(
+            rec.writer_fields.as_ref(),
             &[
-                ResolvedField::ToReader(1, _),
-                ResolvedField::Skip(_),
-                ResolvedField::ToReader(0, _),
+                ResolvedField::ToReader(1, Skipper::Int32),
+                ResolvedField::Skip(Skipper::String),
+                ResolvedField::ToReader(0, Skipper::Int64),
             ]
-        ));
+        );
         assert_eq!(rec.default_fields.as_ref(), &[2usize, 3usize]);
-        let ResolvedField::Skip(skip1) = &rec.writer_fields[1] else {
-            panic!("should skip field 1")
-        };
-        assert!(matches!(skip1.codec(), Codec::Utf8));
         let name_md = &fields[2].data_type().metadata;
         assert_eq!(
             name_md.get(AVRO_FIELD_DEFAULT_METADATA_KEY),
