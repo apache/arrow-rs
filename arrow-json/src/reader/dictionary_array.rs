@@ -11,7 +11,7 @@ use arrow_array::types::ArrowDictionaryKeyType;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, LargeBinaryArray, PrimitiveArray, UInt32Array,
 };
-use arrow_buffer::ArrowNativeType;
+use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef};
 use arrow_select::take::take;
 
@@ -62,15 +62,15 @@ impl<K: ArrowDictionaryKeyType + Send> ArrayDecoder for DictionaryArrayDecoder<K
         let values = self.decoder.decode(tape, pos)?;
         let (keys, first_rows) = deduplicate(values.as_ref())?;
 
-        let keys = keys
+        // Keys are consecutive, so if the largest fits then they all do
+        if let Some(max_key) = first_rows.len().checked_sub(1) {
+            K::Native::from_usize(max_key).ok_or(ArrowError::DictionaryKeyOverflowError)?;
+        }
+        let keys: ScalarBuffer<K::Native> = keys
             .into_iter()
-            .map(|key| match key {
-                Some(key) => K::Native::from_usize(key as usize)
-                    .map(Some)
-                    .ok_or(ArrowError::DictionaryKeyOverflowError),
-                None => Ok(None),
-            })
-            .collect::<Result<PrimitiveArray<K>, _>>()?;
+            .map(|key| K::Native::usize_as(key as usize))
+            .collect();
+        let keys = PrimitiveArray::<K>::try_new(keys, values.nulls().cloned())?;
 
         let values = take(values.as_ref(), &UInt32Array::from(first_rows), None)?;
         // `take` keeps the buffers of a view array, which still hold the duplicates
@@ -84,11 +84,11 @@ impl<K: ArrowDictionaryKeyType + Send> ArrayDecoder for DictionaryArrayDecoder<K
 }
 
 /// Returns the key of each row, in order of first appearance, and the row where each key
-/// first appears.
+/// first appears. The key of a null row is 0.
 ///
 /// This is not generic over the key type, and `cast` is avoided, because either would compile
 /// packing code for every combination of key and value type.
-fn deduplicate(values: &dyn Array) -> Result<(Vec<Option<u32>>, Vec<u32>), ArrowError> {
+fn deduplicate(values: &dyn Array) -> Result<(Vec<u32>, Vec<u32>), ArrowError> {
     let data_type = values.data_type();
     Ok(match data_type {
         DataType::Utf8 => {
@@ -134,7 +134,7 @@ fn deduplicate(values: &dyn Array) -> Result<(Vec<Option<u32>>, Vec<u32>), Arrow
 fn deduplicate_bytes<'a>(
     array: &dyn Array,
     value: impl Fn(usize) -> &'a [u8],
-) -> (Vec<Option<u32>>, Vec<u32>) {
+) -> (Vec<u32>, Vec<u32>) {
     let mut seen = HashMap::<&[u8], u32, _>::with_capacity_and_hasher(
         array.len(),
         ahash::RandomState::default(),
@@ -142,12 +142,13 @@ fn deduplicate_bytes<'a>(
     let mut first_rows = Vec::new();
     let keys = (0..array.len())
         .map(|row| {
-            array.is_valid(row).then(|| {
-                *seen.entry(value(row)).or_insert_with(|| {
-                    // Rows come from `u32` tape positions, so they fit
-                    first_rows.push(row as u32);
-                    first_rows.len() as u32 - 1
-                })
+            if array.is_null(row) {
+                return 0;
+            }
+            *seen.entry(value(row)).or_insert_with(|| {
+                // Rows come from `u32` tape positions, so they fit
+                first_rows.push(row as u32);
+                first_rows.len() as u32 - 1
             })
         })
         .collect();
