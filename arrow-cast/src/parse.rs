@@ -622,7 +622,7 @@ impl Parser for Time64NanosecondType {
         let trimmed = trim_pre_and_post_whitespace(string);
         string_to_time_nanoseconds(trimmed)
             .ok()
-            .or_else(|| string.parse::<Self::Native>().ok())
+            .or_else(|| trimmed.parse::<Self::Native>().ok())
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
@@ -647,7 +647,7 @@ impl Parser for Time64MicrosecondType {
         string_to_time_nanoseconds(trimmed)
             .ok()
             .map(|x| x / 1_000)
-            .or_else(|| string.parse::<Self::Native>().ok())
+            .or_else(|| trimmed.parse::<Self::Native>().ok())
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
@@ -672,7 +672,7 @@ impl Parser for Time32MillisecondType {
         string_to_time_nanoseconds(trimmed)
             .ok()
             .map(|x| (x / 1_000_000) as i32)
-            .or_else(|| string.parse::<Self::Native>().ok())
+            .or_else(|| trimmed.parse::<Self::Native>().ok())
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
@@ -697,7 +697,7 @@ impl Parser for Time32SecondType {
         string_to_time_nanoseconds(trimmed)
             .ok()
             .map(|x| (x / 1_000_000_000) as i32)
-            .or_else(|| string.parse::<Self::Native>().ok())
+            .or_else(|| trimmed.parse::<Self::Native>().ok())
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
@@ -4009,10 +4009,11 @@ mod tests {
     #[case::nanoseconds(Time64NanosecondType {})]
     fn test_parse_time_with_surrounding_ascii_whitespace<T: Parser>(
         #[case] time_type: T,
-        #[values(" 10:00:00 ", "\t10:00:00\n")] padded: &str,
+        #[values(" 10:00:00 ", "\t10:00:00\n", " 42 ", "\t42\n")] padded: &str,
     ) {
         let _ = time_type;
-        assert_eq!(T::parse(padded), T::parse("10:00:00"));
+        let expected = T::parse(padded.trim_ascii()).unwrap();
+        assert_eq!(T::parse(padded), Some(expected));
     }
 
     /// Parses `s` as a wall clock reading in `zone` and returns the resulting
