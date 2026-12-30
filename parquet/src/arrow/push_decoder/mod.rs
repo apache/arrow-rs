@@ -679,8 +679,12 @@ impl ParquetPushDecoder {
     /// The decoder releases these bytes:
     ///
     /// * The bytes of the column chunks of a row group when the row group is
-    ///   done, also the bytes that the decoder did not request. A row group
-    ///   that the queue reads again keeps its bytes.
+    ///   done, also the bytes that the decoder did not request. This does not
+    ///   apply to a row group that the queue reads again.
+    /// * With [`RequestGranularity::RowGroup`], the pushed buffers whose range
+    ///   is equal to a requested range. This also applies to a row group that
+    ///   the queue reads again: the decoder requests such a range again if it
+    ///   still needs the bytes. Larger pushed buffers stay buffered.
     /// * With [`RequestGranularity::Batch`], the pages that the decoded
     ///   windows of the active row group passed. See [`Self::buffered_bytes`].
     ///
