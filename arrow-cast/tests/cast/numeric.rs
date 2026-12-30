@@ -1668,6 +1668,7 @@ where
         edges_with_nulls,
         no_nulls(&edges),
         no_nulls(&fitting),
+        with_nulls(&fitting, &fitting),
         with_nulls(&fitting, &overflowing),
         // Enough null slots to keep the checked kernels
         with_nulls(&edges, &edges.repeat(4)),

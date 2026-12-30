@@ -838,8 +838,8 @@ fn add_benchmark(c: &mut Criterion) {
         }
     };
 
-    // Integer casts that can fail. `safe` only matters once a value doesn't fit, so
-    // one pair covers both modes.
+    // Integer casts that can fail. Unless most slots are null, `safe` only matters
+    // once a value doesn't fit, so one pair covers both modes.
     macro_rules! small_integers {
         ($t:ty) => {
             Arc::new(create_primitive_array_range::<$t>(ROWS, 0.0, 0..100))
