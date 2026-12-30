@@ -367,6 +367,10 @@ name = "arrow_writer_peak_memory"
 required-features = ["arrow"]
 harness = false
 
+[[bench]]
+name = "decimal_to_string"
+harness = false
+
 [lib]
 bench = false
 
