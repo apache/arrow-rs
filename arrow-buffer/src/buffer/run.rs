@@ -350,10 +350,18 @@ where
         // Skip some physical indices based on offset.
         let skip_value = self.get_start_physical_index();
 
+        // Only iterate up to the run containing the largest requested index, so
+        // a small selection near the start doesn't scan the whole buffer.
+        let end_physical_index = self.get_physical_index(largest_logical_index.as_usize());
+
         let mut physical_indices = vec![0; indices_len];
 
         let mut ordered_index = 0_usize;
-        for (physical_index, run_end) in self.values().iter().enumerate().skip(skip_value) {
+        for (physical_index, run_end) in self.values()[skip_value..=end_physical_index]
+            .iter()
+            .enumerate()
+        {
+            let physical_index = physical_index + skip_value;
             // Get the run end index (relative to offset) of current physical index
             let run_end_value = run_end.as_usize() - offset;
 
@@ -364,10 +372,6 @@ where
             {
                 physical_indices[ordered_indices[ordered_index]] = physical_index;
                 ordered_index += 1;
-            }
-
-            if ordered_index == indices_len {
-                break;
             }
         }
 
@@ -425,31 +429,33 @@ mod tests {
     }
 
     #[test]
-    fn test_get_physical_indices_prefix() {
-        // A prefix of a large buffer only needs the first few runs. The
-        // remaining runs must not affect the result.
-        let run_count = 1_048_576_u32;
-        let run_ends = (1..=run_count).collect::<Vec<_>>();
-        let buffer = RunEndBuffer::new(run_ends.into(), 0, run_count as usize);
+    fn test_get_physical_indices_early_exit() {
+        // The early exit only avoids scanning runs after the largest requested
+        // index, so results are unchanged; this guards the edge cases of the
+        // shortened scan (prefix, reordered/duplicate, out-of-bounds, sliced).
+        let buffer = RunEndBuffer::new(vec![1_u32, 2, 3, 5, 8].into(), 0, 8);
 
         assert_eq!(buffer.get_physical_indices(&[0_u32, 2]).unwrap(), [0, 2]);
         assert_eq!(
             buffer.get_physical_indices(&[2_u32, 0, 2]).unwrap(),
             [2, 0, 2]
         );
+        assert_eq!(buffer.get_physical_indices(&[4_u32]).unwrap(), [3]);
+        assert_eq!(
+            buffer.get_physical_indices(&[7_u32, 4, 0]).unwrap(),
+            [4, 3, 0]
+        );
         assert_eq!(
             buffer.get_physical_indices::<u32>(&[]).unwrap(),
             Vec::<usize>::new()
         );
-        assert!(buffer.get_physical_indices(&[run_count]).is_err());
+        assert!(buffer.get_physical_indices(&[8_u32]).is_err());
 
         // The same must hold for a slice, whose logical offset must be added
         // back to the physical indices.
-        let sliced = buffer.slice((run_count / 2) as usize, 3);
-        assert_eq!(
-            sliced.get_physical_indices(&[0_u32, 2]).unwrap(),
-            [(run_count / 2) as usize, (run_count / 2 + 2) as usize]
-        );
+        let sliced = buffer.slice(2, 4);
+        assert_eq!(sliced.get_physical_indices(&[0_u32, 3]).unwrap(), [2, 4]);
+        assert_eq!(sliced.get_physical_indices(&[2_u32, 0]).unwrap(), [3, 2]);
     }
 
     #[test]
