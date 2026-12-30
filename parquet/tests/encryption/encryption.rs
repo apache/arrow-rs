@@ -23,6 +23,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelector,
 };
+use parquet::basic::Type;
 use parquet::data_type::{ByteArray, ByteArrayType};
 use parquet::encryption::decrypt::FileDecryptionProperties;
 use parquet::encryption::encrypt::{FileEncryptionProperties, ParquetCipher};
@@ -1429,8 +1430,6 @@ fn write_and_read_stats(
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
     expect_stats: &[bool],
 ) {
-    use parquet::basic::Type;
-
     let int_values = Int32Array::from(vec![8, 3, 4, 19, 5]);
     let int_values = Arc::new(int_values);
     let string_values: StringArray = vec![
@@ -2015,4 +2014,47 @@ fn test_decryption_properties_uses_key_retriever() {
         .unwrap();
 
     assert!(!uniform_properties.uses_key_retriever());
+}
+
+fn write_plaintext_file() -> Bytes {
+    let column: Arc<dyn Array> = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let batch = RecordBatch::try_from_iter([("x", column)]).unwrap();
+    let mut file = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    file.into()
+}
+
+#[test]
+fn test_plaintext_file_with_decryption_properties_fails() {
+    let properties = FileDecryptionProperties::builder(AES_128_FOOTER_KEY.to_vec())
+        .build()
+        .unwrap();
+    let options = ArrowReaderOptions::default().with_file_decryption_properties(properties);
+
+    let error = ArrowReaderMetadata::load(&write_plaintext_file(), options).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Parquet error: Decryption properties were provided but the Parquet file is not encrypted"
+    );
+}
+
+#[test]
+fn test_plaintext_file_with_plaintext_files_allowed() {
+    let explicit_keys = FileDecryptionProperties::builder(AES_128_FOOTER_KEY.to_vec())
+        .with_plaintext_files_allowed()
+        .build()
+        .unwrap();
+    let key_retriever =
+        FileDecryptionProperties::with_key_retriever(Arc::new(TestKeyRetriever::new()))
+            .with_plaintext_files_allowed()
+            .build()
+            .unwrap();
+
+    for properties in [explicit_keys, key_retriever] {
+        let options = ArrowReaderOptions::default().with_file_decryption_properties(properties);
+        let metadata = ArrowReaderMetadata::load(&write_plaintext_file(), options).unwrap();
+        assert_eq!(metadata.metadata().file_metadata().num_rows(), 3);
+    }
 }

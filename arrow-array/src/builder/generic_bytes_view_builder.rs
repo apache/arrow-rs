@@ -105,7 +105,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     ///
     /// When [`Self::with_deduplicate_strings`] is enabled, the builder attempts to deduplicate
     /// any strings longer than 12 bytes. However, since it takes time proportional to the length
-    /// of the string to deduplicate, setting this option limits the CPU overhead for this option.  
+    /// of the string to deduplicate, setting this option limits the CPU overhead for this option.
     pub fn with_max_deduplication_len(self, max_deduplication_len: u32) -> Self {
         debug_assert!(
             max_deduplication_len > 0,
@@ -308,7 +308,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     ///
     /// Panics if `index >= self.len()`
     pub fn get_value(&self, index: usize) -> &[u8] {
-        let view = self.views_buffer.as_slice().get(index).unwrap();
+        let view = self.views_buffer.get(index).unwrap();
         let len = *view as u32;
         if len <= MAX_INLINE_VIEW_LEN {
             // # Safety

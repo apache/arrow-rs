@@ -29,9 +29,7 @@ Otherwise the new minor version incremented (e.g. `9.0.2` to `9.1.0`).
 
 The following tools need to be installed locally for these instructions:
 
-- [Subversion](https://subversion.apache.org/)
 - [`git-cliff`](https://git-cliff.org/docs/installation/)
-- [`hawkeye`](https://github.com/fast/hawkeye)
 - If on MacOS, [`gnu-tar`](https://formulae.brew.sh/formula/gnu-tar)
 
 Make sure `gpg` is installed and you have setup your key. See reference documentation
@@ -119,9 +117,7 @@ link the run in the release tracking issue.
 ## Prepare release candidate tarball
 
 After you have merged the updates to the `CHANGELOG` and version,
-create a release candidate using the following steps. Note you need to
-be a committer to run these scripts as they upload to the apache `svn`
-distribution servers.
+create a release candidate using the following steps.
 
 ### Pick a Release Candidate (RC) number
 
@@ -152,28 +148,22 @@ Rust Arrow Crates:
 ./dev/release/create-tarball.sh 4.1.0 2
 ```
 
-The `create-tarball.sh` script
+The script creates the release artifacts. These must then be uploaded to the ATR
+platform.
 
-1. creates and uploads a release candidate tarball to the [arrow
-   dev](https://dist.apache.org/repos/dist/dev/arrow) location on the
-   apache distribution svn server
-
-2. provide you an email template to
-   send to <dev@arrow.apache.org> for release voting.
+See this tutorial on steps on how to use ATR: https://releases.apache.org/tutorial
 
 ### Vote on Release Candidate tarball
 
-Send an email, based on the output from the script to <dev@arrow.apache.org>.
-See an [example of how the email should look](https://lists.apache.org/thread/2vpxdt6n7kzo72sxpr7q8yyby4495gnk).
-
-For the release to become "official" it needs at least three Apache Arrow PMC members to vote +1 on it.
+Use ATR to send the voting email. For the release to become "official" it needs
+at least three Apache Arrow PMC members to vote +1 on it.
 
 ## Verifying release candidates
 
 The `dev/release/verify-release-candidate.sh` script in this repository can assist in the verification process. Run it like:
 
 ```
-./dev/release/verify-release-candidate.sh 4.1.0 2
+./dev/release/verify-release-candidate.sh 4.1.0
 ```
 
 #### If the release is not approved
@@ -191,11 +181,7 @@ git tag <version> <version>-<rc>
 git push apache <version>
 ```
 
-Move tarball to the release location in SVN, e.g. <https://dist.apache.org/repos/dist/release/arrow/arrow-rs-4.1.0/>, using the `release-tarball.sh` script:
-
-```shell
-./dev/release/release-tarball.sh 4.1.0 2
-```
+Use ATR to publish to the release location in SVN: https://dist.apache.org/repos/dist/release/arrow
 
 Congratulations! The release is now official!
 

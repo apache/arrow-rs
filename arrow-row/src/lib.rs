@@ -2792,6 +2792,7 @@ unsafe fn fit_dense_union_nulls<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use DataType::*;
     use arrow_array::builder::*;
     use arrow_array::types::*;
     use arrow_buffer::{Buffer, OffsetBuffer};
@@ -5901,7 +5902,6 @@ mod tests {
 
     #[test]
     fn test_append_codec_dictionary_binary() {
-        use DataType::*;
         // Dictionary RowConverter
         let converter = RowConverter::new(vec![SortField::new(Dictionary(
             Box::new(Int32),

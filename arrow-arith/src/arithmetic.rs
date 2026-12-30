@@ -10,9 +10,10 @@
 //! [here](https://doc.rust-lang.org/stable/core/arch/) for more information.
 
 use crate::arity::*;
+use crate::numeric::{neg_abs, round_half_away};
 use arrow_array::types::*;
 use arrow_array::*;
-use arrow_buffer::i256;
+use arrow_buffer::{DivisorI128, DivisorI256, i256};
 use arrow_schema::*;
 use std::cmp::min;
 use std::sync::Arc;
@@ -42,6 +43,68 @@ fn get_fixed_point_info(
     let divisor = i256::from_i128(10).checked_pow(u32::from(exponent));
 
     Ok((precision, product_scale, divisor))
+}
+
+/// Whether every product of a value of `left` and a value of `right` fits in `i128`. One pass
+/// over each side ORs `v ^ (v >> 127)`, which is `v` for `v >= 0` and `-v - 1` otherwise, so
+/// every `|v|` is at most `2^b` for the bit length `b` of the result. Products are then at most
+/// `2^(b_left + b_right)`, which fits when the bit lengths add up to at most 126. The OR can
+/// exceed the largest value by up to 2x, so arrays close to the bound take the `i256` divisor.
+/// It includes null slots, which keeps the pass free of the null buffer, so a large value in a
+/// null slot sends the batch to the `i256` path
+fn products_fit_i128(left: &[i128], right: &[i128]) -> bool {
+    let bits = |values: &[i128]| {
+        let magnitude = values.iter().fold(0, |acc, &v| acc | (v ^ (v >> 127)));
+        128 - magnitude.leading_zeros()
+    };
+    bits(left) + bits(right) <= 126
+}
+
+/// Evaluates `$kernel` with `$round`, a function that returns `a * b / divisor` for two `i128`
+/// values, rounded half away from zero, as an `i256`. `divisor` is positive. It builds the
+/// divisor once, and when the divisor and every product of `$left` and `$right` fit in `i128`,
+/// it multiplies and divides in `i128`. It matches on the divisor's variant before the loop, so
+/// the loop doesn't branch on it. A power of ten above 1 is never a power of two, so only
+/// `AddIndicator` gets its own arms
+macro_rules! with_fixed_point_round {
+    ($left:expr, $right:expr, $divisor:expr, |$round:ident| $kernel:expr) => {{
+        let divisor: i256 = $divisor;
+        let neg_abs_divisor = neg_abs(divisor);
+        let product = |a: i128, b: i128| i256::from_i128(a).wrapping_mul(i256::from_i128(b));
+        let narrow = divisor
+            .to_i128()
+            .filter(|_| products_fit_i128($left.values(), $right.values()))
+            .and_then(|d| Some((d, DivisorI128::new(d)?)));
+        if let Some((d, DivisorI128::AddIndicator(div))) = narrow {
+            let neg_abs_d = neg_abs(d);
+            let $round = move |a: i128, b: i128| {
+                let (q, r) = div.wrapping_div_rem(a.wrapping_mul(b));
+                i256::from_i128(round_half_away(q, r, d, neg_abs_d))
+            };
+            $kernel
+        } else if let Some(DivisorI256::AddIndicator(div)) = DivisorI256::new(divisor) {
+            // Without the attribute, LLVM keeps this out of line in the checked kernel's loop,
+            // which costs a call for each value. Stable Rust accepts it on a block's tail
+            // expression but not on a closure bound with `let`
+            let $round = {
+                #[inline(always)]
+                move |a: i128, b: i128| {
+                    let (q, r) = div.wrapping_div_rem(product(a, b));
+                    round_half_away(q, r, divisor, neg_abs_divisor)
+                }
+            };
+            $kernel
+        } else {
+            // `multiply_fixed_point` and `multiply_fixed_point_checked` never get here. This arm
+            // keeps the result correct for other divisors, and for a variant that arrow-buffer
+            // may add later
+            let $round = move |a: i128, b: i128| {
+                let (q, r) = product(a, b).wrapping_div_rem(divisor);
+                round_half_away(q, r, divisor, neg_abs_divisor)
+            };
+            $kernel
+        }
+    }};
 }
 
 /// Perform `left * right` operation on two decimal arrays. If either left or right value is
@@ -113,17 +176,24 @@ pub fn multiply_fixed_point_checked(
             .with_precision_and_scale(precision, required_scale);
     };
 
-    let round = divide_and_round(divisor);
-    let product = try_binary::<_, _, _, Decimal128Type>(left, right, |a, b| {
-        let a = i256::from_i128(a);
-        let b = i256::from_i128(b);
+    // Out of line, so that building the error doesn't keep the closure from being inlined
+    #[cold]
+    #[inline(never)]
+    fn overflow(a: i128, b: i128) -> ArrowError {
+        let (a, b) = (i256::from_i128(a), i256::from_i128(b));
+        ArrowError::ArithmeticOverflow(format!("Overflow happened on: {a:?} * {b:?}"))
+    }
 
-        let mut mul = a.wrapping_mul(b);
-        mul = round(mul);
-        mul.to_i128().ok_or_else(|| {
-            ArrowError::ArithmeticOverflow(format!("Overflow happened on: {a:?} * {b:?}"))
-        })
-    })?;
+    let product = with_fixed_point_round!(left, right, divisor, |round| {
+        try_binary::<_, _, _, Decimal128Type>(
+            left,
+            right,
+            // Without the attribute, LLVM keeps this closure out of line once the `i256` division
+            // is inlined into it, which costs a call for each value
+            #[inline(always)]
+            move |a, b| round(a, b).to_i128().ok_or_else(|| overflow(a, b)),
+        )?
+    });
     product.with_precision_and_scale(precision, required_scale)
 }
 
@@ -163,39 +233,17 @@ pub fn multiply_fixed_point(
         return binary(left, right, |_, _| 0)?.with_precision_and_scale(precision, required_scale);
     };
 
-    let round = divide_and_round(divisor);
-    let product = binary::<_, _, _, Decimal128Type>(left, right, |a, b| {
-        let a = i256::from_i128(a);
-        let b = i256::from_i128(b);
-
-        let mut mul = a.wrapping_mul(b);
-        mul = round(mul);
-        mul.as_i128()
-    })?;
+    let product = with_fixed_point_round!(left, right, divisor, |round| {
+        binary::<_, _, _, Decimal128Type>(left, right, move |a, b| round(a, b).as_i128())?
+    });
     product.with_precision_and_scale(precision, required_scale)
-}
-
-/// Returns a function that divides a value by `div` and rounds the result half away from zero
-fn divide_and_round(div: i256) -> impl Fn(i256) -> i256 {
-    let half = div.div_wrapping(i256::from_i128(2));
-    let half_neg = half.neg_wrapping();
-
-    move |input| {
-        let (d, r) = input.wrapping_div_rem(div);
-
-        // Round result
-        match input >= i256::ZERO {
-            true if r >= half => d.add_wrapping(i256::ONE),
-            false if r <= half_neg => d.sub_wrapping(i256::ONE),
-            _ => d,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::numeric::mul;
+    use arrow_buffer::NullBuffer;
 
     #[test]
     fn test_decimal_multiply_allow_precision_loss() {
@@ -470,5 +518,185 @@ mod tests {
                     .contains("Required scale -100 is greater than product scale -160")
             );
         }
+    }
+
+    /// Multiplies `pairs` with `multiply_fixed_point` and `multiply_fixed_point_checked` from
+    /// scale 38 times scale 0 to scale `38 - exponent`, so the product is divided by
+    /// `10^exponent`, and checks each result against the product computed in `i256` and rounded
+    /// half away from zero. It multiplies `pairs` as two arrays, sliced by one value at each end,
+    /// with null slots holding `i128::MIN` and `i128::MAX`, which send the array to the `i256`
+    /// path, and with null slots holding 0, which keep it on the `i128` path when the pairs fit,
+    /// and one pair at a time, because the kernels pick their division per array
+    fn check_fixed_point(pairs: &[(i128, i128)], exponent: u32) {
+        let d = i256::from_i128(10).pow_wrapping(exponent);
+        let expected = |a: i128, b: i128| {
+            let p = i256::from_i128(a).wrapping_mul(i256::from_i128(b));
+            let (mut q, r) = p.wrapping_div_rem(d);
+            let abs_r = if r < i256::ZERO { r.wrapping_neg() } else { r };
+            if abs_r >= d.wrapping_sub(abs_r) {
+                q = if p < i256::ZERO {
+                    q.wrapping_sub(i256::ONE)
+                } else {
+                    q.wrapping_add(i256::ONE)
+                };
+            }
+            q
+        };
+        let required_scale = 38 - exponent as i8;
+        let check = |left: Decimal128Array, right: Decimal128Array| {
+            let left = left.with_precision_and_scale(38, 38).unwrap();
+            let right = right.with_precision_and_scale(38, 0).unwrap();
+            let want: Vec<_> = left
+                .iter()
+                .zip(right.iter())
+                .map(|(a, b)| Some(expected(a?, b?)))
+                .collect();
+            let context = format!("{left:?} * {right:?} / 10^{exponent}");
+            let wrapping = multiply_fixed_point(&left, &right, required_scale).unwrap();
+            let want_wrapping: Vec<_> = want.iter().map(|q| q.map(|q| q.as_i128())).collect();
+            assert_eq!(
+                wrapping.iter().collect::<Vec<_>>(),
+                want_wrapping,
+                "{context}"
+            );
+            let checked = multiply_fixed_point_checked(&left, &right, required_scale);
+            if want.iter().flatten().any(|q| q.to_i128().is_none()) {
+                assert!(checked.is_err(), "{context}: {checked:?}");
+            } else {
+                let want: Vec<_> = want.iter().map(|q| q.map(|q| q.as_i128())).collect();
+                let checked = checked.unwrap();
+                assert_eq!(checked.iter().collect::<Vec<_>>(), want, "{context}");
+            }
+        };
+
+        let (left, right): (Vec<i128>, Vec<i128>) = pairs.iter().copied().unzip();
+        let (left, right) = (Decimal128Array::from(left), Decimal128Array::from(right));
+        check(left.clone(), right.clone());
+        let len = pairs.len();
+        check(left.slice(1, len - 2), right.slice(1, len - 2));
+        let with_nulls = |a: &Decimal128Array, garbage: i128| {
+            let values = (0..len).map(|i| if i % 2 == 0 { a.value(i) } else { garbage });
+            let nulls = NullBuffer::from_iter((0..len).map(|i| i % 2 == 0));
+            Decimal128Array::new(values.collect::<Vec<_>>().into(), Some(nulls))
+        };
+        check(with_nulls(&left, i128::MIN), with_nulls(&right, i128::MAX));
+        check(with_nulls(&left, 0), with_nulls(&right, 0));
+        for &(a, b) in pairs {
+            check(
+                Decimal128Array::from(vec![a]),
+                Decimal128Array::from(vec![b]),
+            );
+        }
+    }
+
+    /// Returns pairs whose products sit next to each point where the rounding of a division by
+    /// `10^exponent` changes: 0, half of the divisor, and the divisor itself, with both signs
+    fn rounding_pairs(exponent: u32) -> Vec<(i128, i128)> {
+        // `10^e` as `x * y`, with `x` at most `10^max` so that `5 * x` fits when `max` is 37
+        let split = |e: u32, max: u32| (10_i128.pow(e.min(max)), 10_i128.pow(e - e.min(max)));
+        let (a, b) = split(exponent, 38);
+        let (ha, hb) = split(exponent - 1, 37);
+        let mut pairs = vec![(0, 0), (1, 1), (-1, 1)];
+        for (x, y) in [(a, b), (5 * ha, hb)] {
+            for (x, y) in [(x, y), (-x, y)] {
+                // The product, and the product moved by `y` in each direction
+                pairs.extend([(x, y), (x - 1, y), (x + 1, y)]);
+                if y == 1 {
+                    continue;
+                }
+                // `x * y` plus or minus `x`, for factors that can't move the product by one
+                pairs.extend([(x, y - 1), (x, y + 1)]);
+            }
+        }
+        pairs
+    }
+
+    #[test]
+    fn test_multiply_fixed_point_every_exponent() {
+        // The largest magnitudes whose bit lengths add up to 126, so their products fit in
+        // `i128`, and the same products moved past it
+        let (m63, p63, p62) = ((1_i128 << 63) - 1, 1_i128 << 63, 1_i128 << 62);
+        let narrow = [
+            (m63, m63),
+            (-m63, m63),
+            (-p63, -p63),
+            (p62, p62),
+            (-p62, p62 - 1),
+        ];
+        let wide = [
+            (p63, p62),
+            (-p63, p63),
+            (m63, p63),
+            (i128::MAX, 3),
+            (i128::MIN, -1),
+        ];
+        // Products whose quotient doesn't fit in `i128` for small exponents
+        let huge = [
+            (i128::MAX, i128::MAX),
+            (i128::MIN, i128::MAX),
+            (i128::MIN, i128::MIN),
+        ];
+        for exponent in 1..=76 {
+            let rounding = rounding_pairs(exponent);
+            let fits = |&(a, b): &(i128, i128)| a.checked_mul(b).is_some();
+            let mut all = rounding.clone();
+            all.extend(narrow.iter().chain(&wide).chain(&huge));
+            // The kernels bound each side separately
+            let swapped: Vec<_> = all.iter().map(|&(a, b)| (b, a)).collect();
+            all.extend(swapped);
+            let narrow: Vec<_> = all.iter().copied().filter(fits).collect();
+            check_fixed_point(&all, exponent);
+            check_fixed_point(&narrow, exponent);
+        }
+    }
+
+    /// Divisors that `multiply_fixed_point` never passes: 1 and powers of two, which take the
+    /// fallback arm, and odd divisors, on products that fit in `i128` and products that don't
+    #[test]
+    fn test_with_fixed_point_round() {
+        let narrow = [
+            (0, 0),
+            (7, 1),
+            (-7, 1),
+            (5, 3),
+            (-5, 3),
+            (i64::MAX as i128, 3),
+        ];
+        let wide = [(i128::MAX, 2), (i128::MIN, i128::MAX), (-7, 1), (5, 3)];
+        let divisors = [1, 2, 3, 7, 8, 10, 1 << 64, (1 << 64) + 1, i128::MAX];
+        for pairs in [&narrow[..], &wide[..]] {
+            let (left, right): (Vec<i128>, Vec<i128>) = pairs.iter().copied().unzip();
+            let (left, right) = (Decimal128Array::from(left), Decimal128Array::from(right));
+            for divisor in divisors.map(i256::from_i128) {
+                let got: Vec<i256> = with_fixed_point_round!(left, right, divisor, |round| {
+                    pairs.iter().map(|&(a, b)| round(a, b)).collect()
+                });
+                let want: Vec<i256> = pairs
+                    .iter()
+                    .map(|&(a, b)| {
+                        let p = i256::from_i128(a).wrapping_mul(i256::from_i128(b));
+                        let (q, r) = p.wrapping_div_rem(divisor);
+                        let twice_r = r.wrapping_mul(i256::from_i128(2)).wrapping_abs();
+                        if twice_r >= divisor {
+                            q.wrapping_add(i256::from_i128(p.signum().as_i128()))
+                        } else {
+                            q
+                        }
+                    })
+                    .collect();
+                assert_eq!(got, want, "{pairs:?} / {divisor}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_products_fit_i128() {
+        let (p62, p63) = (1_i128 << 62, 1_i128 << 63);
+        assert!(products_fit_i128(&[], &[]));
+        assert!(products_fit_i128(&[-p63, p63 - 1], &[-p63, 0]));
+        assert!(products_fit_i128(&[-p62, p62], &[p63 - 1]));
+        assert!(!products_fit_i128(&[p63 - 1], &[p63]));
+        assert!(!products_fit_i128(&[i128::MAX], &[2]));
+        assert!(!products_fit_i128(&[i128::MIN], &[1]));
     }
 }

@@ -32,11 +32,19 @@ pub struct Field {
 ///
 ///   ChronoNaiveDateTime is written as i64
 ///   ChronoNaiveDate is written as i32
+///   JiffCivilDate is written as i32
+///   JiffCivilDateTime is written as i64
+///
+/// When reading, a value outside the range supported
+/// by `jiff::civil::Date` or `jiff::civil::DateTime`
+/// returns a `ParquetError`.
 #[derive(Debug, PartialEq)]
 enum ThirdPartyType {
     ChronoNaiveDateTime,
     ChronoNaiveDate,
     Uuid,
+    JiffCivilDate,
+    JiffCivilDateTime,
 }
 
 impl Field {
@@ -48,6 +56,8 @@ impl Field {
             "NaiveDateTime" => Some(ThirdPartyType::ChronoNaiveDateTime),
             "NaiveDate" => Some(ThirdPartyType::ChronoNaiveDate),
             "Uuid" => Some(ThirdPartyType::Uuid),
+            "Date" if ty.is_jiff_civil_date() => Some(ThirdPartyType::JiffCivilDate),
+            "DateTime" if ty.is_jiff_civil_date_time() => Some(ThirdPartyType::JiffCivilDateTime),
             _ => None,
         };
 
@@ -357,6 +367,8 @@ impl Field {
         let is_a_timestamp = self.third_party_type == Some(ThirdPartyType::ChronoNaiveDateTime);
         let is_a_date = self.third_party_type == Some(ThirdPartyType::ChronoNaiveDate);
         let is_a_uuid = self.third_party_type == Some(ThirdPartyType::Uuid);
+        let is_a_jiff_date = self.third_party_type == Some(ThirdPartyType::JiffCivilDate);
+        let is_a_jiff_date_time = self.third_party_type == Some(ThirdPartyType::JiffCivilDateTime);
         let copy_to_vec = !matches!(
             self.ty.physical_type(),
             PhysicalType::ByteArray | PhysicalType::FixedLenByteArray
@@ -374,6 +386,11 @@ impl Field {
             quote! { Some(inner.signed_duration_since(::chrono::NaiveDate::from_ymd(1970, 1, 1)).num_days() as i32)  }
         } else if is_a_uuid {
             quote! { Some((&inner.to_string()[..]).into()) }
+        } else if is_a_jiff_date {
+            quote! { Some(inner.since(::jiff::civil::date(1970, 1, 1)).unwrap().get_days()) }
+        } else if is_a_jiff_date_time {
+            let millis = jiff_datetime_to_millis(quote! { inner });
+            quote! { Some(#millis) }
         } else if is_a_byte_buf {
             quote! { Some((&inner[..]).into())}
         } else {
@@ -410,6 +427,12 @@ impl Field {
             Some(ThirdPartyType::Uuid) => {
                 quote! { rec.#field_name.as_bytes().to_vec().into() }
             }
+            Some(ThirdPartyType::JiffCivilDate) => {
+                quote! { rec.#field_name.since(::jiff::civil::date(1970, 1, 1)).unwrap().get_days() }
+            }
+            Some(ThirdPartyType::JiffCivilDateTime) => {
+                jiff_datetime_to_millis(quote! { rec.#field_name })
+            }
             _ => {
                 if self.is_a_byte_buf {
                     quote! { (&rec.#field_name[..]).into() }
@@ -441,6 +464,27 @@ impl Field {
                 // NaiveDateTime::UNIX_EPOCH.num_days_from_ce() == 719163
                 quote! {
                     ::chrono::naive::NaiveDate::from_num_days_from_ce_opt(vals[i].saturating_add(719163)).unwrap()
+                }
+            }
+            Some(ThirdPartyType::JiffCivilDate) => {
+                // Out-of-range values return a ParquetError instead of panicking,
+                // since the generated reader already returns a Result.
+                quote! {
+                    ::jiff::Span::new()
+                        .try_days(vals[i])
+                        .and_then(|days| ::jiff::civil::date(1970, 1, 1).checked_add(days))
+                        .map_err(|e| ::parquet::errors::ParquetError::General(
+                            format!("invalid date in column {}: {}", stringify!{#field_name}, e)
+                        ))?
+                }
+            }
+            Some(ThirdPartyType::JiffCivilDateTime) => {
+                quote! {
+                    ::jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0)
+                        .checked_add(::jiff::SignedDuration::from_millis(vals[i]))
+                        .map_err(|e| ::parquet::errors::ParquetError::General(
+                        format!("invalid datetime in column {}: {}", stringify!{#field_name}, e)
+                        ))?
                 }
             }
             Some(ThirdPartyType::Uuid) => {
@@ -477,6 +521,17 @@ impl Field {
               .collect();
         }
     }
+}
+
+/// Generates the number of milliseconds between the unix epoch and `value`,
+/// a `jiff::civil::DateTime`
+fn jiff_datetime_to_millis(value: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    quote! {{
+        let d = #value.duration_since(::jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0));
+        // Round down, like chrono, including before 1970.
+        // Uses the parts of the duration to avoid i128 arithmetic.
+        d.as_secs() * 1_000 + i64::from(d.subsec_nanos().div_euclid(1_000_000))
+    }}
 }
 
 #[expect(clippy::enum_variant_names)]
@@ -600,6 +655,55 @@ impl Type {
             .to_string()
     }
 
+    /// Helper to split a type path into its segments, in order
+    ///
+    /// Useful when the last segment alone is too generic to
+    /// identify a type, e.g. `Date`.
+    ///
+    /// Ex:
+    ///   jiff::civil::Date => `["jiff", "civil", "Date"]`
+    ///   civil::Date => `["civil", "Date"]`
+    ///   `Option<Date>` => `["Date"]`
+    ///   `Vec<u8>` => `["u8"]`
+    ///
+    /// Only the path as written in the struct is available: like
+    /// [`Type::last_part`], this can mis-identify a type if an
+    /// import rename is in play.
+    fn parts(&self) -> Vec<String> {
+        let inner_type = self.inner_type();
+        let inner_type_str = (quote! { #inner_type }).to_string();
+        inner_type_str
+            .split("::")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Returns true if the path, as written in the struct, is a
+    /// suffix of `jiff::civil::Date`
+    ///
+    /// Ex:
+    ///   Date, civil::Date, jiff::civil::Date => true
+    ///   time::Date => false
+    fn is_jiff_civil_date(&self) -> bool {
+        ["jiff", "civil", "Date"]
+            .map(String::from)
+            .ends_with(&self.parts())
+    }
+
+    /// Returns true if the path, as written in the struct, is a
+    /// suffix of `jiff::civil::DateTime`
+    ///
+    /// Ex:
+    ///   DateTime, civil::DateTime, jiff::civil::DateTime => true
+    ///   chrono::DateTime => false
+    fn is_jiff_civil_date_time(&self) -> bool {
+        ["jiff", "civil", "DateTime"]
+            .map(String::from)
+            .ends_with(&self.parts())
+    }
+
     /// Converts rust types to parquet physical types.
     ///
     /// Ex:
@@ -645,6 +749,16 @@ impl Type {
             "f64" => PhysicalType::Double,
             "String" | "str" | "Arc < str >" => PhysicalType::ByteArray,
             "Uuid" => PhysicalType::FixedLenByteArray,
+            "Date" if self.is_jiff_civil_date() => PhysicalType::Int32,
+            "Date" => unimplemented!(
+                "{} currently is not supported, only jiff::civil::Date is",
+                self.parts().join("::")
+            ),
+            "DateTime" if self.is_jiff_civil_date_time() => PhysicalType::Int64,
+            "DateTime" => unimplemented!(
+                "{} currently is not supported, only jiff::civil::DateTime is",
+                self.parts().join("::")
+            ),
             f => unimplemented!("{} currently is not supported", f),
         }
     }
@@ -710,6 +824,14 @@ impl Type {
             "f32" | "f64" => quote! { None },
             "String" | "str" | "Arc < str >" => quote! { Some(LogicalType::String) },
             "Uuid" => quote! { Some(LogicalType::Uuid) },
+            "Date" if self.is_jiff_civil_date() => {
+                quote! { Some(LogicalType::Date) }
+            }
+            "DateTime" if self.is_jiff_civil_date_time() => {
+                // Same unit as `chrono::NaiveDateTime`, so that files written with
+                // either type can be read with the other.
+                quote! { Some(LogicalType::timestamp(false, ::parquet::basic::TimeUnit::MILLIS)) }
+            }
             f => unimplemented!("{} currently is not supported", f),
         }
     }
@@ -1116,6 +1238,7 @@ mod test {
             a_complex_option: ::std::option::Option<&Vec<u8>>,
             a_complex_vec: &::std::vec::Vec<&Option<u8>>,
             a_uuid: ::uuid::Uuid,
+            jiff_date_time: ::jiff::civil::DateTime,
           }
         };
 
@@ -1137,6 +1260,7 @@ mod test {
                 PhysicalType::ByteArray,
                 PhysicalType::Int32,
                 PhysicalType::FixedLenByteArray,
+                PhysicalType::Int64,
             ]
         )
     }
@@ -1382,6 +1506,231 @@ mod test {
                 }
                 for (i, r) in &mut records[..num_records].iter_mut().enumerate() {
                     r.henceforth = ::chrono::naive::NaiveDate::from_num_days_from_ce_opt(vals[i].saturating_add(719163)).unwrap();
+                }
+            }
+        }).to_string());
+    }
+
+    #[test]
+    fn test_is_jiff_civil_date() {
+        let cases = [
+            ("Date", true),
+            ("civil::Date", true),
+            ("jiff::civil::Date", true),
+            ("::jiff::civil::Date", true),
+            ("time::Date", false),
+            ("jiff::Date", false),
+            ("jiff::civil::DateTime", false),
+        ];
+
+        for (path, expected) in cases {
+            let ty = Type::TypePath(syn::parse_str(path).unwrap());
+            assert_eq!(ty.is_jiff_civil_date(), expected, "{path}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "time::Date currently is not supported")]
+    fn test_unsupported_date_reports_full_path() {
+        let snippet: proc_macro2::TokenStream = quote! {
+          struct ATimeDateStruct {
+            date: time::Date,
+          }
+        };
+
+        let fields = extract_fields(snippet);
+        Field::from(&fields[0]);
+    }
+
+    #[test]
+    fn test_jiff_civil_date_write() {
+        let snippet: proc_macro2::TokenStream = quote! {
+          struct AJiffCivilDateStruct {
+            henceforth: jiff::civil::Date,
+            maybe_happened: Option<&jiff::civil::Date>,
+          }
+        };
+
+        let fields = extract_fields(snippet);
+        let when = Field::from(&fields[0]);
+        assert_eq!(when.writer_snippet().to_string(),(quote!{
+            {
+                let vals : Vec<_> = records.iter().map(|rec| rec.henceforth.since(::jiff::civil::date(1970, 1, 1)).unwrap().get_days()).collect();
+                if let ColumnWriter::Int32ColumnWriter(typed) = column_writer.untyped() {
+                    typed.write_batch(&vals[..], None, None) ?;
+                } else {
+                    panic!("Schema and struct disagree on type for {}" , stringify!{ henceforth })
+                }
+            }
+        }).to_string());
+
+        let maybe_happened = Field::from(&fields[1]);
+        assert_eq!(maybe_happened.writer_snippet().to_string(),(quote!{
+            {
+                let definition_levels : Vec<i16> = self.iter().map(|rec| if rec.maybe_happened.is_some() { 1 } else { 0 }).collect();
+                let vals : Vec<_> = records.iter().filter_map(|rec| {
+                    if let Some(inner) = rec.maybe_happened {
+                        Some(inner.since(::jiff::civil::date(1970, 1, 1)).unwrap().get_days())
+                    } else {
+                        None
+                    }
+                }).collect();
+
+                if let ColumnWriter::Int32ColumnWriter(typed) = column_writer.untyped() {
+                    typed.write_batch(&vals[..], Some(&definition_levels[..]), None) ?;
+                } else {
+                    panic!("Schema and struct disagree on type for {}" , stringify!{ maybe_happened })
+                }
+            }
+        }).to_string());
+    }
+
+    #[test]
+    fn test_jiff_civil_date_read() {
+        let snippet: proc_macro2::TokenStream = quote! {
+          struct AJiffCivilDateStruct {
+            henceforth: jiff::civil::Date,
+          }
+        };
+
+        let fields = extract_fields(snippet);
+        let when = Field::from(&fields[0]);
+        assert_eq!(when.reader_snippet().to_string(),(quote!{
+            {
+                let mut vals = Vec::new();
+                if let ColumnReader::Int32ColumnReader(mut typed) = column_reader {
+                    let mut definition_levels = Vec::new();
+                    let (total_num, valid_num, decoded_num) = typed.read_records(
+                        num_records, Some(&mut definition_levels), None, &mut vals)?;
+                    if valid_num != decoded_num {
+                        panic!("Support only valid records, found {} null records in column type {}",
+                            decoded_num - valid_num, stringify!{henceforth});
+                    }
+                } else {
+                    panic!("Schema and struct disagree on type for {}", stringify!{ henceforth });
+                }
+                for (i, r) in &mut records[..num_records].iter_mut().enumerate() {
+                    r.henceforth = ::jiff::Span::new()
+                        .try_days(vals[i])
+                        .and_then(|days| ::jiff::civil::date(1970, 1, 1).checked_add(days))
+                        .map_err(|e| ::parquet::errors::ParquetError::General(
+                            format!("invalid date in column {}: {}", stringify!{henceforth}, e)
+                        ))?;
+                }
+            }
+        }).to_string());
+    }
+
+    #[test]
+    fn test_is_jiff_civil_date_time() {
+        let cases = [
+            ("DateTime", true),
+            ("civil::DateTime", true),
+            ("jiff::civil::DateTime", true),
+            ("::jiff::civil::DateTime", true),
+            ("chrono::DateTime", false),
+            ("jiff::DateTime", false),
+            ("jiff::civil::Date", false),
+        ];
+
+        for (path, expected) in cases {
+            let ty = Type::TypePath(syn::parse_str(path).unwrap());
+            assert_eq!(ty.is_jiff_civil_date_time(), expected, "{path}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "chrono::DateTime currently is not supported")]
+    fn test_unsupported_date_time_reports_full_path() {
+        let snippet: proc_macro2::TokenStream = quote! {
+          struct AChronoDateTimeStruct {
+            date_time: chrono::DateTime,
+          }
+        };
+
+        let fields = extract_fields(snippet);
+        Field::from(&fields[0]);
+    }
+
+    #[test]
+    fn test_jiff_civil_date_time_write() {
+        let snippet: proc_macro2::TokenStream = quote! {
+          struct AJiffCivilDateTimeStruct {
+            henceforth: jiff::civil::DateTime,
+            maybe_happened: Option<&jiff::civil::DateTime>,
+          }
+        };
+
+        let fields = extract_fields(snippet);
+        let when = Field::from(&fields[0]);
+        assert_eq!(when.writer_snippet().to_string(),(quote!{
+            {
+                let vals : Vec<_> = records.iter().map(|rec| {
+                    let d = rec.henceforth.duration_since(::jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0));
+                    d.as_secs() * 1_000 + i64::from(d.subsec_nanos().div_euclid(1_000_000))
+                }).collect();
+                if let ColumnWriter::Int64ColumnWriter(typed) = column_writer.untyped() {
+                    typed.write_batch(&vals[..], None, None) ?;
+                } else {
+                    panic!("Schema and struct disagree on type for {}" , stringify!{ henceforth })
+                }
+            }
+        }).to_string());
+
+        let maybe_happened = Field::from(&fields[1]);
+        assert_eq!(maybe_happened.writer_snippet().to_string(),(quote!{
+            {
+                let definition_levels : Vec<i16> = self.iter().map(|rec| if rec.maybe_happened.is_some() { 1 } else { 0 }).collect();
+                let vals : Vec<_> = records.iter().filter_map(|rec| {
+                    if let Some(inner) = rec.maybe_happened {
+                        Some({
+                            let d = inner.duration_since(::jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0));
+                            d.as_secs() * 1_000 + i64::from(d.subsec_nanos().div_euclid(1_000_000))
+                        })
+                    } else {
+                        None
+                    }
+                }).collect();
+
+                if let ColumnWriter::Int64ColumnWriter(typed) = column_writer.untyped() {
+                    typed.write_batch(&vals[..], Some(&definition_levels[..]), None) ?;
+                } else {
+                    panic!("Schema and struct disagree on type for {}" , stringify!{ maybe_happened })
+                }
+            }
+        }).to_string());
+    }
+
+    #[test]
+    fn test_jiff_civil_date_time_read() {
+        let snippet: proc_macro2::TokenStream = quote! {
+          struct AJiffCivilDateTimeStruct {
+            henceforth: jiff::civil::DateTime,
+          }
+        };
+
+        let fields = extract_fields(snippet);
+        let when = Field::from(&fields[0]);
+        assert_eq!(when.reader_snippet().to_string(),(quote!{
+            {
+                let mut vals = Vec::new();
+                if let ColumnReader::Int64ColumnReader(mut typed) = column_reader {
+                    let mut definition_levels = Vec::new();
+                    let (total_num, valid_num, decoded_num) = typed.read_records(
+                        num_records, Some(&mut definition_levels), None, &mut vals)?;
+                    if valid_num != decoded_num {
+                        panic!("Support only valid records, found {} null records in column type {}",
+                            decoded_num - valid_num, stringify!{henceforth});
+                    }
+                } else {
+                    panic!("Schema and struct disagree on type for {}", stringify!{ henceforth });
+                }
+                for (i, r) in &mut records[..num_records].iter_mut().enumerate() {
+                    r.henceforth = ::jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0)
+                        .checked_add(::jiff::SignedDuration::from_millis(vals[i]))
+                        .map_err(|e| ::parquet::errors::ParquetError::General(
+                            format!("invalid datetime in column {}: {}", stringify!{henceforth}, e)
+                        ))?;
                 }
             }
         }).to_string());

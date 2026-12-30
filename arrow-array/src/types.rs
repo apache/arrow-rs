@@ -1820,8 +1820,10 @@ impl ByteViewType for BinaryViewType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temporal_conversions::as_datetime_with_timezone;
     use arrow_data::{BufferSpec, layout};
     use chrono::DateTime;
+    use chrono::{FixedOffset, NaiveDate, NaiveTime, Utc};
 
     #[test]
     fn month_day_nano_should_roundtrip() {
@@ -1942,8 +1944,6 @@ mod tests {
 
     #[test]
     fn timestamp_from_datetime() {
-        use chrono::{FixedOffset, NaiveDate, NaiveTime, Utc};
-
         // Test UTC timezone
         let date = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
         let time = NaiveTime::from_hms_opt(12, 0, 0).unwrap();
@@ -2014,9 +2014,6 @@ mod tests {
 
     #[test]
     fn timestamp_from_naive_datetime() {
-        use crate::temporal_conversions::as_datetime_with_timezone;
-        use chrono::{NaiveDate, NaiveTime};
-
         let date = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
         let time = NaiveTime::from_hms_opt(12, 0, 0).unwrap();
         let naive = NaiveDateTime::new(date, time);
@@ -2050,8 +2047,6 @@ mod tests {
     #[test]
     #[cfg(any(feature = "chrono-tz", feature = "jiff"))]
     fn timestamp_from_naive_datetime_ambiguous() {
-        use chrono::{NaiveDate, NaiveTime};
-
         // 2024-11-03 01:30:00 in US Eastern Time is ambiguous (daylight saving time ends)
         // It can be either 01:30:00 EDT (UTC-4) or 01:30:00 EST (UTC-5)
         let date = NaiveDate::from_ymd_opt(2024, 11, 3).unwrap();
@@ -2068,8 +2063,6 @@ mod tests {
     #[test]
     #[cfg(any(feature = "chrono-tz", feature = "jiff"))]
     fn timestamp_from_naive_datetime_none() {
-        use chrono::{NaiveDate, NaiveTime};
-
         // 2024-03-10 02:30:00 in US Eastern Time doesn't exist
         // (daylight saving time starts at 02:00, jumps to 03:00)
         let date = NaiveDate::from_ymd_opt(2024, 3, 10).unwrap();

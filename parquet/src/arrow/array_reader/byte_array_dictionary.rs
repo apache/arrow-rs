@@ -543,12 +543,14 @@ mod tests {
     use crate::data_type::ByteArray;
 
     use super::*;
+    use crate::column::reader::decoder::ColumnValueDecoderImpl;
+    use crate::data_type::FixedLenByteArrayType;
+    use crate::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
+    use arrow_array::cast::AsArray;
+    use std::sync::Arc;
 
     #[test]
     fn fixed_dictionary_canonical_wire_read_skip_and_truncation() {
-        use crate::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
-        use arrow_array::cast::AsArray;
-        use std::sync::Arc;
         let primitive = Arc::new(
             SchemaType::primitive_type_builder("fixed", Type::FIXED_LEN_BYTE_ARRAY)
                 .with_length(4)
@@ -608,11 +610,6 @@ mod tests {
 
     #[test]
     fn fixed_dictionary_payload_length_validation() {
-        use crate::column::reader::decoder::ColumnValueDecoderImpl;
-        use crate::data_type::FixedLenByteArrayType;
-        use crate::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
-        use std::sync::Arc;
-
         fn check<D: ColumnValueDecoder>(desc: &ColumnDescPtr, encoding: Encoding) {
             // Length-looking and high-bit bytes are valid values, not legacy markers.
             let raw = Bytes::from_static(b"\x04\0\0\0\xff\xff\xff\xffabcd");

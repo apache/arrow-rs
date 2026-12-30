@@ -1026,6 +1026,7 @@ mod test {
     use bytes::Bytes;
     use std::fmt::Debug;
     use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock};
 
     /// Test decoder struct size (as they are copied around on each transition, they
@@ -1678,8 +1679,6 @@ mod test {
     /// stops once enough rows survive the whole group.
     #[test]
     fn test_decoder_same_projection_filters_with_limit() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let builder =
             ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata()).unwrap();
         let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
@@ -1827,8 +1826,6 @@ mod test {
     /// short-circuited.
     #[test]
     fn test_decoder_filter_with_limit_short_circuits_within_row_group() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let builder =
             ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata()).unwrap();
         let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
@@ -1979,8 +1976,6 @@ mod test {
     /// selected rows.
     #[test]
     fn test_decoder_multi_filters_with_limit() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let builder =
             ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata()).unwrap();
         let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
@@ -2056,8 +2051,6 @@ mod test {
     /// remaining selected rows.
     #[test]
     fn test_decoder_filter_with_row_selection_and_limit() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let builder =
             ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata()).unwrap();
         let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();

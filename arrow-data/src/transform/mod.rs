@@ -795,7 +795,9 @@ impl<'a> MutableArrayData<'a> {
                             next_offset += dict_len;
                         }
 
-                        build_extend_dictionary(array, offset, offset + dict_len)
+                        // Shared dictionary values keep their original keys.
+                        let max = if dict_concat { offset + dict_len } else { 0 };
+                        build_extend_dictionary(array, offset, max)
                             .ok_or(ArrowError::DictionaryKeyOverflowError)
                     })
                     .collect();
@@ -917,7 +919,8 @@ impl<'a> MutableArrayData<'a> {
     ///
     /// When `mark_null` is false, the newly added values are placeholders that
     /// are covered by a parent null mask. They are kept valid so that no child
-    /// validity bitmap is required.
+    /// validity bitmap is required, except for types that
+    /// [`can_extend_nulls_without_bitmap`] rejects.
     fn try_extend_nulls_inner(&mut self, len: usize, mark_null: bool) -> Result<(), ArrowError> {
         let new_len = self
             .data
@@ -937,9 +940,9 @@ impl<'a> MutableArrayData<'a> {
             return Ok(());
         }
 
-        // Dictionary keys cannot be arbitrary: keep them null so validation
-        // does not attempt to interpret placeholder keys.
-        let mark_null = mark_null || matches!(self.data.data_type, DataType::Dictionary(_, _));
+        // A type with no valid placeholder is filled with nulls. Validation checks a child only
+        // against its immediate parent, so a struct or list above one must be null there too.
+        let mark_null = mark_null || !can_extend_nulls_without_bitmap(&self.data.data_type);
 
         if mark_null && self.data.null_buffer.is_none() {
             return Err(ArrowError::InvalidArgumentError(
@@ -1080,7 +1083,7 @@ impl<'a> MutableArrayData<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use arrow_schema::Field;
+    use arrow_schema::{Field, UnionFields, UnionMode};
     use std::sync::Arc;
 
     fn int64_array_data(values: Vec<i64>) -> ArrayData {
@@ -1291,8 +1294,6 @@ mod test {
 
     #[test]
     fn test_try_extend_nulls_empty_union() {
-        use arrow_schema::{UnionFields, UnionMode};
-
         for mode in [UnionMode::Sparse, UnionMode::Dense] {
             let mut builder = ArrayData::builder(DataType::Union(UnionFields::empty(), mode))
                 .len(0)
@@ -1319,8 +1320,6 @@ mod test {
 
     #[test]
     fn test_try_extend_nulls_union_uses_nullable_field() {
-        use arrow_schema::{Field, UnionFields};
-
         let fields = UnionFields::try_new(
             vec![0, 1],
             vec![
@@ -1365,8 +1364,6 @@ mod test {
 
     #[test]
     fn test_try_extend_nulls_union_without_nullable_fields() {
-        use arrow_schema::{Field, UnionFields};
-
         let fields = UnionFields::try_new(
             vec![0],
             vec![Field::new("non_nullable", DataType::Int32, false)],
