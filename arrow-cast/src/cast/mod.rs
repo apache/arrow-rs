@@ -105,7 +105,7 @@ where
 }
 
 /// The unscaled value as an `f64` when its magnitude is below `limit`, where it
-/// converts exactly. `as_float` gives the same value there, but calls
+/// converts exactly. A direct conversion gives the same value there, but calls
 /// `__floattidf` for `i128` and `i256::to_f64` for `i256`, which converting
 /// through `i64` avoids.
 #[inline]
