@@ -1991,7 +1991,14 @@ impl<'a> Maker<'a> {
                 Schema::Complex(ComplexType::Enum(reader_enum)),
             ) => self.resolve_enums(writer_enum, reader_enum, reader_schema, namespace),
             (_, Schema::TypeName(TypeName::Ref(_))) => self.parse_type(reader_schema, namespace),
-            (Schema::TypeName(TypeName::Ref(name)), _) => {
+            (
+                Schema::TypeName(TypeName::Ref(name))
+                | Schema::Type(Type {
+                    r#type: TypeName::Ref(name),
+                    ..
+                }),
+                _,
+            ) => {
                 let key = type_key(name, namespace);
                 let writer = self.writer_types.get(&key).copied().ok_or_else(|| {
                     ArrowError::ParseError(format!("Failed to resolve {}.{}", key.0, key.1))

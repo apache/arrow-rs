@@ -9947,6 +9947,35 @@ mod test {
         assert!(batches.next().is_none());
     }
 
+    #[test]
+    fn resolve_object_form_writer_reference() {
+        let writer = r#"{"type":"record","name":"Root","namespace":"example","fields":[
+            {"name":"first","type":{"type":"record","name":"Item","fields":[
+                {"name":"x","type":"int"},{"name":"y","type":"int"}]}},
+            {"name":"second","type":{"type":"Item"}}
+        ]}"#;
+        let reader = r#"{"type":"record","name":"Root","namespace":"example","fields":[
+            {"name":"second","type":{"type":"record","name":"Item","fields":[
+                {"name":"y","type":"int"}]}}
+        ]}"#;
+        let mut store = SchemaStore::new();
+        let fp = store.register(AvroSchema::new(writer.to_owned())).unwrap();
+        let mut decoder = make_decoder(&store, fp, &AvroSchema::new(reader.to_owned()));
+        let mut message = make_prefix(fp);
+        // first = (0, 0), second = (1, 10)
+        for value in [0, 0, 1, 10] {
+            message.extend(encode_zigzag(value));
+        }
+        assert_eq!(decoder.decode(&message).unwrap(), message.len());
+        let batch = decoder.flush().unwrap().unwrap();
+        let second = batch.column(0).as_struct();
+        let y = second
+            .column_by_name("y")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        assert_eq!(y.values(), &[10]);
+    }
+
     // Build Avro OCF bytes whose schema contains a TypeName::Ref
     //
     // Schema written to the OCF header verbatim:
