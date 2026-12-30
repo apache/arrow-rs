@@ -32,7 +32,7 @@ use crate::util::bit_util::{BitWriter, num_required_bits};
 /// Values sampled from a vector when estimating a candidate's encoded size.
 const SAMPLES_PER_VECTOR: usize = 256;
 
-/// Vectors sampled from the first page to build the column chunk's candidate set.
+/// Vectors sampled from a page to build the column chunk's candidate set.
 const SAMPLE_VECTORS: usize = 8;
 
 /// Candidate `(exponent, factor)` pairs carried forward from the sampling pass.
@@ -40,6 +40,10 @@ const MAX_COMBINATIONS: usize = 5;
 
 /// Consecutive non-improving candidates after which per-vector selection stops.
 const SAMPLING_EARLY_EXIT_THRESHOLD: usize = 4;
+
+/// Maximum number of oversized streamed pages to skip before retrying a preset
+/// that could not compress a freshly sampled page.
+const MAX_RESAMPLE_BACKOFF_PAGES: usize = 32;
 
 /// Bits of overhead an exception costs: the value itself plus its `u16` position.
 fn exception_bits<F: AlpFloat>() -> u64 {
@@ -590,20 +594,24 @@ impl<F: AlpFloat> StreamingPage<F> {
 /// The first page is buffered whole: ALP samples it to choose the column chunk's
 /// candidate `(exponent, factor)` set, which needs all of the page's data. Once
 /// that preset is fixed, later pages are encoded incrementally, a vector at a
-/// time, without ever holding the whole page of raw floats.
+/// time, without buffering the whole page of raw floats. If a streamed page
+/// exceeds its PLAIN size, the encoder can sample the next page again. Failed
+/// sampling attempts back off to avoid repeatedly searching incompressible data.
 pub struct AlpEncoder<T: DataType>
 where
     T::T: AlpFloat,
 {
-    /// Values buffered for the first page, until the preset is built. Empty once
-    /// streaming begins.
+    /// Values buffered for a page that needs sampling. Empty during streaming.
     values: Vec<T::T>,
-    /// Candidate `(exponent, factor)` pairs for this column chunk, sampled once
-    /// from the first page and reused for the rest of the chunk. `None` until the
-    /// first page is flushed; its presence is what switches `put` to streaming.
+    /// Candidate `(exponent, factor)` pairs reused across pages. `None` means
+    /// the next nonempty page needs sampling.
     preset: Option<Vec<ExponentAndFactor>>,
+    /// Retry interval grows after a freshly sampled page also exceeds PLAIN.
+    resample_backoff: usize,
+    /// Oversized streamed pages to skip before attempting a new sample.
+    resample_delay: usize,
     scratch: Scratch<T::T>,
-    /// The page built incrementally, used for every page after the first.
+    /// The page built incrementally while a preset is available.
     streaming: StreamingPage<T::T>,
 }
 
@@ -630,13 +638,14 @@ where
         Self {
             values: Vec::new(),
             preset: None,
+            resample_backoff: 0,
+            resample_delay: 0,
             scratch: Scratch::new(),
             streaming: StreamingPage::new(vector_size),
         }
     }
 
-    /// Values buffered for the current page: the first page lives in `values`,
-    /// later pages in the streaming buffer. Used only for size estimates.
+    /// Number of values in the current buffered or streamed page.
     fn current_page_len(&self) -> usize {
         if self.preset.is_none() {
             self.values.len()
@@ -656,11 +665,12 @@ where
             preset,
             scratch,
             streaming,
+            ..
         } = self;
         match preset.as_deref() {
-            // First page: buffer until the preset can be built on flush.
+            // Sampling page: buffer until the preset can be built on flush.
             None => buffer.extend_from_slice(values),
-            // Later pages: encode incrementally against the fixed preset.
+            // Otherwise encode incrementally against the existing preset.
             Some(preset) => streaming.put(values, preset, scratch)?,
         }
         Ok(())
@@ -701,12 +711,14 @@ where
         let Self {
             values,
             preset,
+            resample_backoff,
+            resample_delay,
             scratch,
             streaming,
         } = self;
 
-        // The first nonempty flush builds the preset from the whole buffered
-        // page and encodes it in one pass; that also arms streaming for later pages.
+        // A sampling page builds the preset from the whole buffered page and
+        // encodes it in one pass, enabling streaming for subsequent pages.
         let page = match preset {
             // Nothing to sample, so no preset to build. Leaving it unset keeps the
             // chunk off the fallback parameters, which would make every later
@@ -715,11 +727,36 @@ where
             None => {
                 let built = build_preset(values, streaming.vector_size);
                 let page = encode_page(values, &built, streaming.vector_size, scratch)?;
+                if page.len() > values.len().saturating_mul(std::mem::size_of::<T::T>()) {
+                    *resample_backoff =
+                        (*resample_backoff * 2).clamp(1, MAX_RESAMPLE_BACKOFF_PAGES);
+                    *resample_delay = *resample_backoff;
+                } else {
+                    *resample_backoff = 0;
+                    *resample_delay = 0;
+                }
                 values.clear();
                 *preset = Some(built);
                 page
             }
-            Some(preset) => streaming.finish(preset.as_slice(), scratch)?,
+            Some(candidates) => {
+                let count = streaming.count;
+                let page = streaming.finish(candidates.as_slice(), scratch)?;
+                // An oversized page can mean the scale of the column changed.
+                // Streaming has already dropped the raw values, so sample the
+                // next page rather than trying to re-encode this one.
+                if count != 0 {
+                    if page.len() <= count.saturating_mul(std::mem::size_of::<T::T>()) {
+                        *resample_backoff = 0;
+                        *resample_delay = 0;
+                    } else if *resample_delay == 0 {
+                        *preset = None;
+                    } else {
+                        *resample_delay -= 1;
+                    }
+                }
+                page
+            }
         };
         Ok(page.into())
     }
@@ -1098,9 +1135,122 @@ mod tests {
         assert_bits_eq(&roundtrip::<DoubleType>(&values), &values);
     }
 
-    /// An empty first data page must not pin the chunk's preset to exponent 0 /
-    /// factor 0: `flush_buffer` caches the first page's preset for the whole
-    /// chunk, so a degenerate one makes every later fractional value an exception.
+    #[test]
+    fn test_resample_after_oversized_streamed_page() {
+        let integers = vec![0.0f64; 2 * DEFAULT_VECTOR_SIZE];
+        let decimals: Vec<_> = (0..integers.len())
+            .map(|i| ((i % 10) + 1) as f64 / 100.0)
+            .collect();
+        let plain_size = decimals.len() * std::mem::size_of::<f64>();
+        let mut encoder = AlpEncoder::<DoubleType>::new();
+
+        encoder.put(&integers).unwrap();
+        let first = encoder.flush_buffer().unwrap();
+        assert!(first.len() < plain_size);
+        let preset = encoder.preset.clone().unwrap();
+
+        // An empty streamed page is header-only, not evidence of scale drift.
+        assert_eq!(encoder.flush_buffer().unwrap().len(), ALP_HEADER_SIZE);
+        assert_eq!(encoder.preset.as_deref(), Some(preset.as_slice()));
+
+        for chunk in decimals.chunks(997) {
+            encoder.put(chunk).unwrap();
+        }
+        let oversized = encoder.flush_buffer().unwrap();
+        assert!(oversized.len() > plain_size);
+        assert!(encoder.preset.is_none());
+
+        // An empty page must not prevent re-sampling.
+        assert_eq!(encoder.flush_buffer().unwrap().len(), ALP_HEADER_SIZE);
+        assert!(encoder.preset.is_none());
+
+        encoder.put(&decimals).unwrap();
+        let recovered = encoder.flush_buffer().unwrap();
+        assert!(recovered.len() < plain_size / 4);
+        let preset = encoder.preset.clone().unwrap();
+        encoder.put(&decimals).unwrap();
+        let streamed = encoder.flush_buffer().unwrap();
+        assert_eq!(streamed, recovered);
+        assert_eq!(encoder.preset.as_deref(), Some(preset.as_slice()));
+
+        for (page, values) in [
+            (first, integers.as_slice()),
+            (oversized, decimals.as_slice()),
+            (recovered, decimals.as_slice()),
+            (streamed, decimals.as_slice()),
+        ] {
+            let mut decoder = AlpDecoder::<DoubleType>::new();
+            decoder.set_data(page, values.len()).unwrap();
+            let mut out = vec![0.0; values.len()];
+            assert_eq!(decoder.get(&mut out).unwrap(), values.len());
+            assert_bits_eq(&out, values);
+        }
+    }
+
+    #[test]
+    fn test_resample_f32() {
+        let values = vec![0.0f32; DEFAULT_VECTOR_SIZE];
+        let decimals: Vec<f32> = (0..values.len())
+            .map(|i| ((i % 10) + 1) as f32 / 100.0)
+            .collect();
+        let plain_size = decimals.len() * std::mem::size_of::<f32>();
+        let mut encoder = AlpEncoder::<FloatType>::new();
+
+        encoder.put(&values).unwrap();
+        encoder.flush_buffer().unwrap();
+        encoder.put(&decimals).unwrap();
+        assert!(encoder.flush_buffer().unwrap().len() > plain_size);
+        encoder.put(&decimals).unwrap();
+        let page = encoder.flush_buffer().unwrap();
+        assert!(page.len() < plain_size / 2);
+
+        let mut decoder = AlpDecoder::<FloatType>::new();
+        decoder.set_data(page, decimals.len()).unwrap();
+        let mut out = vec![0.0; decimals.len()];
+        assert_eq!(decoder.get(&mut out).unwrap(), decimals.len());
+        assert_bits_eq(&out, &decimals);
+    }
+
+    #[test]
+    fn test_resample_backoff_when_sampling_fails() {
+        let incompressible = vec![f64::NAN; DEFAULT_VECTOR_SIZE];
+        let plain_size = incompressible.len() * std::mem::size_of::<f64>();
+        let mut encoder = AlpEncoder::<DoubleType>::new();
+
+        for delay in [1, 2, 4] {
+            encoder.put(&incompressible).unwrap();
+            assert!(encoder.flush_buffer().unwrap().len() > plain_size);
+            assert_eq!(encoder.resample_delay, delay);
+
+            // Empty pages do not spend the retry interval.
+            encoder.flush_buffer().unwrap();
+            assert_eq!(encoder.resample_delay, delay);
+            for _ in 0..delay {
+                encoder.put(&incompressible).unwrap();
+                assert!(encoder.flush_buffer().unwrap().len() > plain_size);
+                assert!(encoder.preset.is_some());
+            }
+            encoder.put(&incompressible).unwrap();
+            assert!(encoder.flush_buffer().unwrap().len() > plain_size);
+            assert!(encoder.preset.is_none());
+        }
+
+        let decimals: Vec<_> = (0..DEFAULT_VECTOR_SIZE)
+            .map(|i| ((i % 10) + 1) as f64 / 100.0)
+            .collect();
+        encoder.put(&decimals).unwrap();
+        let page = encoder.flush_buffer().unwrap();
+        assert!(page.len() < plain_size / 4);
+        assert_eq!(encoder.resample_backoff, 0);
+        assert_eq!(encoder.resample_delay, 0);
+        let mut decoder = AlpDecoder::<DoubleType>::new();
+        decoder.set_data(page, decimals.len()).unwrap();
+        let mut out = vec![0.0; decimals.len()];
+        assert_eq!(decoder.get(&mut out).unwrap(), decimals.len());
+        assert_bits_eq(&out, &decimals);
+    }
+
+    /// An empty leading page must not choose a degenerate preset for later pages.
     #[test]
     fn test_empty_first_page_does_not_poison_preset() {
         let values: Vec<f64> = (0..3000).map(|i| (i as f64) * 0.01).collect();

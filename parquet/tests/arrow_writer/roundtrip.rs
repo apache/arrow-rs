@@ -46,7 +46,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
 };
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
-use parquet::basic::{Encoding, Type as PhysicalType};
+use parquet::basic::{Compression, Encoding, Type as PhysicalType};
 use parquet::column::reader::ColumnReader;
 use parquet::errors::Result;
 use parquet::file::properties::WriterProperties;
@@ -111,6 +111,55 @@ fn f32_single_column() {
 #[cfg_attr(miri, ignore)] // Takes too long
 fn f64_single_column() {
     required_and_optional::<Float64Array, _>((0..SMALL_SIZE).map(|i| i as f64));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Takes too long
+fn alp_resamples_after_sorted_scale_change() {
+    let mut values: Vec<f64> = (0..220_000).map(|i| (i % 11) as f64 / 100.0).collect();
+    values.sort_by(f64::total_cmp);
+    let array: ArrayRef = Arc::new(Float64Array::from(values.clone()));
+    let batch = RecordBatch::try_from_iter([("value", array)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_encoding(Encoding::ALP)
+        .build();
+
+    let mut file = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let metadata = writer.close().unwrap();
+    let size = metadata.row_group(0).column(0).compressed_size();
+    let plain_size = (values.len() * std::mem::size_of::<f64>()) as i64;
+    assert!(
+        size < plain_size / 2,
+        "expected ALP to recover compression after a scale change, got {size} bytes"
+    );
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut offset = 0;
+    for batch in reader {
+        let batch = batch.unwrap();
+        let read = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let end = offset + read.len();
+        assert_eq!(read.null_count(), 0);
+        assert!(
+            read.values()
+                .iter()
+                .zip(&values[offset..end])
+                .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
+        );
+        offset = end;
+    }
+    assert_eq!(offset, values.len());
 }
 
 // The timestamp array types don't implement From<Vec<T>> because they need the timezone
