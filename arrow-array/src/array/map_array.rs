@@ -429,7 +429,6 @@ impl MapArray {
         values: &dyn Array,
         entry_offsets: &[u32],
     ) -> Result<Self, ArrowError> {
-        let entry_offsets_buffer = Buffer::from(entry_offsets.to_byte_slice());
         let keys_data = StringArray::from_iter_values(keys);
 
         let keys_field = Arc::new(Field::new(
@@ -448,21 +447,32 @@ impl MapArray {
             (values_field, values.to_arc()),
         ]);
 
-        let map_data_type = DataType::Map(
-            Arc::new(Field::new(
-                Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
-                entry_struct.data_type().clone(),
-                false,
-            )),
+        let field = Arc::new(Field::new(
+            Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
+            entry_struct.data_type().clone(),
             false,
-        );
-        let map_data = ArrayData::builder(map_data_type)
-            .len(entry_offsets.len() - 1)
-            .add_buffer(entry_offsets_buffer)
-            .add_child_data(entry_struct.into_data())
-            .build()?;
+        ));
 
-        Ok(MapArray::from(map_data))
+        if entry_offsets.is_empty() {
+            return Err(ArrowError::InvalidArgumentError(
+                "offsets cannot be empty".to_string(),
+            ));
+        }
+        if entry_offsets.windows(2).any(|w| w[0] > w[1]) {
+            return Err(ArrowError::InvalidArgumentError(
+                "offsets must be monotonically increasing".to_string(),
+            ));
+        }
+        if *entry_offsets.last().unwrap() > i32::MAX as u32 {
+            return Err(ArrowError::InvalidArgumentError(
+                "offsets overflow i32".to_string(),
+            ));
+        }
+        // reinterpret u32 -> i32
+        let offsets = Buffer::from(entry_offsets.to_byte_slice());
+        let offsets = OffsetBuffer::new(offsets.into());
+
+        Self::try_new(field, offsets, entry_struct, None, false)
     }
 
     /// Helper to create [`MapArray`] from [`Vec`]s of entries so the code will look clean and straightforward
