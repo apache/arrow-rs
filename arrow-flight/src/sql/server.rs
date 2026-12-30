@@ -21,9 +21,12 @@ use super::{
     SqlInfo, TicketStatementQuery,
 };
 use crate::{
-    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
-    HandshakeRequest, HandshakeResponse, PutResult, SchemaResult, Ticket,
-    flight_service_server::FlightService, r#gen::PollInfo,
+    Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, Criteria, Empty,
+    FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse,
+    PutResult, RenewFlightEndpointRequest, SchemaResult, Ticket,
+    client::{CANCEL_FLIGHT_INFO, RENEW_FLIGHT_ENDPOINT},
+    flight_service_server::FlightService,
+    r#gen::PollInfo,
 };
 use futures::{Stream, StreamExt, stream::Peekable};
 use prost::Message;
@@ -536,6 +539,28 @@ pub trait FlightSqlService: Sync + Send + Sized + 'static {
         ))
     }
 
+    /// Cancel a running flight.
+    async fn do_action_cancel_flight_info(
+        &self,
+        _query: CancelFlightInfoRequest,
+        _request: Request<Action>,
+    ) -> Result<CancelFlightInfoResult, Status> {
+        Err(Status::unimplemented(
+            "do_action_cancel_flight_info has no default implementation",
+        ))
+    }
+
+    /// Renew a flight endpoint.
+    async fn do_action_renew_flight_endpoint(
+        &self,
+        _query: RenewFlightEndpointRequest,
+        _request: Request<Action>,
+    ) -> Result<FlightEndpoint, Status> {
+        Err(Status::unimplemented(
+            "do_action_renew_flight_endpoint has no default implementation",
+        ))
+    }
+
     /// Cancel a query
     async fn do_action_cancel_query(
         &self,
@@ -833,6 +858,20 @@ where
                 Response Message: ActionCancelQueryResult"
                 .into(),
         };
+        let cancel_flight_info_action_type = ActionType {
+            r#type: CANCEL_FLIGHT_INFO.to_string(),
+            description: "Cancels a running flight.\n
+                Request Message: CancelFlightInfoRequest\n
+                Response Message: CancelFlightInfoResult"
+                .into(),
+        };
+        let renew_flight_endpoint_action_type = ActionType {
+            r#type: RENEW_FLIGHT_ENDPOINT.to_string(),
+            description: "Renews a flight endpoint.\n
+                Request Message: RenewFlightEndpointRequest\n
+                Response Message: FlightEndpoint"
+                .into(),
+        };
         let mut actions: Vec<Result<ActionType, Status>> = vec![
             Ok(create_prepared_statement_action_type),
             Ok(close_prepared_statement_action_type),
@@ -842,6 +881,8 @@ where
             Ok(begin_savepoint_action_type),
             Ok(end_savepoint_action_type),
             Ok(cancel_query_action_type),
+            Ok(cancel_flight_info_action_type),
+            Ok(renew_flight_endpoint_action_type),
         ];
 
         if let Some(mut custom_actions) = self.list_custom_actions().await {
@@ -965,6 +1006,20 @@ where
             let output = futures::stream::iter(vec![Ok(super::super::r#gen::Result {
                 body: stmt.as_any().encode_to_vec().into(),
             })]);
+            return Ok(Response::new(Box::pin(output)));
+        } else if request.get_ref().r#type == CANCEL_FLIGHT_INFO {
+            let query = CancelFlightInfoRequest::decode(request.get_ref().body.clone())
+                .map_err(decode_error_to_status)?;
+            let result = self.do_action_cancel_flight_info(query, request).await?;
+            let response = crate::Result::new(result.encode_to_vec());
+            let output = futures::stream::iter([Ok(response)]);
+            return Ok(Response::new(Box::pin(output)));
+        } else if request.get_ref().r#type == RENEW_FLIGHT_ENDPOINT {
+            let query = RenewFlightEndpointRequest::decode(request.get_ref().body.clone())
+                .map_err(decode_error_to_status)?;
+            let result = self.do_action_renew_flight_endpoint(query, request).await?;
+            let response = crate::Result::new(result.encode_to_vec());
+            let output = futures::stream::iter([Ok(response)]);
             return Ok(Response::new(Box::pin(output)));
         }
 

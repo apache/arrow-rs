@@ -9,6 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 use arrow_array::{
     Array, ArrayRef, Float64Array, Int32Array, LargeStringArray, RecordBatch, UnionArray,
 };
+use arrow_buffer::{Buffer, MutableBuffer};
 use arrow_cast::pretty::pretty_format_batches;
 use arrow_flight::FlightDescriptor;
 use arrow_flight::flight_descriptor::DescriptorType;
@@ -18,6 +19,7 @@ use arrow_flight::{
     error::FlightError,
 };
 use arrow_ipc::reader;
+use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, UnionFields};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -580,9 +582,6 @@ fn decode_misaligned(
     batch: RecordBatch,
     alignment_offset: usize,
 ) -> Result<RecordBatch, arrow_schema::ArrowError> {
-    use arrow_buffer::{Buffer, MutableBuffer};
-    use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator};
-
     let ipc_gen = IpcDataGenerator {};
     let mut dict_tracker = DictionaryTracker::new(false);
     let (_, encoded) = ipc_gen

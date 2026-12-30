@@ -587,7 +587,7 @@ pub fn make_comparator(
              }
             downcast_integer! {
                  l_key.as_ref(), r_key.as_ref() => (dict_helper, left, right, opts),
-                 _ => unreachable!()
+                 _ => Err(ArrowError::InvalidArgumentError(format!("Cannot compare dictionary arrays with different key types: left={:?}, right={:?}", l_key.as_ref(), r_key.as_ref())))
              }
         },
         (RunEndEncoded(l_run_ends, _), RunEndEncoded(r_run_ends, _)) => {
@@ -852,6 +852,34 @@ mod tests {
         assert_eq!(Ordering::Less, cmp(0, 0));
         assert_eq!(Ordering::Equal, cmp(0, 3));
         assert_eq!(Ordering::Greater, cmp(1, 3));
+    }
+
+    #[test]
+    fn test_dict_different_key_types() {
+        let left = ["a", "b"]
+            .into_iter()
+            .collect::<DictionaryArray<Int8Type>>();
+        let right = ["a", "b"]
+            .into_iter()
+            .collect::<DictionaryArray<Int32Type>>();
+        let opts = SortOptions::default();
+        assert!(matches!(
+            make_comparator(&left, &right, opts),
+            Err(ArrowError::InvalidArgumentError(_))
+        ));
+
+        let list = |values: ArrayRef| {
+            ListArray::new(
+                Arc::new(Field::new_list_field(values.data_type().clone(), false)),
+                OffsetBuffer::from_lengths([values.len()]),
+                values,
+                None,
+            )
+        };
+        assert!(matches!(
+            make_comparator(&list(Arc::new(left)), &list(Arc::new(right)), opts),
+            Err(ArrowError::InvalidArgumentError(_))
+        ));
     }
 
     #[test]

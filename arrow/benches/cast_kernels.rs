@@ -369,6 +369,20 @@ fn add_benchmark(c: &mut Criterion) {
     c.bench_function("cast float64 half exact in float32 to float16 8192", |b| {
         b.iter(|| cast_array(&f64_half_exact_in_f32, DataType::Float16))
     });
+    // The longer arrays are 1024 lists of 768 values, a common embedding size.
+    for size in [8192, 1024 * 768] {
+        let f16_values: ArrayRef = Arc::new(create_f16_array(size, 0.0));
+        let f32_values: ArrayRef = Arc::new(create_f32_array(size, 0.0));
+        c.bench_function(&format!("cast float16 to float32 {size}"), |b| {
+            b.iter(|| cast_array(&f16_values, DataType::Float32))
+        });
+        c.bench_function(&format!("cast float16 to float64 {size}"), |b| {
+            b.iter(|| cast_array(&f16_values, DataType::Float64))
+        });
+        c.bench_function(&format!("cast float32 to float16 {size}"), |b| {
+            b.iter(|| cast_array(&f32_values, DataType::Float16))
+        });
+    }
     c.bench_function("cast float64 to uint64 512", |b| {
         b.iter(|| cast_array(&f64_array, DataType::UInt64))
     });

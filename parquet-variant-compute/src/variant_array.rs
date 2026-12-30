@@ -1313,7 +1313,10 @@ impl ShreddedVariantFieldArray {
 
 #[cfg(test)]
 mod test {
-    use crate::{GetOptions, VariantArrayBuilder, json_to_variant, variant_get, variant_to_json};
+    use crate::{
+        GetOptions, VariantArrayBuilder, json_to_variant, shred_variant, variant_get,
+        variant_to_json,
+    };
     use std::str::FromStr;
 
     use super::*;
@@ -1417,7 +1420,7 @@ mod test {
             assert_eq!(variant.value(2), baseline.value(3));
 
             let input: ArrayRef = Arc::new(input);
-            let options = GetOptions::new_with_path("b".try_into().unwrap())
+            let options = GetOptions::new_with_path("$.b".try_into().unwrap())
                 .with_as_type(Some(Arc::new(Field::new("b", DataType::Int8, true))));
             let result = variant_get(&input, options).unwrap();
             assert_eq!(
@@ -1892,9 +1895,6 @@ mod test {
     );
     #[test]
     fn try_value_errors_on_unimplemented_typed_value_type() {
-        use crate::{json_to_variant, shred_variant};
-        use arrow::array::StringArray;
-
         let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"qty": 3}"#]));
         let variant = json_to_variant(&json).unwrap();
         let shred_type = DataType::Struct(vec![Field::new("qty", DataType::Int64, true)].into());

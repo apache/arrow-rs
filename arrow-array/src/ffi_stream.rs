@@ -526,6 +526,11 @@ impl Iterator for RecordBatchStreamReader {
                 from_ffi_and_data_type(array, DataType::Struct(self.schema().fields().clone()))
             };
             Some(result.and_then(|data| {
+                if data.null_count() > 0 {
+                    return Err(ArrowError::CDataInterface(
+                        "RecordBatch cannot represent top-level nulls".to_string(),
+                    ));
+                }
                 let len = data.len();
                 RecordBatch::try_new_with_options(
                     self.schema.clone(),
@@ -631,10 +636,12 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    use arrow_data::ArrayData;
     use arrow_schema::Field;
 
     use crate::array::Int32Array;
     use crate::ffi::from_ffi;
+    use std::sync::atomic::Ordering;
 
     struct TestRecordBatchReader {
         schema: SchemaRef,
@@ -971,8 +978,6 @@ mod tests {
 
     #[test]
     fn test_wrap_release_callback() {
-        use std::sync::atomic::Ordering;
-
         let batch_reader = Box::new(TestRecordBatchReader::new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)])),
             Box::new(std::iter::empty()),
@@ -995,7 +1000,7 @@ mod tests {
     // `RecordBatchReader`. See <https://github.com/apache/arrow-rs/issues/6586>.
     struct ArrayStreamPrivateData {
         field: Field,
-        arrays: std::vec::IntoIter<Int32Array>,
+        arrays: std::vec::IntoIter<ArrayData>,
     }
 
     unsafe extern "C" fn array_stream_get_schema(
@@ -1017,9 +1022,7 @@ mod tests {
         match private_data.arrays.next() {
             // Marks ArrowArray released to indicate reaching the end of stream.
             None => unsafe { std::ptr::write(out, FFI_ArrowArray::empty()) },
-            Some(array) => unsafe {
-                std::ptr::write_unaligned(out, FFI_ArrowArray::new(&array.to_data()))
-            },
+            Some(array) => unsafe { std::ptr::write_unaligned(out, FFI_ArrowArray::new(&array)) },
         }
         0
     }
@@ -1040,6 +1043,10 @@ mod tests {
     }
 
     fn array_stream(field: Field, arrays: Vec<Int32Array>) -> FFI_ArrowArrayStream {
+        array_data_stream(field, arrays.into_iter().map(|a| a.into_data()).collect())
+    }
+
+    fn array_data_stream(field: Field, arrays: Vec<ArrayData>) -> FFI_ArrowArrayStream {
         let private_data = Box::new(ArrayStreamPrivateData {
             field,
             arrays: arrays.into_iter(),
@@ -1177,6 +1184,35 @@ mod tests {
             )
         );
     }
+    fn masked_struct_stream() -> FFI_ArrowArrayStream {
+        let array = StructArray::new(
+            vec![Field::new("a", DataType::Int32, false)].into(),
+            vec![Arc::new(Int32Array::from(vec![1, 2]))],
+            Some(vec![true, false].into()),
+        );
+        let field = Field::new("", array.data_type().clone(), true);
+        array_data_stream(field, vec![array.into_data()])
+    }
+
+    #[test]
+    fn test_import_record_batch_stream_rejects_top_level_nulls() {
+        let mut reader = RecordBatchStreamReader::try_new(masked_struct_stream()).unwrap();
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            ArrowError::CDataInterface(message) if message.contains("top-level nulls")
+        ));
+    }
+
+    #[test]
+    fn test_import_array_stream_preserves_top_level_nulls() {
+        let mut reader = ArrayStreamReader::try_new(masked_struct_stream()).unwrap();
+        let array = reader.next().unwrap().unwrap();
+        assert_eq!(array.len(), 2);
+        assert!(array.is_valid(0));
+        assert!(array.is_null(1));
+    }
+
     #[test]
     fn test_import_record_batch_stream_rejects_non_struct_stream() {
         // A stream of plain arrays cannot be read as record batches. Use

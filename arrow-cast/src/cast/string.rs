@@ -29,13 +29,13 @@ pub(crate) fn value_to_string<O: OffsetSizeTrait>(
     let formatter = ArrayFormatter::try_new(array, &options.format_options)?;
     let nulls = array.nulls();
     for i in 0..array.len() {
-        match nulls.is_some_and(|x| x.is_null(i)) {
-            true => builder.append_null(),
-            false => {
-                formatter.value(i).write(&mut builder)?;
-                // tell the builder the row is finished
-                builder.append_value("");
-            }
+        if nulls.is_none_or(|x| x.is_valid(i))
+            && formatter.value(i).try_write(&mut builder, options.safe)?
+        {
+            // tell the builder the row is finished
+            builder.append_value("");
+        } else {
+            builder.append_null();
         }
     }
     Ok(Arc::new(builder.finish()))
@@ -52,14 +52,14 @@ pub(crate) fn value_to_string_view(
     // TODO: replace with write to builder after https://github.com/apache/arrow-rs/issues/6373
     let mut buffer = String::new();
     for i in 0..array.len() {
-        match nulls.is_some_and(|x| x.is_null(i)) {
-            true => builder.append_null(),
-            false => {
-                // write to buffer first and then copy into target array
-                buffer.clear();
-                formatter.value(i).write(&mut buffer)?;
-                builder.append_value(&buffer)
-            }
+        // write to buffer first and then copy into target array
+        buffer.clear();
+        if nulls.is_none_or(|x| x.is_valid(i))
+            && formatter.value(i).try_write(&mut buffer, options.safe)?
+        {
+            builder.append_value(&buffer);
+        } else {
+            builder.append_null();
         }
     }
     Ok(Arc::new(builder.finish()))
