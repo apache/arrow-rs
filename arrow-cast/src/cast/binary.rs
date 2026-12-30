@@ -5,8 +5,8 @@
 //! Cast support for binary, fixed-size binary and byte-view arrays.
 
 use arrow_array::{builder::*, cast::*, types::*, *};
-use arrow_buffer::{Buffer, OffsetBuffer};
-use arrow_data::{ArrayData, ByteView};
+use arrow_buffer::OffsetBuffer;
+use arrow_data::ByteView;
 use arrow_schema::{ArrowError, DataType};
 use num_traits::{NumCast, ToPrimitive};
 use std::sync::Arc;
@@ -119,13 +119,11 @@ where
     FROM::Offset: OffsetSizeTrait + ToPrimitive,
     TO::Offset: OffsetSizeTrait + NumCast,
 {
-    let data = array.to_data();
-    assert_eq!(data.data_type(), &FROM::DATA_TYPE);
-    let str_values_buf = data.buffers()[1].clone();
-    let offsets = data.buffers()[0].typed_data::<FROM::Offset>();
+    let array = array.as_bytes::<FROM>();
 
-    let mut cast_offsets = Vec::<TO::Offset>::with_capacity(offsets.len());
-    offsets
+    let old_offsets = array.offsets();
+    let mut cast_offsets = Vec::<TO::Offset>::with_capacity(old_offsets.len());
+    old_offsets
         .iter()
         .try_for_each::<_, Result<_, ArrowError>>(|offset| {
             let offset =
@@ -142,20 +140,18 @@ where
             Ok(())
         })?;
 
-    let offset_buffer = Buffer::from_vec(cast_offsets);
-
-    let dtype = TO::DATA_TYPE;
-
-    let builder = ArrayData::builder(dtype)
-        .offset(array.offset())
-        .len(array.len())
-        .add_buffer(offset_buffer)
-        .add_buffer(str_values_buf)
-        .nulls(data.nulls().cloned());
-
-    let array_data = unsafe { builder.build_unchecked() };
-
-    Ok(Arc::new(GenericByteArray::<TO>::from(array_data)))
+    // SAFETY
+    //   - offsets come from valid offsets, and has valid offsets into value data
+    //   - utf8 data remains on valid boundaries since it comes from valid string array
+    //   - len(offsets) - 1 == len(nulls) since comes from valid array
+    unsafe {
+        let offsets = OffsetBuffer::new_unchecked(cast_offsets.into());
+        Ok(Arc::new(GenericByteArray::<TO>::new_unchecked(
+            offsets,
+            array.values().clone(),
+            array.nulls().cloned(),
+        )))
+    }
 }
 
 /// Helper function to cast from one `ByteViewType` array to `ByteArrayType` array.

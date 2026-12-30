@@ -10,7 +10,8 @@ use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::ArrowNativeType;
 use arrow_buffer::BooleanBufferBuilder;
-use arrow_data::{ArrayDataBuilder, ByteView, MAX_INLINE_VIEW_LEN};
+use arrow_buffer::RunEndBuffer;
+use arrow_data::{ByteView, MAX_INLINE_VIEW_LEN};
 use arrow_schema::{ArrowError, DataType};
 use arrow_select::take::take;
 use std::cmp::Ordering;
@@ -697,7 +698,7 @@ fn sort_run_downcasted<R: RunEndIndexType>(
     options: Option<SortOptions>,
     limit: Option<usize>,
 ) -> Result<ArrayRef, ArrowError> {
-    let run_array = values.as_any().downcast_ref::<RunArray<R>>().unwrap();
+    let run_array = values.as_run::<R>();
 
     // Determine the length of output run array.
     let output_len = if let Some(limit) = limit {
@@ -710,24 +711,13 @@ fn sort_run_downcasted<R: RunEndIndexType>(
 
     let mut new_run_ends = Vec::with_capacity(run_ends.len());
     let mut new_run_end: usize = 0;
-    let mut new_physical_len: usize = 0;
 
     let consume_runs = |run_length, _| {
         new_run_end += run_length;
-        new_physical_len += 1;
         new_run_ends.push(R::Native::from_usize(new_run_end).unwrap());
     };
 
     let (values_indices, run_values) = sort_run_inner(run_array, options, output_len, consume_runs);
-
-    let new_run_ends = unsafe {
-        // Safety:
-        // The function builds a valid run_ends array and hence need not be validated.
-        ArrayDataBuilder::new(R::DATA_TYPE)
-            .len(new_physical_len)
-            .add_buffer(new_run_ends.into())
-            .build_unchecked()
-    };
 
     // slice the sorted value indices based on limit.
     let new_values_indices: PrimitiveArray<UInt32Type> = values_indices
@@ -737,17 +727,15 @@ fn sort_run_downcasted<R: RunEndIndexType>(
 
     let new_values = take(&run_values, &new_values_indices, None)?;
 
-    // Build sorted run array
-    let builder = ArrayDataBuilder::new(run_array.data_type().clone())
-        .len(new_run_end)
-        .add_child_data(new_run_ends)
-        .add_child_data(new_values.into_data());
-    let array_data: RunArray<R> = unsafe {
-        // Safety:
-        //  This function builds a valid run array and hence can skip validation.
-        builder.build_unchecked().into()
+    // SAFETY
+    //   - data_type came from valid run array
+    //   - values came from valid run array
+    //   - run_ends are strictly increasing
+    let array = unsafe {
+        let run_ends = RunEndBuffer::new_unchecked(new_run_ends.into(), 0, new_run_end);
+        RunArray::<R>::new_unchecked(run_array.data_type().clone(), run_ends, new_values)
     };
-    Ok(Arc::new(array_data))
+    Ok(Arc::new(array))
 }
 
 // Sort to indices for run encoded array.

@@ -13,7 +13,6 @@ use arrow_array::builder::{
 use arrow_array::cast::AsArray;
 use arrow_array::*;
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use arrow_data::ArrayDataBuilder;
 use arrow_schema::{ArrowError, DataType, Field};
 use regex::Regex;
 
@@ -119,15 +118,7 @@ where
         }
     }
 
-    let data = unsafe {
-        ArrayDataBuilder::new(DataType::Boolean)
-            .len(array.len())
-            .buffers(vec![result.into()])
-            .nulls(nulls)
-            .build_unchecked()
-    };
-
-    Ok(BooleanArray::from(data))
+    Ok(BooleanArray::new(result.build(), nulls))
 }
 
 /// Return BooleanArray indicating which strings in an array match a single regular expression.

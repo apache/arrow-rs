@@ -10,8 +10,10 @@ use std::sync::Arc;
 use arrow_array::builder::{FixedSizeBinaryBuilder, make_view};
 use arrow_array::types::{ByteArrayType, ByteViewType};
 use arrow_array::*;
-use arrow_buffer::{ArrowNativeType, Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
-use arrow_data::{ArrayDataBuilder, MAX_INLINE_VIEW_LEN};
+use arrow_buffer::{
+    ArrowNativeType, Buffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer,
+};
+use arrow_data::MAX_INLINE_VIEW_LEN;
 use arrow_schema::{ArrowError, DataType};
 
 /// Returns the elementwise concatenation of a [`GenericByteArray`].
@@ -58,14 +60,20 @@ pub fn concat_elements_bytes<T: ByteArrayType>(
         output_offsets.push(offset);
     }
 
-    let builder = ArrayDataBuilder::new(T::DATA_TYPE)
-        .len(left.len())
-        .add_buffer(output_offsets.into())
-        .add_buffer(output_values.into())
-        .nulls(nulls);
-
-    // SAFETY - offsets valid by construction
-    Ok(unsafe { builder.build_unchecked() }.into())
+    // SAFETY
+    //   - starts at 0, non-empty
+    //   - values never decrease as they are added
+    let offsets = unsafe { OffsetBuffer::new_unchecked(output_offsets.into()) };
+    // SAFETY
+    //   - len(offsets) - 1 == len(nulls)
+    //   - concatenating valid utf8 produces valid utf8
+    unsafe {
+        Ok(GenericByteArray::<T>::new_unchecked(
+            offsets,
+            output_values.into(),
+            nulls,
+        ))
+    }
 }
 
 /// Returns the elementwise concatenation of a [`GenericStringArray`].
@@ -125,9 +133,7 @@ pub fn concat_elements_utf8_many<Offset: OffsetSizeTrait>(
         )));
     }
 
-    let nulls = arrays
-        .iter()
-        .fold(None, |acc, a| NullBuffer::union(acc.as_ref(), a.nulls()));
+    let nulls = NullBuffer::union_many(arrays.iter().map(|a| a.nulls()));
 
     let data_values = arrays
         .iter()
@@ -163,14 +169,20 @@ pub fn concat_elements_utf8_many<Offset: OffsetSizeTrait>(
         output_offsets.push(offset);
     }
 
-    let builder = ArrayDataBuilder::new(GenericStringArray::<Offset>::DATA_TYPE)
-        .len(size)
-        .add_buffer(output_offsets.into())
-        .add_buffer(output_values.into())
-        .nulls(nulls);
-
-    // SAFETY - offsets valid by construction
-    Ok(unsafe { builder.build_unchecked() }.into())
+    // SAFETY
+    //   - starts at 0, non-empty
+    //   - values never decrease as they are added
+    let offsets = unsafe { OffsetBuffer::new_unchecked(output_offsets.into()) };
+    // SAFETY
+    //   - len(offsets) - 1 == len(nulls)
+    //   - concatenating valid utf8 produces valid utf8
+    unsafe {
+        Ok(GenericStringArray::<Offset>::new_unchecked(
+            offsets,
+            output_values.into(),
+            nulls,
+        ))
+    }
 }
 
 /// Returns the elementwise concatenation of a [`FixedSizeBinaryArray`].
