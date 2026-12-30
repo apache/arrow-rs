@@ -116,8 +116,10 @@ impl TimestampParser {
                     false => Some((time(hour, minute, second, 0)?, 19)),
                 }
             }
-            // 092656
-            0b111111 => {
+            // In 092656+04:00 the eighth bit belongs to the offset's first digit.
+            m if m == 0b00111111
+                || (m == 0b10111111 && (self.test(17, b'+') || self.test(17, b'-'))) =>
+            {
                 let hour = self.digits[11] * 10 + self.digits[12];
                 let minute = self.digits[13] * 10 + self.digits[14];
                 let second = self.digits[15] * 10 + self.digits[16];
@@ -156,6 +158,9 @@ impl TimestampParser {
 /// * `1997-01-31 09:26:56`             # close to RCF3339, no fractional seconds
 /// * `1997-01-31 092656`               # close to RCF3339, no fractional seconds
 /// * `1997-01-31 092656+04:00`         # close to RCF3339, no fractional seconds or time separator
+/// * `1883-11-18T12:00:00-07:52:58`    # offset with seconds, as written for local mean time
+/// * `2023-01-01 04:05:06.789 +07:30:00` # space before an offset that includes seconds
+/// * `2023-01-01 040506 +07:30:00`     # compact time, then a space and an offset with seconds
 /// * `1997-01-31`                      # close to RCF3339, only date no time
 /// * `+10999-12-31T09:26:56.123Z`      # ISO8601 year with more than four digits, needs a sign
 /// * `-0001-01-31T09:26:56.123Z`       # ISO8601 year before 0000
@@ -186,8 +191,6 @@ impl TimestampParser {
 /// Some formats supported by PostgresSql <https://www.postgresql.org/docs/current/datatype-datetime.html#DATATYPE-DATETIME-TIME-TABLE>
 /// are not supported, like
 ///
-/// * "2023-01-01 04:05:06.789 +07:30:00",
-/// * "2023-01-01 040506 +07:30:00",
 /// * "2023-01-01 04:05:06.789 PST",
 ///
 /// [IANA timezones]: https://www.iana.org/time-zones
@@ -319,6 +322,8 @@ fn to_timestamp_nanos(dt: NaiveDateTime) -> Result<i64, ArrowError> {
 ///
 /// Internally, this function uses the `chrono` library for the time parsing
 ///
+/// Leap seconds are rejected because Arrow time types cannot represent them.
+///
 /// ## Timezone / Offset Handling
 ///
 /// This function does not support parsing strings with a timezone
@@ -421,18 +426,18 @@ fn string_to_time(s: &str) -> Option<NaiveTime> {
         (h, None) => h,
     };
 
-    // Handle leap second
-    let (second, nanoseconds) = match digits[4] * 10 + digits[5] {
-        60 => (59, nanoseconds + 1_000_000_000),
-        s => (s, nanoseconds),
-    };
-
     NaiveTime::from_hms_nano_opt(
         hour as _,
         (digits[2] * 10 + digits[3]) as _,
-        second as _,
+        (digits[4] * 10 + digits[5]) as _,
         nanoseconds,
     )
+}
+
+fn string_to_time_formatted(string: &str, format: &str) -> Option<NaiveTime> {
+    let time = NaiveTime::parse_from_str(string, format).ok()?;
+    // Chrono represents leap seconds with a nanosecond value of at least 1_000_000_000.
+    (time.nanosecond() < 1_000_000_000).then_some(time)
 }
 
 /// Specialized parsing implementations to convert strings to Arrow types.
@@ -621,7 +626,7 @@ impl Parser for Time64NanosecondType {
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
-        let nt = NaiveTime::parse_from_str(string, format).ok()?;
+        let nt = string_to_time_formatted(string, format)?;
         Some(nt.num_seconds_from_midnight() as i64 * 1_000_000_000 + nt.nanosecond() as i64)
     }
 }
@@ -646,7 +651,7 @@ impl Parser for Time64MicrosecondType {
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
-        let nt = NaiveTime::parse_from_str(string, format).ok()?;
+        let nt = string_to_time_formatted(string, format)?;
         Some(nt.num_seconds_from_midnight() as i64 * 1_000_000 + nt.nanosecond() as i64 / 1_000)
     }
 }
@@ -671,7 +676,7 @@ impl Parser for Time32MillisecondType {
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
-        let nt = NaiveTime::parse_from_str(string, format).ok()?;
+        let nt = string_to_time_formatted(string, format)?;
         Some(nt.num_seconds_from_midnight() as i32 * 1_000 + nt.nanosecond() as i32 / 1_000_000)
     }
 }
@@ -696,7 +701,7 @@ impl Parser for Time32SecondType {
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
-        let nt = NaiveTime::parse_from_str(string, format).ok()?;
+        let nt = string_to_time_formatted(string, format)?;
         Some(nt.num_seconds_from_midnight() as i32 + nt.nanosecond() as i32 / 1_000_000_000)
     }
 }
@@ -1863,6 +1868,7 @@ mod tests {
     use num_bigint::BigInt;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
+    use rstest::rstest;
 
     /// Parses `s` without a precision check, for probing the native range
     fn parse_native<T: DecimalType>(s: &str, scale: i8) -> Result<T::Native, DecimalParseError> {
@@ -1876,46 +1882,72 @@ mod tests {
         assert_eq!(parse_nanos::<6, b'0'>(b"123456"), 123_456_000);
     }
 
-    #[test]
-    fn string_to_timestamp_timezone() {
-        // Explicit timezone
-        assert_eq!(
-            1599572549190855000,
-            parse_timestamp("2020-09-08T13:42:29.190855+00:00").unwrap()
-        );
-        assert_eq!(
-            1599572549190855000,
-            parse_timestamp("2020-09-08T13:42:29.190855Z").unwrap()
-        );
-        assert_eq!(
-            1599572549000000000,
-            parse_timestamp("2020-09-08T13:42:29Z").unwrap()
-        ); // no fractional part
-        assert_eq!(
-            1599590549190855000,
-            parse_timestamp("2020-09-08T13:42:29.190855-05:00").unwrap()
-        );
+    #[rstest]
+    #[case::utc_offset("13:42:29.190855+00:00", 1599572549190855000)]
+    #[case::utc_z("13:42:29.190855Z", 1599572549190855000)]
+    #[case::whole_seconds("13:42:29Z", 1599572549000000000)]
+    #[case::negative_offset("13:42:29.190855-05:00", 1599590549190855000)]
+    fn string_to_timestamp_timezone(
+        #[case] time: &str,
+        #[case] expected: i64,
+        #[values("T", " ")] separator: &str,
+    ) {
+        let input = format!("2020-09-08{separator}{time}");
+        assert_eq!(expected, parse_timestamp(&input).unwrap());
     }
 
     #[test]
-    fn string_to_timestamp_timezone_space() {
-        // Ensure space rather than T between time and date is accepted
-        assert_eq!(
-            1599572549190855000,
-            parse_timestamp("2020-09-08 13:42:29.190855+00:00").unwrap()
-        );
-        assert_eq!(
-            1599572549190855000,
-            parse_timestamp("2020-09-08 13:42:29.190855Z").unwrap()
-        );
-        assert_eq!(
-            1599572549000000000,
-            parse_timestamp("2020-09-08 13:42:29Z").unwrap()
-        ); // no fractional part
-        assert_eq!(
-            1599590549190855000,
-            parse_timestamp("2020-09-08 13:42:29.190855-05:00").unwrap()
-        );
+    fn string_to_timestamp_compact_time_with_offset() {
+        for (input, utc) in [
+            ("1997-01-31 092656+04:00", "1997-01-31T05:26:56Z"),
+            ("2020-09-08T234229-0530", "2020-09-09T05:12:29Z"),
+        ] {
+            assert_eq!(
+                parse_timestamp(input).unwrap(),
+                parse_timestamp(utc).unwrap(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_to_timestamp_timezone_offset_seconds() {
+        // Offsets with a seconds part, as written for instants before a zone
+        // adopted standard time (e.g. local mean time in America/Los_Angeles)
+        let cases = [
+            ("1883-11-18T12:00:00-07:52:58", "1883-11-18T19:52:58Z"),
+            ("1883-11-18T12:00:00-075258", "1883-11-18T19:52:58Z"),
+            ("1800-01-01T00:53:28.5+00:53:28", "1800-01-01T00:00:00.5Z"),
+            ("1800-01-01 00:53:28+00:53:28", "1800-01-01T00:00:00Z"),
+            ("2024-01-01T00:00:00+00:00:00", "2024-01-01T00:00:00Z"),
+            // A space before the offset is trimmed, including an offset with seconds.
+            (
+                "2023-01-01 04:05:06.789 +07:30:00",
+                "2022-12-31T20:35:06.789Z",
+            ),
+            ("2023-01-01 040506 +07:30:00", "2022-12-31T20:35:06Z"),
+        ];
+        for (input, utc) in cases {
+            assert_eq!(
+                parse_timestamp(input).unwrap(),
+                parse_timestamp(utc).unwrap(),
+                "{input}"
+            );
+        }
+
+        for input in [
+            "2024-01-01T00:00:00+00:00:0",
+            "2024-01-01T00:00:00+00:00:0a",
+            "2024-01-01T00:00:00+00:0000",
+            "2024-01-01T00:00:00+0000:00",
+            // Minutes and seconds above 59 are not a real offset.
+            "2024-01-01T00:00:00+01:00:67",
+            "2024-01-01T00:00:00+01:99:00",
+            // Abbreviations such as PST are not offsets or IANA names.
+            "2023-01-01 04:05:06.789 PST",
+        ] {
+            assert!(parse_timestamp(input).is_err(), "{input}");
+        }
     }
 
     #[test]
@@ -2363,10 +2395,7 @@ mod tests {
         assert_eq!(Time64NanosecondType::parse("1"), Some(1));
 
         // leap second
-        assert_eq!(
-            Time64NanosecondType::parse("23:59:60"),
-            Some(86_400_000_000_000)
-        );
+        assert_eq!(Time64NanosecondType::parse("23:59:60"), None);
 
         // custom format
         assert_eq!(
@@ -2440,10 +2469,7 @@ mod tests {
         assert_eq!(Time64MicrosecondType::parse("1"), Some(1));
 
         // leap second
-        assert_eq!(
-            Time64MicrosecondType::parse("23:59:60"),
-            Some(86_400_000_000)
-        );
+        assert_eq!(Time64MicrosecondType::parse("23:59:60"), None);
 
         // custom format
         assert_eq!(
@@ -2490,7 +2516,7 @@ mod tests {
         assert_eq!(Time32MillisecondType::parse("1"), Some(1));
 
         // leap second
-        assert_eq!(Time32MillisecondType::parse("23:59:60"), Some(86_400_000));
+        assert_eq!(Time32MillisecondType::parse("23:59:60"), None);
 
         // custom format
         assert_eq!(
@@ -2520,13 +2546,49 @@ mod tests {
         assert_eq!(Time32SecondType::parse("1"), Some(1));
 
         // leap second
-        assert_eq!(Time32SecondType::parse("23:59:60"), Some(86400));
+        assert_eq!(Time32SecondType::parse("23:59:60"), None);
 
         // custom format
         assert_eq!(
             Time32SecondType::parse_formatted("02 - 10 - 01", "%H - %M - %S"),
             Some(7_801)
         );
+    }
+
+    #[test]
+    fn parse_time_boundaries() {
+        fn check<T: Parser>(units_per_second: i64)
+        where
+            T::Native: Into<i64>,
+        {
+            for (input, format, expected) in [
+                ("00:00:00", "%H:%M:%S", Some(0)),
+                (
+                    "23:59:59.999999999",
+                    "%H:%M:%S%.f",
+                    Some(86_400 * units_per_second - 1),
+                ),
+                ("23:59:60", "%H:%M:%S", None),
+                ("23:59:60.5", "%H:%M:%S%.f", None),
+                ("12:34:60", "%H:%M:%S", None),
+                ("11:59:60 PM", "%I:%M:%S %p", None),
+            ] {
+                assert_eq!(T::parse(input).map(Into::into), expected, "{input}");
+                assert_eq!(
+                    T::parse_formatted(input, format).map(Into::into),
+                    expected,
+                    "{input} ({format})"
+                );
+            }
+            assert_eq!(T::parse(" 23:59:60 "), None);
+        }
+
+        check::<Time32SecondType>(1);
+        check::<Time32MillisecondType>(1_000);
+        check::<Time64MicrosecondType>(1_000_000);
+        check::<Time64NanosecondType>(1_000_000_000);
+
+        assert!(string_to_time_nanoseconds("23:59:60").is_err());
     }
 
     #[test]
@@ -3896,93 +3958,61 @@ mod tests {
         assert_eq!(Int32Type::parse("3"), Some(3));
     }
 
-    #[test]
-    fn test_parse_temporal_with_surrounding_whitespace() {
-        let date = Date32Type::parse("2024-01-05");
-        assert_eq!(Date32Type::parse(" 2024-01-05 "), date);
-        assert_eq!(Date32Type::parse("\t2024-01-05\n"), date);
-
-        let timestamp = "2024-01-05T10:00:00";
-        let padded_timestamp = " 2024-01-05T10:00:00 ";
-
-        assert_eq!(
-            TimestampNanosecondType::parse(padded_timestamp),
-            TimestampNanosecondType::parse(timestamp)
-        );
-        assert_eq!(
-            TimestampMicrosecondType::parse(padded_timestamp),
-            TimestampMicrosecondType::parse(timestamp)
-        );
-        assert_eq!(
-            TimestampMillisecondType::parse(padded_timestamp),
-            TimestampMillisecondType::parse(timestamp)
-        );
-        assert_eq!(
-            TimestampSecondType::parse(padded_timestamp),
-            TimestampSecondType::parse(timestamp)
-        );
-        assert_eq!(
-            TimestampNanosecondType::parse("\t2024-01-05T10:00:00\n"),
-            TimestampNanosecondType::parse(timestamp)
-        );
-
-        // leet :)
-        let time = "13:37:00";
-        let padded_time = " 13:37:00 ";
-
-        assert_eq!(
-            Time64NanosecondType::parse(padded_time),
-            Time64NanosecondType::parse(time)
-        );
-        assert_eq!(
-            Time64MicrosecondType::parse(padded_time),
-            Time64MicrosecondType::parse(time)
-        );
-        assert_eq!(
-            Time64MicrosecondType::parse("\t13:37:00\n"),
-            Time64MicrosecondType::parse(time)
-        );
+    #[rstest]
+    #[case::date_spaces(Date32Type {}, "2024-01-05", " 2024-01-05 ")]
+    #[case::date_tabs_and_newlines(Date32Type {}, "2024-01-05", "\t2024-01-05\n")]
+    #[case::timestamp_nanoseconds_spaces(
+        TimestampNanosecondType {},
+        "2024-01-05T10:00:00",
+        " 2024-01-05T10:00:00 ",
+    )]
+    #[case::timestamp_microseconds_spaces(
+        TimestampMicrosecondType {},
+        "2024-01-05T10:00:00",
+        " 2024-01-05T10:00:00 ",
+    )]
+    #[case::timestamp_milliseconds_spaces(
+        TimestampMillisecondType {},
+        "2024-01-05T10:00:00",
+        " 2024-01-05T10:00:00 ",
+    )]
+    #[case::timestamp_seconds_spaces(
+        TimestampSecondType {},
+        "2024-01-05T10:00:00",
+        " 2024-01-05T10:00:00 ",
+    )]
+    #[case::timestamp_nanoseconds_tabs_and_newlines(
+        TimestampNanosecondType {},
+        "2024-01-05T10:00:00",
+        "\t2024-01-05T10:00:00\n",
+    )]
+    #[case::time_nanoseconds_spaces(Time64NanosecondType {}, "13:37:00", " 13:37:00 ")]
+    #[case::time_microseconds_spaces(Time64MicrosecondType {}, "13:37:00", " 13:37:00 ")]
+    #[case::time_microseconds_tabs_and_newlines(
+        Time64MicrosecondType {},
+        "13:37:00",
+        "\t13:37:00\n",
+    )]
+    fn test_parse_temporal_with_surrounding_whitespace<T: Parser>(
+        #[case] temporal_type: T,
+        #[case] unpadded: &str,
+        #[case] padded: &str,
+    ) {
+        let _ = temporal_type;
+        assert_eq!(T::parse(padded), T::parse(unpadded));
     }
 
-    #[test]
-    fn test_parse_time_with_surrounding_ascii_whitespace() {
-        let time = "10:00:00";
-        let padded = " 10:00:00 ";
-        let ascii_whitespace = "\t10:00:00\n";
-
-        assert_eq!(
-            Time64NanosecondType::parse(padded),
-            Time64NanosecondType::parse(time)
-        );
-        assert_eq!(
-            Time64MicrosecondType::parse(padded),
-            Time64MicrosecondType::parse(time)
-        );
-        assert_eq!(
-            Time32MillisecondType::parse(padded),
-            Time32MillisecondType::parse(time)
-        );
-        assert_eq!(
-            Time32SecondType::parse(padded),
-            Time32SecondType::parse(time)
-        );
-
-        assert_eq!(
-            Time64NanosecondType::parse(ascii_whitespace),
-            Time64NanosecondType::parse(time)
-        );
-        assert_eq!(
-            Time64MicrosecondType::parse(ascii_whitespace),
-            Time64MicrosecondType::parse(time)
-        );
-        assert_eq!(
-            Time32MillisecondType::parse(ascii_whitespace),
-            Time32MillisecondType::parse(time)
-        );
-        assert_eq!(
-            Time32SecondType::parse(ascii_whitespace),
-            Time32SecondType::parse(time)
-        );
+    #[rstest]
+    #[case::seconds(Time32SecondType {})]
+    #[case::milliseconds(Time32MillisecondType {})]
+    #[case::microseconds(Time64MicrosecondType {})]
+    #[case::nanoseconds(Time64NanosecondType {})]
+    fn test_parse_time_with_surrounding_ascii_whitespace<T: Parser>(
+        #[case] time_type: T,
+        #[values(" 10:00:00 ", "\t10:00:00\n")] padded: &str,
+    ) {
+        let _ = time_type;
+        assert_eq!(T::parse(padded), T::parse("10:00:00"));
     }
 
     /// Parses `s` as a wall clock reading in `zone` and returns the resulting

@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install HawkEye
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347  # v2.90.17
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39  # v2.91.6
         with:
           tool: hawkeye
       - name: Check license headers
@@ -52,7 +52,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install typos
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347  # v2.90.17
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39  # v2.91.6
         with:
           tool: typos@1.37.0
       - name: Run typos check

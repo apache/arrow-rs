@@ -1422,6 +1422,9 @@ impl Decoder {
                     NullablePlan::FromSingle { .. } => true,
                     NullablePlan::ReadTag { nullability, .. } => {
                         let branch = buf.read_vlq()?;
+                        if branch != 0 && branch != 2 {
+                            return Err(invalid_nullable_branch(branch));
+                        }
                         match *nullability {
                             Nullability::NullFirst => branch != 0,
                             Nullability::NullSecond => branch == 0,
@@ -1837,6 +1840,15 @@ impl Decoder {
             Self::Union(u) => u.flush(nulls)?,
         })
     }
+}
+
+/// Error for a nullable union tag other than 0 or 2, the zigzag encodings of branches 0 and 1.
+#[cold]
+fn invalid_nullable_branch(raw: u64) -> AvroError {
+    let idx = (raw >> 1) as i64 ^ -((raw & 1) as i64);
+    AvroError::ParseError(format!(
+        "Union branch index {idx} out of range (2 branches)"
+    ))
 }
 
 /// Runtime plan for decoding reader-side `["null", T]` types.
@@ -2830,6 +2842,9 @@ impl Skipper {
             }
             Self::Nullable(order, inner) => {
                 let branch = buf.read_vlq()?;
+                if branch != 0 && branch != 2 {
+                    return Err(invalid_nullable_branch(branch));
+                }
                 let is_not_null = match *order {
                     Nullability::NullFirst => branch != 0,
                     Nullability::NullSecond => branch == 0,
@@ -2957,17 +2972,6 @@ mod tests {
 
     fn make_avro_dt(codec: Codec, nullability: Option<Nullability>) -> AvroDataType {
         AvroDataType::new(codec, HashMap::new(), nullability)
-    }
-
-    #[cfg(feature = "avro_custom_types")]
-    fn encode_vlq_u64(mut x: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(10);
-        while x >= 0x80 {
-            out.push((x as u8) | 0x80);
-            x >>= 7;
-        }
-        out.push(x as u8);
-        out
     }
 
     #[test]
@@ -4123,6 +4127,26 @@ mod tests {
         let int_array = array.as_any().downcast_ref::<Int32Array>().unwrap();
         assert!(int_array.is_null(0)); // row1 is null
         assert_eq!(int_array.value(1), 42); // row3 value is 42
+    }
+
+    #[test]
+    fn test_nullable_invalid_branch_index_errors() {
+        for nullability in [Nullability::NullFirst, Nullability::NullSecond] {
+            let data_type = make_avro_dt(Codec::Int32, Some(nullability));
+            for branch in [-1, 2] {
+                let mut data = encode_avro_long(branch);
+                data.extend_from_slice(&encode_avro_int(42));
+                let expected = format!("Union branch index {branch} out of range");
+
+                let mut decoder = Decoder::try_new(&data_type).unwrap();
+                let err = decoder.decode(&mut AvroCursor::new(&data)).unwrap_err();
+                assert!(err.to_string().contains(&expected), "{err}");
+
+                let skipper = Skipper::from_avro(&data_type).unwrap();
+                let err = skipper.skip(&mut AvroCursor::new(&data)).unwrap_err();
+                assert!(err.to_string().contains(&expected), "{err}");
+            }
+        }
     }
 
     #[test]
@@ -5400,13 +5424,13 @@ mod tests {
             other => panic!("expected Nullable(NullFirst, Int64), got {other:?}"),
         }
         {
-            let buf = encode_vlq_u64(0);
+            let buf = encode_avro_long(0);
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
             assert_eq!(cursor.position(), 1, "expected to consume only tag=0");
         }
         {
-            let mut buf = encode_vlq_u64(1);
+            let mut buf = encode_avro_long(1);
             buf.extend(encode_avro_long(0));
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
@@ -5429,13 +5453,13 @@ mod tests {
             other => panic!("expected Nullable(NullSecond, Int64), got {other:?}"),
         }
         {
-            let buf = encode_vlq_u64(1);
+            let buf = encode_avro_long(1);
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
             assert_eq!(cursor.position(), 1, "expected to consume only tag=1");
         }
         {
-            let mut buf = encode_vlq_u64(0);
+            let mut buf = encode_avro_long(0);
             buf.extend(encode_avro_long(-1));
             let mut cursor = AvroCursor::new(&buf);
             s.skip(&mut cursor)?;
@@ -5520,9 +5544,9 @@ mod tests {
         for item in seq {
             let mut bytes = Vec::new();
             match item {
-                None => bytes.extend_from_slice(&encode_vlq_u64(1)),
+                None => bytes.extend_from_slice(&encode_avro_long(1)),
                 Some(v) => {
-                    bytes.extend_from_slice(&encode_vlq_u64(0));
+                    bytes.extend_from_slice(&encode_avro_long(0));
                     bytes.extend_from_slice(&encode_avro_int(v));
                 }
             }

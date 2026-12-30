@@ -246,6 +246,10 @@ impl InferredDataType {
 
     /// Updates the [`InferredDataType`] with the given string
     fn update(&mut self, string: &str) {
+        // Utf8 is the widest type, so no later value can change it.
+        if self.packed & (1 << 8) != 0 {
+            return;
+        }
         if string.is_ascii() {
             self.update_lexical(string);
         } else {
