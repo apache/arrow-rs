@@ -1402,6 +1402,12 @@ struct Maker<'a> {
     use_utf8view: bool,
     strict_mode: bool,
     tz: Tz,
+    /// Writer named-type definitions, keyed by full name. A reference has no
+    /// fields of its own, so resolution has to use the definition the writer
+    /// declared earlier in the schema.
+    writer_types: HashMap<String, Schema<'a>>,
+    /// Full names currently being resolved. A named type can refer to itself.
+    resolving_refs: HashSet<String>,
 }
 
 impl<'a> Maker<'a> {
@@ -1411,6 +1417,8 @@ impl<'a> Maker<'a> {
             use_utf8view,
             strict_mode,
             tz,
+            writer_types: HashMap::new(),
+            resolving_refs: HashSet::new(),
         }
     }
 
@@ -1431,9 +1439,74 @@ impl<'a> Maker<'a> {
         namespace: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
         match reader_schema {
-            Some(reader_schema) => self.resolve_type(writer_schema, reader_schema, namespace),
+            Some(reader_schema) => {
+                // Index the whole writer schema on the first call. Later calls see
+                // one field, whose reference may be defined on a sibling.
+                if self.writer_types.is_empty() {
+                    self.index_writer_types(writer_schema, namespace);
+                }
+                self.resolve_type(writer_schema, reader_schema, namespace)
+            }
             None => self.parse_type(writer_schema, namespace),
         }
+    }
+
+    /// Record every named type defined in the writer schema.
+    fn index_writer_types(&mut self, schema: &Schema<'a>, namespace: Option<&'a str>) {
+        match schema {
+            Schema::Union(branches) => {
+                for branch in branches {
+                    self.index_writer_types(branch, namespace);
+                }
+            }
+            Schema::Complex(ComplexType::Record(record)) => {
+                let (full_name, _) = make_full_name(record.name, record.namespace, namespace);
+                let child_namespace =
+                    named_type_namespace(record.name, record.namespace, namespace);
+                self.writer_types.insert(full_name, schema.clone());
+                for field in &record.fields {
+                    self.index_writer_types(&field.r#type, child_namespace);
+                }
+            }
+            Schema::Complex(ComplexType::Enum(enum_type)) => {
+                let (full_name, _) = make_full_name(enum_type.name, enum_type.namespace, namespace);
+                self.writer_types.insert(full_name, schema.clone());
+            }
+            Schema::Complex(ComplexType::Fixed(fixed)) => {
+                let (full_name, _) = make_full_name(fixed.name, fixed.namespace, namespace);
+                self.writer_types.insert(full_name, schema.clone());
+            }
+            Schema::Complex(ComplexType::Array(array)) => {
+                self.index_writer_types(array.items.as_ref(), namespace);
+            }
+            Schema::Complex(ComplexType::Map(map)) => {
+                self.index_writer_types(&map.values, namespace);
+            }
+            Schema::Type(_) | Schema::TypeName(_) => {}
+        }
+    }
+
+    /// Resolve `name` as a writer named type against the reader schema.
+    ///
+    /// The Avro spec matches a named type by its definition, then matches
+    /// record fields by name. Parsing the reader schema instead leaves the
+    /// writer's field order in place.
+    fn resolve_writer_ref(
+        &mut self,
+        name: &str,
+        reader_schema: &Schema<'a>,
+        namespace: Option<&'a str>,
+    ) -> Result<AvroDataType, ArrowError> {
+        let (full_name, _) = make_full_name(name, None, namespace);
+        let Some(writer_def) = self.writer_types.get(&full_name).cloned() else {
+            return self.parse_type(reader_schema, namespace);
+        };
+        if !self.resolving_refs.insert(full_name.clone()) {
+            return self.parse_type(reader_schema, namespace);
+        }
+        let result = self.resolve_type(&writer_def, reader_schema, namespace);
+        self.resolving_refs.remove(&full_name);
+        result
     }
 
     /// Parses a [`AvroDataType`] from the provided `Schema` and the given `name` and `namespace`
@@ -1954,7 +2027,16 @@ impl<'a> Maker<'a> {
                 Schema::Complex(ComplexType::Enum(writer_enum)),
                 Schema::Complex(ComplexType::Enum(reader_enum)),
             ) => self.resolve_enums(writer_enum, reader_enum, reader_schema, namespace),
-            (Schema::TypeName(TypeName::Ref(_)), _) => self.parse_type(reader_schema, namespace),
+            (Schema::TypeName(TypeName::Ref(name)), _) => {
+                self.resolve_writer_ref(name, reader_schema, namespace)
+            }
+            (
+                Schema::Type(Type {
+                    r#type: TypeName::Ref(name),
+                    ..
+                }),
+                _,
+            ) => self.resolve_writer_ref(name, reader_schema, namespace),
             (_, Schema::TypeName(TypeName::Ref(_))) => self.parse_type(reader_schema, namespace),
             _ => Err(ArrowError::NotYetImplemented(
                 "Other resolutions not yet implemented".to_string(),
