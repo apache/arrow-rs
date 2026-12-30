@@ -4982,41 +4982,26 @@ mod tests {
 
     #[test]
     fn test_column_index_boundary_order_of_truncated_values() {
-        // Writes a single string column: 30,000 rows of `first`, then 30,000 rows of `second`.
+        // A Parquet column index stores per-page `min_values` and `max_values` along with a
+        // `boundary_order` describing the order of those stored bounds (for binary search).
+        // With `column_index_truncate_length = 2`, each page's stored bounds in the column
+        // index are truncated to at most 2 bytes:
         //
-        //   first  = "a" * 63 + "éé"  (67 bytes)
-        //   second = "a" * 63 + "b"   (64 bytes)
+        //   page | value | bytes | min_values | max_values
+        //   -----+-------+-------+------------+-----------
+        //   0    | "ab"  | 1 + 1 | "ab"       | "ab"        (fits in 2 bytes)
+        //   1    | "aé"  | 1 + 2 | "a"        | "b"         (byte 2 splits 'é' -> "a", +1 -> "b")
         //
-        // The column index holds a lower and an upper bound for each page. The writer cuts them
-        // to at most 64 bytes, at a character boundary. In `first` the two-byte `é`
-        // (U+00E9) covers bytes 64 and 65, so the last character boundary within 64 bytes is
-        // after byte 63, and `first` is cut to its first 63 bytes. An upper bound that is cut
-        // also has its last character incremented. `second` is 64 bytes and is not cut.
-        //
-        // A data page holds about 20,000 rows, so the rows fall into three pages:
-        //
-        //   +------+------------------+------------+------------+-------------+----------------+
-        //   | page | values           | actual min | actual max | lower bound | upper bound    |
-        //   +------+------------------+------------+------------+-------------+----------------+
-        //   | 0    | first            | first      | first      | "a" * 63    | "a" * 62 + "b" |
-        //   | 1    | first and second | second     | first      | second      | "a" * 62 + "b" |
-        //   | 2    | second           | second     | second     | second      | second         |
-        //   +------+------------------+------------+------------+-------------+----------------+
-        //
-        // The actual min and max descend, while the lower bounds ascend and the upper bounds
-        // descend. The boundary order must describe the bounds: `UNORDERED`.
-        let first = format!("{}\u{e9}\u{e9}", "a".repeat(63));
-        let second = format!("{}b", "a".repeat(63));
-        assert!(first > second);
-
-        let values = std::iter::repeat_n(first.as_str(), 30_000)
-            .chain(std::iter::repeat_n(second.as_str(), 30_000));
-        let array = Arc::new(StringArray::from_iter_values(values)) as ArrayRef;
+        // Actual page values ascend ("ab" < "aé"), but the stored `min_values` descend
+        // ("ab" > "a") while `max_values` ascend ("ab" < "b"), so `boundary_order` must
+        // be `UNORDERED`.
+        let array = Arc::new(StringArray::from_iter_values(["ab", "aé"])) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("a", array)]).unwrap();
 
         let props = WriterProperties::builder()
-            .set_data_page_row_count_limit(20_000)
-            .set_column_index_truncate_length(Some(64))
+            .set_write_batch_size(1)
+            .set_data_page_row_count_limit(1)
+            .set_column_index_truncate_length(Some(2))
             .build();
         let mut buf = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
@@ -5032,10 +5017,8 @@ mod tests {
 
         let mins: Vec<_> = index.min_values_iter().flatten().collect();
         let maxes: Vec<_> = index.max_values_iter().flatten().collect();
-        assert!(mins.len() > 1);
-        assert_eq!(mins.len(), maxes.len());
-        assert!(mins.first() < mins.last(), "{mins:?}");
-        assert!(maxes.first() > maxes.last(), "{maxes:?}");
+        assert_eq!(mins, [b"ab".as_slice(), b"a".as_slice()]);
+        assert_eq!(maxes, [b"ab".as_slice(), b"b".as_slice()]);
         assert_eq!(index.boundary_order, BoundaryOrder::UNORDERED);
     }
 
