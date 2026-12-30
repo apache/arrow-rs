@@ -499,6 +499,7 @@ dependencies = [
 name = "arrow-json"
 version = "60.3.0"
 dependencies = [
+ "ahash",
  "arbitrary",
  "arrow-array",
  "arrow-buffer",

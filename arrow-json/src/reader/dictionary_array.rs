@@ -2,19 +2,23 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use arrow_array::ArrayRef;
+use arrow_array::cast::AsArray;
 use arrow_array::types::ArrowDictionaryKeyType;
-use arrow_cast::cast;
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, DictionaryArray, LargeBinaryArray, PrimitiveArray, UInt32Array,
+};
+use arrow_buffer::ArrowNativeType;
 use arrow_schema::{ArrowError, DataType, Field, FieldRef};
+use arrow_select::take::take;
 
 use crate::reader::tape::Tape;
 use crate::reader::{ArrayDecoder, DecoderContext};
 
 pub struct DictionaryArrayDecoder<K> {
-    data_type: DataType,
     decoder: Box<dyn ArrayDecoder>,
     phantom: PhantomData<K>,
 }
@@ -38,16 +42,13 @@ impl<K: ArrowDictionaryKeyType> DictionaryArrayDecoder<K> {
         let decoder = ctx.make_decoder(&values_field, is_nullable)?;
 
         Ok(Self {
-            data_type: field.data_type().clone(),
             decoder,
             phantom: Default::default(),
         })
     }
 }
 
-/// Value types that `cast` packs into a dictionary with deduplicated values.
-///
-/// `cast` also packs `Struct`, but gives every row its own key.
+/// Value types that [`deduplicate`] can compare by their bytes.
 fn is_supported_value_type(data_type: &DataType) -> bool {
     data_type.is_numeric()
         || data_type.is_string()
@@ -59,8 +60,98 @@ fn is_supported_value_type(data_type: &DataType) -> bool {
 impl<K: ArrowDictionaryKeyType + Send> ArrayDecoder for DictionaryArrayDecoder<K> {
     fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
         let values = self.decoder.decode(tape, pos)?;
-        cast(values.as_ref(), &self.data_type)
+        let (keys, first_rows) = deduplicate(values.as_ref())?;
+
+        let keys = keys
+            .into_iter()
+            .map(|key| match key {
+                Some(key) => K::Native::from_usize(key as usize)
+                    .map(Some)
+                    .ok_or(ArrowError::DictionaryKeyOverflowError),
+                None => Ok(None),
+            })
+            .collect::<Result<PrimitiveArray<K>, _>>()?;
+
+        let values = take(values.as_ref(), &UInt32Array::from(first_rows), None)?;
+        // `take` keeps the buffers of a view array, which still hold the duplicates
+        let values: ArrayRef = match values.data_type() {
+            DataType::Utf8View => Arc::new(values.as_string_view().gc()),
+            DataType::BinaryView => Arc::new(values.as_binary_view().gc()),
+            _ => values,
+        };
+        Ok(Arc::new(DictionaryArray::try_new(keys, values)?))
     }
+}
+
+/// Returns the key of each row, in order of first appearance, and the row where each key
+/// first appears.
+///
+/// This is not generic over the key type, and `cast` is avoided, because either would compile
+/// packing code for every combination of key and value type.
+fn deduplicate(values: &dyn Array) -> Result<(Vec<Option<u32>>, Vec<u32>), ArrowError> {
+    let data_type = values.data_type();
+    Ok(match data_type {
+        DataType::Utf8 => {
+            let values = BinaryArray::from(values.as_string::<i32>().clone());
+            deduplicate_bytes(&values, |i| values.value(i))
+        }
+        DataType::LargeUtf8 => {
+            let values = LargeBinaryArray::from(values.as_string::<i64>().clone());
+            deduplicate_bytes(&values, |i| values.value(i))
+        }
+        DataType::Utf8View => {
+            let values = values.as_string_view().clone().to_binary_view();
+            deduplicate_bytes(&values, |i| values.value(i))
+        }
+        DataType::Binary => {
+            let values = values.as_binary::<i32>();
+            deduplicate_bytes(values, |i| values.value(i))
+        }
+        DataType::LargeBinary => {
+            let values = values.as_binary::<i64>();
+            deduplicate_bytes(values, |i| values.value(i))
+        }
+        DataType::BinaryView => {
+            let values = values.as_binary_view();
+            deduplicate_bytes(values, |i| values.value(i))
+        }
+        _ => {
+            let width = match data_type {
+                DataType::FixedSizeBinary(width) => *width as usize,
+                _ => data_type.primitive_width().ok_or_else(|| {
+                    ArrowError::NotYetImplemented(format!(
+                        "Support for dictionary of {data_type} in JSON reader"
+                    ))
+                })?,
+            };
+            let data = values.to_data();
+            let bytes = &data.buffers()[0].as_slice()[data.offset() * width..];
+            deduplicate_bytes(values, |i| &bytes[i * width..(i + 1) * width])
+        }
+    })
+}
+
+fn deduplicate_bytes<'a>(
+    array: &dyn Array,
+    value: impl Fn(usize) -> &'a [u8],
+) -> (Vec<Option<u32>>, Vec<u32>) {
+    let mut seen = HashMap::<&[u8], u32, _>::with_capacity_and_hasher(
+        array.len(),
+        ahash::RandomState::default(),
+    );
+    let mut first_rows = Vec::new();
+    let keys = (0..array.len())
+        .map(|row| {
+            array.is_valid(row).then(|| {
+                *seen.entry(value(row)).or_insert_with(|| {
+                    // Rows come from `u32` tape positions, so they fit
+                    first_rows.push(row as u32);
+                    first_rows.len() as u32 - 1
+                })
+            })
+        })
+        .collect();
+    (keys, first_rows)
 }
 
 #[cfg(test)]
@@ -68,7 +159,7 @@ mod tests {
     use std::fmt::Write;
 
     use arrow_array::RecordBatch;
-    use arrow_array::cast::AsArray;
+    use arrow_cast::cast;
     use arrow_schema::{Schema, TimeUnit};
     use rstest::rstest;
 
@@ -254,6 +345,17 @@ mod tests {
         .unwrap();
         assert_eq!(array.null_count(), 2);
         assert!(array.as_any_dictionary().values().is_empty());
+    }
+
+    #[test]
+    fn test_view_values_drop_duplicate_bytes() {
+        let value = "longer than twelve bytes";
+        let json = format!("{{\"a\": \"{value}\"}}\n").repeat(100);
+        let array = read(&json, dict_type(DataType::Int32, DataType::Utf8View)).unwrap();
+
+        let values = array.as_any_dictionary().values().as_string_view();
+        let buffered: usize = values.data_buffers().iter().map(|b| b.len()).sum();
+        assert_eq!(buffered, value.len());
     }
 
     #[rstest]
