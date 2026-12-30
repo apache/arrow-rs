@@ -2936,6 +2936,9 @@ fn canonical_view_buffer_indices(buffers: &[Buffer]) -> Vec<u32> {
 /// data buffer, that buffer as zero-copy slices of the source data buffers, and its
 /// length. Overlapping and adjacent ranges of a source buffer are written once, so views
 /// that share bytes still share them.
+///
+/// Null rows get an empty view. Their views can point to bytes that no valid row uses, and
+/// readers validate the views of null rows too.
 fn compact_view_segments(array_data: &ArrayData) -> (Buffer, Vec<Buffer>, usize) {
     let data_buffers = &array_data.buffers()[1..];
     let canonical = canonical_view_buffer_indices(data_buffers);
@@ -2962,6 +2965,13 @@ fn compact_view_segments(array_data: &ArrayData) -> (Buffer, Vec<Buffer>, usize)
     refs.sort_unstable();
 
     let mut new_views = views.to_vec();
+    if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+        for (row, view) in new_views.iter_mut().enumerate() {
+            if nulls.is_null(row) {
+                *view = 0;
+            }
+        }
+    }
     let mut segments = Vec::new();
     let mut total = 0;
     // The source range being merged: buffer index, start, end, and its offset in the output
@@ -4694,6 +4704,28 @@ mod tests {
             read[0].column(0).as_string_view().data_buffers()[0].len(),
             63
         );
+    }
+
+    #[test]
+    fn compact_view_buffers_null_rows_with_long_views() {
+        // `nullif` replaces only the null buffer, so the null rows keep their long views
+        let array =
+            StringViewArray::from_iter_values((0..20).map(|i| format!("a long string {i:04}")));
+        let is_null = BooleanArray::from_iter((0..20).map(|i| Some(i % 4 == 3)));
+        let array = arrow_select::nullif::nullif(&array, &is_null).unwrap();
+        assert!(array.as_string_view().views()[3] as u32 > MAX_INLINE_VIEW_LEN);
+
+        let batch = RecordBatch::try_from_iter([("v", array)]).unwrap();
+        // The last slice has only null rows
+        let slices = [batch.clone(), batch.slice(2, 7), batch.slice(3, 1)];
+        for codec in compact_view_test_options() {
+            let options = IpcWriteOptions::default()
+                .try_with_compression(codec)
+                .unwrap()
+                .with_compact_view_buffers(true);
+            let read = read_stream(write_stream(&batch.schema(), &slices, options));
+            assert_eq!(read, slices, "{codec:?}");
+        }
     }
 
     #[test]
