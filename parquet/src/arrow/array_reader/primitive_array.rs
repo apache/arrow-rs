@@ -1133,4 +1133,33 @@ mod tests {
             assert!(err.to_string().contains(expected), "{err}");
         }
     }
+
+    #[test]
+    fn test_boolean_reader_rle_page_with_corrupt_run_header_returns_error() {
+        let cases: [(&[u8], u32, &str); 2] = [
+            // The header's 10th byte holds a bit past the 64th. The other bits are a run of 8.
+            (
+                &[
+                    0x90, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 1,
+                ],
+                8,
+                "overflows 64 bits",
+            ),
+            // A run of length 0 between two runs of 8
+            (&[8 << 1, 1, 0, 0, 8 << 1, 1], 16, "run length 0"),
+        ];
+        for (runs, num_values, expected) in cases {
+            let page = Page::DataPage {
+                buf: [&(runs.len() as u32).to_le_bytes(), runs].concat().into(),
+                num_values,
+                encoding: Encoding::RLE,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            };
+            let mut reader = bool_reader(required_bool_column(), vec![page]);
+            let err = reader.next_batch(1024).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
 }

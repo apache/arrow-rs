@@ -50,6 +50,8 @@ impl PackedDecoder {
             self.packed_count = num_values;
             self.packed_offset = 0;
             self.data_offset = payload_offset;
+        } else if num_values == 0 {
+            return Err(general_err!("Invalid or corrupted RLE run length 0"));
         } else {
             let byte = *self.data.as_ref().get(payload_offset).ok_or_else(|| {
                 ParquetError::EOF("unexpected end of file whilst decoding rle value".into())
@@ -84,6 +86,12 @@ impl PackedDecoder {
             v |= ((byte & 0x7F) as i64) << (offset * 7);
             offset += 1;
             if byte & 0x80 == 0 {
+                // The 10th byte may only contribute the single remaining bit (bit 63)
+                if offset == 10 && byte > 1 {
+                    return Err(general_err!(
+                        "Invalid or corrupted VLQ integer: value overflows 64 bits"
+                    ));
+                }
                 return Ok((v, self.data_offset + offset));
             }
         }
@@ -175,10 +183,10 @@ impl PackedDecoder {
         Ok(read)
     }
 
-    /// Skips `level_num` definition levels
+    /// Skips up to `level_num` definition levels or BOOLEAN values
     ///
-    /// Returns the number of values skipped and the number of levels skipped.
-    /// The number of values is only counted if `COUNT_VALUES`, otherwise it is 0
+    /// Returns the number of set bits skipped and the number of levels or values skipped.
+    /// Set bits are only counted if `COUNT_VALUES`, otherwise their number is 0
     pub(crate) fn skip<const COUNT_VALUES: bool>(
         &mut self,
         level_num: usize,
@@ -344,7 +352,14 @@ mod tests {
     #[test]
     fn test_packed_decoder_corrupt_run_returns_error_on_retry() {
         // The trailing [2, 1] is a valid run if a retry takes it for a header
-        let corrupt_runs: [(&[u8], &str); 3] = [
+        let corrupt_runs: [(&[u8], &str); 5] = [
+            (&[0, 2, 1], "run length 0"),
+            (
+                &[
+                    0x90, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 2, 1,
+                ],
+                "overflows 64 bits",
+            ),
             (&[8 << 1, 2, 1], "RLE value 2 exceeds bit width 1"),
             (&[8 << 1], "decoding rle value"),
             (&[0x7F, 2, 1], "decoding bit-packed run"),
