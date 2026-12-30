@@ -14,7 +14,6 @@
 //!
 //! [`minify`] returns a logically equal array without this unused memory.
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -97,20 +96,9 @@ use crate::take::take;
 ///
 /// The child rows under a null struct or fixed size list row, and the rows
 /// of a sparse union child that the type ids do not select, are not visible
-/// through the parent. `minify` drops their variable-length data without
-/// changing the null bitmap of any child:
-///
-/// * Hidden rows of a byte, list, map or list view child get an empty value
-///   range, and hidden rows of a byte view child get an empty view.
-/// * A dictionary child keeps only the values that visible rows reference, or
-///   one emptied value if a hidden row holds a non-null key.
-/// * A dense union child keeps only the child rows that visible rows
-///   reference, or one emptied row if all rows are hidden. Hidden rows may
-///   have their type ids rewritten.
-/// * A run-end encoded child applies the same rule to runs with no visible
-///   rows.
-/// * Struct, fixed size list and sparse union children propagate hidden rows
-///   to their own children.
+/// through the parent. Their values in the result are unspecified. `minify`
+/// drops their variable-length data. A dictionary or dense union child whose
+/// visible rows reference no value can keep one.
 ///
 /// # Limitations
 ///
@@ -182,9 +170,9 @@ fn minify_inner(array: &dyn Array, visible: Option<Visible<'_>>) -> Result<Array
         }
         DataType::FixedSizeList(field, size) => {
             let array = array.as_fixed_size_list();
-            let child_visible = if *size > 0 && uses_visible(field.data_type()) {
+            let child_visible = if *size > 0 && can_drop_hidden_row_data(field.data_type()) {
                 combine_visible(array.nulls(), visible)
-                    .map(|v| expand_visible(&v, *size as usize))
+                    .map(|v| v.expand(*size as usize))
             } else {
                 None
             };
@@ -203,7 +191,7 @@ fn minify_inner(array: &dyn Array, visible: Option<Visible<'_>>) -> Result<Array
             let array = array.as_map();
             let active = combine_visible(array.nulls(), visible);
             let (offsets, entries) =
-                minify_list_child(array.offsets(), array.entries(), active.as_deref())?;
+                minify_list_child(array.offsets(), array.entries(), active.as_ref())?;
             Ok(Arc::new(MapArray::try_new(
                 Arc::clone(field),
                 offsets,
@@ -217,7 +205,7 @@ fn minify_inner(array: &dyn Array, visible: Option<Visible<'_>>) -> Result<Array
             let child_visible = combine_visible(array.nulls(), visible);
             // `StructArray::slice` already slices the child arrays
             let columns = map_distinct_columns(array.columns(), |c| {
-                minify_inner(c, child_visible.as_deref().map(Visible))
+                minify_inner(c, child_visible.as_ref().map(Visible))
             })?;
             Ok(Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
@@ -258,19 +246,14 @@ fn minify_inner(array: &dyn Array, visible: Option<Visible<'_>>) -> Result<Array
 
 /// Intersects `nulls` and `visible` into a mask of rows that are both valid
 /// and visible, or `None` if every row is both.
-fn combine_visible<'a>(
-    nulls: Option<&'a NullBuffer>,
-    visible: Option<Visible<'a>>,
-) -> Option<Cow<'a, NullBuffer>> {
-    let nulls = nulls.filter(|n| n.null_count() > 0);
-    let visible = visible.map(|v| v.0).filter(|v| v.null_count() > 0);
-    match (nulls, visible) {
-        (None, None) => None,
-        (Some(n), None) | (None, Some(n)) => Some(Cow::Borrowed(n)),
-        (Some(n), Some(v)) => NullBuffer::union(Some(n), Some(v))
-            .filter(|n| n.null_count() > 0)
-            .map(Cow::Owned),
-    }
+fn combine_visible(nulls: Option<&NullBuffer>, visible: Option<Visible<'_>>) -> Option<NullBuffer> {
+    NullBuffer::union(nulls, visible.map(|v| v.0))
+}
+
+/// Returns the first valid row, or `None` if `nulls` is `None` or has only
+/// null rows.
+fn first_valid(nulls: Option<NullBuffer>) -> Option<usize> {
+    nulls?.valid_indices().next()
 }
 
 /// Calls `f(start, end)` for each contiguous range of active rows.
@@ -291,7 +274,7 @@ fn for_each_active_range(len: usize, active: Option<&NullBuffer>, mut f: impl Fn
 }
 
 /// Returns `true` if `minify` can drop data of hidden rows for `data_type`.
-fn uses_visible(data_type: &DataType) -> bool {
+fn can_drop_hidden_row_data(data_type: &DataType) -> bool {
     match data_type {
         DataType::Utf8
         | DataType::LargeUtf8
@@ -306,12 +289,16 @@ fn uses_visible(data_type: &DataType) -> bool {
         | DataType::Map(_, _)
         | DataType::Union(_, UnionMode::Dense)
         | DataType::Dictionary(_, _) => true,
-        DataType::Struct(fields) => fields.iter().any(|f| uses_visible(f.data_type())),
-        DataType::FixedSizeList(field, size) => *size > 0 && uses_visible(field.data_type()),
-        DataType::Union(fields, UnionMode::Sparse) => {
-            fields.iter().any(|(_, f)| uses_visible(f.data_type()))
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| can_drop_hidden_row_data(f.data_type())),
+        DataType::FixedSizeList(field, size) => {
+            *size > 0 && can_drop_hidden_row_data(field.data_type())
         }
-        DataType::RunEndEncoded(_, values) => uses_visible(values.data_type()),
+        DataType::Union(fields, UnionMode::Sparse) => fields
+            .iter()
+            .any(|(_, f)| can_drop_hidden_row_data(f.data_type())),
+        DataType::RunEndEncoded(_, values) => can_drop_hidden_row_data(values.data_type()),
         DataType::Null
         | DataType::Boolean
         | DataType::Int8
@@ -338,26 +325,6 @@ fn uses_visible(data_type: &DataType) -> bool {
         | DataType::Interval(_)
         | DataType::FixedSizeBinary(_) => false,
     }
-}
-
-/// Repeats each bit of `visible` `size` times for a fixed size list child.
-fn expand_visible(visible: &NullBuffer, size: usize) -> NullBuffer {
-    if size == 1 {
-        return visible.clone();
-    }
-    let mut builder = BooleanBufferBuilder::new(visible.len() * size);
-    let mut pos = 0;
-    for (start, end) in visible.valid_slices() {
-        if start > pos {
-            builder.append_n((start - pos) * size, false);
-        }
-        builder.append_n((end - start) * size, true);
-        pos = end;
-    }
-    if pos < visible.len() {
-        builder.append_n((visible.len() - pos) * size, false);
-    }
-    NullBuffer::new(builder.build())
 }
 
 /// Applies `f` to each column of a struct. Columns over the same rows of the
@@ -875,7 +842,7 @@ fn minify_bytes<T: ByteArrayType>(
     visible: Option<Visible<'_>>,
 ) -> GenericByteArray<T> {
     let active = combine_visible(array.nulls(), visible);
-    let (offsets, values) = match nulls_with_ranges(array.offsets(), active.as_deref()) {
+    let (offsets, values) = match nulls_with_ranges(array.offsets(), active.as_ref()) {
         None => {
             let (offsets, range) = rebase_offsets(array.offsets());
             let values = minify_buffer(&array.values().slice_with_length(range.start, range.len()));
@@ -931,8 +898,8 @@ struct ViewData {
 /// Merges the out-of-line ranges of the active (visible, non-null) views of
 /// `array`.
 ///
-/// Inactive (null or hidden) rows reference nothing. `minify` gives them an
-/// empty view, as it gives inactive rows of a byte array an empty range.
+/// Inactive (null or hidden) rows reference nothing and are replaced with an
+/// empty view.
 fn view_data<T: ByteViewType + ?Sized>(
     array: &GenericByteViewArray<T>,
     active: Option<&NullBuffer>,
@@ -1053,7 +1020,7 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
         merged,
         referenced,
         clear_views,
-    } = view_data(array, active.as_deref());
+    } = view_data(array, active.as_ref());
     let old_buffers = array.data_buffers();
     let mut kept: Vec<bool> = old_buffers
         .iter()
@@ -1130,7 +1097,7 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
             .with_offset(dst.offset + (o as usize - merged[r].start) as u32)
             .as_u128()
     };
-    let views: Vec<u128> = match active.as_deref() {
+    let views: Vec<u128> = match active.as_ref() {
         None => array.views().iter().map(|&v| remap_view(v)).collect(),
         Some(active) => {
             let mut views = vec![0u128; array.len()];
@@ -1153,7 +1120,7 @@ fn minify_list<O: OffsetSizeTrait>(
     visible: Option<Visible<'_>>,
 ) -> Result<ArrayRef, ArrowError> {
     let active = combine_visible(array.nulls(), visible);
-    let (offsets, values) = minify_list_child(array.offsets(), array.values(), active.as_deref())?;
+    let (offsets, values) = minify_list_child(array.offsets(), array.values(), active.as_ref())?;
     Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(field),
         offsets,
@@ -1257,7 +1224,7 @@ fn minify_list_view<O: OffsetSizeTrait>(
         merged,
         clear_views,
         empty_end,
-    } = list_view_child(array, active.as_deref());
+    } = list_view_child(array, active.as_ref());
 
     // The offset in the new child of the first row of each merged range
     let mut bases = Vec::with_capacity(merged.len());
@@ -1274,7 +1241,7 @@ fn minify_list_view<O: OffsetSizeTrait>(
     let remap = |map_offset: &dyn Fn(usize) -> usize| -> (ScalarBuffer<O>, ScalarBuffer<O>) {
         let mut offsets = vec![O::zero(); array.len()];
         let mut sizes = vec![O::zero(); array.len()];
-        for_each_active_range(array.len(), active.as_deref(), |start, end| {
+        for_each_active_range(array.len(), active.as_ref(), |start, end| {
             for i in start..end {
                 let s = array.sizes()[i];
                 if s > O::zero() {
@@ -1321,14 +1288,8 @@ fn sparse_union_visible(
     type_id: i8,
     visible: Option<Visible<'_>>,
 ) -> Option<NullBuffer> {
-    let buf = match visible {
-        None => BooleanBuffer::collect_bool(type_ids.len(), |i| type_ids[i] == type_id),
-        Some(v) => BooleanBuffer::collect_bool(type_ids.len(), |i| {
-            type_ids[i] == type_id && v.0.is_valid(i)
-        }),
-    };
-    let nulls = NullBuffer::new(buf);
-    (nulls.null_count() > 0).then_some(nulls)
+    let selected = BooleanBuffer::collect_bool(type_ids.len(), |i| type_ids[i] == type_id);
+    combine_visible(Some(&NullBuffer::new(selected)), visible)
 }
 
 /// Dense unions keep only the child rows that a visible row references, in
@@ -1348,7 +1309,7 @@ fn minify_union(
                 .iter()
                 .map(|(type_id, field)| {
                     let child = array.child(type_id).as_ref();
-                    let child_visible = uses_visible(field.data_type())
+                    let child_visible = can_drop_hidden_row_data(field.data_type())
                         .then(|| sparse_union_visible(array.type_ids(), type_id, visible))
                         .flatten();
                     minify_inner(child, child_visible.as_ref().map(Visible))
@@ -1363,11 +1324,17 @@ fn minify_union(
         }
         UnionMode::Dense => {
             let old_offsets = array.offsets().expect("dense union has offsets");
-            if let Some(v) = visible {
-                if v.0.null_count() == array.len() {
-                    return minify_all_hidden_dense_union(array, fields, old_offsets);
-                }
-            } else {
+            // The offsets of hidden rows must stay in bounds, so keep one row if
+            // all are hidden. Prefer a non-null one, so that a non-nullable field
+            // stays valid.
+            let one_row = visible
+                .filter(|v| v.0.null_count() == array.len())
+                .map(|_| {
+                    let row = first_valid(array.logical_nulls()).unwrap_or(0);
+                    NullBuffer::new(BooleanBuffer::collect_bool(array.len(), |i| i == row))
+                });
+            let visible = one_row.as_ref().map(Visible).or(visible);
+            if visible.is_none() {
                 let mut next = [0i32; 128];
                 let monotonic =
                     array
@@ -1451,68 +1418,6 @@ fn minify_union(
             }))
         }
     }
-}
-
-/// Minifies a non-empty dense union whose rows are all hidden. Keeps one
-/// emptied row from the first logically non-null row (falling back to row 0)
-/// so every offset stays in bounds without introducing unmasked nulls, and
-/// empties all other children.
-fn minify_all_hidden_dense_union(
-    array: &UnionArray,
-    fields: &UnionFields,
-    old_offsets: &ScalarBuffer<i32>,
-) -> Result<ArrayRef, ArrowError> {
-    let mut child_nulls: [Option<Option<NullBuffer>>; 128] = [const { None }; 128];
-    let keep_row = (0..array.len())
-        .find(|&i| {
-            let t = array.type_ids()[i];
-            let nulls =
-                child_nulls[t as usize].get_or_insert_with(|| array.child(t).logical_nulls());
-            nulls
-                .as_ref()
-                .is_none_or(|n| n.is_valid(old_offsets[i] as usize))
-        })
-        .unwrap_or(0);
-    let keep_type_id = array.type_ids()[keep_row];
-    let keep_offset = old_offsets[keep_row] as usize;
-    let already_minimal = array.type_ids().iter().all(|&t| t == keep_type_id)
-        && old_offsets.iter().all(|&o| o == 0)
-        && fields
-            .iter()
-            .all(|(id, _)| array.child(id).len() == usize::from(id == keep_type_id));
-    let hidden = NullBuffer::new_null(1);
-    let children = fields
-        .iter()
-        .map(|(type_id, _)| {
-            let child = array.child(type_id);
-            let (slice, vis) = if type_id == keep_type_id {
-                (
-                    (!already_minimal).then(|| child.slice(keep_offset, 1)),
-                    Some(Visible(&hidden)),
-                )
-            } else {
-                ((!already_minimal).then(|| child.slice(0, 0)), None)
-            };
-            minify_inner(slice.as_deref().unwrap_or_else(|| child.as_ref()), vis)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (type_ids, offsets) = if already_minimal {
-        (
-            minify_scalar_buffer(array.type_ids()),
-            minify_scalar_buffer(old_offsets),
-        )
-    } else {
-        (
-            ScalarBuffer::from(vec![keep_type_id; array.len()]),
-            ScalarBuffer::from(vec![0i32; array.len()]),
-        )
-    };
-    Ok(Arc::new(UnionArray::try_new(
-        fields.clone(),
-        type_ids,
-        Some(offsets),
-        children,
-    )?))
 }
 
 /// The child rows that a set of dense union rows references.
@@ -1644,29 +1549,15 @@ fn minify_dictionary<K: ArrowDictionaryKeyType>(
         garbage_collect_dictionary(array)?
     } else {
         let active = combine_visible(array.keys().nulls(), visible);
-        let (min, mask) = used_values(array.keys(), active.as_deref());
-        if mask.is_empty() && array.keys().null_count() < array.keys().len() {
-            // No active rows, but at least one hidden row holds a non-null key,
-            // so `values` must keep one row for key `0` to stay in bounds. Pick
-            // the value of the first logically non-null row so a non-nullable
-            // parent struct does not gain unmasked nulls.
-            let value_nulls = array.values().logical_nulls();
-            let keep = (0..array.len())
-                .filter(|&i| array.keys().is_valid(i))
-                .map(|i| array.keys().value(i).as_usize())
-                .find(|&k| value_nulls.as_ref().is_none_or(|n| n.is_valid(k)))
+        let (mut min, mut mask) = used_values(array.keys(), active.as_ref());
+        if mask.is_empty() && array.keys().null_count() < array.len() {
+            // A hidden row holds a non-null key, so `values` must keep one row.
+            // Prefer a non-null one, so that a non-nullable field stays valid.
+            let row = first_valid(array.logical_nulls())
+                .or_else(|| first_valid(array.nulls().cloned()))
                 .unwrap_or(0);
-            let keys = if array.values().len() == 1 {
-                minify_primitive(array.keys())
-            } else {
-                PrimitiveArray::<K>::new(
-                    vec![K::Native::ZERO; array.len()].into(),
-                    minify_nulls(array.keys().nulls()),
-                )
-            };
-            let hidden = NullBuffer::new_null(1);
-            let values = minify_inner(&array.values().slice(keep, 1), Some(Visible(&hidden)))?;
-            return Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?));
+            min = array.keys().value(row).as_usize();
+            mask = BooleanBuffer::new_set(1);
         }
         garbage_collect_values(array, min, &mask)?
     };
@@ -1766,7 +1657,7 @@ fn minify_run<R: RunEndIndexType>(
     let run_ends = array.run_ends();
     let values = array.values_slice();
     let values_visible = visible
-        .filter(|_| uses_visible(values.data_type()))
+        .filter(|_| can_drop_hidden_row_data(values.data_type()))
         .and_then(|v| run_visible::<R>(run_ends, values.len(), v));
     // The run ends are already minimal if the array uses all of them unchanged
     let run_ends = if run_ends.offset() == 0 && run_ends.len() == run_ends.max_value() {
@@ -3648,7 +3539,7 @@ mod tests {
         let m = assert_hidden_minify_roundtrip(&wrap_struct(dict, false, Some(all_null.clone())));
         let d = m.as_struct().column(0).as_dictionary::<Int16Type>();
         assert!(d.nulls().is_none() && d.values().len() == 1);
-        assert_eq!(d.values().as_string::<i32>().values().len(), 0);
+        assert_eq!(d.values().as_string::<i32>().values().len(), 100);
 
         // Nullable dictionary with all-null keys drops all values
         let null_dict: ArrayRef = Arc::new(
@@ -3700,7 +3591,7 @@ mod tests {
         let m = assert_hidden_minify_roundtrip(&wrap_struct(dense, false, Some(all_null)));
         let u = m.as_struct().column(0).as_union();
         assert_eq!(u.child(0).len(), 1);
-        assert_eq!(u.child(0).as_string::<i32>().values().len(), 0);
+        assert_eq!(u.child(0).as_string::<i32>().values().len(), 100);
         assert_eq!(u.child(1).len(), 0);
 
         // RunEndEncoded of Utf8 under struct with 1 valid row
@@ -3736,7 +3627,7 @@ mod tests {
             .as_dictionary::<Int16Type>();
         assert_eq!(d.values().len(), 1);
         assert!(d.values().is_valid(0));
-        assert_eq!(d.values().as_string::<i32>().values().len(), 0);
+        assert_eq!(d.values().as_string::<i32>().values().len(), 100);
 
         // SparseUnion (hides child 1) -> Struct (row 0 null, row 1 valid) ->
         // non-nullable DenseUnion where row 0 points to null and row 1 is valid
@@ -3766,7 +3657,7 @@ mod tests {
         assert_eq!(u.child(0).len(), 0);
         assert_eq!(u.child(1).len(), 1);
         assert!(u.child(1).is_valid(0));
-        assert_eq!(u.child(1).as_string::<i32>().values().len(), 0);
+        assert_eq!(u.child(1).as_string::<i32>().values().len(), 100);
     }
 
     #[test]
