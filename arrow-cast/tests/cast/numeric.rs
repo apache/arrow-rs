@@ -1652,25 +1652,31 @@ where
         .flat_map(|b| [b - 1, *b, b + 1])
         .filter_map(|v| F::Native::try_from(v).ok())
         .collect();
-    let len = edges.len();
-    let every_third: NullBuffer = (0..len).map(|i| i % 3 != 0).collect();
-    let all_but_every_fifth: NullBuffer = (0..len).map(|i| i % 5 == 0).collect();
-    let no_nulls = PrimitiveArray::<F>::new(edges.clone().into(), None);
-    let nulls = PrimitiveArray::<F>::new(edges.clone().into(), Some(every_third));
-    let mostly_null = PrimitiveArray::<F>::new(edges.clone().into(), Some(all_but_every_fifth));
-    let all_null = PrimitiveArray::<F>::new(edges.clone().into(), Some(NullBuffer::new_null(len)));
-    for array in [&no_nulls, &nulls, &mostly_null, &all_null] {
-        check_integer_cast::<F, T>(array);
-        check_integer_cast::<F, T>(&array.slice(1, len - 1));
-        check_integer_cast::<F, T>(&array.slice(0, 0));
-        for i in 0..len {
-            check_integer_cast::<F, T>(&array.slice(i, 1));
-        }
-    }
-
     let fits = |v: &F::Native| T::Native::try_from((*v).into()).is_ok();
-    let fitting: Vec<_> = edges.iter().copied().filter(fits).collect();
-    check_integer_cast::<F, T>(&PrimitiveArray::new(fitting.into(), None));
+    let (fitting, overflowing): (Vec<_>, Vec<_>) = edges.iter().copied().partition(fits);
+
+    let no_nulls = |values: &[F::Native]| PrimitiveArray::<F>::new(values.to_vec().into(), None);
+    let with_nulls = |valid: &[F::Native], null: &[F::Native]| {
+        let nulls = [vec![true; valid.len()], vec![false; null.len()]].concat();
+        PrimitiveArray::<F>::new([valid, null].concat().into(), Some(nulls.into()))
+    };
+    let edges_with_nulls = with_nulls(&edges, &edges);
+    for i in 0..edges_with_nulls.len() {
+        check_integer_cast::<F, T>(&edges_with_nulls.slice(i, 1));
+    }
+    for array in [
+        edges_with_nulls,
+        no_nulls(&edges),
+        no_nulls(&fitting),
+        with_nulls(&fitting, &overflowing),
+        // Enough null slots to keep the checked kernels
+        with_nulls(&edges, &edges.repeat(4)),
+        with_nulls(&[], &edges),
+    ] {
+        check_integer_cast::<F, T>(&array);
+        check_integer_cast::<F, T>(&array.slice(1, array.len() - 1));
+        check_integer_cast::<F, T>(&array.slice(0, 0));
+    }
 }
 
 /// Moves one out-of-range value through every lane of the vector loop and its

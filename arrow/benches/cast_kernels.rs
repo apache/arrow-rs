@@ -838,71 +838,40 @@ fn add_benchmark(c: &mut Criterion) {
         }
     };
 
-    // Integer casts that can fail, from 8:1 to 1:8 in source to target width.
+    // Integer casts that can fail. `safe` only matters once a value doesn't fit, so
+    // one pair covers both modes.
     macro_rules! small_integers {
         ($t:ty) => {
             Arc::new(create_primitive_array_range::<$t>(ROWS, 0.0, 0..100))
         };
     }
-    let pairs: [(ArrayRef, DataType); 13] = [
-        (small_integers!(Int64Type), DataType::Int8),
-        (small_integers!(Int64Type), DataType::Int16),
-        (small_integers!(Int64Type), DataType::Int32),
-        (small_integers!(Int64Type), DataType::UInt64),
-        (small_integers!(UInt64Type), DataType::Int32),
-        (small_integers!(Int32Type), DataType::Int8),
-        (small_integers!(Int32Type), DataType::Int16),
-        (small_integers!(Int32Type), DataType::UInt32),
-        (small_integers!(Int16Type), DataType::Int8),
-        (small_integers!(Int8Type), DataType::UInt16),
-        (small_integers!(Int8Type), DataType::UInt32),
-        (small_integers!(Int8Type), DataType::UInt64),
-        (small_integers!(UInt8Type), DataType::Int8),
+    let pairs: [(ArrayRef, DataType, &[bool]); 6] = [
+        (small_integers!(Int64Type), DataType::Int32, &[true, false]),
+        (small_integers!(Int64Type), DataType::Int16, &[false]),
+        (small_integers!(Int32Type), DataType::Int16, &[false]),
+        (small_integers!(Int32Type), DataType::UInt32, &[false]),
+        (small_integers!(Int16Type), DataType::Int8, &[false]),
+        (small_integers!(Int8Type), DataType::UInt64, &[false]),
     ];
-    for (input, target) in pairs {
+    for (input, target, modes) in pairs {
         let name = format!("cast {} to {target} 8192 fits", input.data_type()).to_lowercase();
-        bench(&name, input, target, &[true, false]);
+        bench(&name, input, target, modes);
     }
-    for (name, null_density, valid_overflow, null_overflow) in [
-        ("fits 10% nulls", 0.1, 0.0, false),
-        ("fits 99% nulls", 0.99, 0.0, false),
-        ("null slot overflow", 0.1, 0.0, true),
-        ("1% overflow", 0.0, 0.01, false),
-        ("all null", 1.0, 0.0, false),
+    for (name, null_density, valid_overflow, null_overflow, safe) in [
+        ("fits 10% nulls", 0.1, 0.0, false, false),
+        ("fits 99% nulls", 0.99, 0.0, false, false),
+        ("null slot overflow", 0.1, 0.0, true, false),
+        // A strict cast of these values fails.
+        ("1% overflow", 0.0, 0.01, false, true),
     ] {
         let input =
             build_int64_array_for_cast_to_int32(ROWS, null_density, valid_overflow, null_overflow);
-        // A strict cast of a valid value that overflows fails.
-        let modes: &[bool] = if valid_overflow > 0.0 {
-            &[true]
-        } else {
-            &[true, false]
-        };
         bench(
             &format!("cast int64 to int32 8192 {name}"),
             input,
             DataType::Int32,
-            modes,
+            &[safe],
         );
-    }
-    // The cast switches to a kernel that visits only the valid slots at a null
-    // density in this range. The break-even point depends on the types.
-    for percent in [50, 60, 70, 80, 90] {
-        let nulls = percent as f32 / 100.0;
-        let int64 = |rows| create_primitive_array_range::<Int64Type>(rows, nulls, 0..100);
-        let int32 = create_primitive_array_range::<Int32Type>(ROWS, nulls, 0..100);
-        let casts: [(ArrayRef, DataType); 4] = [
-            (Arc::new(int64(1024)), DataType::Int32),
-            (Arc::new(int64(ROWS)), DataType::Int32),
-            (Arc::new(int64(ROWS)), DataType::Int16),
-            (Arc::new(int32), DataType::Int16),
-        ];
-        for (input, target) in casts {
-            let (from, rows) = (input.data_type(), input.len());
-            let name =
-                format!("cast {from} to {target} {rows} fits {percent}% nulls").to_lowercase();
-            bench(&name, input, target, &[true, false]);
-        }
     }
 
     // Choose fixtures for distinct conversion paths, rather than every type pair.

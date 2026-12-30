@@ -27,18 +27,25 @@ where
     let input = from.values();
     let fits = |v: FROM::Native| num_cast::<_, TO::Native>(v).is_some();
 
-    // The maximum of an integer type is one less than a power of two, so the OR of
-    // non-negative values fits only if each of them does. A negative value makes the
-    // OR negative, which no unsigned type holds. Between signed types, flipping the
-    // bits of a negative value gives a non-negative one that fits the same types,
-    // such as 127 for -128. A flag per value would be narrowed from the width of the
-    // source on every iteration of the vector loop.
     let zero = FROM::Native::ZERO;
     let minus_one = zero.sub_wrapping(FROM::Native::ONE);
+    // By bit OR'ing all FROM inputs we can capture the highest bit set in the input;
+    // this lets us determine if an overflow occurs since it means the input's bit
+    // range doesn't cleanly fit into the target bit range. This is exact because the
+    // maximum of every integer type is one less than a power of two.
+    //
+    // A flag per value would be as wide as FROM, and narrowing it on every iteration
+    // slows the vector loop down.
+    let mut used_bits: FROM::Native = zero;
+    // If both are signed, we need to mirror the negative values into the positive
+    // range via bit flip (e.g. for i8: [-128, -1] -> [127, 0]) as otherwise two's
+    // complement leading 1 bits would swallow actual overflow values.
+    //
+    // (For signed -> unsigned we don't need to bit flip negatives as they don't fit
+    // and thus should set the highest bit to capture this).
     let both_signed = const {
         <FROM::Native as NumericNative>::KIND.signed && <TO::Native as NumericNative>::KIND.signed
     };
-    let mut used_bits = zero;
     let mut values = Vec::with_capacity(input.len());
     values.extend(input.iter().map(|&v| {
         let flip = both_signed && v.is_lt(zero);
