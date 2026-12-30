@@ -285,17 +285,39 @@ impl<'a, F: FlagKey<'a>> PatternCache<'a, F> {
     }
 }
 
+/// A pre-processed pattern, split into multiple set of well-defines
+/// cases.
+///
+/// The main motivation is to avoid the more expensive [`Regex`] type,
+/// which internally has thread-level synchronization and heap allocations.
 enum Matcher<'a> {
+    /// Matches any haystack
     AlwaysTrue,
-    Eq(&'a [u8]),
-    IEqAscii(&'a [u8]),
-    StartsWith(&'a [u8]),
-    IStartsWithAscii(&'a [u8]),
-    EndsWith(&'a [u8]),
-    IEndsWithAscii(&'a [u8]),
+    /// Matches a specific haystack, optionally ignoring ASCII case.
+    Eq {
+        needle: &'a [u8],
+        ignore_ascii_case: bool,
+    },
+    /// Matches a prefix, optionally ignoring ASCII case.
+    StartsWith {
+        needle: &'a [u8],
+        ignore_ascii_case: bool,
+    },
+    /// Matches a suffix, optionally ignoring ASCII case.
+    EndsWith {
+        needle: &'a [u8],
+        ignore_ascii_case: bool,
+    },
+    /// Matches unanchored single byte ASCII patterns ("a", "a.*", "7").
+    ///
+    /// Depending on the case sensitivity flag, will store either (b'a', b'a')
+    /// or (b'a', b'A')
     Byte(u8, u8),
+    /// Matches a substring.
     Contains(Box<Finder<'a>>),
+    /// Matches a substring as case-insensitive ASCII.
     IContainsAscii(&'a [u8]),
+    /// Matches a compiled regular expression.
     Regex(Regex),
 }
 
@@ -311,8 +333,10 @@ impl<'a> Matcher<'a> {
         Self::compile_regex(pattern, flag, pattern_buf)
     }
 
+    /// If possible, tries to compile the pattern and the flag into
+    /// a more specialized [`Matcher`].
     fn try_fast(pattern: &'a str, flag: Option<&str>) -> Option<Self> {
-        let case_insensitive = match flag {
+        let ignore_ascii_case = match flag {
             None => false,
             Some("i") => true,
             Some(_) => return None,
@@ -338,37 +362,60 @@ impl<'a> Matcher<'a> {
             return None;
         }
 
+        enum Anchor {
+            Exact,
+            Start,
+            End,
+            None,
+        }
+
+        let anchor = match (anchored_start, anchored_end) {
+            (true, true) => Anchor::Exact,
+            (true, false) => Anchor::Start,
+            (false, true) => Anchor::End,
+            (false, false) => Anchor::None,
+        };
+
         let bytes = s.as_bytes();
         if bytes.is_empty() {
-            return Some(if anchored_start && anchored_end {
-                Self::Eq(b"")
-            } else {
-                Self::AlwaysTrue
+            // This is the pattern "^$", matching only empty strings.
+            return Some(match anchor {
+                Anchor::Exact => Self::Eq {
+                    needle: b"",
+                    ignore_ascii_case: false,
+                },
+                _ => Self::AlwaysTrue,
             });
         }
 
-        if case_insensitive && !bytes.iter().copied().all(is_ascii_case_fold_only) {
+        if ignore_ascii_case && !bytes.iter().copied().all(is_ascii_case_fold_only) {
             return None;
         }
 
-        match (case_insensitive, anchored_start, anchored_end) {
-            (false, true, true) => Some(Self::Eq(bytes)),
-            (false, true, false) => Some(Self::StartsWith(bytes)),
-            (false, false, true) => Some(Self::EndsWith(bytes)),
-            (false, false, false) if bytes.len() == 1 => Some(Self::Byte(bytes[0], bytes[0])),
-            (false, false, false) => Some(Self::Contains(Box::new(Finder::new(bytes)))),
-            (true, true, true) => Some(Self::IEqAscii(bytes)),
-            (true, true, false) => Some(Self::IStartsWithAscii(bytes)),
-            (true, false, true) => Some(Self::IEndsWithAscii(bytes)),
-            (true, false, false) if bytes.len() == 1 => Some(Self::Byte(
-                bytes[0].to_ascii_lowercase(),
-                bytes[0].to_ascii_uppercase(),
-            )),
-            (true, false, false) if bytes.len() <= 16 => Some(Self::IContainsAscii(bytes)),
-            (true, false, false) => None,
+        match anchor {
+            Anchor::Exact => Some(Self::Eq {
+                needle: bytes,
+                ignore_ascii_case,
+            }),
+            Anchor::Start => Some(Self::StartsWith {
+                needle: bytes,
+                ignore_ascii_case,
+            }),
+            Anchor::End => Some(Self::EndsWith {
+                needle: bytes,
+                ignore_ascii_case,
+            }),
+            Anchor::None => match (ignore_ascii_case, bytes) {
+                (false, &[b]) => Some(Self::Byte(b, b)),
+                (true, &[b]) => Some(Self::Byte(b.to_ascii_lowercase(), b.to_ascii_uppercase())),
+                (false, _) => Some(Self::Contains(Box::new(Finder::new(bytes)))),
+                (true, _) if bytes.len() <= 16 => Some(Self::IContainsAscii(bytes)),
+                (true, _) => None,
+            },
         }
     }
 
+    /// Tries to compile a pattern and flag into a [`Regex`] backed [`Matcher`].
     fn compile_regex(
         pattern: &str,
         flag: Option<&str>,
@@ -421,15 +468,32 @@ impl<'a> Matcher<'a> {
         let bytes = haystack.as_bytes();
         match self {
             Self::AlwaysTrue => true,
-            Self::Eq(n) => bytes == *n,
-            Self::IEqAscii(n) => bytes.eq_ignore_ascii_case(n),
-            Self::StartsWith(n) => bytes.starts_with(n),
-            Self::IStartsWithAscii(n) => {
-                bytes.len() >= n.len() && bytes[..n.len()].eq_ignore_ascii_case(n)
-            }
-            Self::EndsWith(n) => bytes.ends_with(n),
-            Self::IEndsWithAscii(n) => {
-                bytes.len() >= n.len() && bytes[bytes.len() - n.len()..].eq_ignore_ascii_case(n)
+            Self::Eq {
+                needle,
+                ignore_ascii_case: false,
+            } => bytes == *needle,
+            Self::Eq {
+                needle,
+                ignore_ascii_case: true,
+            } => bytes.eq_ignore_ascii_case(needle),
+            Self::StartsWith {
+                needle,
+                ignore_ascii_case: false,
+            } => bytes.starts_with(needle),
+            Self::StartsWith {
+                needle,
+                ignore_ascii_case: true,
+            } => bytes.len() >= needle.len() && bytes[..needle.len()].eq_ignore_ascii_case(needle),
+            Self::EndsWith {
+                needle,
+                ignore_ascii_case: false,
+            } => bytes.ends_with(needle),
+            Self::EndsWith {
+                needle,
+                ignore_ascii_case: true,
+            } => {
+                bytes.len() >= needle.len()
+                    && bytes[bytes.len() - needle.len()..].eq_ignore_ascii_case(needle)
             }
             Self::Byte(b1, b2) if b1 == b2 => memchr::memchr(*b1, bytes).is_some(),
             Self::Byte(b1, b2) => memchr::memchr2(*b1, *b2, bytes).is_some(),
@@ -447,14 +511,30 @@ impl<'a> Matcher<'a> {
             Self::AlwaysTrue => {
                 BooleanArray::new(BooleanBuffer::new_set(array.len()), array.logical_nulls())
             }
-            Self::Eq(n) => BooleanArray::from_unary(array, |s| s.as_bytes() == *n),
-            Self::IEqAscii(n) => {
-                BooleanArray::from_unary(array, |s| s.as_bytes().eq_ignore_ascii_case(n))
-            }
-            Self::StartsWith(n) => eval_affix(array, n, true, |a, b| a == b),
-            Self::IStartsWithAscii(n) => eval_affix(array, n, true, <[u8]>::eq_ignore_ascii_case),
-            Self::EndsWith(n) => eval_affix(array, n, false, |a, b| a == b),
-            Self::IEndsWithAscii(n) => eval_affix(array, n, false, <[u8]>::eq_ignore_ascii_case),
+            Self::Eq {
+                needle,
+                ignore_ascii_case: false,
+            } => BooleanArray::from_unary(array, |s| s.as_bytes() == *needle),
+            Self::Eq {
+                needle,
+                ignore_ascii_case: true,
+            } => BooleanArray::from_unary(array, |s| s.as_bytes().eq_ignore_ascii_case(needle)),
+            Self::StartsWith {
+                needle,
+                ignore_ascii_case: false,
+            } => eval_affix(array, needle, true, |a, b| a == b),
+            Self::StartsWith {
+                needle,
+                ignore_ascii_case: true,
+            } => eval_affix(array, needle, true, <[u8]>::eq_ignore_ascii_case),
+            Self::EndsWith {
+                needle,
+                ignore_ascii_case: false,
+            } => eval_affix(array, needle, false, |a, b| a == b),
+            Self::EndsWith {
+                needle,
+                ignore_ascii_case: true,
+            } => eval_affix(array, needle, false, <[u8]>::eq_ignore_ascii_case),
             Self::Byte(b1, b2) if b1 == b2 => {
                 BooleanArray::from_unary(array, |s| memchr::memchr(*b1, s.as_bytes()).is_some())
             }
