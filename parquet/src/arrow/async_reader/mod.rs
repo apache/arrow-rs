@@ -1403,16 +1403,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(target_pointer_width = "64")]
     async fn test_get_bytes_length_too_large_to_allocate() {
-        let path = format!(
-            "{}/alltypes_plain.parquet",
-            arrow::util::test_util::parquet_test_data()
-        );
-        let mut file = tokio::fs::File::open(path).await.unwrap();
+        let mut reader = std::io::Cursor::new(vec![7_u8; 100]);
 
-        // no system can allocate this much, so the reservation fails
-        let err = file.get_bytes(4..(1 << 60)).await.unwrap_err().to_string();
+        // more than a vector can hold, so this fails without asking the allocator
+        let range = 0..usize::MAX as u64;
+        let err = reader.get_bytes(range).await.unwrap_err().to_string();
         assert!(
             err.starts_with("Parquet error: failed to allocate"),
             "{err}"
