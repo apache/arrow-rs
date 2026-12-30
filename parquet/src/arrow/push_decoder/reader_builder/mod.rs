@@ -235,7 +235,7 @@ impl RowGroupReaderBuilder {
                     .iter()
                     .map(|predicate| predicate.projection().clone())
                     .collect(),
-                Self::compute_cache_projection_inner(
+                Self::compute_cache_projection(
                     filter,
                     &projection,
                     &metadata,
@@ -442,9 +442,17 @@ impl RowGroupReaderBuilder {
                     }));
                 }
 
-                // we have predicates to evaluate
-                let cache_projection =
-                    self.compute_cache_projection(row_group_info.row_group_idx, &filter);
+                let column_len = self
+                    .metadata
+                    .row_group(row_group_info.row_group_idx)
+                    .columns()
+                    .len();
+
+                let cache_projection = self
+                    .stages
+                    .cache_projection()
+                    .cloned()
+                    .unwrap_or_else(|| ProjectionMask::none(column_len));
 
                 let cache_info = CacheInfo::new(
                     cache_projection,
@@ -546,13 +554,16 @@ impl RowGroupReaderBuilder {
                     budget,
                 } = row_group_info;
 
-                let predicate = filter_info.current();
+                let projection = self
+                    .stages
+                    .fetch(Stage::Predicate(filter_info.index()))
+                    .projection;
 
                 let row_group = data_request.try_into_in_memory_row_group(
                     row_group_idx,
                     row_count,
                     &self.metadata,
-                    predicate.projection(),
+                    projection,
                     &mut self.buffers,
                 )?;
 
@@ -562,7 +573,7 @@ impl RowGroupReaderBuilder {
                     .with_batch_size(plan_builder.batch_size())
                     .with_cache_options(Some(&cache_options))
                     .with_parquet_metadata(&self.metadata)
-                    .build_array_reader(self.fields.as_deref(), predicate.projection())?;
+                    .build_array_reader(self.fields.as_deref(), projection)?;
 
                 // Auto resolution and loaded ranges are projection-specific, so restore the
                 // configured policy before preparing each predicate.
@@ -571,7 +582,7 @@ impl RowGroupReaderBuilder {
                 // Prepare selection execution for pages pruned during fetch.
                 plan_builder = prepare_selection_for_page_skipping(
                     plan_builder,
-                    predicate.projection(),
+                    projection,
                     self.row_group_offset_index(row_group_idx),
                     self.metadata.file_metadata().schema_descr().num_columns(),
                     row_count,
@@ -829,23 +840,7 @@ impl RowGroupReaderBuilder {
     ///
     /// Returns the columns that are used by the filters *and* then used in the
     /// final projection, excluding any nested columns.
-    fn compute_cache_projection(&self, row_group_idx: usize, filter: &RowFilter) -> ProjectionMask {
-        let meta = self.metadata.row_group(row_group_idx);
-        let cache_projection = Self::compute_cache_projection_inner(
-            filter,
-            &self.projection,
-            &self.metadata,
-            self.max_predicate_cache_size,
-        );
-        match cache_projection {
-            Some(projection) => projection,
-            None => ProjectionMask::none(meta.columns().len()),
-        }
-    }
-
-    /// An associated function, so that [`Self::new`] can call it before the
-    /// builder exists.
-    fn compute_cache_projection_inner(
+    fn compute_cache_projection(
         filter: &RowFilter,
         projection: &ProjectionMask,
         metadata: &ParquetMetaData,
