@@ -7,18 +7,19 @@
 
 use crate::like::StringArrayType;
 
-use arrow_array::builder::{
-    BooleanBufferBuilder, GenericStringBuilder, ListBuilder, StringViewBuilder,
-};
+use arrow_array::builder::{GenericStringBuilder, ListBuilder, StringViewBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::*;
-use arrow_buffer::{BooleanBuffer, NullBuffer};
-use arrow_data::ArrayDataBuilder;
+use arrow_buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
 use arrow_schema::{ArrowError, DataType, Field};
+use memchr::memmem::Finder;
 use regex::Regex;
+use regex_syntax::hir::{Hir, HirKind};
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fmt::Write as _;
+use std::hash::Hash;
 use std::sync::Arc;
 
 /// Return BooleanArray indicating which strings in an array match an array of
@@ -64,70 +65,82 @@ where
     &'a S2: StringArrayType<'a>,
     &'a S3: StringArrayType<'a>,
 {
-    if array.len() != regex_array.len() {
+    let len = array.len();
+    if len != regex_array.len() || flags_array.is_some_and(|flags| flags.len() != len) {
         return Err(ArrowError::ComputeError(
             "Cannot perform comparison operation on arrays of different length".to_string(),
         ));
     }
 
-    let nulls = NullBuffer::union(array.nulls(), regex_array.nulls());
-
-    let mut result = BooleanBufferBuilder::new(array.len());
-
-    let compile = |pattern: &str| {
-        Regex::new(pattern).map_err(|e| {
-            ArrowError::ComputeError(format!("Regular expression did not compile: {e:?}"))
-        })
-    };
-
-    if let Some(flags) = flags_array {
-        let mut patterns = HashMap::new();
-        for ((value, pattern), flag) in array.iter().zip(regex_array.iter()).zip(flags.iter()) {
-            result.append(match (value, pattern, flag) {
-                // Required for Postgres compatibility:
-                // SELECT 'foobarbequebaz' ~ ''; = true
-                (Some(_), Some(""), None) => true,
-                (Some(value), Some(pattern), flag) => {
-                    let re = match patterns.entry((pattern, flag)) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => entry.insert(match flag {
-                            Some(flag) => compile(&format!("(?{flag}){pattern}"))?,
-                            None => compile(pattern)?,
-                        }),
-                    };
-                    re.is_match(value)
-                }
-                _ => false,
-            });
-        }
-    } else {
-        let mut patterns = HashMap::new();
-        for (value, pattern) in array.iter().zip(regex_array.iter()) {
-            result.append(match (value, pattern) {
-                // Required for Postgres compatibility:
-                // SELECT 'foobarbequebaz' ~ ''; = true
-                (Some(_), Some("")) => true,
-                (Some(value), Some(pattern)) => {
-                    let re = match patterns.entry(pattern) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => entry.insert(compile(pattern)?),
-                    };
-                    re.is_match(value)
-                }
-                _ => false,
-            });
-        }
+    if len == 0 {
+        return Ok(BooleanArray::new(BooleanBuffer::new_unset(0), None));
     }
 
-    let data = unsafe {
-        ArrayDataBuilder::new(DataType::Boolean)
-            .len(array.len())
-            .buffers(vec![result.into()])
-            .nulls(nulls)
-            .build_unchecked()
+    let nulls = NullBuffer::union(array.nulls(), regex_array.nulls());
+    if nulls.as_ref().is_some_and(|n| n.null_count() == len) {
+        return Ok(BooleanArray::new_null(len));
+    }
+
+    // Treat an all-null flags array the same as no flags.
+    let flags_array = flags_array.filter(|flags| flags.null_count() < len);
+
+    let values = match flags_array {
+        None => eval_is_match(array, regex_array, nulls.as_ref(), |_| ())?,
+        Some(flags) if flags.null_count() == 0 => {
+            eval_is_match(array, regex_array, nulls.as_ref(), move |i| flags.value(i))?
+        }
+        Some(flags) => eval_is_match(array, regex_array, nulls.as_ref(), move |i| {
+            flags.is_valid(i).then(|| flags.value(i))
+        })?,
     };
 
-    Ok(BooleanArray::from(data))
+    Ok(BooleanArray::new(values, nulls))
+}
+
+#[inline(never)]
+fn eval_is_match<'a, S1, S2, F: FlagKey<'a>>(
+    array: &'a S1,
+    regex_array: &'a S2,
+    nulls: Option<&NullBuffer>,
+    mut flag_at: impl FnMut(usize) -> F,
+) -> Result<BooleanBuffer, ArrowError>
+where
+    &'a S1: StringArrayType<'a>,
+    &'a S2: StringArrayType<'a>,
+{
+    let len = array.len();
+    let mut cache = PatternCache::new();
+    let cache_ref = &mut cache;
+    match nulls {
+        None => try_collect_bool(len, move |i| {
+            cache_ref.is_match(regex_array.value(i), flag_at(i), array.value(i))
+        }),
+        Some(nulls) => try_collect_bool(len, move |i| {
+            if !nulls.is_valid(i) {
+                return Ok(false);
+            }
+            cache_ref.is_match(regex_array.value(i), flag_at(i), array.value(i))
+        }),
+    }
+}
+
+#[inline]
+fn try_collect_bool(
+    len: usize,
+    mut f: impl FnMut(usize) -> Result<bool, ArrowError>,
+) -> Result<BooleanBuffer, ArrowError> {
+    let mut words = Vec::with_capacity(len.div_ceil(64));
+    for base in (0..len).step_by(64) {
+        let count = (len - base).min(64);
+        let mut word = 0u64;
+        for bit in 0..count {
+            word |= (f(base + bit)? as u64) << bit;
+        }
+        words.push(word);
+    }
+    let mut buf = MutableBuffer::from(words);
+    buf.truncate(len.div_ceil(8));
+    Ok(BooleanBuffer::new(buf.into(), 0, len))
 }
 
 /// Return BooleanArray indicating which strings in an array match a single regular expression.
@@ -162,31 +175,378 @@ pub fn regexp_is_match_scalar<'a, S>(
 where
     &'a S: StringArrayType<'a>,
 {
-    let mut result = BooleanBufferBuilder::new(array.len());
+    let mut pattern_buf = String::new();
+    let matcher = Matcher::compile(regex, flag, &mut pattern_buf)?;
+    Ok(matcher.evaluate_array(array))
+}
 
-    let pattern = match flag {
-        Some(flag) => format!("(?{flag}){regex}"),
-        None => regex.to_string(),
-    };
+/// Cache key for the per-row regex flags in [`eval_is_match`].
+///
+/// Specialized per nullability of `flags_array` so the hot loop and
+/// [`PatternCache`] avoid unused tag bytes and flag comparisons:
+/// - `()` when no flags array is provided (or all flags are null),
+/// - `&'a str` when `flags_array` has no nulls,
+/// - `Option<&'a str>` when `flags_array` contains nulls.
+trait FlagKey<'a>: Copy + Eq + Hash {
+    fn as_flag(self) -> Option<&'a str>;
+}
 
-    if pattern.is_empty() {
-        result.append_n(array.len(), true);
-    } else {
-        let re = Regex::new(pattern.as_str()).map_err(|e| {
-            ArrowError::ComputeError(format!("Regular expression did not compile: {e:?}"))
-        })?;
-        for i in 0..array.len() {
-            let value = array.value(i);
-            result.append(re.is_match(value));
+impl<'a> FlagKey<'a> for () {
+    #[inline(always)]
+    fn as_flag(self) -> Option<&'a str> {
+        None
+    }
+}
+
+impl<'a> FlagKey<'a> for &'a str {
+    #[inline(always)]
+    fn as_flag(self) -> Option<&'a str> {
+        Some(self)
+    }
+}
+
+impl<'a> FlagKey<'a> for Option<&'a str> {
+    #[inline(always)]
+    fn as_flag(self) -> Option<&'a str> {
+        self
+    }
+}
+
+enum CacheState<'a, F> {
+    Empty,
+    Single(&'a str, F, Matcher<'a>),
+    Many(HashMap<(&'a str, F), Matcher<'a>>),
+}
+
+struct PatternCache<'a, F> {
+    state: CacheState<'a, F>,
+    pattern_buf: String,
+}
+
+impl<'a, F: FlagKey<'a>> PatternCache<'a, F> {
+    fn new() -> Self {
+        Self {
+            state: CacheState::Empty,
+            pattern_buf: String::new(),
         }
     }
 
-    let values = BooleanBuffer::from(result);
-    let nulls = array
-        .nulls()
-        .map(|n| n.inner().sliced())
-        .and_then(|b| NullBuffer::from_unsliced_buffer(b, array.len()));
-    Ok(BooleanArray::new(values, nulls))
+    #[inline(always)]
+    fn is_match(&mut self, pattern: &'a str, flag: F, haystack: &str) -> Result<bool, ArrowError> {
+        if let CacheState::Single(last_pat, last_flag, matcher) = &self.state
+            && *last_pat == pattern
+            && *last_flag == flag
+        {
+            return Ok(matcher.is_match(haystack));
+        }
+        self.is_match_slow(pattern, flag, haystack)
+    }
+
+    #[inline(never)]
+    fn is_match_slow(
+        &mut self,
+        pattern: &'a str,
+        flag: F,
+        haystack: &str,
+    ) -> Result<bool, ArrowError> {
+        match &mut self.state {
+            CacheState::Empty => {
+                let matcher = Matcher::compile(pattern, flag.as_flag(), &mut self.pattern_buf)?;
+                let matched = matcher.is_match(haystack);
+                self.state = CacheState::Single(pattern, flag, matcher);
+                Ok(matched)
+            }
+            CacheState::Single(..) => {
+                let matcher = Matcher::compile(pattern, flag.as_flag(), &mut self.pattern_buf)?;
+                let matched = matcher.is_match(haystack);
+                let CacheState::Single(prev_pat, prev_flag, prev_matcher) =
+                    std::mem::replace(&mut self.state, CacheState::Empty)
+                else {
+                    unreachable!()
+                };
+                self.state = CacheState::Many(HashMap::from([
+                    ((prev_pat, prev_flag), prev_matcher),
+                    ((pattern, flag), matcher),
+                ]));
+                Ok(matched)
+            }
+            CacheState::Many(map) => {
+                let matcher = match map.entry((pattern, flag)) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let matcher =
+                            Matcher::compile(pattern, flag.as_flag(), &mut self.pattern_buf)?;
+                        e.insert(matcher)
+                    }
+                };
+                Ok(matcher.is_match(haystack))
+            }
+        }
+    }
+}
+
+enum Matcher<'a> {
+    AlwaysTrue,
+    Eq(&'a [u8]),
+    IEqAscii(&'a [u8]),
+    StartsWith(&'a [u8]),
+    IStartsWithAscii(&'a [u8]),
+    EndsWith(&'a [u8]),
+    IEndsWithAscii(&'a [u8]),
+    Byte(u8, u8),
+    Contains(Box<Finder<'a>>),
+    IContainsAscii(&'a [u8]),
+    Regex(Regex),
+}
+
+impl<'a> Matcher<'a> {
+    fn compile(
+        pattern: &'a str,
+        flag: Option<&str>,
+        pattern_buf: &mut String,
+    ) -> Result<Self, ArrowError> {
+        if let Some(fast) = Self::try_fast(pattern, flag) {
+            return Ok(fast);
+        }
+        Self::compile_regex(pattern, flag, pattern_buf)
+    }
+
+    fn try_fast(pattern: &'a str, flag: Option<&str>) -> Option<Self> {
+        let case_insensitive = match flag {
+            None => false,
+            Some("i") => true,
+            Some(_) => return None,
+        };
+
+        // Unanchored leading/trailing `.*` can match 0 bytes, so it does not
+        // change `is_match`. Anchored `^.*` and `.*$` are excluded because `.`
+        // does not match `\n` by default.
+        let (anchored_start, s) = match pattern.strip_prefix('^') {
+            Some(s) => (true, s),
+            None => (false, pattern.strip_prefix(".*").unwrap_or(pattern)),
+        };
+        let (anchored_end, s) = match s.strip_suffix('$') {
+            Some(s) => (true, s),
+            None => (false, s.strip_suffix(".*").unwrap_or(s)),
+        };
+
+        // `#`, `&`, `-`, and `~` are only metacharacters inside character
+        // classes or `(?x)` mode, neither of which can occur here.
+        if s.bytes().any(|b| {
+            regex_syntax::is_meta_character(b as char) && !matches!(b, b'#' | b'&' | b'-' | b'~')
+        }) {
+            return None;
+        }
+
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Some(if anchored_start && anchored_end {
+                Self::Eq(b"")
+            } else {
+                Self::AlwaysTrue
+            });
+        }
+
+        if case_insensitive && !bytes.iter().copied().all(is_ascii_case_fold_only) {
+            return None;
+        }
+
+        match (case_insensitive, anchored_start, anchored_end) {
+            (false, true, true) => Some(Self::Eq(bytes)),
+            (false, true, false) => Some(Self::StartsWith(bytes)),
+            (false, false, true) => Some(Self::EndsWith(bytes)),
+            (false, false, false) if bytes.len() == 1 => Some(Self::Byte(bytes[0], bytes[0])),
+            (false, false, false) => Some(Self::Contains(Box::new(Finder::new(bytes)))),
+            (true, true, true) => Some(Self::IEqAscii(bytes)),
+            (true, true, false) => Some(Self::IStartsWithAscii(bytes)),
+            (true, false, true) => Some(Self::IEndsWithAscii(bytes)),
+            (true, false, false) if bytes.len() == 1 => Some(Self::Byte(
+                bytes[0].to_ascii_lowercase(),
+                bytes[0].to_ascii_uppercase(),
+            )),
+            (true, false, false) if bytes.len() <= 16 => Some(Self::IContainsAscii(bytes)),
+            (true, false, false) => None,
+        }
+    }
+
+    fn compile_regex(
+        pattern: &str,
+        flag: Option<&str>,
+        pattern_buf: &mut String,
+    ) -> Result<Self, ArrowError> {
+        let full = match flag {
+            Some(flag) => {
+                pattern_buf.clear();
+                pattern_buf.extend(["(?", flag, ")", pattern]);
+                pattern_buf.as_str()
+            }
+            None => pattern,
+        };
+
+        // Strip redundant unanchored leading/trailing `.*` (or other
+        // zero-or-more character classes) so `regex` can use literal
+        // prefilters instead of scanning from byte 0.
+        let mut compiled = full;
+        if (pattern.starts_with(".*") || pattern.ends_with(".*"))
+            && let Ok(hir) = regex_syntax::parse(full)
+            && hir.properties().is_utf8()
+        {
+            if is_zero_or_more_class(&hir) {
+                return Ok(Self::AlwaysTrue);
+            }
+            if let HirKind::Concat(mut subs) = hir.into_kind() {
+                let orig_len = subs.len();
+                while subs.last().is_some_and(is_zero_or_more_class) {
+                    subs.pop();
+                }
+                let start = subs.iter().take_while(|s| is_zero_or_more_class(s)).count();
+                if start == subs.len() {
+                    return Ok(Self::AlwaysTrue);
+                }
+                if start > 0 || subs.len() < orig_len {
+                    subs.drain(..start);
+                    pattern_buf.clear();
+                    let _ = write!(pattern_buf, "{}", Hir::concat(subs));
+                    compiled = pattern_buf.as_str();
+                }
+            }
+        }
+
+        Regex::new(compiled).map(Self::Regex).map_err(|e| {
+            ArrowError::ComputeError(format!("Regular expression did not compile: {e:?}"))
+        })
+    }
+
+    fn is_match(&self, haystack: &str) -> bool {
+        let bytes = haystack.as_bytes();
+        match self {
+            Self::AlwaysTrue => true,
+            Self::Eq(n) => bytes == *n,
+            Self::IEqAscii(n) => bytes.eq_ignore_ascii_case(n),
+            Self::StartsWith(n) => bytes.starts_with(n),
+            Self::IStartsWithAscii(n) => {
+                bytes.len() >= n.len() && bytes[..n.len()].eq_ignore_ascii_case(n)
+            }
+            Self::EndsWith(n) => bytes.ends_with(n),
+            Self::IEndsWithAscii(n) => {
+                bytes.len() >= n.len() && bytes[bytes.len() - n.len()..].eq_ignore_ascii_case(n)
+            }
+            Self::Byte(b1, b2) if b1 == b2 => memchr::memchr(*b1, bytes).is_some(),
+            Self::Byte(b1, b2) => memchr::memchr2(*b1, *b2, bytes).is_some(),
+            Self::Contains(finder) => finder.find(bytes).is_some(),
+            Self::IContainsAscii(n) => contains_ignore_ascii_case(bytes, n),
+            Self::Regex(re) => re.is_match(haystack),
+        }
+    }
+
+    fn evaluate_array<'b, S>(&self, array: &'b S) -> BooleanArray
+    where
+        &'b S: StringArrayType<'b>,
+    {
+        match self {
+            Self::AlwaysTrue => {
+                BooleanArray::new(BooleanBuffer::new_set(array.len()), array.logical_nulls())
+            }
+            Self::Eq(n) => BooleanArray::from_unary(array, |s| s.as_bytes() == *n),
+            Self::IEqAscii(n) => {
+                BooleanArray::from_unary(array, |s| s.as_bytes().eq_ignore_ascii_case(n))
+            }
+            Self::StartsWith(n) => eval_affix(array, n, true, |a, b| a == b),
+            Self::IStartsWithAscii(n) => eval_affix(array, n, true, <[u8]>::eq_ignore_ascii_case),
+            Self::EndsWith(n) => eval_affix(array, n, false, |a, b| a == b),
+            Self::IEndsWithAscii(n) => eval_affix(array, n, false, <[u8]>::eq_ignore_ascii_case),
+            Self::Byte(b1, b2) if b1 == b2 => {
+                BooleanArray::from_unary(array, |s| memchr::memchr(*b1, s.as_bytes()).is_some())
+            }
+            Self::Byte(b1, b2) => BooleanArray::from_unary(array, |s| {
+                memchr::memchr2(*b1, *b2, s.as_bytes()).is_some()
+            }),
+            Self::Contains(f) => {
+                BooleanArray::from_unary(array, |s| f.find(s.as_bytes()).is_some())
+            }
+            Self::IContainsAscii(n) => {
+                BooleanArray::from_unary(array, |s| contains_ignore_ascii_case(s.as_bytes(), n))
+            }
+            Self::Regex(re) => match array.nulls().filter(|n| n.null_count() > 0) {
+                Some(nulls) => BooleanArray::new(
+                    BooleanBuffer::collect_bool(array.len(), |i| {
+                        nulls.is_valid(i) && re.is_match(array.value(i))
+                    }),
+                    Some(nulls.clone()),
+                ),
+                None => BooleanArray::from_unary(array, |s| re.is_match(s)),
+            },
+        }
+    }
+}
+
+fn eval_affix<'a, S>(
+    array: &'a S,
+    needle: &[u8],
+    prefix: bool,
+    eq: impl Fn(&[u8], &[u8]) -> bool,
+) -> BooleanArray
+where
+    &'a S: StringArrayType<'a>,
+{
+    if let Some(view) = array.as_any().downcast_ref::<StringViewArray>() {
+        let values = if prefix {
+            BooleanBuffer::from_iter(view.prefix_bytes_iter(needle.len()).map(|s| eq(s, needle)))
+        } else {
+            BooleanBuffer::from_iter(view.suffix_bytes_iter(needle.len()).map(|s| eq(s, needle)))
+        };
+        BooleanArray::new(values, view.logical_nulls())
+    } else if prefix {
+        BooleanArray::from_unary(array, |s| {
+            let b = s.as_bytes();
+            b.len() >= needle.len() && eq(&b[..needle.len()], needle)
+        })
+    } else {
+        BooleanArray::from_unary(array, |s| {
+            let b = s.as_bytes();
+            b.len() >= needle.len() && eq(&b[b.len() - needle.len()..], needle)
+        })
+    }
+}
+
+/// Returns true if `b` is ASCII and its Unicode simple case fold contains only ASCII bytes.
+/// `k`/`K` (U+212A Kelvin sign) and `s`/`S` (U+017F long s) fold to non-ASCII codepoints.
+#[inline]
+fn is_ascii_case_fold_only(b: u8) -> bool {
+    b.is_ascii() && !matches!(b, b'k' | b'K' | b's' | b'S')
+}
+
+#[inline]
+fn is_zero_or_more_class(hir: &Hir) -> bool {
+    matches!(
+        hir.kind(),
+        HirKind::Repetition(r)
+            if r.min == 0 && r.max.is_none() && matches!(r.sub.kind(), HirKind::Class(_))
+    )
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if haystack.len() < n {
+        return false;
+    }
+    let (b0_lo, b0_hi) = (
+        needle[0].to_ascii_lowercase(),
+        needle[0].to_ascii_uppercase(),
+    );
+    let last_start = haystack.len() - n;
+    let mut pos = 0;
+    while pos <= last_start {
+        let Some(offset) = memchr::memchr2(b0_lo, b0_hi, &haystack[pos..=last_start]) else {
+            return false;
+        };
+        let start = pos + offset;
+        if haystack[start + 1..start + n].eq_ignore_ascii_case(&needle[1..]) {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
 }
 
 macro_rules! process_regexp_array_match {
