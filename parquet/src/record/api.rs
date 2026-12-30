@@ -7,7 +7,6 @@
 use std::fmt;
 
 use half::f16;
-use num_bigint::{BigInt, Sign};
 use num_traits::Float;
 
 use crate::basic::{ConvertedType, LogicalType, Type as PhysicalType};
@@ -872,9 +871,7 @@ impl fmt::Display for Field {
                     write!(f, "{value}")
                 }
             }
-            Field::Decimal(ref value) => {
-                write!(f, "{}", convert_decimal_to_string(value))
-            }
+            Field::Decimal(ref value) => fmt_decimal(value, f),
             Field::Str(ref value) => write!(f, "\"{value}\""),
             Field::Bytes(ref value) => write!(f, "{:?}", value.data()),
             Field::Date(value) => write!(f, "{}", convert_date_to_string(value)),
@@ -1003,36 +1000,399 @@ fn convert_time_micros_to_string(value: i64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{micros:06}")
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+const ZEROS: &str = "00000000000000000000000000000000";
+const TEN_POW_9: u64 = 1_000_000_000;
+const TEN_POW_18: u128 = 1_000_000_000_000_000_000;
+
+/// Writes the canonical ASCII decimal digits of `n` backwards ending at `pos` in `buf`,
+/// returning the starting index of the written digits.
+#[inline]
+fn write_u64_digits_backwards(mut n: u64, buf: &mut [u8], mut pos: usize) -> usize {
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+        return pos;
+    }
+    while n >= 10_000 {
+        let rem = (n % 10_000) as usize;
+        n /= 10_000;
+        let d1 = (rem / 100) * 2;
+        let d2 = (rem % 100) * 2;
+        pos -= 4;
+        buf[pos] = DEC_DIGITS_LUT[d1];
+        buf[pos + 1] = DEC_DIGITS_LUT[d1 + 1];
+        buf[pos + 2] = DEC_DIGITS_LUT[d2];
+        buf[pos + 3] = DEC_DIGITS_LUT[d2 + 1];
+    }
+    if n >= 100 {
+        let d = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n >= 10 {
+        let d = (n as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + n as u8;
+    }
+    pos
+}
+
+/// Writes exactly 9 zero-padded ASCII decimal digits for `chunk < 10^9` into `dst`.
+#[inline]
+fn write_9_digits(chunk: u32, dst: &mut [u8]) {
+    debug_assert!(chunk < TEN_POW_9 as u32);
+    debug_assert_eq!(dst.len(), 9);
+    let hi = (chunk / 100_000_000) as u8;
+    let lo = chunk % 100_000_000;
+    let a = (lo / 10_000) as usize;
+    let b = (lo % 10_000) as usize;
+    let a1 = (a / 100) * 2;
+    let a2 = (a % 100) * 2;
+    let b1 = (b / 100) * 2;
+    let b2 = (b % 100) * 2;
+    dst[0] = b'0' + hi;
+    dst[1] = DEC_DIGITS_LUT[a1];
+    dst[2] = DEC_DIGITS_LUT[a1 + 1];
+    dst[3] = DEC_DIGITS_LUT[a2];
+    dst[4] = DEC_DIGITS_LUT[a2 + 1];
+    dst[5] = DEC_DIGITS_LUT[b1];
+    dst[6] = DEC_DIGITS_LUT[b1 + 1];
+    dst[7] = DEC_DIGITS_LUT[b2];
+    dst[8] = DEC_DIGITS_LUT[b2 + 1];
+}
+
+/// Formats a `u128` magnitude (`<= 2^127`) into `buf`, returning the starting index.
+#[inline]
+fn format_u128_digits(mag: u128, buf: &mut [u8; 39]) -> usize {
+    if mag <= u64::MAX as u128 {
+        return write_u64_digits_backwards(mag as u64, buf, 39);
+    }
+    let q1 = mag / TEN_POW_18;
+    let r0 = (mag % TEN_POW_18) as u64;
+    write_9_digits((r0 % TEN_POW_9) as u32, &mut buf[30..39]);
+    write_9_digits((r0 / TEN_POW_9) as u32, &mut buf[21..30]);
+    if q1 <= u64::MAX as u128 {
+        return write_u64_digits_backwards(q1 as u64, buf, 21);
+    }
+    let q2 = (q1 / TEN_POW_18) as u64;
+    let r1 = (q1 % TEN_POW_18) as u64;
+    write_9_digits((r1 % TEN_POW_9) as u32, &mut buf[12..21]);
+    write_9_digits((r1 / TEN_POW_9) as u32, &mut buf[3..12]);
+    write_u64_digits_backwards(q2, buf, 3)
+}
+
+/// Converts non-empty big-endian two's-complement `bytes` into big-endian unsigned `u32`
+/// magnitude limbs. Returns `true` if the signed integer is strictly negative.
+#[inline]
+fn bytes_to_be_limbs_mag(bytes: &[u8], limbs: &mut [u32]) -> bool {
+    debug_assert!(!bytes.is_empty());
+    debug_assert_eq!(limbs.len(), bytes.len().div_ceil(4));
+    let is_negative = bytes[0] & 0x80 != 0;
+    let byte_xor = if is_negative { 0xFF } else { 0x00 };
+    let rem = bytes.len() % 4;
+    let mut limb_idx = if rem != 0 {
+        let mut w = 0u32;
+        for &b in &bytes[..rem] {
+            w = (w << 8) | u32::from(b ^ byte_xor);
+        }
+        limbs[0] = w;
+        1
+    } else {
+        0
+    };
+    let word_xor = if is_negative { u32::MAX } else { 0 };
+    for chunk in bytes[rem..].as_chunks::<4>().0 {
+        limbs[limb_idx] = u32::from_be_bytes(*chunk) ^ word_xor;
+        limb_idx += 1;
+    }
+    if is_negative {
+        let mut carry = 1u64;
+        for limb in limbs.iter_mut().rev() {
+            let sum = u64::from(*limb) + carry;
+            *limb = sum as u32;
+            carry = sum >> 32;
+            if carry == 0 {
+                break;
+            }
+        }
+        debug_assert_eq!(carry, 0);
+    }
+    is_negative
+}
+
+/// Divides big-endian unsigned `u32` limbs in-place by `10^9`, returning the remainder.
+#[inline]
+fn div_limbs_by_1e9(limbs: &mut [u32]) -> u32 {
+    let mut rem = 0u64;
+    for limb in limbs.iter_mut() {
+        let cur = (rem << 32) | u64::from(*limb);
+        *limb = (cur / TEN_POW_9) as u32;
+        rem = cur % TEN_POW_9;
+    }
+    rem as u32
+}
+
+#[inline]
+fn with_decimal_digits<R>(decimal: &Decimal, sink: impl FnOnce(bool, &[u8], usize) -> R) -> R {
+    assert!(decimal.scale() >= 0 && decimal.precision() >= decimal.scale());
+    let scale = decimal.scale() as usize;
+
+    let mut bytes = match decimal {
+        Decimal::Int32 { value, .. } => {
+            let val = i64::from(i32::from_be_bytes(*value));
+            let mut buf = [0u8; 20];
+            let start = write_u64_digits_backwards(val.unsigned_abs(), &mut buf, 20);
+            return sink(val < 0, &buf[start..], scale);
+        }
+        Decimal::Int64 { value, .. } => {
+            let val = i64::from_be_bytes(*value);
+            let mut buf = [0u8; 20];
+            let start = write_u64_digits_backwards(val.unsigned_abs(), &mut buf, 20);
+            return sink(val < 0, &buf[start..], scale);
+        }
+        Decimal::Bytes { value, .. } => value.data(),
+    };
+
+    if bytes.is_empty() {
+        return sink(false, b"0", scale);
+    }
+
+    // Strip redundant leading sign-extension bytes on wide slices so small values
+    // stored in wide fixed-length byte arrays hit the narrow integer fast paths.
+    if bytes.len() > 16 {
+        while bytes.len() > 1
+            && ((bytes[0] == 0x00 && bytes[1] & 0x80 == 0)
+                || (bytes[0] == 0xFF && bytes[1] & 0x80 != 0))
+        {
+            bytes = &bytes[1..];
+        }
+    }
+
+    if bytes.len() <= 8 {
+        let sign_byte = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+        let mut raw = [sign_byte; 8];
+        raw[8 - bytes.len()..].copy_from_slice(bytes);
+        let val = i64::from_be_bytes(raw);
+        let mut buf = [0u8; 20];
+        let start = write_u64_digits_backwards(val.unsigned_abs(), &mut buf, 20);
+        return sink(val < 0, &buf[start..], scale);
+    }
+
+    if bytes.len() <= 16 {
+        let sign_byte = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+        let mut raw = [sign_byte; 16];
+        raw[16 - bytes.len()..].copy_from_slice(bytes);
+        let val = i128::from_be_bytes(raw);
+        let mut buf = [0u8; 39];
+        let start = format_u128_digits(val.unsigned_abs(), &mut buf);
+        return sink(val < 0, &buf[start..], scale);
+    }
+
+    if bytes.len() <= 32 {
+        let num_limbs = bytes.len().div_ceil(4);
+        let mut limbs = [0u32; 8];
+        let active = &mut limbs[..num_limbs];
+        let is_negative = bytes_to_be_limbs_mag(bytes, active);
+        let mut top = 0;
+        while top < active.len() && active[top] == 0 {
+            top += 1;
+        }
+        if top == active.len() {
+            return sink(false, b"0", scale);
+        }
+        let mut buf = [0u8; 81];
+        let mut pos = buf.len();
+        loop {
+            let rem = div_limbs_by_1e9(&mut active[top..]);
+            while top < active.len() && active[top] == 0 {
+                top += 1;
+            }
+            if top == active.len() {
+                pos = write_u64_digits_backwards(u64::from(rem), &mut buf, pos);
+                break;
+            }
+            pos -= 9;
+            write_9_digits(rem, &mut buf[pos..pos + 9]);
+        }
+        return sink(is_negative, &buf[pos..], scale);
+    }
+
+    let num_limbs = bytes.len().div_ceil(4);
+    let mut limbs = vec![0u32; num_limbs];
+    let is_negative = bytes_to_be_limbs_mag(bytes, &mut limbs);
+    let mut top = 0;
+    while top < limbs.len() && limbs[top] == 0 {
+        top += 1;
+    }
+    if top == limbs.len() {
+        return sink(false, b"0", scale);
+    }
+    let mut chunks = Vec::with_capacity(bytes.len() / 3 + 2);
+    while top < limbs.len() {
+        let rem = div_limbs_by_1e9(&mut limbs[top..]);
+        chunks.push(rem);
+        while top < limbs.len() && limbs[top] == 0 {
+            top += 1;
+        }
+    }
+    let mut top_buf = [0u8; 20];
+    let top_start =
+        write_u64_digits_backwards(u64::from(*chunks.last().unwrap()), &mut top_buf, 20);
+    let top_digits = &top_buf[top_start..];
+    let total_digits = top_digits.len() + (chunks.len() - 1) * 9;
+    let mut digits = vec![0u8; total_digits];
+    digits[..top_digits.len()].copy_from_slice(top_digits);
+    let mut offset = top_digits.len();
+    for &chunk in chunks[..chunks.len() - 1].iter().rev() {
+        write_9_digits(chunk, &mut digits[offset..offset + 9]);
+        offset += 9;
+    }
+    sink(is_negative, &digits, scale)
+}
+
+#[cfg(any(feature = "json", test))]
+#[inline]
+fn push_zeros(out: &mut String, mut count: usize) {
+    while count >= ZEROS.len() {
+        out.push_str(ZEROS);
+        count -= ZEROS.len();
+    }
+    if count > 0 {
+        out.push_str(&ZEROS[..count]);
+    }
+}
+
+#[inline]
+fn write_zeros(f: &mut fmt::Formatter<'_>, mut count: usize) -> fmt::Result {
+    while count >= ZEROS.len() {
+        f.write_str(ZEROS)?;
+        count -= ZEROS.len();
+    }
+    if count > 0 {
+        f.write_str(&ZEROS[..count])?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "json", test))]
+#[inline]
+fn assemble_decimal_string(is_negative: bool, digits: &[u8], scale: usize) -> String {
+    let digits_str = std::str::from_utf8(digits).expect("decimal digits are ASCII");
+    let neg_len = usize::from(is_negative);
+    if digits.len() <= scale {
+        let cap = neg_len + 2 + scale;
+        let mut out = String::with_capacity(cap);
+        if is_negative {
+            out.push('-');
+        }
+        out.push_str("0.");
+        push_zeros(&mut out, scale - digits.len());
+        out.push_str(digits_str);
+        debug_assert_eq!(out.len(), cap);
+        out
+    } else {
+        let split = digits.len() - scale;
+        let cap = neg_len + digits.len() + 1;
+        let mut out = String::with_capacity(cap);
+        if is_negative {
+            out.push('-');
+        }
+        out.push_str(&digits_str[..split]);
+        out.push('.');
+        out.push_str(&digits_str[split..]);
+        debug_assert_eq!(out.len(), cap);
+        out
+    }
+}
+
+#[inline]
+fn write_decimal_formatted(
+    is_negative: bool,
+    digits: &[u8],
+    scale: usize,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    let neg_len = usize::from(is_negative);
+    let total_len = if digits.len() <= scale {
+        neg_len + 2 + scale
+    } else {
+        neg_len + digits.len() + 1
+    };
+
+    if total_len <= 128 {
+        let mut stack = [0u8; 128];
+        let mut idx = 0;
+        if is_negative {
+            stack[idx] = b'-';
+            idx += 1;
+        }
+        if digits.len() <= scale {
+            stack[idx] = b'0';
+            stack[idx + 1] = b'.';
+            idx += 2;
+            let zeros = scale - digits.len();
+            stack[idx..idx + zeros].fill(b'0');
+            idx += zeros;
+            stack[idx..idx + digits.len()].copy_from_slice(digits);
+            idx += digits.len();
+        } else {
+            let split = digits.len() - scale;
+            stack[idx..idx + split].copy_from_slice(&digits[..split]);
+            idx += split;
+            stack[idx] = b'.';
+            idx += 1;
+            stack[idx..idx + scale].copy_from_slice(&digits[split..]);
+            idx += scale;
+        }
+        debug_assert_eq!(idx, total_len);
+        let s = std::str::from_utf8(&stack[..total_len]).expect("decimal output is ASCII");
+        return f.write_str(s);
+    }
+
+    let digits_str = std::str::from_utf8(digits).expect("decimal digits are ASCII");
+    if is_negative {
+        f.write_str("-")?;
+    }
+    if digits.len() <= scale {
+        f.write_str("0.")?;
+        write_zeros(f, scale - digits.len())?;
+        f.write_str(digits_str)
+    } else {
+        let split = digits.len() - scale;
+        f.write_str(&digits_str[..split])?;
+        f.write_str(".")?;
+        f.write_str(&digits_str[split..])
+    }
+}
+
+/// Helper method to format Parquet decimal directly into a `fmt::Formatter`.
+#[inline]
+fn fmt_decimal(decimal: &Decimal, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    with_decimal_digits(decimal, |is_negative, digits, scale| {
+        write_decimal_formatted(is_negative, digits, scale, f)
+    })
+}
+
 /// Helper method to convert Parquet decimal into a string.
 /// We assert that `scale >= 0` and `precision >= scale`, which is enforced when
 /// constructing a Parquet schema.
+#[cfg(any(feature = "json", test))]
 #[inline]
 fn convert_decimal_to_string(decimal: &Decimal) -> String {
-    assert!(decimal.scale() >= 0 && decimal.precision() >= decimal.scale());
-
-    // Specify as signed bytes to resolve sign as part of conversion.
-    let num = BigInt::from_signed_bytes_be(decimal.data());
-
-    // Offset of the first digit in a string.
-    let negative = i32::from(num.sign() == Sign::Minus);
-    let mut num_str = num.to_string();
-    let mut point = num_str.len() as i32 - decimal.scale() - negative;
-
-    // Convert to string form without scientific notation.
-    if point <= 0 {
-        // Zeros need to be prepended to the unscaled value.
-        while point < 0 {
-            num_str.insert(negative as usize, '0');
-            point += 1;
-        }
-        num_str.insert_str(negative as usize, "0.");
-    } else {
-        // No zeroes need to be prepended to the unscaled value, simply insert decimal
-        // point.
-        num_str.insert((point + negative) as usize, '.');
-    }
-
-    num_str
+    with_decimal_digits(decimal, assemble_decimal_string)
 }
 
 #[cfg(test)]
@@ -1044,6 +1404,7 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{TimeZone, Utc};
+    use num_bigint::{BigInt, Sign};
 
     use crate::schema::types::{ColumnDescriptor, ColumnPath, PrimitiveTypeBuilder};
 
@@ -1485,6 +1846,241 @@ mod tests {
         check_decimal(vec![48, 57], 5, 5, "0.12345");
         check_decimal(vec![207, 199], 5, 5, "-0.12345");
         check_decimal(vec![45], 5, 5, "0.00045");
+    }
+
+    #[test]
+    fn test_convert_decimal_to_string_bigint_parity_exhaustive() {
+        fn reference_bigint(decimal: &Decimal) -> String {
+            assert!(decimal.scale() >= 0 && decimal.precision() >= decimal.scale());
+            let num = BigInt::from_signed_bytes_be(decimal.data());
+            let negative = i32::from(num.sign() == Sign::Minus);
+            let mut num_str = num.to_string();
+            let mut point = num_str.len() as i32 - decimal.scale() - negative;
+            if point <= 0 {
+                while point < 0 {
+                    num_str.insert(negative as usize, '0');
+                    point += 1;
+                }
+                num_str.insert_str(negative as usize, "0.");
+            } else {
+                num_str.insert((point + negative) as usize, '.');
+            }
+            num_str
+        }
+
+        fn assert_all_paths_match(decimal: &Decimal) {
+            let expected = reference_bigint(decimal);
+            let actual = convert_decimal_to_string(decimal);
+            assert_eq!(
+                actual,
+                expected,
+                "convert_decimal_to_string mismatch for bytes={:?} p={} s={}",
+                decimal.data(),
+                decimal.precision(),
+                decimal.scale()
+            );
+            let field = Field::Decimal(decimal.clone());
+            assert_eq!(format!("{field}"), expected, "Field::Display mismatch");
+            assert_eq!(
+                field.to_json_value(),
+                Value::String(expected),
+                "Field::to_json_value mismatch"
+            );
+        }
+
+        let mut checked = 0usize;
+
+        // 1. Empty slice across scales (including scale = 0 and scale > 128).
+        for scale in [0, 1, 2, 5, 18, 38, 130] {
+            let d = Decimal::from_bytes(ByteArray::from(vec![]), scale.max(10), scale);
+            assert_all_paths_match(&d);
+            checked += 1;
+        }
+
+        // 2. Int32 and Int64 boundary values across scales.
+        for v in [
+            0,
+            1,
+            -1,
+            9,
+            -9,
+            10,
+            -10,
+            99,
+            -99,
+            100,
+            -100,
+            9999,
+            -9999,
+            10_000,
+            -10_000,
+            i32::MAX,
+            i32::MIN,
+            i32::MIN + 1,
+        ] {
+            for scale in [0, 1, 2, 4, 9, 10, 15, 130] {
+                let d = Decimal::from_i32(v, scale.max(10), scale);
+                assert_all_paths_match(&d);
+                checked += 1;
+            }
+        }
+        for v in [
+            0i64,
+            1,
+            -1,
+            9_999_999_999,
+            -9_999_999_999,
+            1_000_000_000_000_000_000,
+            -1_000_000_000_000_000_000,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+        ] {
+            for scale in [0, 1, 2, 9, 18, 19, 25, 135] {
+                let d = Decimal::from_i64(v, scale.max(19), scale);
+                assert_all_paths_match(&d);
+                checked += 1;
+            }
+        }
+
+        // 3. Exhaustive 1-byte values (all 256 patterns) across key scales.
+        for b in 0u8..=255 {
+            for scale in [0, 1, 2, 3, 5] {
+                let d = Decimal::from_bytes(ByteArray::from(vec![b]), 5, scale);
+                assert_all_paths_match(&d);
+                checked += 1;
+            }
+        }
+
+        // 4. All boundary byte patterns across widths 1..=48 (including 0x00, 0x7F, 0x80, 0xFF,
+        //    signed minimum [0x80, 0x00..], signed max [0x7F, 0xFF..], sign-extended small values).
+        for len in 1usize..=48 {
+            let mut patterns: Vec<Vec<u8>> = vec![
+                vec![0x00; len],
+                vec![0xFF; len],
+                vec![0x7F; len],
+                vec![0x80; len],
+            ];
+            let mut min_neg = vec![0x00; len];
+            min_neg[0] = 0x80;
+            patterns.push(min_neg);
+
+            let mut min_neg_plus1 = vec![0x00; len];
+            min_neg_plus1[0] = 0x80;
+            min_neg_plus1[len - 1] = 0x01;
+            patterns.push(min_neg_plus1);
+
+            let mut max_pos = vec![0xFF; len];
+            max_pos[0] = 0x7F;
+            patterns.push(max_pos);
+
+            let mut pos_one = vec![0x00; len];
+            pos_one[len - 1] = 0x01;
+            patterns.push(pos_one);
+
+            let mut neg_two = vec![0xFF; len];
+            neg_two[len - 1] = 0xFE;
+            patterns.push(neg_two);
+
+            if len >= 2 {
+                let mut pos_128 = vec![0x00; len];
+                pos_128[len - 1] = 0x80;
+                patterns.push(pos_128);
+
+                let mut neg_129 = vec![0xFF; len];
+                neg_129[len - 1] = 0x7F;
+                patterns.push(neg_129);
+            }
+
+            let max_digits = (len * 3) as i32;
+            for pat in patterns {
+                for scale in [0, 1, 9, 18, max_digits / 2, max_digits, max_digits + 8] {
+                    let precision = max_digits.max(scale);
+                    let d = Decimal::from_bytes(ByteArray::from(pat.clone()), precision, scale);
+                    assert_all_paths_match(&d);
+                    checked += 1;
+                }
+            }
+        }
+
+        // 5. Deterministic SplitMix64 fuzz across 10,000+ cases spanning widths 0..=48,
+        //    covering scale = 0, scale = precision, scale >> digits, and >128-char outputs.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for i in 0..8_000usize {
+            let len = i % 49; // 0..=48
+            let mut bytes = Vec::with_capacity(len);
+            // Bias some cases toward leading 0x00 / 0xFF sign-extension runs.
+            let prefix_mode = next_u64() % 6;
+            let prefix_len = if len > 1 && prefix_mode < 2 {
+                (next_u64() as usize) % len
+            } else {
+                0
+            };
+            let prefix_byte = if prefix_mode == 0 { 0x00 } else { 0xFF };
+            bytes.resize(prefix_len, prefix_byte);
+            while bytes.len() < len {
+                let r = next_u64();
+                for shift in (0..64).step_by(8) {
+                    if bytes.len() == len {
+                        break;
+                    }
+                    bytes.push(((r >> shift) & 0xFF) as u8);
+                }
+            }
+
+            let approx_digits = (len * 3).max(1) as i32;
+            let scale = match i % 7 {
+                0 => 0,
+                1 => 1,
+                2 => approx_digits / 2,
+                3 => approx_digits,
+                4 => approx_digits + 20,
+                5 => (next_u64() % (approx_digits as u64 + 16)) as i32,
+                _ => 140, // exercises > 128-byte Display streaming path
+            };
+            let precision = scale.max(approx_digits);
+            let d = Decimal::from_bytes(ByteArray::from(bytes), precision, scale);
+            assert_all_paths_match(&d);
+            checked += 1;
+        }
+
+        // 6. Explicit i128 power-of-10^18 boundary checks (near u64::MAX and 10^18 / 10^36).
+        for v in [
+            u64::MAX as i128,
+            -(u64::MAX as i128),
+            (u64::MAX as i128) + 1,
+            -((u64::MAX as i128) + 1),
+            1_000_000_000_000_000_000i128,
+            -1_000_000_000_000_000_000i128,
+            1_000_000_000_000_000_000i128 * 1_000_000_000_000_000_000i128,
+            -1_000_000_000_000_000_000i128 * 1_000_000_000_000_000_000i128,
+            i128::MAX,
+            i128::MIN,
+            i128::MIN + 1,
+        ] {
+            for scale in [0, 1, 18, 19, 36, 38, 39, 50] {
+                let d = Decimal::from_bytes(
+                    ByteArray::from(v.to_be_bytes().to_vec()),
+                    scale.max(39),
+                    scale,
+                );
+                assert_all_paths_match(&d);
+                checked += 1;
+            }
+        }
+
+        assert!(
+            checked >= 12_000,
+            "expected >= 12,000 parity checks, ran {checked}"
+        );
     }
 
     #[test]
