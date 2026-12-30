@@ -29,7 +29,10 @@ impl DeltaByteArrayDecoder {
         assert_eq!(prefix.get(&mut prefix_lengths)?, num_prefix);
 
         let mut suffix = DeltaBitPackDecoder::<Int32Type>::new();
-        suffix.set_data(data.slice(prefix.get_offset()..), 0)?;
+        suffix.set_data(
+            crate::encodings::decoding::slice_after_delta_block(&data, prefix.get_offset())?,
+            0,
+        )?;
 
         let num_suffix = suffix.values_left();
         let mut suffix_lengths = vec![0; num_suffix];
