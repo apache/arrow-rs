@@ -4,11 +4,14 @@
 
 use std::{hint::black_box, sync::Arc};
 
+use arrow_array::{ArrayRef, Float64Array, RecordBatch};
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use parquet::basic::Encoding;
+use parquet::arrow::ArrowWriter;
+use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{DataType, DoubleType, FloatType};
 use parquet::decoding::{Decoder, get_decoder};
 use parquet::encoding::{Encoder, get_encoder};
+use parquet::file::properties::WriterProperties;
 use parquet::schema::types::{ColumnDescPtr, ColumnDescriptor, ColumnPath, Type};
 
 /// 128 ALP vectors: 1 MiB of raw f64 values or 512 KiB of raw f32 values.
@@ -224,7 +227,51 @@ fn bench_type<T: DataType>(
     }
 }
 
+fn write_alp_batch(batch: &RecordBatch, props: &WriterProperties) -> i64 {
+    let mut writer =
+        ArrowWriter::try_new(std::io::sink(), batch.schema(), Some(props.clone())).unwrap();
+    writer.write(batch).unwrap();
+    writer
+        .close()
+        .unwrap()
+        .row_group(0)
+        .column(0)
+        .compressed_size()
+}
+
+fn bench_page_sequences(c: &mut Criterion) {
+    let unsorted: Vec<f64> = (0..220_000).map(|i| (i % 11) as f64 / 100.0).collect();
+    let mut sorted = unsorted.clone();
+    sorted.sort_by(f64::total_cmp);
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_encoding(Encoding::ALP)
+        .build();
+
+    let mut group = c.benchmark_group("alp/arrow_writer_pages");
+    for (name, values) in [
+        ("unsorted", unsorted),
+        ("sorted", sorted),
+        ("high_precision", high_precision_f64()),
+    ] {
+        let array: ArrayRef = Arc::new(Float64Array::from(values));
+        let batch = RecordBatch::try_from_iter([("value", array)]).unwrap();
+        group.throughput(Throughput::Elements(batch.num_rows() as u64));
+        println!(
+            "{name} ALP column bytes: {}",
+            write_alp_batch(&batch, &props)
+        );
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(write_alp_batch(black_box(&batch), &props)));
+        });
+    }
+    group.finish();
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
+    bench_page_sequences(c);
     let f32_fixtures = [
         Fixture {
             name: "decimal_with_exceptions",
