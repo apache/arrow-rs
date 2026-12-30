@@ -599,7 +599,8 @@ impl IpcWriteOptions {
     /// By default the data buffers of a view array are written in full, so writing a
     /// slice of a large array writes the data of every row. With this option, the used
     /// byte ranges are written as one data buffer and the views are rewritten to point
-    /// into it. Without compression the ranges are written as zero-copy slices of the
+    /// into it. A data buffer holds at most `i32::MAX` bytes, because view offsets are signed
+    /// 32-bit integers in the Arrow format, so more used bytes are written as several buffers. Without compression the ranges are written as zero-copy slices of the
     /// source buffers; with compression they are streamed into the codec. This avoids
     /// calling `gc()` before writing, which copies the bytes into new buffers first.
     ///
@@ -2489,10 +2490,10 @@ fn write_array_data(
             )?;
         }
     } else if matches!(data_type, DataType::BinaryView | DataType::Utf8View) {
-        if compact_view_buffers(array_data, write_options) {
-            // Write the used bytes of the data buffers as one data buffer, made of
+        if write_options.compact_view_buffers {
+            // Write the used bytes of the data buffers as new data buffers, made of
             // zero-copy slices of the source buffers (see `IpcWriteOptions::with_compact_view_buffers`).
-            let (views, segments, total) = compact_view_segments(array_data);
+            let (views, data_buffers) = compact_view_segments(array_data, i32::MAX as usize);
             offset = encode_sink_buffer(
                 views,
                 meta,
@@ -2505,29 +2506,35 @@ fn write_array_data(
 
             // The spec documents the counts only includes the variadic buffers, not the view/null buffers.
             // https://arrow.apache.org/docs/format/Columnar.html#variadic-buffers
-            meta.variadic_buffer_counts.push(1);
-            let len = match compression_codec {
-                Some(codec) => {
-                    let mut scratch = Vec::new();
-                    let len = codec.compress_segments_to_vec(&segments, total, &mut scratch)?;
-                    sink.write(
-                        pad_to_alignment(write_options.alignment, len),
-                        EncodedBuffer::Compressed(scratch),
-                    );
-                    len
-                }
-                None => {
-                    let pad = pad_to_alignment(write_options.alignment, total);
-                    let last = segments.len().saturating_sub(1);
-                    for (i, segment) in segments.into_iter().enumerate() {
-                        let pad = if i == last { pad } else { 0 };
-                        sink.write(pad, EncodedBuffer::Segment(segment, pad));
+            meta.variadic_buffer_counts.push(data_buffers.len() as i64);
+            for SegmentedBuffer {
+                segments,
+                len: total,
+            } in data_buffers
+            {
+                let len = match compression_codec {
+                    Some(codec) => {
+                        let mut scratch = Vec::new();
+                        let len = codec.compress_segments_to_vec(&segments, total, &mut scratch)?;
+                        sink.write(
+                            pad_to_alignment(write_options.alignment, len),
+                            EncodedBuffer::Compressed(scratch),
+                        );
+                        len
                     }
-                    total
-                }
-            };
-            meta.buffers.push(crate::Buffer::new(offset, len as i64));
-            offset += (len + pad_to_alignment(write_options.alignment, len)) as i64;
+                    None => {
+                        let pad = pad_to_alignment(write_options.alignment, total);
+                        let last = segments.len().saturating_sub(1);
+                        for (i, segment) in segments.into_iter().enumerate() {
+                            let pad = if i == last { pad } else { 0 };
+                            sink.write(pad, EncodedBuffer::Segment(segment, pad));
+                        }
+                        total
+                    }
+                };
+                meta.buffers.push(crate::Buffer::new(offset, len as i64));
+                offset += (len + pad_to_alignment(write_options.alignment, len)) as i64;
+            }
         } else {
             // Slicing the views buffer is safe and easy,
             // but pruning unneeded data buffers is much more nuanced since it's complicated to prove that no views reference the pruned buffers
@@ -2895,33 +2902,6 @@ fn pad_to_alignment(alignment: u8, len: usize) -> usize {
     ((len + a) & !a) - len
 }
 
-/// Whether [`write_array_data`] writes the view array `array_data` with only the bytes
-/// its views use. The compacted data buffer is addressed by `u32` offsets, so arrays whose
-/// distinct data buffers hold more than `u32::MAX` bytes are written as they are.
-fn compact_view_buffers(array_data: &ArrayData, write_options: &IpcWriteOptions) -> bool {
-    if !write_options.compact_view_buffers {
-        return false;
-    }
-    let buffers = &array_data.buffers()[1..];
-    let total = buffers
-        .iter()
-        .fold(0_usize, |n, b| n.saturating_add(b.len()));
-    if u32::try_from(total).is_ok() {
-        return true;
-    }
-    // Concatenation can list the same allocation many times. Count it once,
-    // just as compact_view_segments will when merging its referenced ranges.
-    let canonical = canonical_view_buffer_indices(buffers);
-    let unique = buffers.iter().enumerate().fold(0_usize, |n, (i, b)| {
-        if canonical[i] as usize == i {
-            n.saturating_add(b.len())
-        } else {
-            n
-        }
-    });
-    u32::try_from(unique).is_ok()
-}
-
 /// Map repeated entries of the same byte region to their first buffer index.
 fn canonical_view_buffer_indices(buffers: &[Buffer]) -> Vec<u32> {
     let mut first = HashMap::with_capacity(buffers.len());
@@ -2932,14 +2912,38 @@ fn canonical_view_buffer_indices(buffers: &[Buffer]) -> Vec<u32> {
         .collect()
 }
 
-/// Returns the views of the view array `array_data` rewritten to point into a single
-/// data buffer, that buffer as zero-copy slices of the source data buffers, and its
-/// length. Overlapping and adjacent ranges of a source buffer are written once, so views
-/// that share bytes still share them.
+/// A data buffer that is written as several pieces.
+#[derive(Default)]
+struct SegmentedBuffer {
+    /// The pieces, in order
+    segments: Vec<Buffer>,
+    /// The sum of the lengths of `segments`
+    len: usize,
+}
+
+/// Returns the views of the view array `array_data` rewritten to point into new data
+/// buffers, and those buffers as zero-copy slices of the source data buffers. Overlapping
+/// and adjacent ranges of a source buffer are written once, so views that share bytes still
+/// share them.
+///
+/// A new data buffer holds at most `max_buffer_size` bytes, unless a single value is longer.
+/// If a range of overlapping views does not fit, it continues in the next buffer, which
+/// repeats the bytes that the views on both sides share.
 ///
 /// Null rows get an empty view. Their views can point to bytes that no valid row uses, and
 /// readers validate the views of null rows too.
-fn compact_view_segments(array_data: &ArrayData) -> (Buffer, Vec<Buffer>, usize) {
+fn compact_view_segments(
+    array_data: &ArrayData,
+    max_buffer_size: usize,
+) -> (Buffer, Vec<SegmentedBuffer>) {
+    /// The source range being merged, and its position in the last output buffer
+    struct Range {
+        buffer_index: u32,
+        start: usize,
+        end: usize,
+        output_offset: usize,
+    }
+
     let data_buffers = &array_data.buffers()[1..];
     let canonical = canonical_view_buffer_indices(data_buffers);
     let views: &[u128] = &array_data.buffers()[0].typed_data::<u128>()
@@ -2972,40 +2976,62 @@ fn compact_view_segments(array_data: &ArrayData) -> (Buffer, Vec<Buffer>, usize)
             }
         }
     }
-    let mut segments = Vec::new();
-    let mut total = 0;
-    // The source range being merged: buffer index, start, end, and its offset in the output
-    let mut range: Option<(u32, u32, u32, usize)> = None;
+
+    let mut output: Vec<SegmentedBuffer> = Vec::new();
+    let push_range = |output: &mut Vec<SegmentedBuffer>, range: Range| {
+        let len = range.end - range.start;
+        let buffer = output.last_mut().expect("a range has an output buffer");
+        buffer
+            .segments
+            .push(data_buffers[range.buffer_index as usize].slice_with_length(range.start, len));
+        buffer.len += len;
+    };
+    let mut current: Option<Range> = None;
     for &(buffer_index, start, length, row) in &refs {
-        let end = start + length;
-        range = match range {
-            Some((b, s, e, out)) if b == buffer_index && start <= e => {
-                Some((b, s, e.max(end), out))
+        let start = start as usize;
+        let end = start + length as usize;
+        let range = match current.take() {
+            Some(range)
+                if range.buffer_index == buffer_index
+                    && start <= range.end
+                    && range.output_offset + range.end.max(end) - range.start
+                        <= max_buffer_size =>
+            {
+                Range {
+                    end: range.end.max(end),
+                    ..range
+                }
             }
             previous => {
-                if let Some((b, s, e, _)) = previous {
-                    segments.push(
-                        data_buffers[b as usize].slice_with_length(s as usize, (e - s) as usize),
-                    );
-                    total += (e - s) as usize;
+                if let Some(previous) = previous {
+                    push_range(&mut output, previous);
                 }
-                Some((buffer_index, start, end, total))
+                if output
+                    .last()
+                    .is_none_or(|b| b.len + (end - start) > max_buffer_size)
+                {
+                    output.push(SegmentedBuffer::default());
+                }
+                Range {
+                    buffer_index,
+                    start,
+                    end,
+                    output_offset: output.last().map_or(0, |b| b.len),
+                }
             }
         };
-        let (_, s, _, out) = range.expect("set above");
-        let view = ByteView::from(views[row]);
         new_views[row] = ByteView {
-            buffer_index: 0,
-            offset: (out + (start - s) as usize) as u32,
-            ..view
+            buffer_index: (output.len() - 1) as u32,
+            offset: (range.output_offset + start - range.start) as u32,
+            ..ByteView::from(views[row])
         }
         .as_u128();
+        current = Some(range);
     }
-    if let Some((b, s, e, _)) = range {
-        segments.push(data_buffers[b as usize].slice_with_length(s as usize, (e - s) as usize));
-        total += (e - s) as usize;
+    if let Some(range) = current {
+        push_range(&mut output, range);
     }
-    (Buffer::from_vec(new_views), segments, total)
+    (Buffer::from_vec(new_views), output)
 }
 
 #[cfg(test)]
@@ -4690,10 +4716,6 @@ mod tests {
                 > u64::from(u32::MAX)
         );
         let options = IpcWriteOptions::default().with_compact_view_buffers(true);
-        assert!(
-            compact_view_buffers(&data, &options),
-            "repeated buffer entries must not disable compaction"
-        );
         let batch = RecordBatch::try_from_iter([("v", Arc::new(merged) as ArrayRef)]).unwrap();
         let bytes = write_stream(&batch.schema(), std::slice::from_ref(&batch), options);
         // Views plus one 63-byte value and less than 1 KiB of IPC framing.
@@ -4704,6 +4726,91 @@ mod tests {
             read[0].column(0).as_string_view().data_buffers()[0].len(),
             63
         );
+    }
+
+    #[test]
+    fn compact_view_buffers_sparse_views_over_u32() {
+        // 5000 different ranges of one 1 MiB allocation: more than 4 GiB of distinct
+        // buffers, of which the 100 rows use 10 kB. Never serialize the raw form.
+        let source = Buffer::from_iter((0..1 << 20).map(|i| (i % 251) as u8));
+        let buffers: Vec<_> = (0..5000).map(|i| source.slice(i)).collect();
+        assert!(buffers.iter().map(|b| b.len() as u64).sum::<u64>() > u64::from(u32::MAX));
+        let views: Vec<u128> = (0..100_u32)
+            .map(|i| {
+                let (buffer_index, offset) = (i * 50, i * 1000);
+                let value = &buffers[buffer_index as usize][offset as usize..][..100];
+                arrow_data::ByteView::new(100, &value[..4])
+                    .with_buffer_index(buffer_index)
+                    .with_offset(offset)
+                    .as_u128()
+            })
+            .collect();
+        let array = BinaryViewArray::new(views.into(), buffers, None);
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(array) as ArrayRef)]).unwrap();
+        let options = IpcWriteOptions::default().with_compact_view_buffers(true);
+        let read = read_stream(write_stream(
+            &batch.schema(),
+            std::slice::from_ref(&batch),
+            options,
+        ));
+        assert_eq!(read, [batch]);
+        let data_buffers = read[0].column(0).as_binary_view().data_buffers();
+        assert_eq!(data_buffers.len(), 1);
+        assert_eq!(data_buffers[0].len(), 100 * 100);
+    }
+
+    /// Compacts `array` with a small buffer limit. Returns the validated result.
+    fn compact_views(array: &BinaryViewArray, max_buffer_size: usize) -> BinaryViewArray {
+        let (views, buffers) = compact_view_segments(&array.to_data(), max_buffer_size);
+        let buffers: Vec<_> = buffers
+            .into_iter()
+            .map(|b| {
+                let bytes: Vec<u8> = b.segments.iter().flat_map(|s| s.iter().copied()).collect();
+                assert_eq!(bytes.len(), b.len);
+                Buffer::from_vec(bytes)
+            })
+            .collect();
+        let views = arrow_buffer::ScalarBuffer::from(views);
+        BinaryViewArray::try_new(views, buffers, array.nulls().cloned()).unwrap()
+    }
+
+    fn data_buffer_lens(array: &BinaryViewArray) -> Vec<usize> {
+        array.data_buffers().iter().map(|b| b.len()).collect()
+    }
+
+    #[test]
+    fn compact_view_segments_splits_buffers() {
+        let source = Buffer::from_iter(0..200_u8);
+        let array = |ranges: &[(u32, u32)]| {
+            let views: Vec<u128> = ranges
+                .iter()
+                .map(|&(offset, len)| {
+                    arrow_data::ByteView::new(len, &source[offset as usize..][..4])
+                        .with_offset(offset)
+                        .as_u128()
+                })
+                .collect();
+            BinaryViewArray::new(views.into(), vec![source.clone()], None)
+        };
+        // The (offset, length) of each view, and the expected lengths of the data buffers
+        let check = |ranges: &[(u32, u32)], expected: &[usize]| {
+            let array = array(ranges);
+            let compacted = compact_views(&array, 50);
+            assert_eq!(compacted, array, "{ranges:?}");
+            assert_eq!(data_buffer_lens(&compacted), expected, "{ranges:?}");
+        };
+        // Ranges with gaps: two fit exactly in one buffer
+        check(&[(0, 20), (30, 30), (70, 20)], &[50, 20]);
+        // Adjacent ranges
+        check(&[(0, 20), (20, 20), (40, 20)], &[40, 20]);
+        // Overlapping ranges: the bytes 20..40 are in both buffers
+        check(&[(0, 40), (20, 40)], &[40, 40]);
+        // Out of order, and a repeated view
+        check(&[(100, 40), (0, 40), (100, 40)], &[40, 40]);
+        // A value longer than the limit gets its own buffer
+        check(&[(0, 20), (30, 80), (120, 20)], &[20, 80, 20]);
+        // No view points into a data buffer
+        check(&[], &[]);
     }
 
     #[test]
