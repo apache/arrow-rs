@@ -441,7 +441,10 @@ impl ValueDecoder {
                 Ok(to_read)
             }
             Decoder::Dict { decoder } => {
-                let dict = self.dict_page.as_ref().unwrap();
+                let dict = self
+                    .dict_page
+                    .as_ref()
+                    .ok_or_else(|| general_err!("missing dictionary page for column"))?;
                 if dict.is_empty() {
                     return Ok(0);
                 }
@@ -699,6 +702,37 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Parquet error: dictionary index out of bounds: the len is 2 but the index is 2"
+        );
+    }
+
+    #[test]
+    fn test_missing_dictionary_page() {
+        let t = crate::schema::types::Type::primitive_type_builder(
+            "col",
+            crate::basic::Type::FIXED_LEN_BYTE_ARRAY,
+        )
+        .with_length(4)
+        .build()
+        .unwrap();
+        let column_desc = Arc::new(ColumnDescriptor::new(
+            Arc::new(t),
+            0,
+            0,
+            ColumnPath::new(vec![]),
+        ));
+        let mut decoder = ValueDecoder::new(&column_desc);
+
+        // Bit width 8, then an RLE run of one value with dictionary index 0
+        let page = Bytes::from_static(&[8, 0b10, 0]);
+        decoder
+            .set_data(Encoding::RLE_DICTIONARY, page, 1, Some(1))
+            .unwrap();
+
+        let mut output = FixedLenByteArrayBuffer::with_capacity(4);
+        let err = decoder.read(&mut output, 1).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: missing dictionary page for column"
         );
     }
 
