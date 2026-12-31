@@ -684,6 +684,7 @@ impl RepetitionLevelDecoder for RepetitionLevelDecoderImpl {
 mod tests {
     use super::*;
     use crate::encodings::rle::RleEncoder;
+    use crate::util::bit_util::BitWriter;
     use rand::{prelude::*, rng};
     use rstest::rstest;
 
@@ -767,8 +768,6 @@ mod tests {
         #[values(1, 2, 3, 7, 255, 32767)] max_level: i16,
         #[values(Encoding::RLE, LEGACY_BIT_PACKED)] encoding: Encoding,
     ) {
-        use crate::util::bit_util::BitWriter;
-
         // A multiple of eight avoids ambiguous padding in the final packed run.
         let num_levels = 2056;
         let bit_width = num_required_bits(max_level as u64);

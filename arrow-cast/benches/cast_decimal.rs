@@ -48,16 +48,29 @@ fn decimal_array<T: DecimalType>(
         .unwrap()
 }
 
-/// Returns an array of [`ARRAY_LEN`] values from [`decimal_array`] without nulls,
-/// and the same values with every tenth one null
+/// Returns an array of [`ARRAY_LEN`] values from [`decimal_array`] without nulls, the same
+/// values with every tenth one null, and with half, three quarters, and nine tenths of them null
+/// at random positions
 fn inputs<T: DecimalType>(digits: u32, precision: u8, scale: i8) -> Vec<(&'static str, ArrayRef)> {
     let array = decimal_array::<T>(ARRAY_LEN, digits, precision, scale);
     let (data_type, values, _) = array.clone().into_parts();
-    let nulls = NullBuffer::from_iter((0..ARRAY_LEN).map(|i| i % 10 != 0));
-    let mixed_nulls = PrimitiveArray::<T>::new(values, Some(nulls)).with_data_type(data_type);
+    let with_nulls = |nulls: NullBuffer| -> ArrayRef {
+        Arc::new(
+            PrimitiveArray::<T>::new(values.clone(), Some(nulls)).with_data_type(data_type.clone()),
+        )
+    };
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut random_nulls =
+        |valid: f64| NullBuffer::from_iter((0..ARRAY_LEN).map(|_| rng.random_bool(valid)));
     vec![
-        ("no_nulls", Arc::new(array)),
-        ("mixed_nulls", Arc::new(mixed_nulls)),
+        ("no_nulls", Arc::new(array) as ArrayRef),
+        (
+            "mixed_nulls",
+            with_nulls(NullBuffer::from_iter((0..ARRAY_LEN).map(|i| i % 10 != 0))),
+        ),
+        ("half_nulls", with_nulls(random_nulls(0.5))),
+        ("three_quarters_nulls", with_nulls(random_nulls(0.25))),
+        ("nine_tenths_nulls", with_nulls(random_nulls(0.1))),
     ]
 }
 
@@ -184,6 +197,36 @@ fn downscale_small(c: &mut Criterion) {
     for len in [1, 16, 128] {
         bench_cast(
             &mut group,
+            &format!("decimal32 (9, 4) -> (9, 2) 9 digits/{len}"),
+            vec![(
+                "no_nulls",
+                Arc::new(decimal_array::<Decimal32Type>(len, 9, 9, 4)),
+            )],
+            DataType::Decimal32(9, 2),
+            &[true],
+        );
+        bench_cast(
+            &mut group,
+            &format!("decimal64 (18, 6) -> (18, 2) 18 digits/{len}"),
+            vec![(
+                "no_nulls",
+                Arc::new(decimal_array::<Decimal64Type>(len, 18, 18, 6)),
+            )],
+            DataType::Decimal64(18, 2),
+            &[true],
+        );
+        bench_cast(
+            &mut group,
+            &format!("decimal128 (18, 6) -> (18, 2) 18 digits/{len}"),
+            vec![(
+                "no_nulls",
+                Arc::new(decimal_array::<Decimal128Type>(len, 18, 18, 6)),
+            )],
+            DataType::Decimal128(18, 2),
+            &[true],
+        );
+        bench_cast(
+            &mut group,
             &format!("decimal128 (38, 20) -> (38, 2) 38 digits/{len}"),
             vec![(
                 "no_nulls",
@@ -245,5 +288,38 @@ fn to_integer(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, downscale, downscale_small, to_integer);
+fn to_float(c: &mut Criterion) {
+    let mut group = c.benchmark_group("decimal_to_float");
+    bench_cast(
+        &mut group,
+        "decimal128 (15, 6) -> float64 all fast-path",
+        inputs::<Decimal128Type>(15, 38, 6),
+        DataType::Float64,
+        &[true],
+    );
+    bench_cast(
+        &mut group,
+        "decimal128 (38, 6) -> float64 large values",
+        inputs::<Decimal128Type>(38, 38, 6),
+        DataType::Float64,
+        &[true],
+    );
+    bench_cast(
+        &mut group,
+        "decimal256 (60, 20) -> float64 large values",
+        inputs::<Decimal256Type>(60, 76, 20),
+        DataType::Float64,
+        &[true],
+    );
+    bench_cast(
+        &mut group,
+        "decimal128 (38, 6) -> float32 large values",
+        inputs::<Decimal128Type>(38, 38, 6),
+        DataType::Float32,
+        &[true],
+    );
+    group.finish();
+}
+
+criterion_group!(benches, downscale, downscale_small, to_integer, to_float);
 criterion_main!(benches);

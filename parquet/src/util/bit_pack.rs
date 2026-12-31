@@ -184,6 +184,7 @@ pack!(pack64, pack64_blocks, u64, 8, 64);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::test_common::rand_gen::random_numbers;
 
     #[test]
     fn test_basic() {
@@ -268,8 +269,6 @@ mod tests {
 
     #[test]
     fn test_pack_round_trip() {
-        use crate::util::test_common::rand_gen::random_numbers;
-
         // Values are deliberately not masked, pack must ignore the high bits
         for i in 0..=8 {
             let input: [u8; 8] = random_numbers(8).try_into().unwrap();

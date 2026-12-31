@@ -18,19 +18,23 @@
 //! ```
 
 use crate::dictionary::{KeyMapping, merge_dictionary_values, should_merge_dictionary_values};
-use arrow_array::builder::{
-    BooleanBuilder, GenericByteBuilder, GenericByteViewBuilder, PrimitiveBuilder,
-};
+use ahash::RandomState;
+use arrow_array::builder::{BooleanBuilder, GenericByteBuilder, PrimitiveBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{
-    ArrowNativeType, BooleanBufferBuilder, MutableBuffer, NullBuffer, OffsetBuffer, RunEndBuffer,
-    ScalarBuffer,
+    ArrowNativeType, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer, NullBufferBuilder,
+    OffsetBuffer, RunEndBuffer, ScalarBuffer,
 };
+use arrow_data::MAX_INLINE_VIEW_LEN;
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{ArrowError, DataType, FieldRef, Fields, SchemaRef};
-use std::{collections::HashSet, ops::Add, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Add,
+    sync::Arc,
+};
 
 fn binary_capacity<T: ByteArrayType>(arrays: &[&dyn Array]) -> Result<Capacities, ArrowError> {
     let mut item_capacity = 0usize;
@@ -85,13 +89,62 @@ fn fixed_size_list_capacity(
     }
 }
 
+/// Concatenates the views without copying the strings they point to.
+///
+/// Slices of one array share its buffer list, so each distinct list is added once. Adding it per
+/// input would make N one-row slices of an array with B buffers list N * B buffers, and
+/// concatenating N slices of that result N * N * B.
 fn concat_byte_view<B: ByteViewType>(arrays: &[&dyn Array]) -> Result<ArrayRef, ArrowError> {
-    let mut builder =
-        GenericByteViewBuilder::<B>::with_capacity(arrays.iter().map(|a| a.len()).sum());
-    for &array in arrays {
-        builder.append_array(array.as_byte_view());
+    let len = arrays.iter().map(|a| a.len()).sum();
+    let mut views: Vec<u128> = Vec::with_capacity(len);
+    let mut nulls = NullBufferBuilder::new(len);
+    let mut buffers: Vec<Buffer> = Vec::new();
+    // Address of each buffer list added so far -> index of its first buffer in `buffers`.
+    // `arrays` keeps the lists alive, so two of them can't have the same address.
+    let mut added: HashMap<*const Buffer, u32, RandomState> =
+        HashMap::with_capacity_and_hasher(arrays.len(), RandomState::with_seeds(0, 0, 0, 0));
+
+    for array in arrays {
+        let array = array.as_byte_view::<B>();
+        let list = array.data_buffers();
+        let first_buffer = if list.is_empty() {
+            0
+        } else {
+            *added.entry(list.as_ptr()).or_insert_with(|| {
+                let first_buffer = buffers.len() as u32;
+                buffers.extend_from_slice(list);
+                assert!(u32::try_from(buffers.len()).is_ok(), "Too many blocks");
+                first_buffer
+            })
+        };
+
+        if first_buffer == 0 {
+            views.extend_from_slice(array.views());
+        } else {
+            views.extend(array.views().iter().map(|v| {
+                // Inline views have no buffer index
+                let offset = if *v as u32 > MAX_INLINE_VIEW_LEN {
+                    first_buffer
+                } else {
+                    0
+                };
+                // The buffer index is bits 64 to 95 of a view. The sum is an index into
+                // `buffers`, so it fits in 32 bits and never carries into bit 96.
+                v + ((offset as u128) << 64)
+            }));
+        }
+
+        match array.nulls() {
+            Some(n) => nulls.append_buffer(n),
+            None => nulls.append_n_non_nulls(array.len()),
+        }
     }
-    Ok(Arc::new(builder.finish()))
+
+    // SAFETY: each view is inline or points at the same bytes as in its input
+    let array = unsafe {
+        GenericByteViewArray::<B>::new_unchecked(views.into(), buffers.into(), nulls.finish())
+    };
+    Ok(Arc::new(array))
 }
 
 fn concat_dictionaries<K: ArrowDictionaryKeyType>(
@@ -712,15 +765,14 @@ mod tests {
     use super::*;
     use arrow_array::builder::{
         GenericListBuilder, Int32Builder as Int32ArrayBuilder, Int64Builder, ListViewBuilder,
-        MapBuilder, StringBuilder, StringDictionaryBuilder,
+        MapBuilder, StringBuilder, StringDictionaryBuilder, StringViewBuilder, make_view,
     };
-    use arrow_schema::{Field, Schema, UnionFields};
+    use arrow_data::ArrayData;
+    use arrow_schema::{DataType, Field, Schema, UnionFields};
     use std::fmt::Debug;
 
     #[test]
     fn test_dict_overflow_9366() {
-        use arrow_schema::DataType;
-
         let schema = Arc::new(Schema::new(vec![Field::new(
             "a",
             DataType::Dictionary(
@@ -744,8 +796,6 @@ mod tests {
 
     #[test]
     fn test_dict_overflow_i8_9366() {
-        use arrow_schema::DataType;
-
         // Same boundary for a signed key type: i8 holds 128 keys (0..=127).
         let schema = Arc::new(Schema::new(vec![Field::new(
             "a",
@@ -947,6 +997,154 @@ mod tests {
         ])) as ArrayRef;
 
         assert_eq!(&arr, &expected_output);
+    }
+
+    /// The number of data buffers listed by each view array in `data`, nested or not
+    fn view_buffer_counts(data: &ArrayData) -> Vec<usize> {
+        match data.data_type() {
+            DataType::Utf8View | DataType::BinaryView => vec![data.buffers().len() - 1],
+            _ => data
+                .child_data()
+                .iter()
+                .flat_map(view_buffer_counts)
+                .collect(),
+        }
+    }
+
+    /// 24 strings of 32 bytes, each in its own buffer. With `mixed`, every fourth value is null
+    /// and every fourth is stored inline, which leaves 12 buffers.
+    fn one_buffer_per_string(mixed: bool) -> StringViewArray {
+        let mut builder = StringViewBuilder::new().with_fixed_block_size(32);
+        for i in 0..24 {
+            match i % 4 {
+                2 if mixed => builder.append_value("inline"),
+                3 if mixed => builder.append_null(),
+                _ => builder.append_value(format!("a string longer than 12 bytes {i:02}")),
+            }
+        }
+        builder.finish()
+    }
+
+    #[test]
+    fn test_concat_slices_lists_view_buffers_once() {
+        let values = one_buffer_per_string(true);
+        let keys = one_buffer_per_string(false);
+        let field = |name: &str, array: &dyn Array| {
+            Arc::new(Field::new(
+                name,
+                array.data_type().clone(),
+                array.is_nullable(),
+            ))
+        };
+        let offsets = || OffsetBuffer::from_lengths([2; 12]);
+        let nulls = |len| Some(NullBuffer::from_iter((0..len).map(|i| i % 5 != 0)));
+        let entries = StructArray::from(vec![
+            (field("keys", &keys), Arc::new(keys) as ArrayRef),
+            (field("values", &values), Arc::new(values.clone()) as _),
+        ]);
+
+        let cases: Vec<(ArrayRef, &[usize])> = vec![
+            (Arc::new(values.clone()), &[12]),
+            (Arc::new(values.clone().to_binary_view()), &[12]),
+            (
+                Arc::new(StructArray::new(
+                    vec![field("a", &values)].into(),
+                    vec![Arc::new(values.clone())],
+                    nulls(24),
+                )),
+                &[12],
+            ),
+            (
+                Arc::new(ListArray::new(
+                    field("item", &values),
+                    offsets(),
+                    Arc::new(values),
+                    nulls(12),
+                )),
+                &[12],
+            ),
+            (
+                Arc::new(MapArray::new(
+                    field("entries", &entries),
+                    offsets(),
+                    entries,
+                    nulls(12),
+                    false,
+                )),
+                &[24, 12],
+            ),
+        ];
+
+        for (array, expected_counts) in cases {
+            assert_eq!(view_buffer_counts(&array.to_data()), expected_counts);
+            let mut result = Arc::clone(&array);
+            // The second pass concatenates slices of a concatenated array
+            for _ in 0..2 {
+                let slices = (0..array.len())
+                    .map(|i| result.slice(i, 1))
+                    .chain([result.slice(3, 0)])
+                    .collect::<Vec<_>>();
+                let slices = slices.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+                result = concat(&slices).unwrap();
+                result.to_data().validate_full().unwrap();
+                assert_eq!(&result, &array);
+                assert_eq!(view_buffer_counts(&result.to_data()), expected_counts);
+            }
+        }
+    }
+
+    #[test]
+    fn test_concat_slices_of_different_view_arrays() {
+        let a = one_buffer_per_string(true).to_binary_view();
+        let bytes = Buffer::from(b"0123456789abcdefghijklmnopqrstuvwxyz");
+        // Two buffers with the same address and different lengths. The last value is null, and its
+        // view points into a buffer.
+        let b = BinaryViewArray::new(
+            vec![
+                make_view(&bytes[..20], 1, 0),
+                make_view(&bytes[10..36], 0, 10),
+                make_view(&bytes[..13], 1, 0),
+            ]
+            .into(),
+            vec![bytes.clone(), bytes.slice_with_length(0, 20)],
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        let inline = BinaryViewArray::from_iter_values([b"inline"]);
+        assert!(inline.data_buffers().is_empty());
+
+        let result = concat(&[
+            &a.slice(4, 3),
+            &b.slice(0, 1),
+            &inline,
+            &a.slice(1, 1),
+            &b.slice(1, 2),
+        ])
+        .unwrap();
+        result.to_data().validate_full().unwrap();
+
+        let result = result.as_binary_view();
+        let expected = BinaryViewArray::from_iter([
+            Some(b"a string longer than 12 bytes 04".as_slice()),
+            Some(b"a string longer than 12 bytes 05"),
+            Some(b"inline"),
+            Some(&bytes[..20]),
+            Some(b"inline"),
+            Some(b"a string longer than 12 bytes 01"),
+            Some(&bytes[10..36]),
+            None,
+        ]);
+        assert_eq!(result, &expected);
+
+        // The buffers of `a`, then those of `b`, not copied
+        let address = |b: &Buffer| (b.as_ptr(), b.len());
+        let input_buffers = a.data_buffers().iter().chain(b.data_buffers().iter());
+        assert!(
+            result
+                .data_buffers()
+                .iter()
+                .map(address)
+                .eq(input_buffers.map(address))
+        );
     }
 
     #[test]

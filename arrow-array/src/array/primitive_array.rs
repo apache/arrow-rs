@@ -1096,8 +1096,13 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
 
         let nulls = null_builder.finish();
         let values = values.into();
-        let nulls = unsafe { NullBuffer::new_unchecked(nulls, out_null_count) };
-        PrimitiveArray::new(values, Some(nulls))
+        let nulls = if out_null_count == 0 {
+            None
+        } else {
+            // SAFETY: `out_null_count` counts the input's nulls and each valid slot cleared above
+            Some(unsafe { NullBuffer::new_unchecked(nulls, out_null_count) })
+        };
+        PrimitiveArray::new(values, nulls)
     }
 
     /// Applies a unary infallible function to each value in an array, producing a
@@ -2989,6 +2994,31 @@ mod tests {
         assert!(array.is_null(1));
         assert_eq!(value2, array.value(2));
         assert!(!array.is_null(2));
+    }
+
+    #[test]
+    fn test_unary_opt_null_buffer() {
+        // The result has no nulls, so it has no null buffer
+        for array in [
+            Int32Array::from(Vec::<i32>::new()),
+            Int32Array::from(vec![1]),
+            Int32Array::new(vec![1, 2, 3].into(), Some(NullBuffer::new_valid(3))),
+            Int32Array::from(vec![None, Some(1), Some(2), Some(3)]).slice(1, 3),
+        ] {
+            let r = array.unary_opt::<_, Int32Type>(Some);
+            assert_eq!(r.values(), array.values());
+            assert!(r.nulls().is_none(), "{array:?}");
+        }
+
+        // One null, from the input or from `op`
+        for array in [
+            Int32Array::from(vec![Some(1), None, Some(3)]),
+            Int32Array::from(vec![1, 2, 3]),
+        ] {
+            let r = array.unary_opt::<_, Int32Type>(|x| (x != 2).then_some(x));
+            assert_eq!(r, Int32Array::from(vec![Some(1), None, Some(3)]));
+            assert_eq!(r.null_count(), 1);
+        }
     }
 
     #[test]

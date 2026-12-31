@@ -666,6 +666,7 @@ mod tests {
         FixedSizeBinaryBuilder, LargeBinaryBuilder,
     };
     use arrow_array::types::*;
+    use arrow_array::{LargeStringArray, StringViewArray};
     use arrow_buffer::i256;
     use core::str;
     use rstest::rstest;
@@ -1231,8 +1232,6 @@ sed do eiusmod tempor,-556132.25,1,,2019-04-18T02:45:55.555,23:46:03,foo
         #[case] builder: WriterBuilder,
         #[case] expected: &str,
     ) {
-        use arrow_array::{LargeStringArray, StringViewArray};
-
         let schema = Schema::new(vec![
             Field::new("utf8", DataType::Utf8, false),
             Field::new("large_utf8", DataType::LargeUtf8, false),

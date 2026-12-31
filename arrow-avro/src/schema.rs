@@ -976,7 +976,14 @@ pub(crate) fn make_full_name(
     if let Some((ns, _)) = name.rsplit_once('.') {
         return (name.to_string(), Some(ns.to_string()));
     }
-    match namespace_attr.or(enclosing_ns) {
+    // An empty namespace denotes the null namespace, so it overrides any
+    // enclosing namespace instead of falling back to it.
+    let namespace = match namespace_attr {
+        Some("") => None,
+        Some(ns) => Some(ns),
+        None => enclosing_ns.filter(|ns| !ns.is_empty()),
+    };
+    match namespace {
         Some(ns) => (format!("{ns}.{name}"), Some(ns.to_string())),
         None => (name.to_string(), None),
     }
@@ -1010,8 +1017,7 @@ fn build_canonical(schema: &Schema, enclosing_ns: Option<&str>) -> Result<String
                         // ("name" and "type" for fields) and **strip others** such as doc,
                         // default, order, and **aliases**. This preserves canonicalization. See:
                         // https://avro.apache.org/docs/1.11.1/specification/#parsing-canonical-form-for-schemas
-                        let field_type =
-                            build_canonical(&f.r#type, child_ns.as_deref().or(enclosing_ns))?;
+                        let field_type = build_canonical(&f.r#type, child_ns.as_deref())?;
                         Ok(format!(
                             r#"{{"name":{},"type":{}}}"#,
                             quote(f.name)?,
@@ -2593,6 +2599,21 @@ mod tests {
         let expected_canonical_form = r#"{"name":"test.namespace.record1","type":"record","fields":[{"name":"field1","type":"int"},{"name":"field2","type":"string"}]}"#;
         let canonical_form = AvroSchema::generate_canonical_form(&schema).unwrap();
         assert_eq!(canonical_form, expected_canonical_form);
+    }
+
+    #[test]
+    fn test_empty_namespace_matches_omitted_namespace() {
+        let omitted = AvroSchema::new(
+            r#"{"type":"record","name":"Event","fields":[{"name":"x","type":"long"}]}"#.to_string(),
+        );
+        let empty = AvroSchema::new(
+            r#"{"type":"record","name":"Event","namespace":"","fields":[{"name":"x","type":"long"}]}"#
+                .to_string(),
+        );
+        assert_eq!(
+            empty.fingerprint(FingerprintAlgorithm::Rabin).unwrap(),
+            omitted.fingerprint(FingerprintAlgorithm::Rabin).unwrap()
+        );
     }
 
     #[test]

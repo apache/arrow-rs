@@ -812,10 +812,12 @@ mod arrow_tests {
 
     use crate::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::arrow::arrow_writer::ArrowWriter;
+    use crate::basic::Type as PhysicalType;
     use crate::file::properties::{
         CdcOptions, WriterProperties, WriterPropertiesBuilder, WriterVersion,
     };
     use crate::file::reader::{FileReader, SerializedFileReader};
+    use crate::schema::types::{ColumnDescriptor, ColumnPath, Type};
 
     // --- Constants matching C++ TestCDCSingleRowGroup ---
 
@@ -2357,9 +2359,6 @@ mod arrow_tests {
     #[test]
     #[cfg_attr(miri, ignore)] // Takes too long
     fn test_cdc_array_offsets_direct() {
-        use crate::basic::Type as PhysicalType;
-        use crate::schema::types::{ColumnDescriptor, ColumnPath, Type};
-
         let options = CdcOptions {
             min_chunk_size: CDC_MIN_CHUNK_SIZE,
             max_chunk_size: CDC_MAX_CHUNK_SIZE,

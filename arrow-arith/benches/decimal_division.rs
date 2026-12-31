@@ -4,7 +4,7 @@
 
 use std::hint;
 
-use arrow_arith::arithmetic::multiply_fixed_point;
+use arrow_arith::arithmetic::{multiply_fixed_point, multiply_fixed_point_checked};
 use arrow_arith::numeric::{div, rem};
 use arrow_array::types::{
     Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
@@ -186,20 +186,74 @@ fn decimal_scalar_division(c: &mut Criterion) {
     );
 }
 
-/// Benchmarks `multiply_fixed_point`, which computes each product in `i256` and divides it by
-/// 10^(product scale - required scale)
+/// Benchmarks `multiply_fixed_point` and `multiply_fixed_point_checked`, which divide each product
+/// by 10^(product scale - required scale)
 fn decimal_multiply_fixed_point(c: &mut Criterion) {
-    let mut group = c.benchmark_group("decimal128_multiply_fixed_point");
-    group.throughput(Throughput::Elements(SIZE as u64));
-    // Products that fit in 128 bits, wider products, and a divisor wider than 64 bits
-    for (digits, scale) in [(15, 10), (24, 10), (21, 20)] {
-        let left = random_decimal::<Decimal128Type>(SIZE, digits, scale, 1);
-        let right = random_decimal::<Decimal128Type>(SIZE, digits, scale, 2);
-        group.bench_function(format!("{digits}_digits_scale_{scale}_to_scale_6"), |b| {
-            b.iter(|| hint::black_box(multiply_fixed_point(&left, &right, 6).unwrap()))
+    type FixedPoint = fn(
+        &PrimitiveArray<Decimal128Type>,
+        &PrimitiveArray<Decimal128Type>,
+        i8,
+    ) -> Result<PrimitiveArray<Decimal128Type>, ArrowError>;
+    for (name, kernel) in [
+        ("multiply_fixed_point", multiply_fixed_point as FixedPoint),
+        ("multiply_fixed_point_checked", multiply_fixed_point_checked),
+    ] {
+        let mut group = c.benchmark_group(format!("decimal128_{name}"));
+        // Products that fit in 128 bits, wider products, and a divisor wider than 64 bits
+        for (digits, scale) in [(15, 10), (24, 10), (21, 20)] {
+            let left = random_decimal::<Decimal128Type>(SIZE, digits, scale, 1);
+            let right = random_decimal::<Decimal128Type>(SIZE, digits, scale, 2);
+            // Fail if a case no longer takes the path it's meant to
+            let fits = left
+                .values()
+                .iter()
+                .zip(right.values())
+                .all(|(l, r)| l.checked_mul(*r).is_some());
+            assert_eq!(fits, digits == 15, "{digits} digits");
+            let id = format!("{digits}_digits_scale_{scale}_to_scale_6");
+            group.throughput(Throughput::Elements(SIZE as u64));
+            group.bench_function(&id, |b| {
+                b.iter(|| hint::black_box(kernel(&left, &right, 6).unwrap()))
+            });
+            if scale != 10 {
+                continue;
+            }
+            for (nulls, valid, of) in [
+                ("half_nulls", 1, 2),
+                ("three_quarters_nulls", 1, 4),
+                ("mostly_nulls", 1, 10),
+            ] {
+                let left = with_random_nulls(&left, valid, of);
+                group.bench_function(format!("{id}/{nulls}"), |b| {
+                    b.iter(|| hint::black_box(kernel(&left, &right, 6).unwrap()))
+                });
+            }
+            // Small arrays, where the cost of building a divisor can outweigh the per-value
+            // savings
+            for len in [1, 16, 128] {
+                let (left, right) = (left.slice(0, len), right.slice(0, len));
+                group.throughput(Throughput::Elements(len as u64));
+                group.bench_function(format!("{id}/{len}_values"), |b| {
+                    b.iter(|| hint::black_box(kernel(&left, &right, 6).unwrap()))
+                });
+            }
+        }
+        // Positive values whose products are multiples of the divisor 10^14, so no product
+        // rounds. Branches on the sign and the remainder predict well on this input
+        let exact = |seed| {
+            let a = random_decimal::<Decimal128Type>(SIZE, 8, 10, seed);
+            let values = a.values().iter().map(|v| v.abs() * 10_000_000);
+            PrimitiveArray::<Decimal128Type>::from_iter_values(values)
+                .with_precision_and_scale(38, 10)
+                .unwrap()
+        };
+        let (left, right) = (exact(1), exact(2));
+        group.throughput(Throughput::Elements(SIZE as u64));
+        group.bench_function("15_digits_exact_scale_10_to_scale_6", |b| {
+            b.iter(|| hint::black_box(kernel(&left, &right, 6).unwrap()))
         });
+        group.finish();
     }
-    group.finish();
 }
 
 criterion_group!(

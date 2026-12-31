@@ -1068,6 +1068,8 @@ pub fn interleave_record_batch(
 mod tests {
     use super::*;
     use arrow_array::Int32RunArray;
+    use arrow_array::builder::MapBuilder;
+    use arrow_array::builder::StringBuilder;
     use arrow_array::builder::{
         GenericListBuilder, Int32Builder, PrimitiveBuilder, PrimitiveRunBuilder,
     };
@@ -2732,9 +2734,6 @@ mod tests {
 
     #[test]
     fn test_interleave_map() {
-        use arrow_array::builder::MapBuilder;
-        use arrow_array::builder::StringBuilder;
-
         // a: [{k1: 1, k2: 2}, {k3: 3}]
         let mut a_builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
         a_builder.keys().append_value("k1");
@@ -2787,9 +2786,6 @@ mod tests {
 
     #[test]
     fn test_interleave_map_with_nulls() {
-        use arrow_array::builder::MapBuilder;
-        use arrow_array::builder::StringBuilder;
-
         // a: [{k1: 1}, null]
         let mut a_builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
         a_builder.keys().append_value("k1");
