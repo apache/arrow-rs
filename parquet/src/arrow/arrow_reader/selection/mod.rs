@@ -41,9 +41,7 @@ use boolean::{
 };
 pub(crate) use cursor::{LoadedRowRanges, MaskCursor, RowSelectionStrategy};
 pub use cursor::{RowSelectionCursor, RowSelectionPolicy};
-use ranges::{
-    expand_to_batch_boundaries_from_selectors, scan_ranges_from_mask, scan_ranges_from_selectors,
-};
+use ranges::{scan_ranges_from_mask, scan_ranges_from_selectors};
 pub use selector::RowSelector;
 use selector::{limit_selectors, offset_selectors, split_off_selectors};
 
@@ -708,28 +706,6 @@ impl RowSelection {
             RowSelectionInner::Mask(m) => m.mask().len() - m.count(),
         }
     }
-
-    /// Expands the selection to align with batch boundaries.
-    /// This is needed when using cached array readers to ensure that
-    /// the cached data covers full batches.
-    pub(crate) fn expand_to_batch_boundaries(&self, batch_size: usize, total_rows: usize) -> Self {
-        if batch_size == 0 {
-            return self.clone();
-        }
-
-        match &self.inner {
-            RowSelectionInner::Selectors(selectors) => expand_to_batch_boundaries_from_selectors(
-                selectors.iter().copied(),
-                batch_size,
-                total_rows,
-            ),
-            RowSelectionInner::Mask(mask) => expand_to_batch_boundaries_from_selectors(
-                MaskRunIter::new(mask.mask()),
-                batch_size,
-                total_rows,
-            ),
-        }
-    }
 }
 
 /// Returns the minimum normalized run count for which the Auto selection policy
@@ -1222,11 +1198,10 @@ mod tests {
     }
 
     #[test]
-    fn test_offset_zero_and_zero_batch_expand_are_identity() {
+    fn test_offset_zero_is_identity() {
         let selection =
             RowSelection::from_boolean_buffer(BooleanBuffer::from(vec![true, false, true]));
         assert_eq!(selection.clone().offset(0), selection);
-        assert_eq!(selection.expand_to_batch_boundaries(0, 3), selection);
     }
 
     #[test]

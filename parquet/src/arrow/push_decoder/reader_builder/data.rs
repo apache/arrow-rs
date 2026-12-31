@@ -113,18 +113,12 @@ pub(super) struct DataRequestBuilder<'a> {
     row_group_idx: usize,
     /// The number of rows in the row group
     row_count: usize,
-    /// The batch size to read
-    batch_size: usize,
     /// The parquet metadata
     parquet_metadata: &'a ParquetMetaData,
     /// The projection mask (which columns to read)
     projection: &'a ProjectionMask,
     /// Optional row selection to apply
     selection: Option<&'a RowSelection>,
-    /// Optional projection mask if using
-    /// [`RowGroupCache`](crate::arrow::array_reader::RowGroupCache)
-    /// for caching decoded columns.
-    cache_projection: Option<&'a ProjectionMask>,
     /// Any previously read column chunks
     column_chunks: Option<Vec<Option<Arc<ColumnChunkData>>>>,
 }
@@ -133,18 +127,15 @@ impl<'a> DataRequestBuilder<'a> {
     pub(super) fn new(
         row_group_idx: usize,
         row_count: usize,
-        batch_size: usize,
         parquet_metadata: &'a ParquetMetaData,
         projection: &'a ProjectionMask,
     ) -> Self {
         Self {
             row_group_idx,
             row_count,
-            batch_size,
             parquet_metadata,
             projection,
             selection: None,
-            cache_projection: None,
             column_chunks: None,
         }
     }
@@ -152,15 +143,6 @@ impl<'a> DataRequestBuilder<'a> {
     /// Set an optional row selection to apply
     pub(super) fn with_selection(mut self, selection: Option<&'a RowSelection>) -> Self {
         self.selection = selection;
-        self
-    }
-
-    /// set columns to cache, if any
-    pub(super) fn with_cache_projection(
-        mut self,
-        cache_projection: Option<&'a ProjectionMask>,
-    ) -> Self {
-        self.cache_projection = cache_projection;
         self
     }
 
@@ -177,11 +159,9 @@ impl<'a> DataRequestBuilder<'a> {
         let Self {
             row_group_idx,
             row_count,
-            batch_size,
             parquet_metadata,
             projection,
             selection,
-            cache_projection,
             column_chunks,
         } = self;
 
@@ -214,7 +194,7 @@ impl<'a> DataRequestBuilder<'a> {
         let FetchRanges {
             ranges,
             page_start_offsets,
-        } = row_group.fetch_ranges(projection, selection, batch_size, cache_projection);
+        } = row_group.fetch_ranges(projection, selection);
 
         DataRequest {
             // Save any previously read column chunks

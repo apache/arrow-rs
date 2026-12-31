@@ -228,24 +228,15 @@ impl RowGroupReaderBuilder {
         buffers: PushBuffers,
         row_selection_policy: RowSelectionPolicy,
     ) -> Self {
-        let (predicate_projections, cache_projection) = match &filter {
-            Some(filter) => (
-                filter
-                    .predicates
-                    .iter()
-                    .map(|predicate| predicate.projection().clone())
-                    .collect(),
-                Self::compute_cache_projection_inner(
-                    filter,
-                    &projection,
-                    &metadata,
-                    max_predicate_cache_size,
-                ),
-            ),
-            None => (vec![], None),
+        let predicate_projections = match &filter {
+            Some(filter) => filter
+                .predicates
+                .iter()
+                .map(|predicate| predicate.projection().clone())
+                .collect(),
+            None => vec![],
         };
-        let stages =
-            StageSchedule::new(projection.clone(), predicate_projections, cache_projection);
+        let stages = StageSchedule::new(projection.clone(), predicate_projections);
         Self {
             batch_size,
             projection,
@@ -355,7 +346,8 @@ impl RowGroupReaderBuilder {
             )));
         }
         // Readers reserve buffers for a whole batch, and a batch holds no more rows than its row
-        // group. An empty row group keeps a batch size of one, since the cache divides by it.
+        // group. An empty row group keeps a batch size of one, since a mask chunk needs a nonzero
+        // batch size.
         let plan_builder = ReadPlanBuilder::new(self.batch_size.min(row_count.max(1)))
             .with_selection(selection)
             .with_row_selection_policy(self.row_selection_policy);
@@ -449,7 +441,6 @@ impl RowGroupReaderBuilder {
                 let cache_info = CacheInfo::new(
                     cache_projection,
                     Arc::new(RwLock::new(RowGroupCache::new(
-                        row_group_info.plan_builder.batch_size(),
                         self.max_predicate_cache_size,
                     ))),
                 );
@@ -487,22 +478,19 @@ impl RowGroupReaderBuilder {
                 }
 
                 // Make a request for the data needed to evaluate the current predicate
-                let fetch = self.stages.fetch(Stage::Predicate(filter_info.index()));
+                let projection = self
+                    .stages
+                    .projection(Stage::Predicate(filter_info.index()));
 
                 // need to fetch pages the column needs for decoding, figure
                 // that out based on the current selection and projection
                 let data_request = DataRequestBuilder::new(
                     row_group_idx,
                     row_count,
-                    plan_builder.batch_size(),
                     &self.metadata,
-                    fetch.projection, // use the predicate's projection
+                    projection, // use the predicate's projection
                 )
                 .with_selection(plan_builder.selection())
-                // Cached output columns reuse these predicate-stage chunks. Expand their
-                // selection to cache batch boundaries so a cache miss can safely fetch a
-                // complete batch from the retained sparse column data.
-                .with_cache_projection(fetch.cache_projection)
                 .with_column_chunks(column_chunks)
                 .build();
 
@@ -662,18 +650,12 @@ impl RowGroupReaderBuilder {
                     ));
                 }
 
-                let fetch = self.stages.fetch(Stage::Projection);
-                let data_request = DataRequestBuilder::new(
-                    row_group_idx,
-                    row_count,
-                    plan_builder.batch_size(),
-                    &self.metadata,
-                    fetch.projection,
-                )
-                .with_selection(plan_builder.selection())
-                .with_column_chunks(column_chunks)
-                .with_cache_projection(fetch.cache_projection)
-                .build();
+                let projection = self.stages.projection(Stage::Projection);
+                let data_request =
+                    DataRequestBuilder::new(row_group_idx, row_count, &self.metadata, projection)
+                        .with_selection(plan_builder.selection())
+                        .with_column_chunks(column_chunks)
+                        .build();
 
                 plan_builder = plan_builder.with_row_selection_policy(self.row_selection_policy);
 
@@ -830,38 +812,23 @@ impl RowGroupReaderBuilder {
     /// Returns the columns that are used by the filters *and* then used in the
     /// final projection, excluding any nested columns.
     fn compute_cache_projection(&self, row_group_idx: usize, filter: &RowFilter) -> ProjectionMask {
-        let meta = self.metadata.row_group(row_group_idx);
-        let cache_projection = Self::compute_cache_projection_inner(
-            filter,
-            &self.projection,
-            &self.metadata,
-            self.max_predicate_cache_size,
-        );
-        match cache_projection {
-            Some(projection) => projection,
-            None => ProjectionMask::none(meta.columns().len()),
-        }
-    }
-
-    /// An associated function, so that [`Self::new`] can call it before the
-    /// builder exists.
-    fn compute_cache_projection_inner(
-        filter: &RowFilter,
-        projection: &ProjectionMask,
-        metadata: &ParquetMetaData,
-        max_predicate_cache_size: usize,
-    ) -> Option<ProjectionMask> {
+        let num_columns = self.metadata.row_group(row_group_idx).columns().len();
         // Do not compute the projection mask if the predicate cache is disabled
-        if max_predicate_cache_size == 0 {
-            return None;
+        if self.max_predicate_cache_size == 0 {
+            return ProjectionMask::none(num_columns);
         }
-        let mut cache_projection = filter.predicates.first()?.projection().clone();
+        let Some(first) = filter.predicates.first() else {
+            return ProjectionMask::none(num_columns);
+        };
+        let mut cache_projection = first.projection().clone();
         for predicate in &filter.predicates {
             cache_projection.union(predicate.projection());
         }
-        cache_projection.intersect(projection);
+        cache_projection.intersect(&self.projection);
         // Exclude leaves belonging to roots that span multiple parquet leaves (i.e. nested columns)
-        cache_projection.without_nested_types(metadata.file_metadata().schema_descr())
+        cache_projection
+            .without_nested_types(self.metadata.file_metadata().schema_descr())
+            .unwrap_or_else(|| ProjectionMask::none(num_columns))
     }
 
     /// Get the offset index for the specified row group, if any
