@@ -594,6 +594,7 @@ dependencies = [
  "criterion",
  "num-traits",
  "rand",
+ "rstest",
 ]
 
 [[package]]
