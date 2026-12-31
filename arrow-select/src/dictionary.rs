@@ -6,8 +6,8 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use crate::filter::filter;
 use crate::interleave::interleave;
+use crate::minify::gather_ranges;
 use ahash::RandomState;
 use arrow_array::builder::BooleanBufferBuilder;
 use arrow_array::types::{
@@ -15,8 +15,8 @@ use arrow_array::types::{
     LargeUtf8Type, Utf8Type,
 };
 use arrow_array::{
-    AnyDictionaryArray, Array, ArrayRef, ArrowNativeTypeOp, BooleanArray, DictionaryArray,
-    GenericByteArray, PrimitiveArray, downcast_dictionary_array,
+    AnyDictionaryArray, Array, ArrayRef, ArrowNativeTypeOp, DictionaryArray, GenericByteArray,
+    PrimitiveArray, downcast_dictionary_array,
 };
 use arrow_array::{cast::AsArray, downcast_primitive};
 use arrow_buffer::{ArrowNativeType, BooleanBuffer, ScalarBuffer, ToByteSlice};
@@ -32,37 +32,54 @@ use arrow_schema::{ArrowError, DataType};
 pub fn garbage_collect_dictionary<K: ArrowDictionaryKeyType>(
     dictionary: &DictionaryArray<K>,
 ) -> Result<DictionaryArray<K>, ArrowError> {
-    let keys = dictionary.keys();
-    let values = dictionary.values();
-
-    let mask = dictionary.occupancy();
-
-    // If no work to do, return the original dictionary
-    if mask.count_set_bits() == values.len() {
+    let (min, mask) = used_values(dictionary.keys());
+    if min == 0 && mask.len() == dictionary.values().len() && mask.count_set_bits() == mask.len() {
         return Ok(dictionary.clone());
     }
 
-    // Create a mapping from the old keys to the new keys, use a Vec for easy indexing
-    let mut key_remap = vec![K::Native::ZERO; values.len()];
-    for (new_idx, old_idx) in mask.set_indices().enumerate() {
-        key_remap[old_idx] =
-            K::Native::from_usize(new_idx).ok_or(ArrowError::DictionaryKeyOverflowError)?;
+    // The span of used keys bounds the cost, not the length of the values
+    let mut new_keys = vec![K::Native::ZERO; mask.len()];
+    for (new_key, old_key) in mask.set_indices().enumerate() {
+        new_keys[old_key] =
+            K::Native::from_usize(new_key).ok_or(ArrowError::DictionaryKeyOverflowError)?;
     }
 
-    // ... and then build the new keys array
-    let new_keys = keys.unary(|key| {
-        key_remap
-            .get(key.as_usize())
+    // Null keys can hold any value
+    let keys = dictionary.keys().unary(|k| {
+        new_keys
+            .get(k.as_usize().wrapping_sub(min))
             .copied()
-            // nulls may be present in the keys, and they will have arbitrary value; we don't care
-            // and can safely return zero
             .unwrap_or(K::Native::ZERO)
     });
 
-    // Create a new values array by filtering using the mask
-    let values = filter(dictionary.values(), &BooleanArray::new(mask, None))?;
+    let ranges: Vec<_> = mask.set_slices().map(|(s, e)| s + min..e + min).collect();
+    let values = gather_ranges(dictionary.values().as_ref(), &ranges)?;
 
-    DictionaryArray::try_new(new_keys, values)
+    DictionaryArray::try_new(keys, values)
+}
+
+/// Returns the smallest valid key, and a mask over the keys from the
+/// smallest to the largest valid key with a bit for each used key.
+fn used_values<K: ArrowDictionaryKeyType>(keys: &PrimitiveArray<K>) -> (usize, BooleanBuffer) {
+    let valid = || {
+        keys.values()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keys.is_valid(*i))
+            .map(|(_, k)| k.as_usize())
+    };
+    let Some((min, max)) = valid().fold(None, |acc: Option<(usize, usize)>, k| {
+        Some(match acc {
+            Some((min, max)) => (min.min(k), max.max(k)),
+            None => (k, k),
+        })
+    }) else {
+        return (0, BooleanBuffer::new_unset(0));
+    };
+    let mut used = BooleanBufferBuilder::new(max - min + 1);
+    used.append_n(max - min + 1, false);
+    valid().for_each(|k| used.set_bit(k - min, true));
+    (min, used.finish())
 }
 
 /// Equivalent to [`garbage_collect_dictionary`] but without requiring casting to a specific key type.
@@ -549,11 +566,11 @@ mod tests {
     use arrow_array::cast::as_string_array;
     use arrow_array::types::{Int8Type, Int32Type, UInt8Type};
     use arrow_array::{
-        ArrayRef, DictionaryArray, Int8Array, Int32Array, ListArray, NullArray, RunArray,
-        StringArray, StringViewArray, UInt8Array,
+        ArrayRef, DictionaryArray, Int8Array, Int32Array, ListArray, ListViewArray, NullArray,
+        RunArray, StringArray, StringViewArray, UInt8Array, UnionArray,
     };
     use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer};
-    use arrow_schema::Field;
+    use arrow_schema::{Field, UnionFields};
     use std::sync::Arc;
 
     fn assert_mapping(mapping: &KeyMapping<Int32Type>, expected: &[i32]) {
@@ -736,6 +753,139 @@ mod tests {
         let expected_keys = Int32Array::from(vec![None, None, None]);
         let expected = DictionaryArray::<Int32Type>::new(expected_keys, Arc::new(expected_values));
 
+        assert_eq!(gc, expected);
+    }
+
+    #[test]
+    fn test_garbage_collect_sliced_large_dictionary() {
+        let values = StringArray::from_iter_values((0..10_000).map(|i| format!("val_{i}")));
+        let mut keys = vec![Some(0_i32); 10_000];
+        keys[5_000] = Some(5_003);
+        keys[5_001] = None;
+        keys[5_002] = Some(5_001);
+        keys[5_003] = Some(5_003);
+        let dict = DictionaryArray::<Int32Type>::new(Int32Array::from(keys), Arc::new(values));
+
+        let sliced = dict.slice(5_000, 4);
+        let gc = garbage_collect_dictionary(&sliced).unwrap();
+        gc.to_data().validate_full().unwrap();
+
+        let expected_values = StringArray::from_iter_values(["val_5001", "val_5003"]);
+        let expected_keys = Int32Array::from(vec![Some(1), None, Some(0), Some(1)]);
+        let expected = DictionaryArray::<Int32Type>::new(expected_keys, Arc::new(expected_values));
+
+        assert_eq!(gc, expected);
+    }
+
+    #[test]
+    fn test_garbage_collect_dense_union_shared_child_rows() {
+        // Union rows 0, 2, 3 share child row 0; unreferenced row 1 points to child row 1.
+        let fields = UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap();
+        let union = UnionArray::try_new(
+            fields,
+            vec![0_i8; 4].into(),
+            Some(vec![0, 1, 0, 0].into()),
+            vec![Arc::new(Int32Array::from(vec![42, 99])) as ArrayRef],
+        )
+        .unwrap();
+        let keys = Int32Array::from_iter_values([0, 2, 3]);
+        let dict = DictionaryArray::<Int32Type>::new(keys, Arc::new(union));
+
+        let gc = garbage_collect_dictionary(&dict).unwrap();
+        gc.to_data().validate_full().unwrap();
+
+        assert_eq!(gc.keys().values(), &[0, 1, 2]);
+        let gc_union = gc.values().as_union();
+        assert_eq!(gc_union.len(), 3);
+        let child = gc_union.child(0).as_primitive::<Int32Type>();
+        assert_eq!(child.values(), &[42]);
+        assert_eq!(gc_union.offsets().unwrap().as_ref(), &[0, 0, 0]);
+    }
+
+    #[test]
+    fn test_garbage_collect_list_view_overlapping_ranges() {
+        // Value 0: [10, 20, 30], Value 1 (unreferenced): [40, 50], Value 2: [20, 30].
+        let field = Arc::new(Field::new_list_field(DataType::Int32, false));
+        let list_view = ListViewArray::new(
+            field,
+            vec![0, 3, 1].into(),
+            vec![3, 2, 2].into(),
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])),
+            None,
+        );
+        let keys = Int32Array::from_iter_values([0, 2, 0]);
+        let dict = DictionaryArray::<Int32Type>::new(keys, Arc::new(list_view));
+
+        let gc = garbage_collect_dictionary(&dict).unwrap();
+        gc.to_data().validate_full().unwrap();
+
+        assert_eq!(gc.keys().values(), &[0, 1, 0]);
+        let gc_list_view = gc.values().as_list_view::<i32>();
+        assert_eq!(gc_list_view.len(), 2);
+        // Overlapping values keep sharing the same child rows; unreferenced [40, 50] are dropped.
+        assert_eq!(
+            gc_list_view.values().as_primitive::<Int32Type>().values(),
+            &[10, 20, 30]
+        );
+        assert_eq!(gc_list_view.offsets().as_ref(), &[0, 1]);
+        assert_eq!(gc_list_view.sizes().as_ref(), &[3, 2]);
+    }
+
+    #[test]
+    fn test_garbage_collect_run_end_encoded_values() {
+        // Two runs: 5 copies of "a", then 3 copies of "b".
+        let runs = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![5, 8]),
+            &StringArray::from(vec!["a", "b"]),
+        )
+        .unwrap();
+        // Keys select non-adjacent rows from the first run and one from the second run.
+        let keys = Int32Array::from_iter_values([0, 2, 4, 6]);
+        let dict = DictionaryArray::<Int32Type>::new(keys, Arc::new(runs));
+
+        let gc = garbage_collect_dictionary(&dict).unwrap();
+        gc.to_data().validate_full().unwrap();
+
+        assert_eq!(gc.keys().values(), &[0, 1, 2, 3]);
+        let gc_runs = gc.values().as_run::<Int32Type>();
+        assert_eq!(gc_runs.len(), 4);
+        // Non-adjacent rows from the first run stay merged into one run.
+        assert_eq!(gc_runs.run_ends().values(), &[3, 4]);
+        assert_eq!(
+            as_string_array(gc_runs.values().as_ref())
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some("a"), Some("b")]
+        );
+    }
+
+    #[test]
+    fn test_garbage_collect_edge_cases() {
+        // Already compact: all values referenced in non-ascending order.
+        let values = StringArray::from_iter_values(["a", "b", "c"]);
+        let keys = Int32Array::from_iter_values([2, 0, 1]);
+        let compact = DictionaryArray::<Int32Type>::new(keys, Arc::new(values));
+        let gc = garbage_collect_dictionary(&compact).unwrap();
+        assert_eq!(gc, compact);
+        assert!(Arc::ptr_eq(gc.values(), compact.values()));
+
+        // Empty keys with non-empty values.
+        let values = StringArray::from_iter_values(["a", "b", "c"]);
+        let keys = Int32Array::from_iter_values([]);
+        let empty_keys = DictionaryArray::<Int32Type>::new(keys, Arc::new(values));
+        let gc = garbage_collect_dictionary(&empty_keys).unwrap();
+        assert_eq!(gc.len(), 0);
+        assert_eq!(gc.values().len(), 0);
+
+        // Non-zero minimum key with contiguous referenced range.
+        let values = StringArray::from_iter_values(["a", "b", "c", "d", "e"]);
+        let keys = UInt8Array::from_iter_values([2, 3, 2]);
+        let shifted = DictionaryArray::<UInt8Type>::new(keys, Arc::new(values));
+        let gc = garbage_collect_dictionary(&shifted).unwrap();
+        let expected = DictionaryArray::<UInt8Type>::new(
+            UInt8Array::from_iter_values([0, 1, 0]),
+            Arc::new(StringArray::from_iter_values(["c", "d"])),
+        );
         assert_eq!(gc, expected);
     }
 

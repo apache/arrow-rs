@@ -134,7 +134,7 @@ impl ArrayDecoder for StringViewArrayDecoder {
                 }
                 TapeElement::F32(n) if coerce => {
                     tmp_buf.clear();
-                    write!(&mut tmp_buf, "{n}").unwrap();
+                    write!(&mut tmp_buf, "{}", f32::from_bits(n)).unwrap();
                     builder.append_value(&tmp_buf);
                 }
                 TapeElement::F64(high) if coerce => match tape.get(p + 1) {
