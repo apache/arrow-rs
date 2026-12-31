@@ -223,7 +223,12 @@ impl<T: AsyncRead + AsyncSeek + Unpin + Send> AsyncFileReader for T {
             self.seek(SeekFrom::Start(range.start)).await?;
 
             let to_read = range.end - range.start;
-            let mut buffer = Vec::with_capacity(to_read.try_into()?);
+            // The length comes from the file and can't be trusted, so a failed
+            // reservation is an error and not an abort
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(to_read.try_into()?)
+                .map_err(|e| general_err!("failed to allocate {} bytes: {}", to_read, e))?;
             let read = self.take(to_read).read_to_end(&mut buffer).await?;
             if read as u64 != to_read {
                 return Err(eof_err!("expected to read {} bytes, got {}", to_read, read));
@@ -1395,5 +1400,28 @@ mod tests {
                 })
             },
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_bytes_length_too_large_to_allocate() {
+        let mut reader = std::io::Cursor::new(vec![7_u8; 100]);
+
+        // more than a vector can hold, so this fails without asking the allocator
+        let range = 0..usize::MAX as u64;
+        let err = reader.get_bytes(range).await.unwrap_err().to_string();
+        assert!(
+            err.starts_with("Parquet error: failed to allocate"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_bytes_past_end_of_file() {
+        let mut reader = std::io::Cursor::new(vec![7_u8; 100]);
+        assert_eq!(reader.get_bytes(3..100).await.unwrap(), vec![7_u8; 97]);
+        for (start, end) in [(0, 101), (99, 65_536), (200, 300)] {
+            let err = reader.get_bytes(start..end).await.unwrap_err().to_string();
+            assert!(err.starts_with("EOF: expected to read"), "{err}");
+        }
     }
 }
