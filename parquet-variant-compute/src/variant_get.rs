@@ -4601,10 +4601,10 @@ mod test {
     fn map_data_type(value_type: DataType) -> DataType {
         DataType::Map(
             Arc::new(Field::new(
-                "entries",
+                Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
                 DataType::Struct(Fields::from(vec![
-                    Field::new("keys", DataType::Utf8, false),
-                    Field::new("values", value_type, true),
+                    Field::new(Field::MAP_KEY_FIELD_DEFAULT_NAME, DataType::Utf8, false),
+                    Field::new(Field::MAP_VALUE_FIELD_DEFAULT_NAME, value_type, true),
                 ])),
                 false,
             )),
@@ -5844,14 +5844,7 @@ mod test {
 
         let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
 
-        // The child must use the same field names as `map_data_type`.
-        let names = arrow::array::MapFieldNames {
-            entry: "entries".to_string(),
-            key: "keys".to_string(),
-            value: "values".to_string(),
-        };
-        let mut map_builder =
-            MapBuilder::new(Some(names), StringBuilder::new(), Int64Builder::new());
+        let mut map_builder = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
         map_builder.keys().append_value("a");
         map_builder.values().append_value(1);
         map_builder.keys().append_value("b");
