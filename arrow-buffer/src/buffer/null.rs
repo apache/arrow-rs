@@ -69,12 +69,13 @@ impl NullBuffer {
     /// of the input values is NULL. Handling the null mask separately in this way
     /// can yield significant performance improvements over an iterator approach
     pub fn union(lhs: Option<&NullBuffer>, rhs: Option<&NullBuffer>) -> Option<NullBuffer> {
-        match (lhs, rhs) {
-            (Some(lhs), Some(rhs)) if lhs.null_count() > 0 || rhs.null_count() > 0 => {
-                Some(Self::new(lhs.inner() & rhs.inner()))
-            }
-            (Some(n), None) | (None, Some(n)) if n.null_count() > 0 => Some(n.clone()),
-            (_, _) => None,
+        match (
+            lhs.filter(|b| b.null_count() > 0),
+            rhs.filter(|b| b.null_count() > 0),
+        ) {
+            (Some(lhs), Some(rhs)) => Some(Self::new(lhs.inner() & rhs.inner())),
+            (Some(n), None) | (None, Some(n)) => Some(n.clone()),
+            (None, None) => None,
         }
     }
 
@@ -524,11 +525,19 @@ mod tests {
         let all_valid = NullBuffer::from(&[true, true, true, true]);
         let all_null = NullBuffer::from(&[false, false, false, false]);
 
-        let result = NullBuffer::union(Some(&all_valid), Some(&all_null));
-        assert_eq!(result, Some(all_null.clone()));
+        let result = NullBuffer::union(Some(&all_valid), Some(&all_null)).unwrap();
+        assert_eq!(result, all_null);
+        assert!(
+            result.inner().ptr_eq(all_null.inner()),
+            "should reuse same buffer"
+        );
 
-        let result = NullBuffer::union(Some(&all_null), Some(&all_valid));
-        assert_eq!(result, Some(all_null.clone()));
+        let result = NullBuffer::union(Some(&all_null), Some(&all_valid)).unwrap();
+        assert_eq!(result, all_null);
+        assert!(
+            result.inner().ptr_eq(all_null.inner()),
+            "should reuse same buffer"
+        );
     }
 
     #[test]
