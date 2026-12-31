@@ -3,10 +3,10 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{
-    Array, ArrayRef, BinaryViewArray, BinaryViewBuilder, Int32Array, StringArray, StructArray,
-    StructArrayAssembler,
+    Array, ArrayRef, BinaryViewArray, BinaryViewBuilder, BooleanArray, Float64Array, Int32Array,
+    Int64Array, ListArray, StringArray, StructArray, StructArrayAssembler, new_null_array,
 };
-use arrow::buffer::Buffer;
+use arrow::buffer::{Buffer, OffsetBuffer};
 use arrow::compute::{CastOptions, cast};
 use arrow_schema::{DataType, Field, FieldRef, Fields};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
@@ -16,8 +16,8 @@ use parquet_variant::{
     VariantPath, VariantPathElement,
 };
 use parquet_variant_compute::{
-    GetOptions, VariantArray, VariantArrayBuilder, VariantType, json_to_variant, shred_variant,
-    unshred_variant, variant_get, variant_to_json,
+    GetOptions, VariantArray, VariantArrayBuilder, VariantType, cast_to_variant, json_to_variant,
+    shred_variant, unshred_variant, variant_get, variant_to_json,
 };
 use parquet_variant_json::append_json;
 use rand::RngExt;
@@ -965,6 +965,73 @@ fn bench_variant_get_decimal(
     }
 }
 
+/// Benchmarks [`cast_to_variant`] over one input per cost class of
+/// `ArrowToVariantRowBuilder`, which `cast_to_variant_with_options` selects once and then drives
+/// per row:
+///
+/// * `primitive_int64`: a fixed-size append, the cheapest row.
+/// * `string`: a variable-length byte copy.
+/// * `list_int64`: a nested builder, entered once per row.
+/// * `struct_4_fields`: a nested builder that also interns field names into the metadata
+///   dictionary, so it is the only class whose per-row cost grows the metadata column.
+/// * `all_null_int64`: the early return that appends nulls without running the row loop.
+pub fn cast_to_variant_bench(c: &mut Criterion) {
+    let rows = VARIANT_BATCH_ROWS;
+
+    let primitive: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows as i64));
+
+    let strings: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..rows).map(|i| format!("row-{i:08}")),
+    ));
+
+    // Four elements per row, so the nested builder is entered once and appends four values.
+    const LIST_LEN: usize = 4;
+    let list: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new_list_field(DataType::Int64, true)),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(LIST_LEN, rows)),
+        Arc::new(Int64Array::from_iter_values(0..(rows * LIST_LEN) as i64)),
+        None,
+    ));
+
+    let structs: ArrayRef = Arc::new(
+        StructArray::try_new(
+            Fields::from(vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Utf8, true),
+                Field::new("c", DataType::Boolean, true),
+                Field::new("d", DataType::Float64, true),
+            ]),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("v{i:06}")),
+                )),
+                Arc::new(BooleanArray::from_iter((0..rows).map(|i| Some(i % 2 == 0)))),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..rows).map(|i| i as f64 + 0.5),
+                )),
+            ],
+            None,
+        )
+        .expect("struct fields and arrays agree by construction"),
+    );
+
+    let all_null: ArrayRef = new_null_array(&DataType::Int64, rows);
+
+    for (name, array) in [
+        ("primitive_int64", &primitive),
+        ("string", &strings),
+        ("list_int64", &list),
+        ("struct_4_fields", &structs),
+        ("all_null_int64", &all_null),
+    ] {
+        let id = format!("cast_to_variant {name} ({rows} rows)");
+        c.bench_function(&id, |b| {
+            b.iter(|| std::hint::black_box(cast_to_variant(array.as_ref()).unwrap()));
+        });
+    }
+}
+
 criterion_group!(
     benches,
     variant_get_bench,
@@ -978,6 +1045,7 @@ criterion_group!(
     shred_variant_unmatched_object_bench,
     unshred_variant_bench,
     variant_array_builder_build_bench,
+    cast_to_variant_bench,
     benchmark_batch_json_string_to_variant,
     variant_to_json_bench,
     variant_to_json_primitive_bench,
