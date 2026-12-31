@@ -1456,6 +1456,8 @@ impl Rows {
     /// Sets the length of this [`Rows`] to 0
     pub fn clear(&mut self) {
         self.offsets.truncate(1);
+        // The first offset is not 0 if the rows were created from a sliced array
+        self.offsets[0] = 0;
         self.buffer.clear();
     }
 
@@ -5898,6 +5900,34 @@ mod tests {
                 "For row {i}: expected {expected:?}, actual: {actual:?}",
             );
         }
+    }
+
+    #[test]
+    fn test_clear_from_sliced_binary() {
+        let converter = RowConverter::new(vec![SortField::new(DataType::Int32)]).unwrap();
+        let column = Arc::new(Int32Array::from_iter_values(0..30)) as ArrayRef;
+        let rows = converter.convert_columns(&[column]).unwrap();
+        // The offsets of a sliced array do not start at 0
+        let sliced = rows.try_into_binary().unwrap().slice(20, 10);
+
+        let next = Arc::new(Int32Array::from(vec![7, 8])) as ArrayRef;
+        let expected = converter
+            .convert_columns(std::slice::from_ref(&next))
+            .unwrap();
+
+        let mut pushed = converter.from_binary(sliced.clone());
+        pushed.clear();
+        assert_eq!(pushed.num_rows(), 0);
+        for row in &expected {
+            pushed.push(row);
+        }
+        assert!(pushed.iter().eq(expected.iter()));
+
+        let mut appended = converter.from_binary(sliced);
+        appended.clear();
+        converter.append(&mut appended, &[next]).unwrap();
+        assert!(appended.iter().eq(expected.iter()));
+        assert_eq!(appended.buffer, expected.buffer);
     }
 
     #[test]

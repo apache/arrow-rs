@@ -140,7 +140,10 @@ impl FixedSizeListArrayDecoder {
                 "FixedSizeList size must be non-negative, got {size}"
             )));
         }
-        let decoder = ctx.make_decoder(field, field.is_nullable())?;
+        // A null list still occupies `size` child slots, so a nullable list must permit
+        // nulls in its child. `FixedSizeListArray::try_new_with_length` verifies that a
+        // non-nullable child doesn't contain any nulls not masked by its parent
+        let decoder = ctx.make_decoder(field, field.is_nullable() || is_nullable)?;
 
         Ok(Self {
             field: field.clone(),
