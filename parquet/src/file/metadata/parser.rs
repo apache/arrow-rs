@@ -352,6 +352,7 @@ fn parse_offset_index(
                 let idx_bytes = get_index_bytes(bytes, start_offset, r)?;
                 let idx =
                     inner::parse_single_offset_index(idx_bytes, metadata, col, rg_idx, col_idx)?;
+                check_first_row_indexes(&idx, rg.num_rows())?;
                 entries.push((ColumnChunkKey::try_new(rg_idx, col_idx)?, idx));
             } else if offset_index_policy == PageIndexPolicy::Required {
                 return Err(general_err!("missing offset index"));
@@ -366,8 +367,56 @@ fn parse_offset_index(
     )
 }
 
+/// The first row of each page must lie within the row group and not precede the
+/// previous page's first row. Readers subtract these values from each other.
+fn check_first_row_indexes(index: &OffsetIndexMetaData, num_rows: i64) -> Result<()> {
+    let mut previous = 0;
+    for page in index.page_locations() {
+        let first_row = page.first_row_index;
+        if first_row < previous || first_row > num_rows {
+            return Err(general_err!(
+                "invalid offset index: first_row_index {first_row} is not between {previous} and {num_rows}"
+            ));
+        }
+        previous = first_row;
+    }
+    Ok(())
+}
+
 fn get_index_bytes(bytes: &[u8], start_offset: u64, range: Range<u64>) -> Result<&[u8]> {
     let start = usize::try_from(range.start - start_offset)?;
     let end = usize::try_from(range.end - start_offset)?;
     Ok(&bytes[start..end])
+}
+
+#[cfg(test)]
+mod offset_index_tests {
+    use super::*;
+    use crate::file::page_index::offset_index::PageLocation;
+
+    fn check(first_rows: &[i64]) -> Result<()> {
+        let page_locations = first_rows
+            .iter()
+            .map(|&first_row_index| PageLocation {
+                offset: 0,
+                compressed_page_size: 1,
+                first_row_index,
+            })
+            .collect();
+        let index = OffsetIndexMetaData {
+            page_locations,
+            unencoded_byte_array_data_bytes: None,
+        };
+        check_first_row_indexes(&index, 300)
+    }
+
+    #[test]
+    fn test_check_first_row_indexes() {
+        check(&[]).unwrap();
+        check(&[0, 100, 200]).unwrap();
+        for invalid in [&[-1][..], &[0, 200, 100], &[0, 301]] {
+            let err = check(invalid).unwrap_err().to_string();
+            assert!(err.contains("invalid offset index"), "{err}");
+        }
+    }
 }

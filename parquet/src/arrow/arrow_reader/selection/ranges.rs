@@ -36,7 +36,7 @@ pub(super) fn scan_ranges_from_mask(
         let chunks = BitChunks::new(
             mask.values(),
             mask.offset() + row_start,
-            row_end - row_start,
+            row_end.saturating_sub(row_start),
         );
         if chunks.iter_padded().any(|word| word != 0) {
             let start = page.offset as u64;
@@ -76,7 +76,8 @@ where
 
         if let Some(next_page) = pages.peek() {
             if row_offset + selector.row_count > next_page.first_row_index as usize {
-                let remaining_in_page = next_page.first_row_index as usize - row_offset;
+                let remaining_in_page =
+                    (next_page.first_row_index as usize).saturating_sub(row_offset);
                 selector.row_count -= remaining_in_page;
                 row_offset += remaining_in_page;
                 current_page = pages.next();
@@ -140,6 +141,13 @@ mod tests {
     use super::*;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rstest::rstest;
+
+    #[test]
+    fn out_of_order_first_row_index_does_not_panic() {
+        let pages = page_locations([0, 300, 100]);
+        scan_ranges_from_mask(&BooleanBuffer::new_set(900), &pages);
+        scan_ranges_from_selectors([RowSelector::select(500)], &pages);
+    }
 
     fn page_locations(starts: impl IntoIterator<Item = usize>) -> Vec<PageLocation> {
         starts
