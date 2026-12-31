@@ -1172,4 +1172,22 @@ mod tests {
             assert_eq!(map_array, expected_map);
         }
     }
+
+    #[test]
+    fn test_new_from_strings_invalid_offsets() {
+        let values = UInt32Array::from(vec![0u32, 10, 20]);
+        let overflow = i32::MAX as u32 + 1;
+        for (offsets, expected) in [
+            (vec![], "offsets cannot be empty"),
+            (vec![0, 2, 1], "offsets must be monotonically increasing"),
+            (vec![0, overflow], "offsets overflow i32"),
+        ] {
+            let err = MapArray::new_from_strings(["a", "b", "c"].into_iter(), &values, &offsets)
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid argument error: {expected}")
+            );
+        }
+    }
 }
