@@ -237,11 +237,14 @@ macro_rules! impl_scalar_div_rem {
                 visitor: V,
             ) -> V::Output {
                 let max = $from_narrow(<$narrow>::MAX);
-                // ORs `v ^ (v >> sign)` over every value, null slots included, so it doesn't read
-                // the null buffer. A large value in a null slot only sends the array to the wider
-                // divisor. `max` is all ones, so `magnitude <= max` exactly when every `v` fits in
-                // `$narrow`. A divisor of -1 would overflow for `$narrow::MIN`, and isn't positive
+                // Divides in `$narrow` if the divisor and every value fit in it. The divisor must be
+                // positive, because `$narrow::MIN / -1` overflows `$narrow`.
                 if Self::ZERO < divisor && divisor <= max {
+                    // `v ^ (v >> sign)` is `v`, or `-v - 1` if `v` is negative (-128 gives 127), so
+                    // it is at most `max` exactly when `v` fits in `$narrow`. The same holds for the
+                    // OR of all of them, because `max` is one less than a power of two. Null slots
+                    // are included to avoid reading the null buffer. A large value in one only
+                    // selects the wider divisor.
                     let sign = (size_of::<$t>() * 8 - 1) as u8;
                     let magnitude = values
                         .iter()
@@ -1110,8 +1113,10 @@ where
     }
 }
 
-/// Divides an array by a power of ten and casts the quotients to integers, as
-/// [`cast_decimal_to_integer`] does, once it has the function that divides
+/// Divides each decimal in `array` by a power of ten, using the `div_rem` passed to `visit`, and
+/// casts the quotient to the integer type `T`.
+///
+/// This is a struct because a closure can't be generic over the type of `div_rem`.
 struct ToInteger<'a, D: DecimalType, T> {
     array: &'a PrimitiveArray<D>,
     cast_options: &'a CastOptions<'a>,
@@ -1131,16 +1136,12 @@ where
                 .array
                 .unary_opt(|v| <T::Native as NumCast>::from(div_rem(v).0)));
         }
-        let array: PrimitiveArray<T> = self.array.try_unary(|v| {
+        self.array.try_unary(|v| {
             let v = div_rem(v).0;
             <T::Native as NumCast>::from(v).ok_or_else(|| {
                 ArrowError::CastError(format!("value of {:?} is out of range {}", v, T::DATA_TYPE))
             })
-        })?;
-        // `try_unary` returns the input's null buffer even if it holds no nulls
-        let (_, values, nulls) = array.into_parts();
-        let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
-        Ok(PrimitiveArray::new(values, nulls))
+        })
     }
 }
 
@@ -1782,7 +1783,7 @@ mod tests {
         }
     }
 
-    /// Divisors that the downscale never passes: -1, whose quotient of `i64::MIN` wraps in `i64`
+    /// Divisors that no cast passes: -1, whose quotient of `i64::MIN` wraps in `i64`
     /// but not in `i128`, negative divisors, and powers of two, which take the fallback arm
     #[test]
     fn test_visit_div_rem() {
@@ -1853,9 +1854,9 @@ mod tests {
     }
 
     /// Casts `values` from `D(D::MAX_PRECISION, scale)` to `T` with `safe` true and false, and
-    /// checks the values, null buffer, and error against a division written out per value. The
-    /// cast picks its division per array, so this casts `values` as one array, empty, sliced, with
-    /// nulls, all null, and one value at a time
+    /// checks the values, nulls, and error against a division written out per value. It also casts
+    /// slices of `values`, `values` with nulls, and each value alone, because the cast picks its
+    /// division from the whole array
     fn check_to_integer<D: DecimalType, T: ArrowPrimitiveType>(values: &[D::Native], scale: i8)
     where
         T::Native: NumCast,
@@ -1888,11 +1889,7 @@ mod tests {
                 };
                 cast_with_options(&array, &T::DATA_TYPE, &options)
             };
-            let check_ok = |got: ArrayRef| {
-                let got = got.as_primitive::<T>();
-                assert_eq!(got, &want, "{array:?}");
-                assert_eq!(got.nulls().is_some(), want.null_count() > 0, "{array:?}");
-            };
+            let check_ok = |got: ArrayRef| assert_eq!(got.as_primitive::<T>(), &want, "{array:?}");
             check_ok(cast(true).unwrap());
             match (cast(false), first_error) {
                 (Ok(got), None) => check_ok(got),
@@ -1919,13 +1916,15 @@ mod tests {
         }
     }
 
-    /// Checks casts of `D` to `T` for every scale. The values are the smallest and largest that
-    /// truncate to `T::MIN` and `T::MAX`, their neighbors, and `extra`. Casts are repeated on the
-    /// values that `narrow` accepts and on those that fit `T`, so that arrays reach the narrower
-    /// divisor and the strict cast succeeds
+    /// Checks casts of `D` to `T` for every scale from 0 to `D::MAX_SCALE`. The values are the
+    /// smallest and largest that truncate to `T::MIN` and `T::MAX`, their neighbors, and `extra`.
+    ///
+    /// One value that doesn't fit the narrower type sends the whole array to the wider divisor, and
+    /// one that doesn't fit `T` fails the strict cast. The casts are therefore repeated on only the
+    /// values that `fits_narrow` accepts, only those that fit `T`, and only those that fit both.
     fn check_to_integer_scales<D: DecimalType, T: ArrowPrimitiveType>(
         extra: &[D::Native],
-        narrow: impl Fn(D::Native) -> bool,
+        fits_narrow: impl Fn(D::Native) -> bool,
     ) where
         T::Native: NumCast,
         D::Native: DecimalCast + ToPrimitive,
@@ -1946,39 +1945,42 @@ mod tests {
             }
             all.extend_from_slice(extra);
             let fits = |v: &D::Native| <T::Native as NumCast>::from(v.div_wrapping(div)).is_some();
-            let narrow: Vec<_> = all.iter().copied().filter(|v| narrow(*v)).collect();
+            let narrow: Vec<_> = all.iter().copied().filter(|v| fits_narrow(*v)).collect();
             let narrow_fits: Vec<_> = narrow.iter().copied().filter(fits).collect();
             let all_fits: Vec<_> = all.iter().copied().filter(fits).collect();
             for values in [all, narrow, all_fits, narrow_fits] {
-                check_to_integer::<D, T>(&values, scale);
+                // `check_to_integer` drops the first and last value for its slices
+                if values.len() > 2 {
+                    check_to_integer::<D, T>(&values, scale);
+                }
             }
         }
     }
 
     fn check_to_integers<D: DecimalType>(
         extra: &[D::Native],
-        narrow: impl Fn(D::Native) -> bool + Copy,
+        fits_narrow: impl Fn(D::Native) -> bool + Copy,
     ) where
         D::Native: DecimalCast + ToPrimitive,
     {
-        check_to_integer_scales::<D, Int8Type>(extra, narrow);
-        check_to_integer_scales::<D, Int16Type>(extra, narrow);
-        check_to_integer_scales::<D, Int32Type>(extra, narrow);
-        check_to_integer_scales::<D, Int64Type>(extra, narrow);
-        check_to_integer_scales::<D, UInt8Type>(extra, narrow);
-        check_to_integer_scales::<D, UInt16Type>(extra, narrow);
-        check_to_integer_scales::<D, UInt32Type>(extra, narrow);
-        check_to_integer_scales::<D, UInt64Type>(extra, narrow);
+        check_to_integer_scales::<D, Int8Type>(extra, fits_narrow);
+        check_to_integer_scales::<D, Int16Type>(extra, fits_narrow);
+        check_to_integer_scales::<D, Int32Type>(extra, fits_narrow);
+        check_to_integer_scales::<D, Int64Type>(extra, fits_narrow);
+        check_to_integer_scales::<D, UInt8Type>(extra, fits_narrow);
+        check_to_integer_scales::<D, UInt16Type>(extra, fits_narrow);
+        check_to_integer_scales::<D, UInt32Type>(extra, fits_narrow);
+        check_to_integer_scales::<D, UInt64Type>(extra, fits_narrow);
     }
 
     #[test]
     fn test_decimal32_to_integer() {
-        check_to_integers::<Decimal32Type>(&[i32::MIN, i32::MAX], |_| true);
+        check_to_integers::<Decimal32Type>(&[i32::MIN, i32::MAX], |_| false);
     }
 
     #[test]
     fn test_decimal64_to_integer() {
-        check_to_integers::<Decimal64Type>(&[i64::MIN, i64::MAX], |_| true);
+        check_to_integers::<Decimal64Type>(&[i64::MIN, i64::MAX], |_| false);
     }
 
     #[test]
