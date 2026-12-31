@@ -1642,11 +1642,14 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
         })
         .transpose()?;
 
+    if let Some(nulls) = &child_nulls {
+        assert_eq!(nulls.len(), out_len);
+    }
+
     // SAFETY:
     // - The data buffer has `indices.len() * row_bytes` bytes = `out_len` elements of a
     //   primitive type, matching `.len(out_len)`.
-    // - Null buffer (when present) is same length as out_len since try_expand()
-    //   multiplies input null buffer by list_size
+    // - The null buffer (when present) has length `out_len`, as asserted above.
     // - Primitive types have exactly one value buffer.
     let array_data = unsafe {
         ArrayData::builder(child.data_type().clone())
@@ -4245,6 +4248,22 @@ mod tests {
             .into_iter()
             .collect::<Vec<_>>();
         assert_eq!(values, &[Some(0), Some(1), None, None])
+    }
+
+    // The nulls of sliced indices start at a nonzero bit offset.
+    #[test]
+    fn test_take_fixed_size_list_sliced_null_indices() {
+        let indices = Int32Array::from_iter([Some(0), None, Some(1), None]).slice(1, 3);
+        let field = Arc::new(Field::new_list_field(DataType::Int32, true));
+        let child = Arc::new(Int32Array::from(vec![10, 20]));
+        let values = FixedSizeListArray::new(field, 1, child, None);
+
+        let taken = take(&values, &indices, None).unwrap();
+        let expected = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [None, Some([Some(20)]), None],
+            1,
+        );
+        assert_eq!(taken.as_fixed_size_list(), &expected);
     }
 
     #[test]
