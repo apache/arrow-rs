@@ -5,11 +5,11 @@
 // ----------------------------------------------------------------------
 // Dictionary encoding
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::basic::{Encoding, Type};
-use crate::data_type::DataType;
 use crate::data_type::private::ParquetValueType;
+use crate::data_type::{AsBytes, DataType};
 use crate::encodings::encoding::{Encoder, PlainEncoder};
 use crate::encodings::rle::RleEncoder;
 use crate::errors::Result;
@@ -17,9 +17,15 @@ use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::num_required_bits;
 use crate::util::interner::{Interner, Storage};
 
+/// Size of the blocks that hold the copied `FixedLenByteArray` dictionary values.
+const FIXED_LEN_BLOCK_SIZE: usize = 8 * 1024;
+
 #[derive(Debug)]
 struct KeyStorage<T: DataType> {
     uniques: Vec<T::T>,
+
+    /// Unused rest of the block the next `FixedLenByteArray` value is copied into.
+    fixed_len_values: BytesMut,
 
     /// size of unique values (keys) in the dictionary, in bytes.
     size_in_bytes: usize,
@@ -31,9 +37,26 @@ impl<T: DataType> KeyStorage<T> {
     fn new(type_length: usize) -> Self {
         Self {
             uniques: vec![],
+            fixed_len_values: BytesMut::new(),
             size_in_bytes: 0,
             type_length,
         }
+    }
+
+    /// Copies a `FixedLenByteArray` out of the written batch.
+    ///
+    /// The Arrow writer slices all values of a batch out of one allocation, so a clone kept
+    /// in the dictionary would hold the whole batch until the dictionary page is written.
+    /// The copies share blocks of [`FIXED_LEN_BLOCK_SIZE`] instead of one allocation each.
+    fn copy_fixed_len_value(&mut self, value: &T::T) -> T::T {
+        let bytes = value.as_bytes();
+        if self.fixed_len_values.capacity() < bytes.len() {
+            self.fixed_len_values = BytesMut::with_capacity(FIXED_LEN_BLOCK_SIZE.max(bytes.len()));
+        }
+        self.fixed_len_values.extend_from_slice(bytes);
+        let mut copy = T::T::default();
+        copy.set_from_bytes(self.fixed_len_values.split().freeze());
+        copy
     }
 }
 
@@ -56,7 +79,11 @@ impl<T: DataType> Storage for KeyStorage<T> {
         self.size_in_bytes += unique_size;
 
         let key = self.uniques.len() as u64;
-        self.uniques.push(value.clone());
+        let value = match T::get_physical_type() {
+            Type::FIXED_LEN_BYTE_ARRAY => self.copy_fixed_len_value(value),
+            _ => value.clone(),
+        };
+        self.uniques.push(value);
         key
     }
 
@@ -499,5 +526,36 @@ mod tests {
             "memory size {size2} should grow from {size1} by allocated uniques capacity \
              (at least {min_uniques_bytes} bytes)"
         );
+    }
+
+    #[test]
+    fn test_fixed_len_uniques_do_not_pin_the_written_batch() {
+        const LEN: usize = 16;
+        let desc = make_col_desc_with_length::<FixedLenByteArrayType>(LEN as i32);
+        let mut encoder = DictEncoder::<FixedLenByteArrayType>::new(desc);
+
+        // Values sliced out of one buffer per batch, as the Arrow writer passes them. The
+        // copies fill more than one block.
+        let num_batches = 3;
+        let batch_len = FIXED_LEN_BLOCK_SIZE / LEN;
+        let mut expected = vec![];
+        for batch in 0..num_batches {
+            let bytes: Vec<u8> = (0..batch_len)
+                .flat_map(|i| ((batch * batch_len + i) as u128).to_be_bytes())
+                .collect();
+            expected.extend_from_slice(&bytes);
+
+            let buffer = Bytes::from(bytes);
+            let values: Vec<FixedLenByteArray> = (0..batch_len)
+                .map(|i| ByteArray::from(buffer.slice(i * LEN..(i + 1) * LEN)).into())
+                .collect();
+            encoder.put(&values).unwrap();
+            drop(values);
+
+            assert!(buffer.is_unique(), "the dictionary holds batch {batch}");
+        }
+
+        assert_eq!(encoder.num_entries(), num_batches * batch_len);
+        assert_eq!(encoder.write_dict().unwrap(), expected);
     }
 }
