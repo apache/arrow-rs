@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::coalesce::{InProgressArray, append_gathered_nulls, check_filter_len};
+use crate::coalesce::{InProgressArray, append_gathered_nulls, check_filter_len, should_shrink};
 use crate::filter::{FilterIndices, FilterPredicate, FilterSelection, FilterSlices};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray, UInt32Array};
@@ -272,7 +272,10 @@ impl<T: ArrowPrimitiveType + Debug> InProgressArray for InProgressPrimitiveArray
 
     fn finish(&mut self) -> Result<ArrayRef, ArrowError> {
         // take and reset the current values and nulls
-        let values = std::mem::take(&mut self.current);
+        let mut values = std::mem::take(&mut self.current);
+        if should_shrink(values.len(), values.capacity()) {
+            values.shrink_to_fit();
+        }
         let nulls = self.nulls.finish();
         self.nulls = NullBufferBuilder::new(self.batch_size);
 
