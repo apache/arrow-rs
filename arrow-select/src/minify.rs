@@ -773,46 +773,57 @@ struct ViewData {
     merged: Vec<ViewRange>,
     /// The bytes in `merged` per data buffer
     referenced: Vec<usize>,
+    /// The index that replaces each buffer index, if `merged` uses canonical
+    /// indices, see [`canonical_view_buffers`]
+    canonical: Option<Vec<u32>>,
     /// `true` if a null row has a non-empty view, inline or out of line
     null_views: bool,
 }
 
-/// Maps each index in `buffers` to the first index with the same `(ptr, len)`.
-/// Returns `None` when all buffers are distinct.
+/// Maps each buffer index to the first index in `merged` with the same
+/// `(ptr, len)`. Returns `None` if `merged` references no buffer twice.
 ///
 /// Operations like `concat` over slices of one view array place the same
 /// backing buffer at multiple indices. Remapping them to a canonical index
 /// lets `minify` merge overlapping ranges across duplicates and copy each
 /// referenced byte at most once.
-fn canonical_view_buffers(buffers: &[Buffer]) -> Option<Vec<u32>> {
-    if buffers.len() <= 1 {
-        return None;
-    }
-    let key = |b: &Buffer| (b.as_ptr(), b.len());
-    if buffers.len() <= 32 {
-        let mut map: Option<Vec<u32>> = None;
-        for (i, b) in buffers.iter().enumerate().skip(1) {
-            let k = key(b);
-            if let Some(j) = buffers[..i].iter().position(|prev| key(prev) == k) {
-                let map = map.get_or_insert_with(|| (0..buffers.len() as u32).collect());
-                map[i] = j as u32;
-            }
-        }
-        return map;
-    }
-
-    let mut seen: HashMap<(*const u8, usize), u32, RandomState> =
-        HashMap::with_capacity_and_hasher(buffers.len(), RandomState::with_seeds(0, 0, 0, 0));
+///
+/// `merged` must be sorted by buffer. The cost depends on the buffers that it
+/// references, because a small slice can hold many unreferenced buffers.
+fn canonical_view_buffers(buffers: &[Buffer], merged: &[ViewRange]) -> Option<Vec<u32>> {
+    let mut seen: Option<HashMap<(*const u8, usize), u32, RandomState>> = None;
     let mut map: Option<Vec<u32>> = None;
-    for (i, b) in buffers.iter().enumerate() {
-        let idx = i as u32;
-        let canonical = *seen.entry(key(b)).or_insert(idx);
-        if canonical != idx {
+    for ranges in merged.chunk_by(|a, b| a.buffer == b.buffer) {
+        let index = ranges[0].buffer;
+        let buffer = &buffers[index as usize];
+        // Clones of a buffer share its allocation, so a buffer with one owner
+        // has no duplicate
+        if buffer.strong_count() == 1 {
+            continue;
+        }
+        let seen = seen.get_or_insert_with(|| {
+            let capacity = merged.len().min(buffers.len());
+            HashMap::with_capacity_and_hasher(capacity, RandomState::with_seeds(0, 0, 0, 0))
+        });
+        let canonical = *seen.entry((buffer.as_ptr(), buffer.len())).or_insert(index);
+        if canonical != index {
             let map = map.get_or_insert_with(|| (0..buffers.len() as u32).collect());
-            map[i] = canonical;
+            map[index as usize] = canonical;
         }
     }
     map
+}
+
+/// Sorts `ranges` and merges the ranges that overlap or touch.
+fn sort_and_merge_view_ranges(ranges: &mut Vec<ViewRange>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|range, last| {
+        let merges = last.buffer == range.buffer && range.start <= last.end;
+        if merges {
+            last.end = last.end.max(range.end);
+        }
+        merges
+    });
 }
 
 /// Merges the out-of-line ranges of the valid views of `array`.
@@ -822,7 +833,6 @@ fn canonical_view_buffers(buffers: &[Buffer]) -> Option<Vec<u32>> {
 fn view_data<T: ByteViewType + ?Sized>(
     array: &GenericByteViewArray<T>,
     nulls: Option<&NullBuffer>,
-    canonical: Option<&[u32]>,
 ) -> ViewData {
     let mut merged: Vec<ViewRange> = vec![];
     let mut needs_sort = false;
@@ -840,11 +850,10 @@ fn view_data<T: ByteViewType + ?Sized>(
             continue;
         }
         let view = ByteView::from(*v);
-        let buffer = canonical.map_or(view.buffer_index, |m| m[view.buffer_index as usize]);
         // A data buffer can be longer than `u32::MAX`, so the end can overflow `u32`
         let start = view.offset as usize;
         let range = ViewRange {
-            buffer,
+            buffer: view.buffer_index,
             start,
             end: start + len as usize,
         };
@@ -868,19 +877,14 @@ fn view_data<T: ByteViewType + ?Sized>(
         }
     }
     if needs_sort {
-        merged.sort_unstable();
-        let mut write = 0;
-        for read in 1..merged.len() {
-            let range = merged[read];
-            let last = &mut merged[write];
-            if last.buffer == range.buffer && range.start <= last.end {
-                last.end = last.end.max(range.end);
-            } else {
-                write += 1;
-                merged[write] = range;
-            }
+        sort_and_merge_view_ranges(&mut merged);
+    }
+    let canonical = canonical_view_buffers(array.data_buffers(), &merged);
+    if let Some(canonical) = &canonical {
+        for r in &mut merged {
+            r.buffer = canonical[r.buffer as usize];
         }
-        merged.truncate(write + 1);
+        sort_and_merge_view_ranges(&mut merged);
     }
     let mut referenced = vec![0; array.data_buffers().len()];
     for r in &merged {
@@ -889,6 +893,7 @@ fn view_data<T: ByteViewType + ?Sized>(
     ViewData {
         merged,
         referenced,
+        canonical,
         null_views,
     }
 }
@@ -938,12 +943,12 @@ fn minify_byte_view<T: ByteViewType + ?Sized>(
 ) -> GenericByteViewArray<T> {
     let nulls = minify_nulls(array.nulls());
     let old_buffers = array.data_buffers();
-    let canonical = canonical_view_buffers(old_buffers);
     let ViewData {
         merged,
         referenced,
+        canonical,
         null_views,
-    } = view_data(array, nulls.as_ref(), canonical.as_deref());
+    } = view_data(array, nulls.as_ref());
     let mut kept: Vec<bool> = old_buffers
         .iter()
         .zip(&referenced)
@@ -1910,6 +1915,26 @@ mod tests {
             pointers(&again.to_data(), &mut b);
             assert_eq!(a, b);
         }
+    }
+
+    #[test]
+    fn test_byte_views_duplicate_buffers_in_slice() {
+        // The views reference the duplicates at 2 and 3 out of order. The
+        // buffers at 0 and 1 are unreferenced, and 1 is one more duplicate.
+        let shared = Buffer::from_vec((0u8..200).collect::<Vec<_>>());
+        let unused = Buffer::from_vec(vec![0u8; 200]);
+        let array = byte_views(
+            vec![unused, shared.clone(), shared.clone(), shared.clone()],
+            &[(0, 0, 40), (3, 30, 50), (2, 10, 40), (1, 100, 20)],
+        )
+        .slice(1, 2);
+        let minified = minify(&array).unwrap();
+        minified.to_data().validate_full().unwrap();
+        assert_eq!(minified.to_data(), array.to_data());
+        // 30..80 and 10..50 merge into 10..80
+        let buffers = minified.as_binary_view().data_buffers();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].as_slice(), &shared[10..80]);
     }
 
     #[test]
@@ -2903,7 +2928,7 @@ mod tests {
         let buffers: Arc<[Buffer]> = Arc::from([Buffer::from_vec(vec![b'x'; 20])]);
         // SAFETY: the test reads only the views, never the bytes they point to
         let array = unsafe { BinaryViewArray::new_unchecked(vec![view].into(), buffers, None) };
-        let data = view_data(&array, None, None);
+        let data = view_data(&array, None);
         assert_eq!(
             data.merged,
             [ViewRange {
@@ -3028,7 +3053,7 @@ mod tests {
                 .as_u128(),
         ];
         let array = BinaryViewArray::try_new(views.into(), vec![buf0, buf1], None).unwrap();
-        let data = view_data(&array, None, None);
+        let data = view_data(&array, None);
         assert_eq!(
             data.merged,
             [
