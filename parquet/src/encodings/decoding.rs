@@ -1203,8 +1203,139 @@ impl<T: DataType> Decoder<T> for DeltaByteArrayDecoder<T> {
     }
 
     fn skip(&mut self, num_values: usize) -> Result<usize> {
-        let mut buffer = vec![T::T::default(); num_values];
-        self.get(&mut buffer)
+        match T::get_physical_type() {
+            Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY => {
+                let to_skip = cmp::min(num_values, self.num_values);
+                if to_skip == 0 {
+                    return Ok(0);
+                }
+
+                let suffix_decoder = self
+                    .suffix_decoder
+                    .as_mut()
+                    .expect("decoder not initialized");
+
+                let prefixes = &self.prefix_lengths[self.current_idx..self.current_idx + to_skip];
+                let suffix_start = suffix_decoder.current_idx;
+                let suffix_avail = suffix_decoder.values_left();
+                let suffix_lengths = &suffix_decoder.lengths
+                    [suffix_start..suffix_start + cmp::min(to_skip, suffix_avail)];
+
+                // Pass 1: validate every skipped prefix length against the running value length,
+                // accumulate the total suffix bytes to advance, and record the minimum prefix
+                // length so Pass 2 can stop early.
+                let mut prev_len = self.previous_value.len();
+                let mut total_suffix_bytes: usize = 0;
+                let mut min_prefix = usize::MAX;
+
+                for (&raw_prefix_len, &raw_suffix_len) in prefixes.iter().zip(suffix_lengths.iter())
+                {
+                    let prefix_len = usize::try_from(raw_prefix_len).map_err(|_| {
+                        general_err!("Invalid DELTA_BYTE_ARRAY prefix length {}", raw_prefix_len)
+                    })?;
+                    if prefix_len > prev_len {
+                        return Err(general_err!(
+                            "Invalid DELTA_BYTE_ARRAY prefix length {} exceeds previous value length {}",
+                            prefix_len,
+                            prev_len
+                        ));
+                    }
+
+                    // DeltaLengthByteArrayDecoder::set_data validated every suffix length is >= 0
+                    // and that the sum of all suffix lengths fits within the page buffer.
+                    let suffix_len = raw_suffix_len as usize;
+                    min_prefix = min_prefix.min(prefix_len);
+                    total_suffix_bytes += suffix_len;
+                    prev_len = prefix_len + suffix_len;
+                }
+
+                if suffix_avail < to_skip {
+                    // Check the next prefix length first so invalid prefix errors take precedence,
+                    // matching `get()`.
+                    let raw_prefix_len = prefixes[suffix_avail];
+                    let prefix_len = usize::try_from(raw_prefix_len).map_err(|_| {
+                        general_err!("Invalid DELTA_BYTE_ARRAY prefix length {}", raw_prefix_len)
+                    })?;
+                    if prefix_len > prev_len {
+                        return Err(general_err!(
+                            "Invalid DELTA_BYTE_ARRAY prefix length {} exceeds previous value length {}",
+                            prefix_len,
+                            prev_len
+                        ));
+                    }
+                    return Err(eof_err!(
+                        "Insufficient DELTA_BYTE_ARRAY suffixes: expected at least {}, got {}",
+                        to_skip,
+                        suffix_avail
+                    ));
+                }
+
+                let final_len = prev_len;
+                let remaining_after = self.num_values - to_skip;
+                let new_suffix_offset = suffix_decoder.offset + total_suffix_bytes;
+
+                // Pass 2: reconstruct only the final skipped value (`self.previous_value`) when
+                // subsequent values remain. Walking backwards from the last skipped element writes
+                // each byte of `self.previous_value` at most once and stops as soon as
+                // `needed <= min_prefix` (including immediately at the last `prefix_len == 0`
+                // reset).
+                if remaining_after == 0 || final_len == 0 {
+                    self.previous_value = Bytes::new();
+                } else {
+                    let mut needed = final_len;
+                    let mut out: Option<Vec<u8>> = None;
+
+                    if needed > min_prefix {
+                        let suffix_data = suffix_decoder
+                            .data
+                            .as_ref()
+                            .expect("suffix decoder not initialized");
+                        let mut suffix_end = new_suffix_offset;
+
+                        for (&raw_prefix_len, &raw_suffix_len) in
+                            prefixes.iter().zip(suffix_lengths.iter()).rev()
+                        {
+                            let suffix_len = raw_suffix_len as usize;
+                            suffix_end -= suffix_len;
+                            let prefix_len = raw_prefix_len as usize;
+
+                            if prefix_len < needed {
+                                let buf = out.get_or_insert_with(|| vec![0u8; final_len]);
+                                let copy_len = needed - prefix_len;
+                                buf[prefix_len..needed].copy_from_slice(
+                                    &suffix_data[suffix_end..suffix_end + copy_len],
+                                );
+                                needed = prefix_len;
+                                if needed <= min_prefix {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    self.previous_value = match out {
+                        Some(mut buf) => {
+                            if needed > 0 {
+                                buf[..needed].copy_from_slice(&self.previous_value[..needed]);
+                            }
+                            Bytes::from(buf)
+                        }
+                        None => self.previous_value.slice(0..final_len),
+                    };
+                }
+
+                suffix_decoder.current_idx += to_skip;
+                suffix_decoder.offset = new_suffix_offset;
+                suffix_decoder.num_values -= to_skip;
+
+                self.current_idx += to_skip;
+                self.num_values = remaining_after;
+                Ok(to_skip)
+            }
+            _ => Err(general_err!(
+                "DeltaByteArrayDecoder only supports ByteArrayType and FixedLenByteArrayType"
+            )),
+        }
     }
 }
 
@@ -2695,5 +2826,359 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn test_delta_byte_array_skip_differential() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        let col_descr = create_test_col_desc_ptr(-1, Type::BYTE_ARRAY);
+        let mut rng = StdRng::seed_from_u64(0x5EED_DE17A);
+
+        // Generate datasets exercising:
+        // 1. Mixed resets, shared prefixes, identical runs, empty strings, growing/shrinking values
+        // 2. No prefix_len == 0 resets after index 0 (multi-step prefix chains)
+        // 3. Purely shrinking/identical chains (final_len <= min_prefix)
+        let mut datasets: Vec<Vec<ByteArray>> = Vec::new();
+
+        // Dataset 1: random prefix/suffix patterns with resets and empty values
+        let mut mixed = Vec::with_capacity(500);
+        let mut cur: Vec<u8> = Vec::new();
+        for _ in 0..500 {
+            let mode = rng.random_range(0..10u8);
+            match mode {
+                0 => {
+                    // Empty value (forces prefix_len == 0 and suffix_len == 0)
+                    cur.clear();
+                }
+                1 => {
+                    // Full reset (prefix_len == 0 with fresh first byte)
+                    let len = rng.random_range(1..=32);
+                    let mut next = Vec::with_capacity(len);
+                    let first = cur.first().copied().unwrap_or(b'a').wrapping_add(1);
+                    next.push(first);
+                    for _ in 1..len {
+                        next.push(rng.random_range(b'a'..=b'z'));
+                    }
+                    cur = next;
+                }
+                2 => {
+                    // Identical to previous (suffix_len == 0)
+                }
+                3 => {
+                    // Pure truncation of previous (suffix_len == 0, shrinking)
+                    let keep = if cur.is_empty() {
+                        0
+                    } else {
+                        rng.random_range(0..=cur.len())
+                    };
+                    cur.truncate(keep);
+                }
+                _ => {
+                    // Shared prefix + random suffix
+                    let keep = if cur.is_empty() {
+                        0
+                    } else {
+                        rng.random_range(0..=cur.len())
+                    };
+                    cur.truncate(keep);
+                    let add = rng.random_range(1..=16);
+                    for _ in 0..add {
+                        cur.push(rng.random_range(b'a'..=b'z'));
+                    }
+                }
+            }
+            mixed.push(ByteArray::from(cur.clone()));
+        }
+        datasets.push(mixed);
+
+        // Dataset 2: no resets after element 0, multi-step byte stitching across many rows
+        let mut chained = Vec::with_capacity(300);
+        let mut cur = b"root_prefix_0000".to_vec();
+        chained.push(ByteArray::from(cur.clone()));
+        for _ in 1..300 {
+            let keep = rng.random_range(4..=cur.len().min(28));
+            cur.truncate(keep);
+            let add = rng.random_range(0..=8);
+            for _ in 0..add {
+                cur.push(rng.random_range(b'A'..=b'Z'));
+            }
+            chained.push(ByteArray::from(cur.clone()));
+        }
+        datasets.push(chained);
+
+        // Dataset 3: monotonically shrinking prefixes (exercises slice-only zero-copy path)
+        let shrinking: Vec<ByteArray> = (0..40)
+            .rev()
+            .map(|len| ByteArray::from(vec![b'x'; len]))
+            .collect();
+        datasets.push(shrinking);
+
+        for data in &datasets {
+            let mut encoder =
+                get_encoder::<ByteArrayType>(Encoding::DELTA_BYTE_ARRAY, &col_descr).unwrap();
+            encoder.put(data).unwrap();
+            let encoded = encoder.flush_buffer().unwrap();
+
+            // Run multiple randomized interleaved skip/get schedules
+            for _trial in 0..10 {
+                let mut dec_skip = DeltaByteArrayDecoder::<ByteArrayType>::new();
+                dec_skip.set_data(encoded.clone(), data.len()).unwrap();
+
+                let mut dec_ref = DeltaByteArrayDecoder::<ByteArrayType>::new();
+                dec_ref.set_data(encoded.clone(), data.len()).unwrap();
+
+                while dec_ref.values_left() > 0 {
+                    let action = rng.random_range(0..3u8);
+                    if action == 0 {
+                        // Skip 0, small, medium, or overshoot
+                        let to_skip = match rng.random_range(0..6u8) {
+                            0 => 0,
+                            1 => 1,
+                            2 => rng.random_range(2..=5),
+                            3 => rng.random_range(6..=30),
+                            4 => rng.random_range(31..=150),
+                            _ => usize::MAX,
+                        };
+                        let skipped = dec_skip.skip(to_skip).unwrap();
+                        let ref_to_read = to_skip.min(dec_ref.values_left());
+                        let mut discard = vec![ByteArray::new(); ref_to_read];
+                        let ref_read = dec_ref.get(&mut discard).unwrap();
+
+                        assert_eq!(skipped, ref_read);
+                    } else {
+                        // Get 1..=12 values and compare bit-for-bit
+                        let count = rng.random_range(1..=12);
+                        let mut out_skip = vec![ByteArray::new(); count];
+                        let mut out_ref = vec![ByteArray::new(); count];
+                        let n_skip = dec_skip.get(&mut out_skip).unwrap();
+                        let n_ref = dec_ref.get(&mut out_ref).unwrap();
+
+                        assert_eq!(n_skip, n_ref);
+                        assert_eq!(out_skip[..n_skip], out_ref[..n_ref]);
+                    }
+                    assert_eq!(dec_skip.values_left(), dec_ref.values_left());
+                }
+
+                // Verify post-EOF skip and get
+                assert_eq!(dec_skip.skip(usize::MAX).unwrap(), 0);
+                assert_eq!(dec_skip.skip(0).unwrap(), 0);
+                let mut tail = [ByteArray::new(); 1];
+                assert_eq!(dec_skip.get(&mut tail).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_delta_byte_array_skip_edge_cases() {
+        let col_descr = create_test_col_desc_ptr(-1, Type::BYTE_ARRAY);
+
+        // Uninitialized decoder: skip(0) and skip(usize::MAX) return Ok(0) without OOM or panic
+        let mut uninit = DeltaByteArrayDecoder::<ByteArrayType>::new();
+        assert_eq!(uninit.skip(0).unwrap(), 0);
+        assert_eq!(uninit.skip(usize::MAX).unwrap(), 0);
+
+        // Unsupported physical type returns the same error as get()
+        let mut int_dec = DeltaByteArrayDecoder::<Int32Type>::new();
+        let skip_err = int_dec.skip(0).unwrap_err();
+        let get_err = int_dec.get(&mut []).unwrap_err();
+        assert_eq!(skip_err.to_string(), get_err.to_string());
+        assert_eq!(
+            int_dec.skip(usize::MAX).unwrap_err().to_string(),
+            get_err.to_string()
+        );
+
+        // Skip spanning prefix_len == 0 resets, empty values, and multi-suffix reconstruction
+        let values = vec![
+            ByteArray::from("abcdef"),
+            ByteArray::from("abcdXY"),
+            ByteArray::from("abcdX123"),
+            ByteArray::from("abQWERT"),
+            ByteArray::from("abQWE!"),
+            ByteArray::from(""),
+            ByteArray::from("reset_value"),
+            ByteArray::from("reset_value"),
+            ByteArray::from("reset_val"),
+            ByteArray::from("reset_val_end"),
+        ];
+        let mut encoder =
+            get_encoder::<ByteArrayType>(Encoding::DELTA_BYTE_ARRAY, &col_descr).unwrap();
+        encoder.put(&values).unwrap();
+        let encoded = encoder.flush_buffer().unwrap();
+
+        // skip(usize::MAX) proves no OOM and drains all remaining values
+        let mut decoder = DeltaByteArrayDecoder::<ByteArrayType>::new();
+        decoder.set_data(encoded.clone(), values.len()).unwrap();
+        assert_eq!(decoder.skip(usize::MAX).unwrap(), values.len());
+        assert_eq!(decoder.values_left(), 0);
+        assert_eq!(decoder.skip(usize::MAX).unwrap(), 0);
+
+        // skip(0) preserves state; skip landing on every possible index reproduces the rest
+        for split in 0..=values.len() {
+            let mut decoder = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            decoder.set_data(encoded.clone(), values.len()).unwrap();
+            assert_eq!(decoder.skip(0).unwrap(), 0);
+            assert_eq!(decoder.skip(split).unwrap(), split);
+            assert_eq!(decoder.skip(0).unwrap(), 0);
+            assert_eq!(decoder.values_left(), values.len() - split);
+
+            let mut rest = vec![ByteArray::new(); values.len() - split];
+            assert_eq!(decoder.get(&mut rest).unwrap(), values.len() - split);
+            assert_eq!(rest, values[split..]);
+        }
+
+        // Identical values (exercises zero-copy previous_value slice path)
+        let same = vec![ByteArray::from("identical_bytes"); 20];
+        let mut encoder =
+            get_encoder::<ByteArrayType>(Encoding::DELTA_BYTE_ARRAY, &col_descr).unwrap();
+        encoder.put(&same).unwrap();
+        let encoded_same = encoder.flush_buffer().unwrap();
+
+        let mut decoder = DeltaByteArrayDecoder::<ByteArrayType>::new();
+        decoder.set_data(encoded_same, same.len()).unwrap();
+        let mut first = [ByteArray::new(); 1];
+        assert_eq!(decoder.get(&mut first).unwrap(), 1);
+        assert_eq!(decoder.skip(18).unwrap(), 18);
+        let mut last = [ByteArray::new(); 1];
+        assert_eq!(decoder.get(&mut last).unwrap(), 1);
+        assert_eq!(last[0], same[19]);
+    }
+
+    #[test]
+    fn test_delta_byte_array_skip_fixed_len_byte_array() {
+        let col_descr = create_test_col_desc_ptr(8, Type::FIXED_LEN_BYTE_ARRAY);
+        let values: Vec<FixedLenByteArray> = vec![
+            FixedLenByteArray::from(b"aaaaaaaa".to_vec()),
+            FixedLenByteArray::from(b"aaaaaab1".to_vec()),
+            FixedLenByteArray::from(b"aaaaaab2".to_vec()),
+            FixedLenByteArray::from(b"bbbbbbbb".to_vec()),
+            FixedLenByteArray::from(b"bbbbbbcc".to_vec()),
+            FixedLenByteArray::from(b"bbbbbbcc".to_vec()),
+            FixedLenByteArray::from(b"zzzzzzzz".to_vec()),
+            FixedLenByteArray::from(b"zzzz1234".to_vec()),
+        ];
+
+        let mut encoder =
+            get_encoder::<FixedLenByteArrayType>(Encoding::DELTA_BYTE_ARRAY, &col_descr).unwrap();
+        encoder.put(&values).unwrap();
+        let encoded = encoder.flush_buffer().unwrap();
+
+        let mut decoder = DeltaByteArrayDecoder::<FixedLenByteArrayType>::new();
+        decoder.set_data(encoded.clone(), values.len()).unwrap();
+        assert_eq!(decoder.skip(0).unwrap(), 0);
+        assert_eq!(decoder.skip(2).unwrap(), 2);
+        let mut out = vec![FixedLenByteArray::default(); 2];
+        assert_eq!(decoder.get(&mut out).unwrap(), 2);
+        assert_eq!(out, values[2..4]);
+        assert_eq!(decoder.skip(3).unwrap(), 3);
+        let mut last = vec![FixedLenByteArray::default(); 1];
+        assert_eq!(decoder.get(&mut last).unwrap(), 1);
+        assert_eq!(last[0], values[7]);
+
+        // skip(usize::MAX) on FLBA
+        decoder.set_data(encoded, values.len()).unwrap();
+        assert_eq!(decoder.skip(usize::MAX).unwrap(), values.len());
+        assert_eq!(decoder.values_left(), 0);
+    }
+
+    #[test]
+    fn test_delta_byte_array_skip_error_parity() {
+        let col_descr = create_test_col_desc_ptr(-1, Type::BYTE_ARRAY);
+        let input = vec![
+            ByteArray::from("a"),
+            ByteArray::from("ab"),
+            ByteArray::from("abc"),
+            ByteArray::from("abcd"),
+        ];
+        let mut encoder =
+            get_encoder::<ByteArrayType>(Encoding::DELTA_BYTE_ARRAY, &col_descr).unwrap();
+        encoder.put(&input).unwrap();
+        let encoded = encoder.flush_buffer().unwrap();
+
+        // 1. prefix_len > prev_len at index 0
+        {
+            let mut dec_get = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            let mut dec_skip = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            dec_get.set_data(encoded.clone(), input.len()).unwrap();
+            dec_skip.set_data(encoded.clone(), input.len()).unwrap();
+            dec_get.prefix_lengths[0] = 1;
+            dec_skip.prefix_lengths[0] = 1;
+
+            let err_get = dec_get
+                .get(&mut vec![ByteArray::new(); input.len()])
+                .unwrap_err();
+            let err_skip = dec_skip.skip(input.len()).unwrap_err();
+            assert_eq!(err_skip.to_string(), err_get.to_string());
+        }
+
+        // 2. prefix_len > prev_len mid-skip (including when skipping with usize::MAX to EOF)
+        {
+            let mut dec_get = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            let mut dec_skip = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            let mut dec_skip_max = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            dec_get.set_data(encoded.clone(), input.len()).unwrap();
+            dec_skip.set_data(encoded.clone(), input.len()).unwrap();
+            dec_skip_max.set_data(encoded.clone(), input.len()).unwrap();
+            // After index 1 ("ab", len 2), prefix_len = 5 exceeds prev_len = 2
+            dec_get.prefix_lengths[2] = 5;
+            dec_skip.prefix_lengths[2] = 5;
+            dec_skip_max.prefix_lengths[2] = 5;
+
+            let err_get = dec_get
+                .get(&mut vec![ByteArray::new(); input.len()])
+                .unwrap_err();
+            let err_skip = dec_skip.skip(3).unwrap_err();
+            let err_skip_max = dec_skip_max.skip(usize::MAX).unwrap_err();
+            assert_eq!(err_skip.to_string(), err_get.to_string());
+            assert_eq!(err_skip_max.to_string(), err_get.to_string());
+        }
+
+        // 3. Negative prefix length at index 0 and mid-skip
+        for bad_idx in [0, 2] {
+            let mut dec_get = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            let mut dec_skip = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            dec_get.set_data(encoded.clone(), input.len()).unwrap();
+            dec_skip.set_data(encoded.clone(), input.len()).unwrap();
+            dec_get.prefix_lengths[bad_idx] = -3;
+            dec_skip.prefix_lengths[bad_idx] = -3;
+
+            let err_get = dec_get
+                .get(&mut vec![ByteArray::new(); input.len()])
+                .unwrap_err();
+            let err_skip = dec_skip.skip(input.len()).unwrap_err();
+            assert_eq!(err_skip.to_string(), err_get.to_string());
+        }
+
+        // 4. Truncated suffix stream (fewer suffixes than prefix lengths)
+        {
+            let mut page = encode_delta_binary_packed(&[0, 1, 1]);
+            page.extend_from_slice(&encode_delta_binary_packed(&[2]));
+            page.extend_from_slice(b"ab");
+
+            let mut dec = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            dec.set_data(Bytes::from(page), 3).unwrap();
+            let err = dec.skip(3).unwrap_err();
+            assert!(
+                matches!(err, ParquetError::EOF(_)),
+                "expected EOF error, got {err:?}"
+            );
+        }
+
+        // 5. Truncated suffix stream where an invalid prefix_len occurs at the missing index
+        {
+            let mut page = encode_delta_binary_packed(&[0, 10]);
+            page.extend_from_slice(&encode_delta_binary_packed(&[2]));
+            page.extend_from_slice(b"ab");
+
+            let mut dec_get = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            let mut dec_skip = DeltaByteArrayDecoder::<ByteArrayType>::new();
+            dec_get.set_data(Bytes::from(page.clone()), 2).unwrap();
+            dec_skip.set_data(Bytes::from(page), 2).unwrap();
+
+            let err_get = dec_get.get(&mut vec![ByteArray::new(); 2]).unwrap_err();
+            let err_skip = dec_skip.skip(2).unwrap_err();
+            assert_eq!(err_skip.to_string(), err_get.to_string());
+        }
     }
 }
