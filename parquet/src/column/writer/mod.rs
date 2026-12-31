@@ -1571,7 +1571,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                 let uncompressed_size = buffer.len();
 
                 if let Some(ref mut cmpr) = self.compressor {
-                    let mut compressed_buf = Vec::with_capacity(uncompressed_size);
+                    let mut compressed_buf = vec![];
                     cmpr.compress(&buffer[..], &mut compressed_buf)?;
                     compressed_buf.shrink_to_fit();
                     buffer = compressed_buf;
@@ -1789,8 +1789,9 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             let uncompressed_size = page.buf.len();
 
             if let Some(ref mut cmpr) = self.compressor {
-                let mut output_buf = Vec::with_capacity(uncompressed_size);
+                let mut output_buf = vec![];
                 cmpr.compress(&page.buf, &mut output_buf)?;
+                output_buf.shrink_to_fit();
                 page.buf = Bytes::from(output_buf);
             }
 
@@ -3743,6 +3744,43 @@ mod tests {
             dict_page_size <= 3 * dict_page_limit,
             "dictionary page {dict_page_size} exceeds 3x the {dict_page_limit} limit",
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Zstd calls native C functions unsupported by Miri
+    fn test_column_writer_dictionary_page_has_no_spare_capacity() {
+        /// Records the length and the capacity of the dictionary page buffer.
+        struct DictPageCapacity<'a>(&'a mut Option<(usize, usize)>);
+
+        impl PageWriter for DictPageCapacity<'_> {
+            fn write_page(&mut self, page: CompressedPage) -> Result<PageWriteSpec> {
+                let page_type = page.page_type();
+                let buffer = page.compressed_page().buffer().clone();
+                drop(page);
+                if page_type == PageType::DICTIONARY_PAGE {
+                    let buffer = buffer.try_into_mut().expect("the only reference");
+                    *self.0 = Some((buffer.len(), buffer.capacity()));
+                }
+                Ok(PageWriteSpec::new())
+            }
+
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(Default::default()))
+            .build();
+        let values: Vec<i64> = (0..10_000).collect();
+        let mut dict_page = None;
+        let page_writer = Box::new(DictPageCapacity(&mut dict_page));
+        let mut writer = get_test_column_writer::<Int64Type>(page_writer, 0, 0, Arc::new(props));
+        writer.write_batch(&values, None, None).unwrap();
+        writer.close().unwrap();
+
+        let (len, capacity) = dict_page.expect("a dictionary page");
+        assert_eq!(capacity, len);
     }
 
     #[test]
