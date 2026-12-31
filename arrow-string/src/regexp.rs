@@ -437,6 +437,20 @@ pub fn regexp_match(
         ));
     }
 
+    // Array patterns and flags are matched row by row with the input.
+    if !is_rhs_scalar && rhs.len() != array.len() {
+        return Err(ArrowError::ComputeError(
+            "regexp_match() requires the pattern array to have the same length as the input array"
+                .to_string(),
+        ));
+    }
+    if !is_rhs_scalar && flags.is_some_and(|flags| flags.len() != array.len()) {
+        return Err(ArrowError::ComputeError(
+            "regexp_match() requires the flags array to have the same length as the input array"
+                .to_string(),
+        ));
+    }
+
     if is_rhs_scalar {
         // Regex and flag is scalars
         let (regex, flag) = match rhs.data_type() {
@@ -821,7 +835,7 @@ mod tests {
             #[test]
             fn $test_name() {
                 let array: $array_type = <$array_type>::from($values);
-                let pattern: $array_type = <$array_type>::from(vec![$pattern]);
+                let pattern: $array_type = <$array_type>::from(vec![$pattern; array.len()]);
 
                 let actual = regexp_match(&array, &pattern, None).unwrap();
 
@@ -851,7 +865,7 @@ mod tests {
         r"foo",
         StringArray,
         GenericStringBuilder<i32>,
-        [Some("foo")]
+        [Some("foo"), None]
     );
     test_match_single_group_not_skip!(
         match_single_group_not_skip_stringview,
@@ -859,7 +873,7 @@ mod tests {
         r"foo",
         StringViewArray,
         StringViewBuilder,
-        [Some("foo")]
+        [Some("foo"), None]
     );
 
     macro_rules! test_flag_utf8 {
@@ -1061,4 +1075,26 @@ mod tests {
         regexp_is_match_scalar::<StringViewArray>,
         [true, true, false, false]
     );
+
+    #[test]
+    fn test_regexp_match_rejects_length_mismatch() {
+        let array = StringArray::from(vec!["a", "b", "c"]);
+        let patterns = StringArray::from(vec!["a", "b", "c"]);
+        let short = StringArray::from(vec!["i"]);
+        let long = StringArray::from(vec!["i", "i", "i", "i"]);
+
+        for other in [&short, &long] {
+            let err = regexp_match(&array, other, None).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Compute error: regexp_match() requires the pattern array to have the same length as the input array"
+            );
+
+            let err = regexp_match(&array, &patterns, Some(other)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Compute error: regexp_match() requires the flags array to have the same length as the input array"
+            );
+        }
+    }
 }
