@@ -5844,7 +5844,14 @@ mod test {
 
         let result = variant_get(&array, union_get_options(&fields, UnionMode::Dense)).unwrap();
 
-        let mut map_builder = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        // The child must use the same field names as `map_data_type`.
+        let names = arrow::array::MapFieldNames {
+            entry: "entries".to_string(),
+            key: "keys".to_string(),
+            value: "values".to_string(),
+        };
+        let mut map_builder =
+            MapBuilder::new(Some(names), StringBuilder::new(), Int64Builder::new());
         map_builder.keys().append_value("a");
         map_builder.values().append_value(1);
         map_builder.keys().append_value("b");

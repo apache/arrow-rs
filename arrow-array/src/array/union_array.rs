@@ -175,6 +175,18 @@ impl UnionArray {
             ));
         }
 
+        // Each child must have the data type of its field.
+        for ((_, field), child) in fields.iter().zip(&children) {
+            if field.data_type() != child.data_type() {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Incorrect datatype for UnionArray field {:?}, expected {} got {}",
+                    field.name(),
+                    field.data_type(),
+                    child.data_type()
+                )));
+            }
+        }
+
         if let Some(offsets) = &offsets {
             // There must be an offset value for every type id value.
             if offsets.len() != type_ids.len() {
@@ -1038,6 +1050,7 @@ fn without_nulls_selected(type_ids_chunk: &[i8], without_nulls_ids: &[i8]) -> u6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BinaryArray;
     use std::collections::HashSet;
 
     use crate::array::Int8Type;
@@ -2395,5 +2408,26 @@ mod tests {
         let children = vec![Arc::new(int_array) as Arc<dyn Array>, Arc::new(float_array)];
 
         UnionArray::try_new(union_fields, type_ids, Some(offsets), children).unwrap()
+    }
+
+    #[test]
+    fn test_try_new_rejects_child_type_mismatch() {
+        let fields = UnionFields::try_new([0], [Field::new("a", DataType::Utf8, false)]).unwrap();
+        let child = Arc::new(BinaryArray::from(vec![b"y".as_ref()])) as ArrayRef;
+
+        for offsets in [None, Some(ScalarBuffer::from(vec![0]))] {
+            let err = UnionArray::try_new(
+                fields.clone(),
+                vec![0_i8].into(),
+                offsets,
+                vec![child.clone()],
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                "Invalid argument error: Incorrect datatype for UnionArray field \"a\", expected Utf8 got Binary"
+            );
+        }
     }
 }
