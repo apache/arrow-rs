@@ -140,19 +140,6 @@ impl UnionArray {
         offsets: Option<ScalarBuffer<i32>>,
         children: Vec<ArrayRef>,
     ) -> Self {
-        if cfg!(feature = "force_validate") {
-            return Self::try_new(fields, type_ids, offsets, children).unwrap();
-        }
-
-        Self::construct_self(fields, type_ids, offsets, children)
-    }
-
-    fn construct_self(
-        fields: UnionFields,
-        type_ids: ScalarBuffer<i8>,
-        offsets: Option<ScalarBuffer<i32>>,
-        children: Vec<ArrayRef>,
-    ) -> Self {
         let mode = if offsets.is_some() {
             UnionMode::Dense
         } else {
@@ -169,12 +156,23 @@ impl UnionArray {
             };
             boxed_fields[field_id as usize] = Some(child_array);
         }
-        Self {
+
+        let array = Self {
             data_type: DataType::Union(fields, mode),
             type_ids,
             offsets,
             fields: boxed_fields,
+        };
+
+        if cfg!(feature = "force_validate") {
+            // Avoid using try_new validation which would cause infinite recursion
+            array
+                .to_data()
+                .validate_data()
+                .expect("UnionArray should be valid");
         }
+
+        array
     }
 
     /// Attempts to create a new `UnionArray`, validating the inputs provided.
@@ -242,7 +240,9 @@ impl UnionArray {
             }
         }
 
-        let union_array = Self::construct_self(fields, type_ids, offsets, children);
+        // Safety:
+        // - Arguments validated above.
+        let union_array = unsafe { Self::new_unchecked(fields, type_ids, offsets, children) };
         Ok(union_array)
     }
 
@@ -2411,5 +2411,14 @@ mod tests {
         let children = vec![Arc::new(int_array) as Arc<dyn Array>, Arc::new(float_array)];
 
         UnionArray::try_new(union_fields, type_ids, Some(offsets), children).unwrap()
+    }
+
+    #[test]
+    #[cfg(feature = "force_validate")]
+    #[should_panic(expected = "Child type mismatch")]
+    fn test_new_unchecked_force_validate_child_type_mismatch() {
+        let fields = UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap();
+        let children = vec![Arc::new(StringArray::from(vec!["x"])) as ArrayRef];
+        let _ = unsafe { UnionArray::new_unchecked(fields, vec![0i8].into(), None, children) };
     }
 }
