@@ -441,7 +441,10 @@ impl ValueDecoder {
                 Ok(to_read)
             }
             Decoder::Dict { decoder } => {
-                let dict = self.dict_page.as_ref().unwrap();
+                let dict = self
+                    .dict_page
+                    .as_ref()
+                    .ok_or_else(|| general_err!("missing dictionary page for column"))?;
                 if dict.is_empty() {
                     return Ok(0);
                 }
@@ -646,7 +649,7 @@ mod tests {
     use crate::schema::types::{ColumnDescriptor, ColumnPath};
     use arrow::datatypes::{Field, Schema};
     use arrow::error::Result as ArrowResult;
-    use arrow_array::{Array, ListArray};
+    use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, ListArray};
     use arrow_array::{Decimal256Array, RecordBatch};
     use bytes::Bytes;
     use std::sync::Arc;
@@ -699,6 +702,68 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Parquet error: dictionary index out of bounds: the len is 2 but the index is 2"
+        );
+    }
+
+    #[test]
+    fn test_missing_dictionary_page() {
+        let t = crate::schema::types::Type::primitive_type_builder(
+            "col",
+            crate::basic::Type::FIXED_LEN_BYTE_ARRAY,
+        )
+        .with_length(4)
+        .build()
+        .unwrap();
+        let column_desc = Arc::new(ColumnDescriptor::new(
+            Arc::new(t),
+            0,
+            0,
+            ColumnPath::new(vec![]),
+        ));
+        let mut decoder = ValueDecoder::new(&column_desc);
+
+        // Bit width 8, then an RLE run of one value with dictionary index 0
+        let page = Bytes::from_static(&[8, 0b10, 0]);
+        decoder
+            .set_data(Encoding::RLE_DICTIONARY, page, 1, Some(1))
+            .unwrap();
+
+        let mut output = FixedLenByteArrayBuffer::with_capacity(4);
+        let err = decoder.read(&mut output, 1).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: missing dictionary page for column"
+        );
+    }
+
+    #[test]
+    fn test_dictionary_encoded_page_without_dictionary_page() {
+        // One dictionary-encoded FIXED_LEN_BYTE_ARRAY(4) column
+        let values =
+            FixedSizeBinaryArray::try_from_iter([b"aaaa", b"bbbb", b"aaaa"].into_iter()).unwrap();
+        let batch = RecordBatch::try_from_iter([("f", Arc::new(values) as ArrayRef)]).unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        // Turn the dictionary page into an INDEX_PAGE, which readers skip. The page
+        // header starts with field 1 (type) = zigzag(DICTIONARY_PAGE = 2) = 4.
+        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file.clone())).unwrap();
+        let column = builder.metadata().row_group(0).column(0);
+        let dict_offset = column.dictionary_page_offset().unwrap() as usize;
+        assert_eq!(file[dict_offset..dict_offset + 2], [0x15, 0x04]);
+        file[dict_offset + 1] = 0x02; // zigzag(INDEX_PAGE = 1)
+
+        let err = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file))
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<ArrowResult<Vec<_>>>()
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet argument error: Parquet error: missing dictionary page for column"
         );
     }
 
