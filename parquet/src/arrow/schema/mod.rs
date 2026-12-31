@@ -103,6 +103,9 @@ pub(crate) struct ArrowSchemaOptions {
     pub(crate) string_override: Option<ArrowStringType>,
     pub(crate) binary_override: Option<ArrowBinaryType>,
     pub(crate) list_override: Option<ArrowListType>,
+    /// Overrides the flatbuffers verifier's default depth limit when decoding
+    /// the embedded Arrow schema
+    pub(crate) max_arrow_schema_fb_depth: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -154,6 +157,11 @@ fn extract_list_item_field(list_type: DataType) -> FieldRef {
 }
 
 impl ArrowSchemaOptions {
+    pub(crate) fn with_max_arrow_schema_fb_depth(mut self, max_depth: Option<usize>) -> Self {
+        self.max_arrow_schema_fb_depth = max_depth;
+        self
+    }
+
     pub(crate) fn with_string_override(mut self, type_override: Option<ArrowStringType>) -> Self {
         self.string_override = type_override;
         self
@@ -278,6 +286,7 @@ pub fn parquet_to_arrow_schema_by_columns(
 /// Looks for an Arrow schema metadata "hint" (see
 /// [`parquet_to_arrow_field_levels`]), and uses it if present to ensure
 /// lossless round trips.
+///
 pub(crate) fn parquet_to_arrow_schema_and_fields(
     parquet_file_schema: &ParquetFileSchema,
     read_projection: ReadProjection,
@@ -287,7 +296,9 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
         parse_key_value_metadata(parquet_file_schema.key_value_metadata).unwrap_or_default();
     let maybe_schema = metadata
         .remove(super::ARROW_SCHEMA_META_KEY)
-        .map(|value| get_arrow_schema_from_metadata(&value))
+        .map(|value| {
+            get_arrow_schema_from_metadata(&value, arrow_schema_options.max_arrow_schema_fb_depth)
+        })
         .transpose()?;
 
     // Add the Arrow metadata to the Parquet metadata skipping keys that collide
@@ -482,7 +493,10 @@ pub(crate) fn parquet_to_arrow_field_levels_with_virtual_with_options(
 }
 
 /// Try to convert Arrow schema metadata into a schema
-fn get_arrow_schema_from_metadata(encoded_meta: &str) -> Result<Schema> {
+fn get_arrow_schema_from_metadata(
+    encoded_meta: &str,
+    max_fb_depth: Option<usize>,
+) -> Result<Schema> {
     let decoded = BASE64_STANDARD.decode(encoded_meta);
     match decoded {
         Ok(bytes) => {
@@ -491,7 +505,11 @@ fn get_arrow_schema_from_metadata(encoded_meta: &str) -> Result<Schema> {
             } else {
                 bytes.as_slice()
             };
-            match arrow_ipc::root_as_message(slice) {
+            let message = match max_fb_depth {
+                Some(max_depth) => arrow_ipc::root_as_message_with_max_depth(slice, max_depth),
+                None => arrow_ipc::root_as_message(slice),
+            };
+            match message {
                 Ok(message) => {
                     let schema = message
                         .header_as_schema()
@@ -2567,7 +2585,7 @@ mod tests {
                 .value
                 .as_deref()
                 .unwrap();
-            let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+            let decoded = get_arrow_schema_from_metadata(encoded, None).unwrap();
             let DataType::Map(entries, _) = decoded.field(0).data_type() else {
                 unreachable!()
             };
@@ -2630,7 +2648,7 @@ mod tests {
             .value
             .as_deref()
             .unwrap();
-        let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+        let decoded = get_arrow_schema_from_metadata(encoded, None).unwrap();
         assert_eq!(decoded.field(0), &normalized);
     }
 
@@ -2677,7 +2695,7 @@ mod tests {
             .value
             .as_deref()
             .unwrap();
-        let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
+        let decoded = get_arrow_schema_from_metadata(encoded, None).unwrap();
         let DataType::Struct(children) = decoded.field(0).data_type() else {
             panic!("nested dictionary not erased")
         };
@@ -3025,7 +3043,7 @@ mod tests {
 
     #[test]
     fn test_get_arrow_schema_from_metadata() {
-        assert!(get_arrow_schema_from_metadata("").is_err());
+        assert!(get_arrow_schema_from_metadata("", None).is_err());
     }
 
     #[test]
