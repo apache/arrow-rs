@@ -23,12 +23,13 @@ use crate::{
 /// # Example
 ///
 /// ```ignore
-/// let result = ree_recurse!(array, Int32Type, my_function)?;
+/// let result = ree_map!(array, Int32Type, my_function)?;
 /// ```
 ///
 /// This macro is useful for implementing functions that should work on the logical values
 /// of a REE array while preserving the run-end encoding structure.
 #[macro_export]
+#[deprecated(since = "61.0.0", note = "Unused API, use AnyRunEndArray instead")]
 macro_rules! ree_map {
     ($array:expr, $run_type:ty, $func:expr) => {{
         let ree = $array.as_run_opt::<$run_type>().unwrap();

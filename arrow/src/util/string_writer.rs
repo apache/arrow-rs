@@ -57,10 +57,12 @@ use std::io::{Error, ErrorKind, Result, Write};
 /// A writer that allows writing to a `String`
 /// like an `std::io::Write` object.
 #[derive(Debug, Default)]
+#[deprecated(since = "61.0.0", note = "Unused API")]
 pub struct StringWriter {
     data: String,
 }
 
+#[expect(deprecated)]
 impl StringWriter {
     /// Create a new `StringWriter`
     pub fn new() -> Self {
@@ -68,12 +70,14 @@ impl StringWriter {
     }
 }
 
+#[expect(deprecated)]
 impl std::fmt::Display for StringWriter {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.data)
     }
 }
 
+#[expect(deprecated)]
 impl Write for StringWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         let string = match str::from_utf8(buf) {

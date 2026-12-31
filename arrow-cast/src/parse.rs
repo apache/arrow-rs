@@ -1486,6 +1486,7 @@ impl IntervalUnit {
 }
 
 /// A tuple representing (months, days, nanoseconds) in an interval
+#[deprecated(since = "61.0.0", note = "Unused API")]
 pub type MonthDayNano = (i32, i32, i64);
 
 /// Chosen based on the number of decimal digits in 1 week in nanoseconds

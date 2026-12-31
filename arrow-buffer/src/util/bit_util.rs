@@ -258,6 +258,7 @@ pub fn round_upto_multiple_of_64(num: usize) -> usize {
 /// # Panics
 ///
 /// Panics if rounding `num` up overflows `usize`
+#[deprecated(since = "61.0.0", note = "Unused API")]
 pub fn round_upto_power_of_2(num: usize, factor: usize) -> usize {
     debug_assert!(factor > 0 && factor.is_power_of_two());
     num.checked_add(factor - 1)
@@ -1254,6 +1255,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "failed to round to next highest power of 2")]
     fn test_round_upto_panic() {
+        #[expect(deprecated)]
         let _ = round_upto_power_of_2(usize::MAX, 2);
     }
 
