@@ -35,7 +35,7 @@ pub(super) fn try_extend_offsets<T: ArrowNativeType + Integer + CheckedAdd>(
     offsets: &[T],
 ) -> Result<(), ArrowError> {
     buffer
-        .try_reserve(std::mem::size_of_val(offsets))
+        .try_reserve(offsets.len().saturating_sub(1) * std::mem::size_of::<T>())
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     // Snapshot the length so we can roll back partial writes on overflow.
     let original_len = buffer.len();
