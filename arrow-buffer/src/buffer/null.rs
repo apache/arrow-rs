@@ -68,7 +68,20 @@ impl NullBuffer {
     /// This is commonly used by binary operations where the result is NULL if either
     /// of the input values is NULL. Handling the null mask separately in this way
     /// can yield significant performance improvements over an iterator approach
+    ///
+    /// # Panics
+    ///
+    /// Panics if both `lhs` & `rhs` are `Some` but of different lengths.
     pub fn union(lhs: Option<&NullBuffer>, rhs: Option<&NullBuffer>) -> Option<NullBuffer> {
+        if let Some(lhs) = lhs
+            && let Some(rhs) = rhs
+        {
+            assert_eq!(
+                lhs.len(),
+                rhs.len(),
+                "lhs and rhs to NullBuffer::union must be of equal lengths"
+            );
+        }
         match (
             lhs.filter(|b| b.null_count() > 0),
             rhs.filter(|b| b.null_count() > 0),
@@ -82,20 +95,32 @@ impl NullBuffer {
     /// Computes the union of the nulls in multiple optional [`NullBuffer`]s
     ///
     /// See [`union`](Self::union)
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are `NullBuffer` inputs of differing lengths, ignoring
+    /// `None` inputs.
     pub fn union_many<'a>(
         nulls: impl IntoIterator<Item = Option<&'a NullBuffer>>,
     ) -> Option<NullBuffer> {
-        // Unwrap to BooleanBuffer because BitAndAssign is not implemented for NullBuffer
-        let mut buffers = nulls.into_iter().filter_map(|nb| match nb {
-            Some(nb) if nb.null_count > 0 => Some(nb.inner()),
-            _ => None,
-        });
-        let first = buffers.next()?;
-        let mut result = first.clone();
-        for buf in buffers {
-            result &= buf;
+        let mut expected_len: Option<usize> = None;
+        let mut result: Option<BooleanBuffer> = None;
+
+        for nb in nulls.into_iter().flatten() {
+            assert_eq!(
+                *expected_len.get_or_insert(nb.len()),
+                nb.len(),
+                "all inputs to NullBuffer::union_many must have equal length"
+            );
+            if nb.null_count() > 0 {
+                match &mut result {
+                    Some(result) => *result &= nb.inner(),
+                    None => result = Some(nb.inner().clone()),
+                }
+            }
         }
-        Some(Self::new(result))
+
+        Some(Self::new(result?))
     }
 
     /// Returns true if all nulls in `other` also exist in self
@@ -538,6 +563,23 @@ mod tests {
             result.inner().ptr_eq(all_null.inner()),
             "should reuse same buffer"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "lhs and rhs to NullBuffer::union must be of equal lengths")]
+    fn test_union_length_assertion() {
+        NullBuffer::union(
+            Some(&NullBuffer::new_null(1)),
+            Some(&NullBuffer::new_valid(2)),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "all inputs to NullBuffer::union_many must have equal length")]
+    fn test_union_many_length_assertion() {
+        let a = NullBuffer::new_null(1);
+        let b = NullBuffer::new_valid(2);
+        NullBuffer::union_many(vec![None, Some(&a), Some(&b)]);
     }
 
     #[test]
