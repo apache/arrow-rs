@@ -43,14 +43,14 @@ pub enum ParquetError {
     /// Returned when a function needs more data to complete properly.
     /// The `Range<u64>` indicates the range of bytes that are needed.
     NeedMoreDataRange(std::ops::Range<u64>),
-    /// A `DELTA_BINARY_PACKED` miniblock uses more bits per value than its integer type has.
+    /// A `DELTA_BINARY_PACKED` miniblock uses more bits per value than supported for its integer type.
     InvalidDeltaBitWidth {
         /// The bit width the miniblock declares.
         actual: usize,
-        /// The bit width of the integer type, 32 or 64.
+        /// The maximum supported bit width (33 for INT32, 64 for INT64).
         maximum: usize,
     },
-    /// A `DELTA_BINARY_PACKED` minimum delta does not fit its integer type.
+    /// A `DELTA_BINARY_PACKED` minimum delta is out of range for its integer type.
     InvalidDeltaMinDelta {
         /// The minimum delta stored in the block.
         actual: i64,
