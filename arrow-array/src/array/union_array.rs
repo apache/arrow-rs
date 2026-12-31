@@ -145,18 +145,34 @@ impl UnionArray {
         } else {
             UnionMode::Sparse
         };
-
         let len = type_ids.len();
-        let builder = ArrayData::builder(DataType::Union(fields, mode))
-            .add_buffer(type_ids.into_inner())
-            .child_data(children.into_iter().map(Array::into_data).collect())
-            .len(len);
 
-        let data = match offsets {
-            Some(offsets) => unsafe { builder.add_buffer(offsets.into_inner()).build_unchecked() },
-            None => unsafe { builder.build_unchecked() },
+        let max_id = fields.iter().map(|(i, _)| i).max().unwrap_or_default() as usize;
+        let mut boxed_fields = vec![None; max_id + 1];
+        for (child_array, (field_id, _)) in children.into_iter().zip(fields.iter()) {
+            let child_array = match mode {
+                UnionMode::Sparse => child_array.slice(0, len),
+                UnionMode::Dense => child_array,
+            };
+            boxed_fields[field_id as usize] = Some(child_array);
+        }
+
+        let array = Self {
+            data_type: DataType::Union(fields, mode),
+            type_ids,
+            offsets,
+            fields: boxed_fields,
         };
-        Self::from(data)
+
+        if cfg!(feature = "force_validate") {
+            // Avoid using try_new validation which would cause infinite recursion
+            array
+                .to_data()
+                .validate_data()
+                .expect("UnionArray should be valid");
+        }
+
+        array
     }
 
     /// Attempts to create a new `UnionArray`, validating the inputs provided.
@@ -2395,5 +2411,14 @@ mod tests {
         let children = vec![Arc::new(int_array) as Arc<dyn Array>, Arc::new(float_array)];
 
         UnionArray::try_new(union_fields, type_ids, Some(offsets), children).unwrap()
+    }
+
+    #[test]
+    #[cfg(feature = "force_validate")]
+    #[should_panic(expected = "Child type mismatch")]
+    fn test_new_unchecked_force_validate_child_type_mismatch() {
+        let fields = UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap();
+        let children = vec![Arc::new(StringArray::from(vec!["x"])) as ArrayRef];
+        let _ = unsafe { UnionArray::new_unchecked(fields, vec![0i8].into(), None, children) };
     }
 }
