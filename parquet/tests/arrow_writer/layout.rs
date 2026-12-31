@@ -624,14 +624,14 @@ fn test_fixed_size_binary() {
                     pages: (0..12)
                         .map(|_| Page {
                             rows: 5,
-                            page_header_size: 157,
+                            page_header_size: 2079,
                             compressed_size: 5120,
                             encoding: Encoding::PLAIN,
                             page_type: PageType::DATA_PAGE,
                         })
                         .chain(std::iter::once(Page {
                             rows: 4,
-                            page_header_size: 157,
+                            page_header_size: 2079,
                             compressed_size: 4096,
                             encoding: Encoding::PLAIN,
                             page_type: PageType::DATA_PAGE,
