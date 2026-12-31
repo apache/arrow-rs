@@ -525,11 +525,19 @@ mod tests {
         let all_valid = NullBuffer::from(&[true, true, true, true]);
         let all_null = NullBuffer::from(&[false, false, false, false]);
 
-        let result = NullBuffer::union(Some(&all_valid), Some(&all_null));
-        assert_eq!(result, Some(all_null.clone()));
+        let result = NullBuffer::union(Some(&all_valid), Some(&all_null)).unwrap();
+        assert_eq!(result, all_null);
+        assert!(
+            result.inner().ptr_eq(all_null.inner()),
+            "should reuse same buffer"
+        );
 
-        let result = NullBuffer::union(Some(&all_null), Some(&all_valid));
-        assert_eq!(result, Some(all_null.clone()));
+        let result = NullBuffer::union(Some(&all_null), Some(&all_valid)).unwrap();
+        assert_eq!(result, all_null);
+        assert!(
+            result.inner().ptr_eq(all_null.inner()),
+            "should reuse same buffer"
+        );
     }
 
     #[test]
