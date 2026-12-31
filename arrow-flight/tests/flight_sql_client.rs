@@ -16,9 +16,10 @@ use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
 use arrow_flight::sql::{
-    ActionBeginTransactionRequest, ActionBeginTransactionResult, ActionEndTransactionRequest,
-    CommandStatementIngest, EndTransaction, FallibleRequestStream, ProstMessageExt,
-    TableDefinitionOptions, TableExistsOption, TableNotExistOption,
+    ActionBeginTransactionRequest, ActionBeginTransactionResult,
+    ActionCreatePreparedStatementResult, ActionEndTransactionRequest, CommandStatementIngest,
+    EndTransaction, FallibleRequestStream, ProstMessageExt, TableDefinitionOptions,
+    TableExistsOption, TableNotExistOption,
 };
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus,
@@ -185,6 +186,33 @@ async fn test_list_actions_appends_custom_actions() {
     for name in ["CancelFlightInfo", "RenewFlightEndpoint"] {
         assert!(builtins.iter().any(|a| a.r#type == name));
     }
+}
+
+#[tokio::test]
+pub async fn test_prepare_is_update() {
+    let test_server = TestFlightServer::new();
+    let fixture = TestFixture::new(test_server.service()).await;
+    let channel = fixture.channel().await;
+    let mut flight_sql_client = FlightSqlServiceClient::new(channel);
+
+    for is_update in [Some(true), Some(false), None] {
+        let response = ActionCreatePreparedStatementResult {
+            prepared_statement_handle: "handle".into(),
+            is_update,
+            ..Default::default()
+        };
+        test_server.set_do_action_response(vec![Ok(arrow_flight::Result::new(
+            response.as_any().encode_to_vec(),
+        ))]);
+
+        let statement = flight_sql_client
+            .prepare("SELECT 1".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(statement.is_update(), is_update);
+    }
+
+    fixture.shutdown_and_wait().await;
 }
 
 #[tokio::test]
