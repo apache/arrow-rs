@@ -30,6 +30,7 @@
 use crate::column::chunker::CdcChunk;
 use crate::column::writer::LevelDataRef;
 use crate::errors::{ParquetError, Result};
+use crate::schema::types::ColumnDescriptor;
 use arrow_array::cast::AsArray;
 use arrow_array::types::RunEndIndexType;
 use arrow_array::{Array, ArrayRef, Int32Array, OffsetSizeTrait, RunArray, downcast_run_array};
@@ -1236,6 +1237,32 @@ impl ArrayLevels {
             Some(message) => Err(ParquetError::ArrowError(message.clone())),
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn validate_finite_vector(&self, descriptor: &ColumnDescriptor) -> Result<()> {
+        if self.max_rep_level != descriptor.max_rep_level()
+            || self.max_def_level != descriptor.max_def_level()
+        {
+            return Err(arrow_err!(
+                "Incompatible Arrow levels for FINITE_VECTOR column '{}'",
+                descriptor.path()
+            ));
+        }
+        // The required element is at the maximum definition level. The level
+        // immediately below it represents an empty non-null vector, not a null
+        // vector or ancestor, and cannot occur for a positive fixed-size list.
+        let empty_vector = match &self.def_levels {
+            LevelData::Materialized(levels) => levels.contains(&(self.max_def_level - 1)),
+            LevelData::Uniform { value, count } => *count != 0 && *value == self.max_def_level - 1,
+            LevelData::Absent => false,
+        };
+        if empty_vector {
+            return Err(arrow_err!(
+                "Empty non-null FINITE_VECTOR in column '{}'",
+                descriptor.path()
+            ));
+        }
+        Ok(())
     }
 
     fn new(ctx: LevelContext, is_nullable: bool, array: ArrayRef) -> Self {

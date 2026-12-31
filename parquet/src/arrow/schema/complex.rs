@@ -10,10 +10,10 @@ use crate::arrow::schema::primitive::convert_primitive;
 use crate::arrow::schema::virtual_type::{RowGroupIndex, RowNumber};
 use crate::arrow::schema::{ArrowListType, ArrowSchemaOptions, ParquetToArrowSchemaOptions};
 use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
-use crate::basic::{ConvertedType, Repetition};
+use crate::basic::{ConvertedType, LogicalType, Repetition};
 use crate::errors::ParquetError;
 use crate::errors::Result;
-use crate::schema::types::{SchemaDescriptor, Type, TypePtr};
+use crate::schema::types::{SchemaDescriptor, Type, TypePtr, validate_finite_vector_type};
 use arrow_schema::{DataType, Field, SchemaBuilder, extension::ExtensionType};
 
 fn get_repetition(t: &Type) -> Repetition {
@@ -560,6 +560,29 @@ impl Visitor {
         }
 
         let fields = list_type.get_fields();
+
+        // Check for FINITE_VECTOR(n), and extract "n".
+        let finite_vector_size = match list_type.get_basic_info().logical_type_ref() {
+            Some(LogicalType::FiniteVector(finite_vector)) => {
+                validate_finite_vector_type(
+                    list_type.name(),
+                    Some(get_repetition(list_type)),
+                    fields,
+                    finite_vector.num_elements,
+                )?;
+                if let Some(DataType::FixedSizeList(_, size)) = &context.data_type
+                    && *size != finite_vector.num_elements
+                {
+                    return Err(arrow_err!(
+                        "FINITE_VECTOR length {} does not match Arrow fixed-size list length {}",
+                        finite_vector.num_elements,
+                        size
+                    ));
+                }
+                Some(finite_vector.num_elements)
+            }
+            _ => None,
+        };
         if fields.len() != 1 {
             return Err(arrow_err!(
                 "list type must have a single child, found {}",
@@ -621,12 +644,7 @@ impl Visitor {
 
         // test to see if the repeated field is a struct or one-tuple
         let items = repeated_field.get_fields();
-        if items.len() != 1
-            || (!repeated_field.is_list()
-                && !repeated_field.has_single_repeated_child()
-                && (repeated_field.name() == "array"
-                    || repeated_field.name() == format!("{}_tuple", list_type.name())))
-        {
+        if repeated_field.is_list_element(list_type.name()) {
             // If the repeated field is a group with multiple fields, then its type is the element
             // type and elements are required.
             //
@@ -676,6 +694,10 @@ impl Visitor {
                     }
                     Some(DataType::ListView(_)) => DataType::ListView(item_field),
                     Some(DataType::LargeListView(_)) => DataType::LargeListView(item_field),
+                    None => match finite_vector_size {
+                        Some(size) => DataType::FixedSizeList(item_field, size),
+                        None => DataType::List(item_field),
+                    },
                     _ => DataType::List(item_field),
                 };
 
@@ -859,8 +881,8 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
 
 #[cfg(test)]
 mod tests {
-    use crate::arrow::schema::ParquetToArrowSchemaOptions;
     use crate::arrow::schema::complex::convert_schema;
+    use crate::arrow::schema::{ArrowListType, ArrowSchemaOptions, ParquetToArrowSchemaOptions};
     use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
     use crate::schema::parser::parse_message_type;
     use crate::schema::types::SchemaDescriptor;
@@ -917,6 +939,61 @@ mod tests {
 
         assert_eq!(schema_fields, &expected_fields);
 
+        Ok(())
+    }
+
+    #[test]
+    fn finite_vector_inference_and_list_hints() -> crate::errors::Result<()> {
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(
+            "message schema {
+                optional group embedding (FINITE_VECTOR(3)) {
+                    repeated group list { required float element; }
+                }
+            }",
+        )?));
+        let element = Arc::new(Field::new("element", DataType::Float32, false));
+        let fixed = Fields::from(vec![Field::new(
+            "embedding",
+            DataType::FixedSizeList(element.clone(), 3),
+            true,
+        )]);
+        let options = ParquetToArrowSchemaOptions::default();
+        let inferred = convert_schema(&parquet_schema, ProjectionMask::all(), &options)?.unwrap();
+        assert_eq!(inferred.arrow_type, DataType::Struct(fixed.clone()));
+        let options = options.with_fields_hint(Some(&fixed));
+        let hinted = convert_schema(&parquet_schema, ProjectionMask::all(), &options)?.unwrap();
+        assert_eq!(hinted.arrow_type, inferred.arrow_type);
+
+        // As with ordinary LIST, an explicit variable-size Arrow type is honored.
+        let list = Fields::from(vec![Field::new(
+            "embedding",
+            DataType::List(element.clone()),
+            true,
+        )]);
+        let list_options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(&list));
+        let hinted =
+            convert_schema(&parquet_schema, ProjectionMask::all(), &list_options)?.unwrap();
+        assert_eq!(hinted.arrow_type, DataType::Struct(list.clone()));
+
+        // A reader list override takes precedence over the embedded fixed-size hint.
+        let options = options.with_arrow_schema_options(
+            ArrowSchemaOptions::default().with_list_override(Some(ArrowListType::List)),
+        );
+        let overridden = convert_schema(&parquet_schema, ProjectionMask::all(), &options)?.unwrap();
+        assert_eq!(overridden.arrow_type, DataType::Struct(list));
+
+        let wrong_size = Fields::from(vec![Field::new(
+            "embedding",
+            DataType::FixedSizeList(element, 2),
+            true,
+        )]);
+        let options = ParquetToArrowSchemaOptions::default().with_fields_hint(Some(&wrong_size));
+        let error = convert_schema(&parquet_schema, ProjectionMask::all(), &options).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("FINITE_VECTOR length 3 does not match Arrow fixed-size list length 2")
+        );
         Ok(())
     }
 

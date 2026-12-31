@@ -5,6 +5,7 @@
 //! Tests for [`ArrowWriter`]
 
 mod cdc;
+mod finite_vector;
 mod layout;
 mod roundtrip;
 mod roundtrip_helpers;

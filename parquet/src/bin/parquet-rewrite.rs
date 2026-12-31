@@ -32,7 +32,10 @@ use std::fs::File;
 use arrow_array::RecordBatchReader;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
 use parquet::{
-    arrow::{ArrowSchemaConverter, ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+    arrow::{
+        ArrowSchemaConverter, ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder,
+        arrow_writer::ArrowWriterOptions,
+    },
     basic::{BrotliLevel, Compression, Encoding, GzipLevel, Type as PhysicalType, ZstdLevel},
     file::{
         properties::{
@@ -384,6 +387,13 @@ struct Args {
     /// Sets whether to coerce Arrow types to match Parquet specification
     #[clap(long)]
     coerce_types: Option<bool>,
+
+    /// Write fixed-size lists as FINITE_VECTOR instead of LIST.
+    ///
+    /// Requires positive lengths, non-nullable supported primitive elements,
+    /// and finite values. Does not infer widths for variable-length lists.
+    #[clap(long)]
+    finite_vectors: bool,
 }
 
 fn main() {
@@ -395,9 +405,9 @@ fn main() {
 
 /// Rewrites the input file to the output file with the settings in `args`.
 ///
-/// Returns an error, before the output file is created, if the encodings in
-/// `args` are not supported for the columns of the file. Panics on other
-/// errors.
+/// Returns an error for invalid output schemas, unsupported encodings, or
+/// writing failures. Schema and encoding checks run before creating the output
+/// file. Panics on input I/O, reading, or output file creation errors.
 fn rewrite(args: Args) -> Result<(), String> {
     // read key-value metadata
     let parquet_reader =
@@ -427,8 +437,9 @@ fn rewrite(args: Args) -> Result<(), String> {
     // setup encoding, resolving columns against the schema that the writer will use
     let output_schema = ArrowSchemaConverter::new()
         .with_coerce_types(args.coerce_types.unwrap_or(DEFAULT_COERCE_TYPES))
+        .with_finite_vectors(args.finite_vectors)
         .convert(&parquet_reader.schema())
-        .expect("convert schema");
+        .map_err(|e| e.to_string())?;
     if let Some(value) = args.encoding {
         check_encoding_settable(value).map_err(|e| format!("--encoding: {e}"))?;
         writer_properties_builder = writer_properties_builder.set_encoding(value.into());
@@ -520,19 +531,22 @@ fn rewrite(args: Args) -> Result<(), String> {
     if !errors.is_empty() {
         return Err(errors.join("\n"));
     }
-    let mut parquet_writer = ArrowWriter::try_new(
+    let options = ArrowWriterOptions::new()
+        .with_properties(writer_properties)
+        .with_finite_vectors(args.finite_vectors);
+    let mut parquet_writer = ArrowWriter::try_new_with_options(
         File::create(&args.output).expect("Unable to open output file"),
         parquet_reader.schema(),
-        Some(writer_properties),
+        options,
     )
-    .expect("create arrow writer");
+    .map_err(|e| e.to_string())?;
 
     for maybe_batch in parquet_reader {
         let batch = maybe_batch.expect("reading batch");
-        parquet_writer.write(&batch).expect("writing data");
+        parquet_writer.write(&batch).map_err(|e| e.to_string())?;
     }
 
-    parquet_writer.close().expect("finalizing file");
+    parquet_writer.close().map_err(|e| e.to_string())?;
     Ok(())
 }
 

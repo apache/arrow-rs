@@ -769,6 +769,7 @@ pub struct ArrowSchemaConverter<'a> {
     ///
     /// See docs on [`Self::with_coerce_types`]
     coerce_types: bool,
+    finite_vectors: bool,
 }
 
 impl Default for ArrowSchemaConverter<'_> {
@@ -783,6 +784,7 @@ impl<'a> ArrowSchemaConverter<'a> {
         Self {
             schema_root: "arrow_schema",
             coerce_types: false,
+            finite_vectors: false,
         }
     }
 
@@ -821,6 +823,19 @@ impl<'a> ArrowSchemaConverter<'a> {
         self
     }
 
+    /// Annotate fixed-size lists as `FINITE_VECTOR` instead of `LIST` (default `false`).
+    ///
+    /// Every fixed-size list must have a positive length and a non-nullable,
+    /// supported primitive element type, as determined by Arrow-to-Parquet type
+    /// conversion. Element names are changed to `element` to satisfy the canonical
+    /// Parquet structure, independently of type coercion.
+    /// Writers must additionally ensure that all elements of non-null vectors
+    /// are non-null and finite. [`crate::arrow::ArrowWriter`] performs these value checks.
+    pub fn with_finite_vectors(mut self, finite_vectors: bool) -> Self {
+        self.finite_vectors = finite_vectors;
+        self
+    }
+
     /// Set the root schema element name (defaults to `"arrow_schema"`).
     pub fn schema_root(mut self, schema_root: &'a str) -> Self {
         self.schema_root = schema_root;
@@ -837,7 +852,10 @@ impl<'a> ArrowSchemaConverter<'a> {
         let fields = schema
             .fields()
             .iter()
-            .map(|field| arrow_to_parquet_type(field, self.coerce_types).map(Arc::new))
+            .map(|field| {
+                arrow_to_parquet_type_with_options(field, self.coerce_types, self.finite_vectors)
+                    .map(Arc::new)
+            })
             .collect::<Result<_>>()?;
         let group = Type::group_type_builder(self.schema_root)
             .with_fields(fields)
@@ -907,6 +925,14 @@ pub fn decimal_length_from_precision(precision: u8) -> usize {
 
 /// Convert an arrow field to a parquet `Type`
 pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result<Type> {
+    arrow_to_parquet_type_with_options(field, coerce_types, false)
+}
+
+fn arrow_to_parquet_type_with_options(
+    field: &Field,
+    coerce_types: bool,
+    finite_vectors: bool,
+) -> Result<Type> {
     const PARQUET_LIST_ELEMENT_NAME: &str = "element";
     const PARQUET_MAP_STRUCT_NAME: &str = "key_value";
     const PARQUET_KEY_FIELD_NAME: &str = "key";
@@ -1128,12 +1154,28 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
         | DataType::LargeList(f)
         | DataType::ListView(f)
         | DataType::LargeListView(f) => {
-            let field_ref = if coerce_types && f.name() != PARQUET_LIST_ELEMENT_NAME {
+            let logical_type = match field.data_type() {
+                DataType::FixedSizeList(_, size) if finite_vectors => {
+                    LogicalType::finite_vector(*size)
+                }
+                _ => LogicalType::List,
+            };
+            let canonical_element =
+                coerce_types || matches!(logical_type, LogicalType::FiniteVector(_));
+            let field_ref = if canonical_element && f.name() != PARQUET_LIST_ELEMENT_NAME {
                 // Ensure proper naming per the Parquet specification
                 let ff = f.as_ref().clone().with_name(PARQUET_LIST_ELEMENT_NAME);
-                Arc::new(arrow_to_parquet_type(&ff, coerce_types)?)
+                Arc::new(arrow_to_parquet_type_with_options(
+                    &ff,
+                    coerce_types,
+                    finite_vectors,
+                )?)
             } else {
-                Arc::new(arrow_to_parquet_type(f, coerce_types)?)
+                Arc::new(arrow_to_parquet_type_with_options(
+                    f,
+                    coerce_types,
+                    finite_vectors,
+                )?)
             };
 
             Type::group_type_builder(name)
@@ -1143,7 +1185,7 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
                         .with_repetition(Repetition::REPEATED)
                         .build()?,
                 )])
-                .with_logical_type(Some(LogicalType::List))
+                .with_logical_type(Some(logical_type))
                 .with_repetition(repetition)
                 .with_id(id)
                 .build()
@@ -1155,7 +1197,10 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
             // recursively convert children to types/nodes
             let fields = fields
                 .iter()
-                .map(|f| arrow_to_parquet_type(f, coerce_types).map(Arc::new))
+                .map(|f| {
+                    arrow_to_parquet_type_with_options(f, coerce_types, finite_vectors)
+                        .map(Arc::new)
+                })
                 .collect::<Result<_>>()?;
             Type::group_type_builder(name)
                 .with_fields(fields)
@@ -1177,9 +1222,17 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
                 let fix_map_field = |name: &str, fld: &Arc<Field>| -> Result<Arc<Type>> {
                     if coerce_types && fld.name() != name {
                         let f = fld.as_ref().clone().with_name(name);
-                        Ok(Arc::new(arrow_to_parquet_type(&f, coerce_types)?))
+                        Ok(Arc::new(arrow_to_parquet_type_with_options(
+                            &f,
+                            coerce_types,
+                            finite_vectors,
+                        )?))
                     } else {
-                        Ok(Arc::new(arrow_to_parquet_type(fld, coerce_types)?))
+                        Ok(Arc::new(arrow_to_parquet_type_with_options(
+                            fld,
+                            coerce_types,
+                            finite_vectors,
+                        )?))
                     }
                 };
                 let key_field = fix_map_field(PARQUET_KEY_FIELD_NAME, &struct_fields[0])?;
@@ -1210,7 +1263,7 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
         DataType::Dictionary(_, value) => {
             // Dictionary encoding not handled at the schema level
             let dict_field = field.clone().with_data_type(value.as_ref().clone());
-            arrow_to_parquet_type(&dict_field, coerce_types)
+            arrow_to_parquet_type_with_options(&dict_field, coerce_types, finite_vectors)
         }
         DataType::RunEndEncoded(_, value) => {
             // Run-end encoding is a physical layout. The Parquet column uses the
@@ -1221,7 +1274,7 @@ pub(crate) fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result
                 .clone()
                 .with_data_type(value.data_type().clone())
                 .with_nullable(field.is_nullable() || value.is_nullable());
-            arrow_to_parquet_type(&value_field, coerce_types)
+            arrow_to_parquet_type_with_options(&value_field, coerce_types, finite_vectors)
         }
     }
 }
