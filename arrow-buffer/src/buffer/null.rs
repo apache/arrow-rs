@@ -130,6 +130,9 @@ impl NullBuffer {
     /// Errors if `self.len() * count` overflows `usize` or if the required
     /// buffer cannot be allocated.
     pub fn try_expand(&self, count: usize) -> Result<Self, OverflowError> {
+        if count == 1 {
+            return Ok(self.clone());
+        }
         let capacity = self
             .buffer
             .len()
@@ -552,6 +555,9 @@ mod tests {
             assert!((count..2 * count).all(|i| expanded.is_null(i)));
             assert!((2 * count..3 * count).all(|i| expanded.is_valid(i)));
         }
+
+        let out = source.expand(1);
+        assert!(out.inner().ptr_eq(source.inner()));
     }
 
     #[test]

@@ -1635,25 +1635,27 @@ fn take_fixed_size_list_primitive<IndexType: ArrowPrimitiveType>(
 
     copy_rows(out_slice, src, child_byte_offset, row_bytes, indices);
     // Expand the per-row null bitmap to per-element: each null row produces `list_size` null elements.
-    let child_null_buf = taken_row_nulls
+    let child_nulls = taken_row_nulls
         .map(|n| {
             n.try_expand(list_size)
-                .map(|n| n.buffer().clone())
                 .map_err(|e| ArrowError::MemoryError(e.to_string()))
         })
         .transpose()?;
 
+    if let Some(nulls) = &child_nulls {
+        assert_eq!(nulls.len(), out_len);
+    }
+
     // SAFETY:
     // - The data buffer has `indices.len() * row_bytes` bytes = `out_len` elements of a
     //   primitive type, matching `.len(out_len)`.
-    // - The null buffer (when present) is `ceil(out_len, 8)` bytes via
-    //   `try_expand(list_size).buffer()`.
+    // - The null buffer (when present) has length `out_len`, as asserted above.
     // - Primitive types have exactly one value buffer.
     let array_data = unsafe {
         ArrayData::builder(child.data_type().clone())
             .len(out_len)
             .add_buffer(out.into())
-            .null_bit_buffer(child_null_buf)
+            .nulls(child_nulls)
             .build_unchecked()
     };
     Ok(make_array(array_data))
@@ -4246,6 +4248,22 @@ mod tests {
             .into_iter()
             .collect::<Vec<_>>();
         assert_eq!(values, &[Some(0), Some(1), None, None])
+    }
+
+    // The nulls of sliced indices start at a nonzero bit offset.
+    #[test]
+    fn test_take_fixed_size_list_sliced_null_indices() {
+        let indices = Int32Array::from_iter([Some(0), None, Some(1), None]).slice(1, 3);
+        let field = Arc::new(Field::new_list_field(DataType::Int32, true));
+        let child = Arc::new(Int32Array::from(vec![10, 20]));
+        let values = FixedSizeListArray::new(field, 1, child, None);
+
+        let taken = take(&values, &indices, None).unwrap();
+        let expected = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [None, Some([Some(20)]), None],
+            1,
+        );
+        assert_eq!(taken.as_fixed_size_list(), &expected);
     }
 
     #[test]
