@@ -42,6 +42,10 @@ rand = { version = "0.10", default-features = false, features = ["std", "std_rng
 rstest = { workspace = true }
 
 [[bench]]
+name = "bit_iterator"
+harness = false
+
+[[bench]]
 name = "bit_mask"
 harness = false
 
