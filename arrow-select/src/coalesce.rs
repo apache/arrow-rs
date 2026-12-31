@@ -13,8 +13,14 @@ use crate::take::{
     TakeOptions, append_taken_bits_to_nulls, check_bounds, take, take_arrays_unchecked,
     take_record_batch,
 };
-use arrow_array::types::{BinaryViewType, GenericBinaryType, GenericStringType, StringViewType};
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, downcast_primitive};
+use arrow_array::types::{
+    BinaryViewType, ByteViewType, GenericBinaryType, GenericStringType, StringViewType,
+};
+use arrow_array::{
+    Array, ArrayRef, BinaryViewArray, BooleanArray, FixedSizeListArray, GenericByteViewArray,
+    LargeListArray, ListArray, MapArray, RecordBatch, StringViewArray, StructArray, UInt32Array,
+    downcast_primitive,
+};
 use arrow_buffer::{NullBuffer, NullBufferBuilder};
 use arrow_schema::{ArrowError, DataType, SchemaRef};
 use std::collections::VecDeque;
@@ -816,12 +822,15 @@ impl BatchCoalescer {
             .iter_mut()
             .zip(self.schema.fields())
             .map(|(array, field)| {
-                array.finish().map_err(|e| {
-                    ArrowError::ComputeError(format!(
-                        "Failed to concatenate column '{}': {e}",
-                        field.name()
-                    ))
-                })
+                array
+                    .finish()
+                    .map_err(|e| {
+                        ArrowError::ComputeError(format!(
+                            "Failed to concatenate column '{}': {e}",
+                            field.name()
+                        ))
+                    })
+                    .map(compact_nested_views)
             })
             .collect::<Result<Vec<_>, ArrowError>>()?;
 
@@ -869,6 +878,133 @@ impl BatchCoalescer {
                 .iter()
                 .map(|batch| batch.get_array_memory_size())
                 .sum::<usize>()
+    }
+}
+
+/// Compact the data buffers of view arrays nested inside `array`.
+///
+/// List, struct, and map columns are assembled from whole source arrays, so
+/// they never pass through the per-source compaction of
+/// `InProgressByteViewArray`. Walk them and compact any nested view array
+/// whose buffers hold more than twice the bytes its values use.
+/// Containers are rebuilt only when a child actually changes.
+fn compact_nested_views(array: ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        DataType::List(_) => {
+            let list = array.as_any().downcast_ref::<ListArray>().unwrap();
+            let values = compact_nested_view_child(list.values().clone());
+            if Arc::ptr_eq(&values, list.values()) {
+                return array;
+            }
+            Arc::new(ListArray::new(
+                list.value_field().clone(),
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_any().downcast_ref::<LargeListArray>().unwrap();
+            let values = compact_nested_view_child(list.values().clone());
+            if Arc::ptr_eq(&values, list.values()) {
+                return array;
+            }
+            Arc::new(LargeListArray::new(
+                list.value_field().clone(),
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::FixedSizeList(_, _) => {
+            let list = array.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+            let values = compact_nested_view_child(list.values().clone());
+            if Arc::ptr_eq(&values, list.values()) {
+                return array;
+            }
+            Arc::new(FixedSizeListArray::new(
+                list.value_field().clone(),
+                list.value_length(),
+                values,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_any().downcast_ref::<StructArray>().unwrap();
+            let mut changed = false;
+            let columns = struct_array
+                .columns()
+                .iter()
+                .map(|column| {
+                    let compacted = compact_nested_view_child(column.clone());
+                    changed |= !Arc::ptr_eq(&compacted, column);
+                    compacted
+                })
+                .collect::<Vec<_>>();
+            if !changed {
+                return array;
+            }
+            Arc::new(StructArray::new(
+                struct_array.fields().clone(),
+                columns,
+                struct_array.nulls().cloned(),
+            ))
+        }
+        DataType::Map(_, ordered) => {
+            let map = array.as_any().downcast_ref::<MapArray>().unwrap();
+            let entries: ArrayRef = Arc::new(map.entries().clone());
+            let compacted = compact_nested_views(entries.clone());
+            if Arc::ptr_eq(&compacted, &entries) {
+                return array;
+            }
+            let entries = compacted
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap()
+                .clone();
+            Arc::new(MapArray::new(
+                map.entries_field().clone(),
+                map.offsets().clone(),
+                entries,
+                map.nulls().cloned(),
+                *ordered,
+            ))
+        }
+        _ => array,
+    }
+}
+
+/// Compact `array` if it is a view array, or recurse into its containers.
+fn compact_nested_view_child(array: ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        DataType::Utf8View => {
+            let view = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            compact_view_array(view).map_or(array, |compacted| Arc::new(compacted))
+        }
+        DataType::BinaryView => {
+            let view = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            compact_view_array(view).map_or(array, |compacted| Arc::new(compacted))
+        }
+        _ => compact_nested_views(array),
+    }
+}
+
+/// Copy `array` into tight buffers when its buffers hold more than twice the
+/// bytes its values use. Returns `None` when the original buffers are kept.
+fn compact_view_array<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+) -> Option<GenericByteViewArray<T>> {
+    if array.data_buffers().is_empty() {
+        return None;
+    }
+    // No `used == 0` early return: an inline-only selection still owns its
+    // original buffers, and `gc` drops them without copying any payload.
+    let used = array.total_buffer_bytes_used();
+    let capacity: usize = array.data_buffers().iter().map(|b| b.capacity()).sum();
+    if capacity > used * 2 {
+        Some(array.gc())
+    } else {
+        None
     }
 }
 
@@ -1115,11 +1251,12 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int32Type, UInt8Type};
     use arrow_array::{
-        BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
-        RecordBatchOptions, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array,
-        UInt32Array, UInt64Array, make_array, record_batch,
+        BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Int32Array,
+        Int64Array, ListArray, MapArray, RecordBatchOptions, StringArray, StringViewArray,
+        StructArray, TimestampNanosecondArray, UInt8Array, UInt32Array, UInt64Array, make_array,
+        record_batch,
     };
-    use arrow_buffer::BooleanBufferBuilder;
+    use arrow_buffer::{BooleanBufferBuilder, OffsetBuffer};
     use arrow_schema::{DataType, Field, Schema};
     use rand::{RngExt, SeedableRng};
     use std::ops::Range;
@@ -1681,6 +1818,150 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn test_nested_view_batch_compact() {
+        // 1000 strings of 100 bytes: the source data buffers hold 100_000 bytes
+        let strings = StringViewArray::from_iter_values((0..1000).map(|i| format!("{i:0>100}")));
+
+        let top_level = coalesce_sparse_take(Arc::new(strings.clone()));
+        assert_eq!(view_data_bytes(top_level.as_string_view()), 10_000);
+
+        let field = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+        let list = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([1; 1000]),
+            Arc::new(strings.clone()),
+            None,
+        );
+        let list = coalesce_sparse_take(Arc::new(list));
+        assert_eq!(
+            view_data_bytes(list.as_list::<i32>().values().as_string_view()),
+            10_000
+        );
+
+        let field = Arc::new(Field::new("s", DataType::Utf8View, false));
+        let struct_array = StructArray::from(vec![(field, Arc::new(strings) as ArrayRef)]);
+        let struct_array = coalesce_sparse_take(Arc::new(struct_array));
+        assert_eq!(
+            view_data_bytes(struct_array.as_struct().column(0).as_string_view()),
+            10_000
+        );
+
+        // Inline-only sparse selection: the 100 selected rows are short, so
+        // the nested child uses zero buffer bytes but still owns the 90,000
+        // bytes of the 900 unselected 100-byte values.
+        let strings = StringViewArray::from_iter_values((0..1000).map(|i| {
+            if i % 10 == 0 {
+                format!("{i}")
+            } else {
+                format!("{i:0>100}")
+            }
+        }));
+        let top_level = coalesce_sparse_take(Arc::new(strings.clone()));
+        assert_eq!(view_data_bytes(top_level.as_string_view()), 0);
+
+        let field = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+        let list = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([1; 1000]),
+            Arc::new(strings),
+            None,
+        );
+        let list = coalesce_sparse_take(Arc::new(list));
+        assert_eq!(
+            view_data_bytes(list.as_list::<i32>().values().as_string_view()),
+            0
+        );
+    }
+
+    #[test]
+    fn test_nested_view_batch_compact_other_types() {
+        let strings = StringViewArray::from_iter_values((0..1000).map(|i| format!("{i:0>100}")));
+
+        // BinaryView nested in a list
+        let binaries =
+            BinaryViewArray::from_iter_values((0..1000).map(|i| format!("{i:0>100}").into_bytes()));
+        let field = Arc::new(Field::new_list_field(DataType::BinaryView, false));
+        let list = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([1; 1000]),
+            Arc::new(binaries),
+            None,
+        );
+        let list = coalesce_sparse_take(Arc::new(list));
+        assert_eq!(
+            view_data_bytes(list.as_list::<i32>().values().as_binary_view()),
+            10_000
+        );
+
+        // Utf8View nested two levels deep: List<Struct<Utf8View>>
+        let inner_field = Arc::new(Field::new("s", DataType::Utf8View, false));
+        let inner = StructArray::from(vec![(inner_field, Arc::new(strings.clone()) as ArrayRef)]);
+        let field = Arc::new(Field::new_list_field(inner.data_type().clone(), false));
+        let list = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([1; 1000]),
+            Arc::new(inner),
+            None,
+        );
+        let list = coalesce_sparse_take(Arc::new(list));
+        let values = list.as_list::<i32>().values();
+        assert_eq!(
+            view_data_bytes(values.as_struct().column(0).as_string_view()),
+            10_000
+        );
+
+        // Utf8View nested in a fixed-size list
+        let field = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+        let list = FixedSizeListArray::new(field, 1, Arc::new(strings.clone()), None);
+        let list = coalesce_sparse_take(Arc::new(list));
+        assert_eq!(
+            view_data_bytes(list.as_fixed_size_list().values().as_string_view()),
+            10_000
+        );
+
+        // Utf8View nested in a map value
+        let keys = Int32Array::from_iter_values(0..1000);
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", DataType::Int32, false)),
+                Arc::new(keys) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Utf8View, false)),
+                Arc::new(strings) as ArrayRef,
+            ),
+        ]);
+        let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let map = MapArray::new(
+            field,
+            OffsetBuffer::from_lengths([1; 1000]),
+            entries,
+            None,
+            false,
+        );
+        let map = coalesce_sparse_take(Arc::new(map));
+        assert_eq!(
+            view_data_bytes(map.as_map().entries().column(1).as_string_view()),
+            10_000
+        );
+    }
+
+    fn view_data_bytes<T: ByteViewType>(array: &GenericByteViewArray<T>) -> usize {
+        array.data_buffers().iter().map(|b| b.len()).sum()
+    }
+
+    fn coalesce_sparse_take(column: ArrayRef) -> ArrayRef {
+        let batch = RecordBatch::try_from_iter([("c", column)]).unwrap();
+        let indices = UInt32Array::from_iter_values((0..1000).step_by(10));
+        let mut coalescer = BatchCoalescer::new(batch.schema(), 1024);
+        coalescer
+            .push_batch(take_record_batch(&batch, &indices).unwrap())
+            .unwrap();
+        coalescer.finish_buffered_batch().unwrap();
+        coalescer.next_completed_batch().unwrap().column(0).clone()
     }
 
     #[test]
