@@ -397,6 +397,15 @@ fn regexp_scalar_match_utf8view(
 /// The flags parameter is an optional text string containing zero or more single-letter flags
 /// that change the function's behavior.
 ///
+/// # Errors
+///
+/// Returns [`ArrowError::InvalidArgumentError`] if `regex_array` or `flags_array`
+/// is an array, rather than a scalar, whose length differs from that of `array`.
+///
+/// Returns [`ArrowError::ComputeError`] if the data types of the arguments are
+/// unsupported or do not match, if only one of the pattern and flags is a scalar,
+/// or if a regular expression does not compile.
+///
 /// # See Also
 /// * [`regexp_is_match`] for matching (rather than extracting) a regular expression against an array of strings
 ///
@@ -439,13 +448,13 @@ pub fn regexp_match(
 
     // Array patterns and flags are matched row by row with the input.
     if !is_rhs_scalar && rhs.len() != array.len() {
-        return Err(ArrowError::ComputeError(
+        return Err(ArrowError::InvalidArgumentError(
             "regexp_match() requires the pattern array to have the same length as the input array"
                 .to_string(),
         ));
     }
     if !is_rhs_scalar && flags.is_some_and(|flags| flags.len() != array.len()) {
-        return Err(ArrowError::ComputeError(
+        return Err(ArrowError::InvalidArgumentError(
             "regexp_match() requires the flags array to have the same length as the input array"
                 .to_string(),
         ));
@@ -1087,13 +1096,13 @@ mod tests {
             let err = regexp_match(&array, other, None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "Compute error: regexp_match() requires the pattern array to have the same length as the input array"
+                "Invalid argument error: regexp_match() requires the pattern array to have the same length as the input array"
             );
 
             let err = regexp_match(&array, &patterns, Some(other)).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "Compute error: regexp_match() requires the flags array to have the same length as the input array"
+                "Invalid argument error: regexp_match() requires the flags array to have the same length as the input array"
             );
         }
     }
