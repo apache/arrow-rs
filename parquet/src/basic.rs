@@ -49,6 +49,24 @@ enum Type {
 }
 );
 
+impl Type {
+    /// Returns the maximum number of `PLAIN`-encoded values that `num_bytes` of
+    /// uncompressed bytes can hold for this physical type.
+    ///
+    /// For [`Type::FIXED_LEN_BYTE_ARRAY`], `type_length` is the fixed byte width
+    /// of each value (clamped to at least 1). For all other types, `type_length`
+    /// is ignored.
+    pub(crate) fn max_plain_values(self, num_bytes: usize, type_length: i32) -> usize {
+        match self {
+            Type::BOOLEAN => num_bytes.saturating_mul(8),
+            Type::INT32 | Type::FLOAT | Type::BYTE_ARRAY => num_bytes / 4,
+            Type::INT64 | Type::DOUBLE => num_bytes / 8,
+            Type::INT96 => num_bytes / 12,
+            Type::FIXED_LEN_BYTE_ARRAY => num_bytes / type_length.max(1) as usize,
+        }
+    }
+}
+
 // ----------------------------------------------------------------------
 // Mirrors thrift enum `ConvertedType`
 
@@ -1507,6 +1525,21 @@ mod tests {
                 .unwrap(),
             Type::FIXED_LEN_BYTE_ARRAY
         );
+    }
+
+    #[test]
+    fn test_type_max_plain_values() {
+        assert_eq!(Type::BOOLEAN.max_plain_values(8, 0), 64);
+        assert_eq!(Type::BOOLEAN.max_plain_values(usize::MAX, 0), usize::MAX);
+        assert_eq!(Type::INT32.max_plain_values(8, 0), 2);
+        assert_eq!(Type::FLOAT.max_plain_values(8, 0), 2);
+        assert_eq!(Type::BYTE_ARRAY.max_plain_values(8, 0), 2);
+        assert_eq!(Type::INT64.max_plain_values(8, 0), 1);
+        assert_eq!(Type::DOUBLE.max_plain_values(8, 0), 1);
+        assert_eq!(Type::INT96.max_plain_values(24, 0), 2);
+        assert_eq!(Type::FIXED_LEN_BYTE_ARRAY.max_plain_values(8, 4), 2);
+        assert_eq!(Type::FIXED_LEN_BYTE_ARRAY.max_plain_values(8, 0), 8);
+        assert_eq!(Type::FIXED_LEN_BYTE_ARRAY.max_plain_values(8, -1), 8);
     }
 
     #[test]
