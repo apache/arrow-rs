@@ -667,14 +667,8 @@ impl std::fmt::Debug for MapArray {
 
 impl From<MapArray> for ListArray {
     fn from(value: MapArray) -> Self {
-        let DataType::Map(field, _) = value.data_type() else {
-            unreachable!("This should be a map type.")
-        };
-        let data_type = DataType::List(field.clone());
-        let builder = value.into_data().into_builder().data_type(data_type);
-        let array_data = unsafe { builder.build_unchecked() };
-
-        ListArray::from(array_data)
+        let (field, offsets, entries, nulls, _ordered) = value.into_parts();
+        ListArray::new(field, offsets, Arc::new(entries), nulls)
     }
 }
 

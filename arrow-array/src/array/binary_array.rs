@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::cast::AsArray;
-use crate::types::{ByteArrayType, GenericBinaryType, UInt8Type};
+use crate::types::{GenericBinaryType, UInt8Type};
 use crate::{Array, GenericByteArray, GenericListArray, GenericStringArray, OffsetSizeTrait};
 
 /// A [`GenericByteArray`] for storing `[u8]`
@@ -77,14 +77,8 @@ impl<OffsetSize: OffsetSizeTrait> From<GenericStringArray<OffsetSize>>
     for GenericBinaryArray<OffsetSize>
 {
     fn from(value: GenericStringArray<OffsetSize>) -> Self {
-        let builder = value
-            .into_data()
-            .into_builder()
-            .data_type(GenericBinaryType::<OffsetSize>::DATA_TYPE);
-
-        // Safety:
-        // A StringArray is a valid BinaryArray
-        Self::from(unsafe { builder.build_unchecked() })
+        let (offsets, values, nulls) = value.into_parts();
+        Self::new(offsets, values, nulls)
     }
 }
 

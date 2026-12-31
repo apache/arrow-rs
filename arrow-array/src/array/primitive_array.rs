@@ -13,7 +13,9 @@ use crate::timezone::Tz;
 use crate::trusted_len::trusted_len_unzip;
 use crate::types::*;
 use crate::{Array, ArrayAccessor, ArrayRef, Scalar};
-use arrow_buffer::{ArrowNativeType, Buffer, NullBuffer, NullBufferBuilder, ScalarBuffer, i256};
+use arrow_buffer::{
+    ArrowNativeType, BooleanBuffer, Buffer, NullBuffer, NullBufferBuilder, ScalarBuffer, i256,
+};
 use arrow_data::bit_iterator::try_for_each_valid_idx;
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::{ArrowError, DataType};
@@ -1144,15 +1146,9 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
     /// `Err(self)`
     pub fn into_builder(self) -> Result<PrimitiveBuilder<T>, Self> {
         let len = self.len();
-        let data_type = self.data_type.clone();
-        let data = self.into_data();
-        let null_bit_buffer = data.nulls().map(|b| b.inner().sliced());
-
-        let element_len = std::mem::size_of::<T::Native>();
-        let buffer =
-            data.buffers()[0].slice_with_length(data.offset() * element_len, len * element_len);
-
-        drop(data);
+        let (data_type, values, nulls) = self.into_parts();
+        let null_bit_buffer = nulls.map(|b| b.into_inner().sliced());
+        let buffer = values.into_inner();
 
         let try_mutable_null_buffer = match null_bit_buffer {
             None => Ok(None),
@@ -1186,14 +1182,9 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
         match try_mutable_buffers {
             Ok(builder) => Ok(builder.with_data_type(data_type)),
             Err((buffer, null_bit_buffer)) => {
-                let builder = ArrayData::builder(data_type)
-                    .len(len)
-                    .add_buffer(buffer)
-                    .null_bit_buffer(null_bit_buffer);
-
-                let array_data = unsafe { builder.build_unchecked() };
-                let array = PrimitiveArray::<T>::from(array_data);
-
+                let nulls = null_bit_buffer.map(|buffer| BooleanBuffer::new(buffer, 0, len).into());
+                let array =
+                    PrimitiveArray::<T>::new(buffer.into(), nulls).with_data_type(data_type);
                 Err(array)
             }
         }
