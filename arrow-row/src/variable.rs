@@ -71,72 +71,44 @@ pub(crate) fn decode_nulls_sentinel(
     Ok((nulls.null_count() > 0).then_some(nulls))
 }
 
-/// Variable length values are encoded as
-///
-/// - single `0_u8` if null
-/// - single `1_u8` if empty array
-/// - `2_u8` if not empty, followed by one or more blocks
-///
-/// where a block is encoded as
-///
-/// - [`BLOCK_SIZE`] bytes of string data, padded with 0s
-/// - `0xFF_u8` if this is not the last block for this string
-/// - otherwise the length of the block as a `u8`
-pub fn encode<'a, I: Iterator<Item = Option<&'a [u8]>>>(
-    data: &mut [u8],
-    offsets: &mut [usize],
-    i: I,
-    opts: SortOptions,
-) {
-    for (offset, maybe_val) in offsets.iter_mut().skip(1).zip(i) {
-        *offset += encode_one(&mut data[*offset..], maybe_val, opts);
-    }
-}
-
-/// Calls [`encode`] with optimized iterator for generic byte arrays
+/// Encodes each value of `input_array` into its row in `data`, and advances that
+/// row's offset past the bytes written
 pub(crate) fn encode_generic_byte_array<T: ByteArrayType>(
     data: &mut [u8],
     offsets: &mut [usize],
     input_array: &GenericByteArray<T>,
     opts: SortOptions,
 ) {
-    let input_offsets = input_array.value_offsets();
     let bytes = input_array.values().as_slice();
-
-    if let Some(null_buffer) = input_array.nulls().filter(|x| x.null_count() > 0) {
-        let input_iter =
-            input_offsets
-                .windows(2)
-                .zip(null_buffer.iter())
-                .map(|(start_end, is_valid)| {
-                    if is_valid {
-                        let item_range = start_end[0].as_usize()..start_end[1].as_usize();
-                        // SAFETY: the offsets of the input are valid by construction
-                        // so it is ok to use unsafe here
-                        let item = unsafe { bytes.get_unchecked(item_range) };
-                        Some(item)
-                    } else {
-                        None
-                    }
-                });
-
-        encode(data, offsets, input_iter, opts);
-    } else {
-        // Skip null checks
-        let input_iter = input_offsets.windows(2).map(|start_end| {
-            let item_range = start_end[0].as_usize()..start_end[1].as_usize();
-            // SAFETY: the offsets of the input are valid by construction
-            // so it is ok to use unsafe here
-            let item = unsafe { bytes.get_unchecked(item_range) };
-            Some(item)
-        });
-
-        encode(data, offsets, input_iter, opts);
+    let encode_value = |out: &mut [u8], start_end: &[T::Offset]| {
+        let item_range = start_end[0].as_usize()..start_end[1].as_usize();
+        // SAFETY: the offsets of the input are valid by construction
+        // so it is ok to use unsafe here
+        let item = unsafe { bytes.get_unchecked(item_range) };
+        encode_one(out, Some(item), opts)
+    };
+    let input_offsets = input_array.value_offsets().windows(2);
+    let rows = offsets.iter_mut().skip(1).zip(input_offsets);
+    match input_array.nulls().filter(|n| n.null_count() > 0) {
+        Some(nulls) => {
+            for ((offset, start_end), is_valid) in rows.zip(nulls.iter()) {
+                let out = &mut data[*offset..];
+                *offset += match is_valid {
+                    true => encode_value(out, start_end),
+                    false => encode_null(out, opts),
+                };
+            }
+        }
+        None => {
+            for (offset, start_end) in rows {
+                *offset += encode_value(&mut data[*offset..], start_end);
+            }
+        }
     }
 }
 
-/// Calls [`encode`] with the values of a [`GenericByteViewArray`], read from
-/// the views directly
+/// Encodes each value of `array` into its row in `data`, and advances that row's
+/// offset past the bytes written
 pub(crate) fn encode_byte_view_array<T: ByteViewType>(
     data: &mut [u8],
     offsets: &mut [usize],
@@ -144,13 +116,12 @@ pub(crate) fn encode_byte_view_array<T: ByteViewType>(
     opts: SortOptions,
 ) {
     let buffers = array.data_buffers();
-    let encode_view = |out: &mut [u8], view: u128, bytes: &[u8; 16]| {
+    // `view_as_bytes` is `view` borrowed from the views buffer, so that an inline
+    // value can be sliced without copying the view first
+    let encode_view = |out: &mut [u8], view: u128, view_as_bytes: &[u8; 16]| {
         let len = view as u32 as usize;
         if len <= MAX_INLINE_VIEW_LEN as usize {
-            // A short value is stored in its view, after the 4-byte length.
-            // `bytes` is the view in the views buffer, which `inline_value`
-            // reads too, so the view isn't copied out first.
-            encode_one(out, Some(&bytes[4..4 + len]), opts)
+            encode_one(out, Some(&view_as_bytes[4..4 + len]), opts)
         } else {
             let view = ByteView::from(view);
             let buffer = &buffers[view.buffer_index as usize];
@@ -162,17 +133,17 @@ pub(crate) fn encode_byte_view_array<T: ByteViewType>(
     let rows = offsets.iter_mut().skip(1).zip(views.iter().zip(view_bytes));
     match array.nulls().filter(|n| n.null_count() > 0) {
         Some(nulls) => {
-            for ((offset, (&view, bytes)), is_valid) in rows.zip(nulls.iter()) {
+            for ((offset, (&view, view_as_bytes)), is_valid) in rows.zip(nulls.iter()) {
                 let out = &mut data[*offset..];
                 *offset += match is_valid {
-                    true => encode_view(out, view, bytes),
+                    true => encode_view(out, view, view_as_bytes),
                     false => encode_null(out, opts),
                 };
             }
         }
         None => {
-            for (offset, (&view, bytes)) in rows {
-                *offset += encode_view(&mut data[*offset..], view, bytes);
+            for (offset, (&view, view_as_bytes)) in rows {
+                *offset += encode_view(&mut data[*offset..], view, view_as_bytes);
             }
         }
     }
@@ -204,6 +175,17 @@ pub fn encode_null_value(out: &mut [u8], opts: SortOptions) -> usize {
     2
 }
 
+/// Variable length values are encoded as
+///
+/// - single `0_u8` if null
+/// - single `1_u8` if empty array
+/// - `2_u8` if not empty, followed by one or more blocks
+///
+/// where a block is encoded as
+///
+/// - [`BLOCK_SIZE`] bytes of string data, padded with 0s
+/// - `0xFF_u8` if this is not the last block for this string
+/// - otherwise the length of the block as a `u8`
 #[inline]
 pub fn encode_one(out: &mut [u8], val: Option<&[u8]>, opts: SortOptions) -> usize {
     match val {
@@ -260,15 +242,15 @@ fn encode_blocks<const SIZE: usize>(out: &mut [u8], val: &[u8]) -> usize {
     end_offset
 }
 
-/// Copies `src` to the start of `dst`, which must be at least as long.
-///
-/// A value's last block is usually partial, and its length varies from row
-/// to row. `copy_from_slice` calls `memcpy` for a length the compiler can't
-/// see, and the call costs more than these few fixed-size copies. Each branch
-/// copies the first and the last bytes of `src`, which may overlap.
+/// Copies `src`, which must be at most 32 bytes, to the start of `dst`, which
+/// must be at least as long as `src`
 #[inline]
 fn copy_short(dst: &mut [u8], src: &[u8]) {
     let n = src.len();
+    debug_assert!(n <= 32);
+    // `copy_from_slice` compiles to a `memcpy` call if the length isn't known at
+    // compile time. Two fixed-size copies that may overlap avoid the call: 5 bytes
+    // are copied as 0..4 and 1..5.
     if n >= 16 {
         dst[..16].copy_from_slice(&src[..16]);
         dst[n - 16..n].copy_from_slice(&src[n - 16..]);

@@ -228,12 +228,8 @@ pub fn encode<T: FixedLengthEncoding>(
     }
 }
 
-/// Encodes `values` into `rows`, a run of rows of `stride` bytes each, at
-/// byte `at` of each row, and returns the bytes each row of it takes.
-///
-/// When every column of a row is fixed width, every row has the same length,
-/// so a row's position is computed instead of read from and written back to
-/// the offsets.
+/// Encodes `values` as one column of `rows`, where each row is `stride` bytes and
+/// the column starts at byte `at` of the row. Returns the column's encoded width.
 pub fn encode_strided<T: FixedLengthEncoding>(
     rows: &mut [u8],
     stride: usize,
@@ -254,8 +250,8 @@ pub fn encode_strided<T: FixedLengthEncoding>(
     rows.chunks_exact_mut(stride)
         .zip(values)
         .for_each(|(row, value)| encode(row, value));
-    // Rows are encoded as valid without a branch per row, which mispredicts
-    // when nulls are scattered, and the nulls are then overwritten
+    // The loop above encodes null rows as valid too, because a branch per row
+    // mispredicts when nulls are scattered. Overwrite those rows here.
     if let Some(nulls) = nulls {
         let null_sentinel = null_sentinel(opts);
         let mut write_null = |row: usize| {
@@ -264,6 +260,7 @@ pub fn encode_strided<T: FixedLengthEncoding>(
             out[1..].fill(0);
         };
         let chunks = nulls.bit_chunks();
+        // Set the bits past the last row, so that they don't read as nulls
         let remainder = (chunks.remainder_len() > 0)
             .then(|| chunks.remainder_bits() | (u64::MAX << chunks.remainder_len()));
         for (word, valid) in chunks.iter().chain(remainder).enumerate() {

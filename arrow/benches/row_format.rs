@@ -352,13 +352,14 @@ fn row_bench(c: &mut Criterion) {
     do_bench(c, "4096 string(1..100, 0.5)", cols);
 
     // Sort keys at DataFusion's default batch size, with lengths that vary
-    // from row to row. The last case's values all fit in their views.
+    // from row to row
     let cols = vec![Arc::new(create_string_array_with_max_len::<i32>(8192, 0., 40)) as ArrayRef];
     do_bench(c, "8192 string(1..40, 0)", cols);
 
     let cols = vec![Arc::new(create_string_view_array_with_max_len(8192, 0., 40)) as ArrayRef];
     do_bench(c, "8192 string view(1..40, 0)", cols);
 
+    // Every value fits in its view
     let cols = vec![Arc::new(create_string_view_array_with_max_len(8192, 0., 13)) as ArrayRef];
     do_bench(c, "8192 string view(1..12, 0)", cols);
 

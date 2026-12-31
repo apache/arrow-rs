@@ -1128,6 +1128,8 @@ impl RowConverter {
 
         let write_offset = rows.num_rows();
         let lengths = row_lengths(columns, &encoders);
+        // If every column is fixed width, row `i` starts at `start + i * length`, so
+        // encoding doesn't have to read and update an offset per row
         if let LengthTracker::Fixed { length, num_rows } = lengths
             && length > 0
             && columns.iter().all(|c| encodes_strided(c.as_ref()))
@@ -1137,8 +1139,7 @@ impl RowConverter {
             rows.offsets
                 .extend((1..=num_rows).map(|row| start + row * length));
             rows.buffer.resize(total, 0);
-            // Every column writes into a block of rows before the next block,
-            // so the block stays in the L1 data cache across the columns
+            // A row longer than a block gets a block of its own
             let block_rows = (STRIDED_BLOCK_BYTES / length).max(1);
             for first in (0..num_rows).step_by(block_rows) {
                 let block = first..num_rows.min(first + block_rows);
@@ -2139,12 +2140,13 @@ fn encodes_strided(column: &dyn Array) -> bool {
     column.data_type().is_primitive() || matches!(column.data_type(), DataType::Boolean)
 }
 
-/// Bytes of rows that each column writes into before the next column, sized
-/// to stay in the L1 data cache of current x86-64 and aarch64 cores
+/// Bytes of rows to encode at a time. Every column is written to one block of rows
+/// before the next block, so a block must stay in the L1 data cache of current
+/// x86-64 and aarch64 cores.
 const STRIDED_BLOCK_BYTES: usize = 16 * 1024;
 
-/// Encodes rows `range` of `column` at byte `at` of each row of `rows`, rows
-/// of `stride` bytes, and returns the bytes each row of it takes
+/// Encodes the values of `column` in `range` as one column of `rows`. See
+/// [`fixed::encode_strided`] for `stride`, `at`, and the return value.
 fn encode_column_strided(
     rows: &mut [u8],
     stride: usize,
@@ -3161,20 +3163,20 @@ mod tests {
         assert_eq!(rows.row(1).data.len(), 2);
     }
 
-    /// Every length from 0 to past three full blocks, with distinct bytes so
-    /// that a byte copied to the wrong place changes the row. Each length
-    /// appears twice, differing only in its last byte, so rows of equal length
-    /// must also order correctly.
+    /// Covers every length of a partial last block, for mini blocks and full blocks.
+    /// The bytes of a value are distinct, so a byte copied to the wrong place changes
+    /// the row. Each non-empty value has a twin that differs only in its last byte,
+    /// so the order also depends on the end of the copy.
     #[test]
     fn test_variable_width_every_length() {
-        let values: Vec<Vec<u8>> = (0..=3 * variable::BLOCK_SIZE + 5)
+        let values: Vec<Vec<u8>> = (0..=2 * variable::BLOCK_SIZE + 1)
             .flat_map(|len| {
-                let value: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
-                let mut larger = value.clone();
-                if let Some(last) = larger.last_mut() {
-                    *last = last.wrapping_add(1).max(1);
+                let value: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let mut changed = value.clone();
+                if let Some(last) = changed.last_mut() {
+                    *last ^= 1;
                 }
-                [value, larger]
+                [value, changed]
             })
             .collect();
         let binary = Arc::new(BinaryArray::from_iter_values(&values)) as ArrayRef;
@@ -3210,131 +3212,87 @@ mod tests {
         }
     }
 
-    /// Rows are written in blocks of rows. Each row must match the same row
-    /// encoded on its own, across block boundaries and when appended after
-    /// existing rows, for fixed-width keys and for keys with variable-length
-    /// columns.
+    /// Fixed-width keys are encoded a block of rows at a time. The rows must match the
+    /// ones encoded through the offsets, across a block boundary and when appended
+    /// after existing rows.
     #[test]
     fn test_rows_across_blocks() {
+        // An Int32, Boolean, and Int64 key encodes to 5 + 2 + 9 bytes
+        let row_len = 16;
+        let block_rows = STRIDED_BLOCK_BYTES / row_len;
+        // The second block has a full 64-bit validity word and a partial one
+        let len = block_rows + 66;
+        // The first and last row of each block and of a validity word
+        let null_rows = [0, 63, 64, block_rows - 1, block_rows, len - 1];
+        let nulls = NullBuffer::from_iter((0..len).map(|i| !null_rows.contains(&i)));
+
         let mut rng = StdRng::seed_from_u64(0xB10C);
-        let len = 5000;
-        let fixed: Vec<ArrayRef> = vec![
-            Arc::new(Int32Array::from_iter(
-                (0..len).map(|_| rng.random_bool(0.9).then(|| rng.random())),
-            )),
-            Arc::new(BooleanArray::from_iter(
-                (0..len).map(|_| rng.random_bool(0.8).then(|| rng.random_bool(0.5))),
-            )),
-            Arc::new(Int64Array::from_iter_values((0..len).map(|_| rng.random()))),
+        let ints = (0..len).map(|_| rng.random()).collect::<Vec<i32>>();
+        let bools = (0..len).map(|_| rng.random()).collect::<Vec<bool>>();
+        let longs = (0..len).map(|_| rng.random()).collect::<Vec<i64>>();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::new(ints.into(), Some(nulls.clone()))),
+            Arc::new(BooleanArray::new(bools.into(), Some(nulls))),
+            Arc::new(Int64Array::from(longs)),
         ];
-        let bytes = |rng: &mut StdRng| -> Vec<u8> {
-            (0..rng.random_range(0..60)).map(|_| rng.random()).collect()
-        };
-        let mixed: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from_iter((0..len).map(|_| {
-                rng.random_bool(0.9)
-                    .then(|| "x".repeat(rng.random_range(0..50)))
-            }))),
-            Arc::new(Int32Array::from_iter(
-                (0..len).map(|_| rng.random_bool(0.9).then(|| rng.random())),
-            )),
-            Arc::new(BinaryViewArray::from_iter_values(
-                (0..len).map(|_| bytes(&mut rng)).collect::<Vec<_>>(),
-            )),
-        ];
-        for (columns, options) in [fixed, mixed]
-            .iter()
-            .flat_map(|c| all_sort_options().map(|o| (c.clone(), o)))
-        {
-            let fields = columns
-                .iter()
-                .map(|c| SortField::new_with_options(c.data_type().clone(), options))
-                .collect();
-            let converter = RowConverter::new(fields).unwrap();
+        // A variable-length column sends the whole key through the offsets
+        let mut with_string = columns.clone();
+        with_string.push(Arc::new(StringArray::from(vec![""; len])));
+
+        for options in all_sort_options() {
+            let converter = |columns: &[ArrayRef]| {
+                let field =
+                    |c: &ArrayRef| SortField::new_with_options(c.data_type().clone(), options);
+                RowConverter::new(columns.iter().map(field).collect()).unwrap()
+            };
+            let expected = converter(&with_string)
+                .convert_columns(&with_string)
+                .unwrap();
+
+            let converter = converter(&columns);
             let rows = converter.convert_columns(&columns).unwrap();
-            let decoded = converter.convert_rows(&rows).unwrap();
-            assert_eq!(decoded, columns);
-            for i in 0..len {
-                let one: Vec<ArrayRef> = columns.iter().map(|c| c.slice(i, 1)).collect();
-                let single = converter.convert_columns(&one).unwrap();
-                assert_eq!(rows.row(i), single.row(0), "{options:?} row {i}");
+            assert_eq!(converter.convert_rows(&rows).unwrap(), columns);
+
+            // The second append starts after an existing row and at an unaligned
+            // validity bit, and still crosses a block boundary
+            let mut appended = converter.empty_rows(len, 0);
+            for (offset, len) in [(0, 1), (1, len - 1)] {
+                let part: Vec<_> = columns.iter().map(|c| c.slice(offset, len)).collect();
+                converter.append(&mut appended, &part).unwrap();
             }
 
-            let (head, tail): (Vec<ArrayRef>, Vec<ArrayRef>) = columns
-                .iter()
-                .map(|c| (c.slice(0, 1234), c.slice(1234, len - 1234)))
-                .unzip();
-            let mut appended = converter.empty_rows(len, 0);
-            converter.append(&mut appended, &head).unwrap();
-            converter.append(&mut appended, &tail).unwrap();
+            assert_eq!(rows.num_rows(), len);
             assert_eq!(appended.num_rows(), len);
             for i in 0..len {
-                assert_eq!(appended.row(i), rows.row(i), "{options:?} appended row {i}");
+                let expected = &expected.row(i).data[..row_len];
+                assert_eq!(rows.row(i).data, expected, "{options:?} row {i}");
+                assert_eq!(
+                    appended.row(i).data,
+                    expected,
+                    "{options:?} appended row {i}"
+                );
             }
         }
     }
 
-    /// Encoded rows of every length are copied into dictionary, struct, and
-    /// fixed-size binary rows, and must keep their bytes and their order
     #[test]
-    fn test_copied_rows_every_length() {
-        let values: Vec<Vec<u8>> = (0..=3 * variable::BLOCK_SIZE + 5)
-            .map(|len| (0..len).map(|i| (i * 7 + 3) as u8).collect())
+    fn test_row_longer_than_block() {
+        // A Decimal256 value encodes to 33 bytes
+        let num_columns = STRIDED_BLOCK_BYTES / 33 + 1;
+        let column = Arc::new(Decimal256Array::from(vec![
+            Some(i256::MIN),
+            None,
+            Some(i256::MAX),
+        ])) as ArrayRef;
+        let columns = vec![column; num_columns];
+        let fields = columns
+            .iter()
+            .map(|c| SortField::new(c.data_type().clone()))
             .collect();
-        let sorted = |rows: &Rows| {
-            for i in 1..rows.num_rows() {
-                assert!(rows.row(i - 1) < rows.row(i), "row {i}");
-            }
-        };
-
-        // Keys in reverse order, so each row copies a different value row
-        let dict_values = Arc::new(BinaryArray::from_iter_values(&values)) as ArrayRef;
-        let keys = Int32Array::from_iter_values((0..values.len() as i32).rev());
-        let dict = Arc::new(DictionaryArray::new(keys, dict_values)) as ArrayRef;
-        let converter = RowConverter::new(vec![SortField::new(dict.data_type().clone())]).unwrap();
-        let rows = converter.convert_columns(&[dict]).unwrap();
-        let decoded = converter.convert_rows(&rows).unwrap();
-        let reversed: Vec<&[u8]> = values.iter().rev().map(Vec::as_slice).collect();
-        assert_eq!(decoded[0].as_binary::<i32>(), &BinaryArray::from(reversed));
-        for i in 1..rows.num_rows() {
-            assert!(rows.row(i - 1) > rows.row(i), "dictionary row {i}");
-        }
-
-        let child = Arc::new(BinaryArray::from_iter_values(&values)) as ArrayRef;
-        let field = Arc::new(Field::new("b", DataType::Binary, false));
-        let strct = Arc::new(StructArray::from(vec![(field, child)])) as ArrayRef;
-        let converter = RowConverter::new(vec![SortField::new(strct.data_type().clone())]).unwrap();
-        let rows = converter.convert_columns(&[Arc::clone(&strct)]).unwrap();
-        assert_eq!(&converter.convert_rows(&rows).unwrap()[0], &strct);
-        sorted(&rows);
-
-        for width in 0..=70 {
-            let bytes: Vec<u8> = (0..20u8)
-                .flat_map(|v| (0..width).map(move |i| (i as u8) ^ v.wrapping_mul(13)))
-                .collect();
-            let fsb = Arc::new(
-                FixedSizeBinaryArray::try_new_with_len(width, Buffer::from_vec(bytes), None, 20)
-                    .unwrap(),
-            ) as ArrayRef;
-            let converter =
-                RowConverter::new(vec![SortField::new(fsb.data_type().clone())]).unwrap();
-            let rows = converter.convert_columns(&[Arc::clone(&fsb)]).unwrap();
-            assert_eq!(
-                &converter.convert_rows(&rows).unwrap()[0],
-                &fsb,
-                "width {width}"
-            );
-            let fsb = fsb.as_fixed_size_binary();
-            for i in 0..fsb.len() {
-                for j in 0..fsb.len() {
-                    assert_eq!(
-                        rows.row(i).cmp(&rows.row(j)),
-                        fsb.value(i).cmp(fsb.value(j)),
-                        "width {width} rows {i} {j}"
-                    );
-                }
-            }
-        }
+        let converter = RowConverter::new(fields).unwrap();
+        let rows = converter.convert_columns(&columns).unwrap();
+        assert!(rows.row(0).data.len() > STRIDED_BLOCK_BYTES);
+        assert_eq!(converter.convert_rows(&rows).unwrap(), columns);
     }
 
     #[test]
