@@ -22,7 +22,7 @@ bench = false
 all-features = true
 
 [dependencies]
-arrow-array = { workspace = true }
+arrow-array = { workspace = true, features = ["chrono"] }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-ord = { workspace = true }

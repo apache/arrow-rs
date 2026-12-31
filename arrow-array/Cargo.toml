@@ -33,7 +33,7 @@ libc = { version = "0.2", default-features = false, optional = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-data = { workspace = true }
-chrono = { workspace = true }
+chrono = { workspace = true, optional = true }
 chrono-tz = { version = "0.10.3", optional = true }
 # Timezones are built from jiff-tzdb, so jiff's own tzdb features are not needed
 jiff = { workspace = true, features = ["std", "tz-fat", "perf-inline"], optional = true }
@@ -49,13 +49,17 @@ hashbrown = { version = "0.17.0", default-features = false }
 all-features = true
 
 [features]
+default = ["chrono"]
 async = ["dep:futures"]
 ffi = ["arrow-schema/ffi", "arrow-data/ffi", "dep:libc"]
 force_validate = ["arrow-data/force_validate"]
+# Conversions to and from chrono types, timezone support, and interval arithmetic
+chrono = ["dep:chrono"]
+chrono-tz = ["chrono", "dep:chrono-tz"]
 # Experimental: use jiff for date and time support. It currently resolves named timezones, taking
 # precedence over `chrono-tz` for every crate in the build (see the `timezone` module
 # documentation). What it covers and how it behaves may change, even between minor releases.
-jiff = ["dep:jiff", "dep:jiff-tzdb"]
+jiff = ["chrono", "dep:jiff", "dep:jiff-tzdb"]
 # Enable memory tracking support
 pool = ["arrow-buffer/pool", "arrow-data/pool"]
 
