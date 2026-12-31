@@ -9,8 +9,10 @@ use arrow::util::data_gen::create_random_array;
 use std::sync::Arc;
 
 use arrow::array::*;
+use arrow::compute::take_record_batch;
 use arrow_array::types::{Float64Type, Int32Type, TimestampNanosecondType};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use arrow_select::coalesce::BatchCoalescer;
 use criterion::{Criterion, criterion_group, criterion_main};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -748,11 +750,145 @@ fn add_all_gather_benchmarks(c: &mut Criterion, operation: GatherOperation) {
     }
 }
 
+/// Benchmarks for coalescing nested `Utf8View` columns.
+fn add_nested_byte_view_benchmarks(c: &mut Criterion) {
+    #[derive(Clone, Copy)]
+    enum Nested {
+        List,
+        Struct,
+        Dictionary,
+    }
+
+    const ROWS: usize = 4096;
+    let item = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+    let struct_fields = Fields::from(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Binary, false),
+        Field::new("s", DataType::Utf8View, false),
+    ]);
+
+    let make_views = |seed: usize| -> ArrayRef {
+        let mut builder =
+            StringViewBuilder::with_capacity(ROWS).with_fixed_block_size((ROWS * 100) as u32);
+        for i in 0..ROWS {
+            builder.append_value(format!("{:0100}", seed * ROWS + i));
+        }
+        Arc::new(builder.finish())
+    };
+    let make_batch = |nested: Nested, seed: usize| -> RecordBatch {
+        let column: ArrayRef = match nested {
+            Nested::List => Arc::new(ListArray::new(
+                Arc::clone(&item),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(1, ROWS)),
+                make_views(seed),
+                None,
+            )),
+            Nested::Struct => Arc::new(StructArray::new(
+                struct_fields.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..ROWS as i64)),
+                    Arc::new(BinaryArray::from_iter_values(
+                        (0..ROWS).map(|i| [(i % 251) as u8; 64]),
+                    )),
+                    make_views(seed),
+                ],
+                None,
+            )),
+            Nested::Dictionary => Arc::new(DictionaryArray::<Int32Type>::new(
+                Int32Array::from_iter_values(0..ROWS as i32),
+                make_views(seed),
+            )),
+        };
+        RecordBatch::try_from_iter([("c", column)]).unwrap()
+    };
+
+    let sparse = |nested: Nested, step: usize| -> Vec<RecordBatch> {
+        let indices = UInt32Array::from_iter_values((0..ROWS as u32).step_by(step));
+        (0..step)
+            .map(|seed| take_record_batch(&make_batch(nested, seed), &indices).unwrap())
+            .collect()
+    };
+    let dense_indices = UInt32Array::from_iter_values(0..(ROWS as u32 * 4 / 5));
+    let dense = |batch: RecordBatch| vec![take_record_batch(&batch, &dense_indices).unwrap()];
+    let slices = |nested: Nested| -> Vec<RecordBatch> {
+        let batch = make_batch(nested, 0);
+        (0..8).map(|i| batch.slice(i * 512, 512)).collect()
+    };
+
+    let filter = BooleanArray::from_iter((0..ROWS).map(|i| Some(i % 100 == 0)));
+    let cases: Vec<(&str, Vec<RecordBatch>, Option<&BooleanArray>)> = vec![
+        (
+            "list_utf8view/dense_80pct",
+            dense(make_batch(Nested::List, 0)),
+            None,
+        ),
+        ("list_utf8view/sparse_10pct", sparse(Nested::List, 10), None),
+        ("list_utf8view/sparse_1pct", sparse(Nested::List, 100), None),
+        (
+            "list_utf8view/filter_1pct",
+            (0..100)
+                .map(|seed| make_batch(Nested::List, seed))
+                .collect(),
+            Some(&filter),
+        ),
+        (
+            "list_utf8view/slices_of_one_batch",
+            slices(Nested::List),
+            None,
+        ),
+        (
+            "struct_utf8view/dense_80pct",
+            dense(make_batch(Nested::Struct, 0)),
+            None,
+        ),
+        (
+            "struct_utf8view/sparse_1pct",
+            sparse(Nested::Struct, 100),
+            None,
+        ),
+        (
+            "struct_utf8view/slices_of_one_batch",
+            slices(Nested::Struct),
+            None,
+        ),
+        (
+            "dict_utf8view/dense_80pct",
+            dense(make_batch(Nested::Dictionary, 0)),
+            None,
+        ),
+        (
+            "dict_utf8view/sparse_1pct",
+            sparse(Nested::Dictionary, 100),
+            None,
+        ),
+    ];
+
+    for (name, batches, filter) in cases {
+        c.bench_function(&format!("nested_byte_view: {name}"), |b| {
+            b.iter(|| {
+                let mut coalescer = BatchCoalescer::new(batches[0].schema(), ROWS);
+                for batch in &batches {
+                    match filter {
+                        Some(f) => coalescer.push_batch_with_filter(batch.clone(), f),
+                        None => coalescer.push_batch(batch.clone()),
+                    }
+                    .unwrap();
+                }
+                coalescer.finish_buffered_batch().unwrap();
+                while let Some(batch) = coalescer.next_completed_batch() {
+                    std::hint::black_box(batch);
+                }
+            })
+        });
+    }
+}
+
 criterion_group!(
     benches,
     add_all_filter_benchmarks,
     add_all_take_benchmarks,
-    add_all_interleave_benchmarks
+    add_all_interleave_benchmarks,
+    add_nested_byte_view_benchmarks
 );
 criterion_main!(benches);
 
