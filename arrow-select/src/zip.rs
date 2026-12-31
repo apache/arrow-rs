@@ -278,8 +278,9 @@ fn blend<U: BlendLane, const K: usize>(
                 let masks = lane_masks(word);
                 for ((output, values), &mask) in blended.iter_mut().zip(values).zip(&masks) {
                     let lane = U::from_mask(mask);
-                    for ((output, &value), &scalar) in output.iter_mut().zip(values).zip(&scalar) {
-                        *output = (value & lane) | (scalar & !lane);
+                    // Indexed, since building a `Zip` per row is a call per row under `lto = "off"`
+                    for k in 0..K {
+                        output[k] = (values[k] & lane) | (scalar[k] & !lane);
                     }
                 }
                 &blended
