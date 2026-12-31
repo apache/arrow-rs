@@ -3,7 +3,9 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::array::print_long_array;
+use crate::cast::AsArray;
 use crate::iterator::FixedSizeBinaryIter;
+use crate::types::UInt8Type;
 use crate::{Array, ArrayAccessor, ArrayRef, FixedSizeListArray, Scalar};
 use arrow_buffer::buffer::NullBuffer;
 use arrow_buffer::{ArrowNativeType, Buffer, MutableBuffer, bit_util};
@@ -636,41 +638,26 @@ impl From<FixedSizeBinaryArray> for ArrayData {
 /// Creates a `FixedSizeBinaryArray` from `FixedSizeList<u8>` array
 impl From<FixedSizeListArray> for FixedSizeBinaryArray {
     fn from(v: FixedSizeListArray) -> Self {
-        let value_len = v.value_length();
-        let v = v.into_data();
-        assert_eq!(
-            v.child_data().len(),
-            1,
-            "FixedSizeBinaryArray can only be created from list array of u8 values \
-             (i.e. FixedSizeList<PrimitiveArray<u8>>)."
-        );
-        let child_data = &v.child_data()[0];
+        let len = v.len();
+        let (_field, size, values, nulls) = v.into_parts();
 
+        let values = values
+            .as_primitive_opt::<UInt8Type>()
+            .expect("FixedSizeBinaryArray can only be created from FixedSizeList<u8> arrays");
         assert_eq!(
-            child_data.child_data().len(),
-            0,
-            "FixedSizeBinaryArray can only be created from list array of u8 values \
-             (i.e. FixedSizeList<PrimitiveArray<u8>>)."
-        );
-        assert_eq!(
-            child_data.data_type(),
-            &DataType::UInt8,
-            "FixedSizeBinaryArray can only be created from FixedSizeList<u8> arrays, mismatched data types."
-        );
-        assert_eq!(
-            child_data.null_count(),
+            values.null_count(),
             0,
             "The child array cannot contain null values."
         );
+        let value_data = values.values().clone().into_inner();
 
-        let builder = ArrayData::builder(DataType::FixedSizeBinary(value_len))
-            .len(v.len())
-            .offset(v.offset())
-            .add_buffer(child_data.buffers()[0].slice(child_data.offset()))
-            .nulls(v.nulls().cloned());
-
-        let data = unsafe { builder.build_unchecked() };
-        Self::from(data)
+        Self {
+            data_type: DataType::FixedSizeBinary(size),
+            value_data,
+            nulls,
+            len,
+            value_size: size.to_usize().unwrap(),
+        }
     }
 }
 

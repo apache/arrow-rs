@@ -67,7 +67,7 @@ ctr = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 criterion = { workspace = true, default-features = false, features = ["async_futures"]  }
 snap = { version = "1.0", default-features = false }
