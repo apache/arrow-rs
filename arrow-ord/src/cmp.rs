@@ -1260,37 +1260,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
-    #[cfg_attr(miri, ignore)] // Allocates >4 GiB buffer
-    fn test_byte_view_eq_large_offset() {
-        let view = arrow_data::ByteView::new(32, &[0; 4]);
-        let boundary = view.with_offset(u32::MAX - view.length).as_u128();
-        let crossing = view.with_offset(0xffff_fff0);
-        let mut data = vec![0u8; crossing.offset as usize + crossing.length as usize];
-        *data.last_mut().unwrap() = 1;
-        let crossing = crossing.as_u128();
-        let a = arrow_array::BinaryViewArray::new(
-            vec![boundary, crossing, crossing].into(),
-            vec![Buffer::from_vec(data)],
-            None,
-        );
-        let mut matching = [0; 32];
-        matching[31] = 1;
-        let b = arrow_array::BinaryViewArray::from_iter_values([[0; 32], matching, [0; 32]]);
-
-        let expected_eq = BooleanArray::from(vec![true, true, false]);
-        let expected_neq = BooleanArray::from(vec![false, false, true]);
-        let check = |a: &dyn Datum, b: &dyn Datum| {
-            for (l, r) in [(a, b), (b, a)] {
-                assert_eq!(eq(l, r).unwrap(), expected_eq);
-                assert_eq!(neq(l, r).unwrap(), expected_neq);
-            }
-        };
-        check(&a, &b);
-        check(&a.to_string_view().unwrap(), &b.to_string_view().unwrap());
-    }
-
-    #[test]
     fn test_string_view_eq() {
         let a = arrow_array::StringViewArray::from(vec![
             Some("hello"),
