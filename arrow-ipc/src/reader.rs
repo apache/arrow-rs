@@ -537,6 +537,21 @@ impl<'a> RecordBatchDecoder<'a> {
         self
     }
 
+    /// Limit the total decompressed size, in bytes, of the compressed buffers read from this
+    /// message (default: `None`, no limit)
+    ///
+    /// A compressed buffer declares its own decompressed size, so a small message can force a
+    /// large allocation. Set this when reading untrusted data.
+    ///
+    /// The limit counts the decompressed bytes of compressed buffers, not memory in use. Reading
+    /// returns an error before it decompresses a buffer that would take the total past the
+    /// limit. Buffers stored uncompressed are not counted.
+    pub fn with_max_decompressed_bytes(mut self, max_decompressed_bytes: Option<usize>) -> Self {
+        self.decompression_context
+            .set_max_decompressed_bytes(max_decompressed_bytes);
+        self
+    }
+
     /// Specifies if validation should be skipped when reading data (defaults to `false`)
     ///
     /// When enabled, the following checks are bypassed:
@@ -855,17 +870,33 @@ pub fn read_dictionary_impl(
     require_alignment: bool,
     skip_validation: UnsafeFlag,
 ) -> Result<(), ArrowError> {
-    let id = batch.id();
-
-    let dictionary_values = get_dictionary_values(
-        buf,
-        batch,
-        schema,
-        dictionaries_by_id,
-        metadata,
+    let options = DecodeOptions {
         require_alignment,
         skip_validation,
-    )?;
+        max_decompressed_bytes: None,
+    };
+    read_dictionary_with_options(buf, batch, schema, dictionaries_by_id, metadata, &options)
+}
+
+/// Alignment, validation and decompressed size settings for reading a dictionary message
+pub(crate) struct DecodeOptions {
+    pub(crate) require_alignment: bool,
+    pub(crate) skip_validation: UnsafeFlag,
+    pub(crate) max_decompressed_bytes: Option<usize>,
+}
+
+pub(crate) fn read_dictionary_with_options(
+    buf: &Buffer,
+    batch: crate::DictionaryBatch,
+    schema: &Schema,
+    dictionaries_by_id: &mut HashMap<i64, ArrayRef>,
+    metadata: &MetadataVersion,
+    options: &DecodeOptions,
+) -> Result<(), ArrowError> {
+    let id = batch.id();
+
+    let dictionary_values =
+        get_dictionary_values(buf, batch, schema, dictionaries_by_id, metadata, options)?;
 
     update_dictionaries(dictionaries_by_id, batch.isDelta(), id, dictionary_values)?;
 
@@ -953,8 +984,7 @@ fn get_dictionary_values(
     schema: &Schema,
     dictionaries_by_id: &HashMap<i64, ArrayRef>,
     metadata: &MetadataVersion,
-    require_alignment: bool,
-    skip_validation: UnsafeFlag,
+    options: &DecodeOptions,
 ) -> Result<ArrayRef, ArrowError> {
     let id = batch.id();
     let first_field = first_field_with_dict_id(schema.fields(), id).ok_or_else(|| {
@@ -982,8 +1012,9 @@ fn get_dictionary_values(
                 dictionaries_by_id,
                 metadata,
             )?
-            .with_require_alignment(require_alignment)
-            .with_skip_validation(skip_validation)
+            .with_require_alignment(options.require_alignment)
+            .with_skip_validation(options.skip_validation.clone())
+            .with_max_decompressed_bytes(options.max_decompressed_bytes)
             .read_record_batch()?;
 
             Some(record_batch.column(0).clone())
@@ -1127,6 +1158,7 @@ pub struct FileDecoder {
     projection: Option<Vec<usize>>,
     require_alignment: bool,
     skip_validation: UnsafeFlag,
+    max_decompressed_bytes: Option<usize>,
 }
 
 impl FileDecoder {
@@ -1139,6 +1171,7 @@ impl FileDecoder {
             projection: None,
             require_alignment: false,
             skip_validation: UnsafeFlag::new(),
+            max_decompressed_bytes: None,
         }
     }
 
@@ -1162,6 +1195,15 @@ impl FileDecoder {
     /// [`arrow_data::ArrayData`].
     pub fn with_require_alignment(mut self, require_alignment: bool) -> Self {
         self.require_alignment = require_alignment;
+        self
+    }
+
+    /// Limit the total decompressed size, in bytes, of the compressed buffers of each message
+    /// read (default: `None`, no limit)
+    ///
+    /// See [`RecordBatchDecoder::with_max_decompressed_bytes`] for details.
+    pub fn with_max_decompressed_bytes(mut self, max_decompressed_bytes: Option<usize>) -> Self {
+        self.max_decompressed_bytes = max_decompressed_bytes;
         self
     }
 
@@ -1198,14 +1240,18 @@ impl FileDecoder {
         match message.header_type() {
             crate::MessageHeader::DictionaryBatch => {
                 let batch = message.header_as_dictionary_batch().unwrap();
-                read_dictionary_impl(
+                let options = DecodeOptions {
+                    require_alignment: self.require_alignment,
+                    skip_validation: self.skip_validation.clone(),
+                    max_decompressed_bytes: self.max_decompressed_bytes,
+                };
+                read_dictionary_with_options(
                     &buf.slice(block.metaDataLength() as _),
                     batch,
                     &self.schema,
                     &mut self.dictionaries,
                     &message.version(),
-                    self.require_alignment,
-                    self.skip_validation.clone(),
+                    &options,
                 )
             }
             t => Err(ArrowError::ParseError(format!(
@@ -1240,6 +1286,7 @@ impl FileDecoder {
                 .with_projection(self.projection.as_deref())
                 .with_require_alignment(self.require_alignment)
                 .with_skip_validation(self.skip_validation.clone())
+                .with_max_decompressed_bytes(self.max_decompressed_bytes)
                 .read_record_batch()
                 .map(Some)
             }
@@ -1260,6 +1307,8 @@ pub struct FileReaderBuilder {
     max_footer_fb_tables: usize,
     /// Passed through to construct [`VerifierOptions`]
     max_footer_fb_depth: usize,
+    /// Passed through to [`FileDecoder::with_max_decompressed_bytes`]
+    max_decompressed_bytes: Option<usize>,
 }
 
 impl Default for FileReaderBuilder {
@@ -1268,6 +1317,7 @@ impl Default for FileReaderBuilder {
         Self {
             max_footer_fb_tables: verifier_options.max_tables,
             max_footer_fb_depth: verifier_options.max_depth,
+            max_decompressed_bytes: None,
             projection: None,
         }
     }
@@ -1318,6 +1368,15 @@ impl FileReaderBuilder {
     /// parameter as necessary.
     pub fn with_max_footer_fb_depth(mut self, max_footer_fb_depth: usize) -> Self {
         self.max_footer_fb_depth = max_footer_fb_depth;
+        self
+    }
+
+    /// Limit the total decompressed size, in bytes, of the compressed buffers of each message
+    /// read (default: `None`, no limit)
+    ///
+    /// See [`RecordBatchDecoder::with_max_decompressed_bytes`] for details.
+    pub fn with_max_decompressed_bytes(mut self, max_decompressed_bytes: Option<usize>) -> Self {
+        self.max_decompressed_bytes = max_decompressed_bytes;
         self
     }
 
@@ -1378,7 +1437,8 @@ impl FileReaderBuilder {
             }
         }
 
-        let mut decoder = FileDecoder::new(schema, footer.version());
+        let mut decoder = FileDecoder::new(schema, footer.version())
+            .with_max_decompressed_bytes(self.max_decompressed_bytes);
         if let Some(projection) = self.projection {
             decoder = decoder.with_projection(projection)
         }
@@ -1652,6 +1712,10 @@ pub struct StreamReader<R> {
     ///
     /// See [`FileDecoder::with_skip_validation`] for details.
     skip_validation: UnsafeFlag,
+
+    /// Limit on the decompressed size of each message, see
+    /// [`StreamReader::with_max_decompressed_bytes`]
+    max_decompressed_bytes: Option<usize>,
 }
 
 impl<R> fmt::Debug for StreamReader<R> {
@@ -1729,6 +1793,7 @@ impl<R: Read> StreamReader<R> {
             dictionaries_by_id,
             projection,
             skip_validation: UnsafeFlag::new(),
+            max_decompressed_bytes: None,
         })
     }
 
@@ -1812,6 +1877,7 @@ impl<R: Read> StreamReader<R> {
                 .with_projection(self.projection.as_ref().map(|x| x.0.as_ref()))
                 .with_require_alignment(false)
                 .with_skip_validation(self.skip_validation.clone())
+                .with_max_decompressed_bytes(self.max_decompressed_bytes)
                 .read_record_batch()?;
                 IpcMessage::RecordBatch(record_batch)
             }
@@ -1823,14 +1889,18 @@ impl<R: Read> StreamReader<R> {
                 })?;
 
                 let version = message.version();
+                let options = DecodeOptions {
+                    require_alignment: false,
+                    skip_validation: self.skip_validation.clone(),
+                    max_decompressed_bytes: self.max_decompressed_bytes,
+                };
                 let dict_values = get_dictionary_values(
                     &body.into(),
                     dict,
                     &self.schema,
                     &self.dictionaries_by_id,
                     &version,
-                    false,
-                    self.skip_validation.clone(),
+                    &options,
                 )?;
 
                 update_dictionaries(
@@ -1877,6 +1947,15 @@ impl<R: Read> StreamReader<R> {
     /// See [`FileDecoder::with_skip_validation`]
     pub unsafe fn with_skip_validation(mut self, skip_validation: bool) -> Self {
         unsafe { self.skip_validation.set(skip_validation) };
+        self
+    }
+
+    /// Limit the total decompressed size, in bytes, of the compressed buffers of each message
+    /// read (default: `None`, no limit)
+    ///
+    /// See [`RecordBatchDecoder::with_max_decompressed_bytes`] for details.
+    pub fn with_max_decompressed_bytes(mut self, max_decompressed_bytes: Option<usize>) -> Self {
+        self.max_decompressed_bytes = max_decompressed_bytes;
         self
     }
 }

@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+[package]
+name = "arrow-ipc-fuzz"
+version = "0.0.0"
+description = "Fuzz targets for the arrow-ipc readers. Run by hand, not published."
+publish = false
+edition = "2024"
+rust-version = "1.88"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+arrow-array = { path = "../../arrow-array" }
+arrow-buffer = { path = "../../arrow-buffer" }
+arrow-ipc = { path = "..", features = ["lz4", "zstd"] }
+arrow-schema = { path = "../../arrow-schema" }
+libfuzzer-sys = "0.4"
+
+# Not a member of the arrow-rs workspace: `cargo-fuzz` needs nightly and sanitizer flags.
+[workspace]
+
+[[bin]]
+name = "stream_decoder"
+path = "fuzz_targets/stream_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_reader"
+path = "fuzz_targets/file_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compressed_buffer_length"
+path = "fuzz_targets/compressed_buffer_length.rs"
+test = false
+doc = false
+bench = false
