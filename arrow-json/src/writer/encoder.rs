@@ -9,7 +9,7 @@ use crate::StructMode;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
-use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_buffer::{ArrowNativeType, NullBuffer, NullBufferBuilder, OffsetBuffer, ScalarBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{ArrowError, DataType, FieldRef};
 use half::f16;
@@ -69,6 +69,17 @@ impl EncoderOptions {
     /// Get the optional hook for customizing encoding behavior.
     pub fn encoder_factory(&self) -> Option<&Arc<dyn EncoderFactory>> {
         self.encoder_factory.as_ref()
+    }
+
+    fn custom_encoder<'a>(
+        &'a self,
+        field: &'a FieldRef,
+        array: &'a dyn Array,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        match self.encoder_factory() {
+            Some(factory) => factory.make_default_encoder(field, array, self),
+            None => Ok(None),
+        }
     }
 
     /// Set the JSON file's date format
@@ -325,18 +336,23 @@ pub fn make_encoder<'a>(
     array: &'a dyn Array,
     options: &'a EncoderOptions,
 ) -> Result<NullableEncoder<'a>, ArrowError> {
+    match options.custom_encoder(field, array)? {
+        Some(encoder) => Ok(encoder),
+        None => make_builtin_encoder(field, array, options),
+    }
+}
+
+fn make_builtin_encoder<'a>(
+    field: &'a FieldRef,
+    array: &'a dyn Array,
+    options: &'a EncoderOptions,
+) -> Result<NullableEncoder<'a>, ArrowError> {
     macro_rules! primitive_helper {
         ($t:ty) => {{
             let array = array.as_primitive::<$t>();
             let nulls = array.nulls().cloned();
             NullableEncoder::new(Box::new(PrimitiveEncoder::new(array)), nulls)
         }};
-    }
-
-    if let Some(factory) = options.encoder_factory()
-        && let Some(encoder) = factory.make_default_encoder(field, array, options)?
-    {
-        return Ok(encoder);
     }
 
     let nulls = array.nulls().cloned();
@@ -388,25 +404,29 @@ pub fn make_encoder<'a>(
         }
 
         DataType::Dictionary(_, _) => downcast_dictionary_array! {
-            array => {
-                NullableEncoder::new(Box::new(DictionaryEncoder::try_new(field, array, options)?), array.logical_nulls())
-            },
+            array => make_dictionary_encoder(field, array, options)?,
             _ => unreachable!()
         }
 
         DataType::RunEndEncoded(_, _) => downcast_run_array! {
-            array => {
-                NullableEncoder::new(
-                    Box::new(RunEndEncodedEncoder::try_new(field, array, options)?),
-                    array.logical_nulls(),
-                )
-            },
+            array => make_run_encoder(field, array, options)?,
             _ => unreachable!()
         }
 
         DataType::Map(_, _) => {
             let array = array.as_map();
             NullableEncoder::new(Box::new(MapEncoder::try_new(field, array, options)?), array.nulls().cloned())
+        }
+
+        DataType::Union(fields, _) => {
+            let array = array.as_union();
+            let max_id = fields.iter().map(|(id, _)| id).max().unwrap_or_default() as usize;
+            let mut encoders: Vec<_> = (0..=max_id).map(|_| None).collect();
+            for (id, field) in fields.iter() {
+                encoders[id as usize] = Some(make_encoder(field, array.child(id), options)?);
+            }
+            // The tag is present even when the selected child is null.
+            NullableEncoder::new(Box::new(UnionEncoder { array, encoders }), None)
         }
 
         DataType::FixedSizeBinary(_) => {
@@ -713,24 +733,78 @@ impl<L: ListLikeArray> Encoder for ListLikeEncoder<'_, L> {
     }
 }
 
+struct UnionEncoder<'a> {
+    array: &'a UnionArray,
+    encoders: Vec<Option<NullableEncoder<'a>>>,
+}
+
+impl Encoder for UnionEncoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        let type_id = self.array.type_id(idx);
+        let offset = self.array.value_offset(idx);
+        let encoder = self.encoders[type_id as usize]
+            .as_mut()
+            .expect("each union type ID has a child encoder");
+
+        out.extend_from_slice(br#"{"type_id":"#);
+        out.extend_from_slice(type_id.encode(&mut i8::init_buffer()));
+        out.extend_from_slice(br#","value":"#);
+        if encoder.is_null(offset) {
+            out.extend_from_slice(b"null");
+        } else {
+            encoder.encode(offset, out);
+        }
+        out.push(b'}');
+    }
+}
+
+fn make_values_encoder<'a>(
+    field: &'a FieldRef,
+    array: &dyn Array,
+    values: &'a dyn Array,
+    options: &'a EncoderOptions,
+    map_nulls: impl FnOnce(&NullBuffer) -> Option<NullBuffer>,
+) -> Result<(NullableEncoder<'a>, Option<NullBuffer>), ArrowError> {
+    if let Some(encoder) = options.custom_encoder(field, values)? {
+        return Ok((encoder, array.logical_nulls()));
+    }
+
+    let encoder = make_builtin_encoder(field, values, options)?;
+    // A nested encoder can preserve a union tag even when Arrow considers the value null.
+    let nulls = match &encoder.nulls {
+        Some(nulls) if nulls.null_count() > 0 => match values.data_type() {
+            DataType::Dictionary(..) | DataType::RunEndEncoded(..) => map_nulls(nulls),
+            _ => array.logical_nulls(),
+        },
+        _ => array.nulls().cloned(),
+    };
+    Ok((encoder, nulls))
+}
+
 struct DictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
     keys: ScalarBuffer<K::Native>,
     encoder: NullableEncoder<'a>,
 }
 
-impl<'a, K: ArrowDictionaryKeyType> DictionaryEncoder<'a, K> {
-    fn try_new(
-        field: &'a FieldRef,
-        array: &'a DictionaryArray<K>,
-        options: &'a EncoderOptions,
-    ) -> Result<Self, ArrowError> {
-        let encoder = make_encoder(field, array.values().as_ref(), options)?;
-
-        Ok(Self {
-            keys: array.keys().values().clone(),
-            encoder,
-        })
-    }
+fn make_dictionary_encoder<'a, K: ArrowDictionaryKeyType>(
+    field: &'a FieldRef,
+    array: &'a DictionaryArray<K>,
+    options: &'a EncoderOptions,
+) -> Result<NullableEncoder<'a>, ArrowError> {
+    let map_nulls = |values: &NullBuffer| {
+        let mut nulls = NullBufferBuilder::new(array.len());
+        for key in array.keys_iter() {
+            nulls.append(key.is_some_and(|k| values.is_valid(k)));
+        }
+        nulls.build()
+    };
+    let (encoder, nulls) =
+        make_values_encoder(field, array, array.values().as_ref(), options, map_nulls)?;
+    let dictionary = DictionaryEncoder::<K> {
+        keys: array.keys().values().clone(),
+        encoder,
+    };
+    Ok(NullableEncoder::new(Box::new(dictionary), nulls))
 }
 
 impl<K: ArrowDictionaryKeyType> Encoder for DictionaryEncoder<'_, K> {
@@ -744,18 +818,31 @@ struct RunEndEncodedEncoder<'a, R: RunEndIndexType> {
     encoder: NullableEncoder<'a>,
 }
 
-impl<'a, R: RunEndIndexType> RunEndEncodedEncoder<'a, R> {
-    fn try_new(
-        field: &'a FieldRef,
-        array: &'a RunArray<R>,
-        options: &'a EncoderOptions,
-    ) -> Result<Self, ArrowError> {
-        let encoder = make_encoder(field, array.values().as_ref(), options)?;
-        Ok(Self {
-            run_array: array,
-            encoder,
-        })
-    }
+fn make_run_encoder<'a, R: RunEndIndexType>(
+    field: &'a FieldRef,
+    array: &'a RunArray<R>,
+    options: &'a EncoderOptions,
+) -> Result<NullableEncoder<'a>, ArrowError> {
+    let map_nulls = |values: &NullBuffer| {
+        let mut nulls = NullBufferBuilder::new(array.len());
+        let start = array.get_start_physical_index();
+        for (i, end) in array.run_ends().sliced_values().enumerate() {
+            let len = end.as_usize() - nulls.len();
+            if values.is_valid(start + i) {
+                nulls.append_n_non_nulls(len);
+            } else {
+                nulls.append_n_nulls(len);
+            }
+        }
+        nulls.build()
+    };
+    let (encoder, nulls) =
+        make_values_encoder(field, array, array.values().as_ref(), options, map_nulls)?;
+    let run = RunEndEncodedEncoder {
+        run_array: array,
+        encoder,
+    };
+    Ok(NullableEncoder::new(Box::new(run), nulls))
 }
 
 impl<R: RunEndIndexType> Encoder for RunEndEncodedEncoder<'_, R> {
