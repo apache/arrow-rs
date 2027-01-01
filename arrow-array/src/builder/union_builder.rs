@@ -123,6 +123,9 @@ impl FieldData {
 /// assert_eq!(union.value_offset(1), 1);
 /// assert_eq!(union.value_offset(2), 2);
 /// ```
+///
+/// The child fields are always nullable, so the data type of the array doesn't
+/// depend on whether nulls were appended.
 #[derive(Debug, Default)]
 pub struct UnionBuilder {
     /// The current number of slots in the array
@@ -270,7 +273,7 @@ impl UnionBuilder {
                 )| {
                     let data_type = builder.data_type();
                     children.push(builder.finish());
-                    (type_id, Arc::new(Field::new(name, data_type, false)))
+                    (type_id, Arc::new(Field::new(name, data_type, true)))
                 },
             )
             .collect();
@@ -295,7 +298,7 @@ impl UnionBuilder {
                 children.push(builder.finish_cloned());
                 (
                     *type_id,
-                    Arc::new(Field::new(name.clone(), data_type, false)),
+                    Arc::new(Field::new(name.clone(), data_type, true)),
                 )
             })
             .collect();
@@ -450,6 +453,29 @@ mod tests {
         assert_eq!(decimal_array.data_type(), &DataType::Decimal128(38, 10));
         assert!(decimal_array.is_null(0));
         assert_eq!(decimal_array.value(1), 123);
+    }
+
+    #[test]
+    fn test_union_builder_child_nullability() {
+        for new_builder in [UnionBuilder::new_dense, UnionBuilder::new_sparse] {
+            let mut builder = new_builder();
+            builder.append::<Int32Type>("a", 1).unwrap();
+            builder.append::<Float64Type>("b", 3.0).unwrap();
+            let cloned = builder.finish_cloned();
+            let without_nulls = builder.finish();
+            let DataType::Union(fields, _) = without_nulls.data_type() else {
+                unreachable!()
+            };
+            assert!(fields.iter().all(|(_, field)| field.is_nullable()));
+            assert_eq!(cloned.data_type(), without_nulls.data_type());
+
+            // A later batch has the same type, even if it has the first null
+            builder.append::<Int32Type>("a", 1).unwrap();
+            builder.append_null::<Float64Type>("b").unwrap();
+            let with_null = builder.finish();
+            assert_eq!(with_null.logical_null_count(), 1);
+            assert_eq!(with_null.data_type(), without_nulls.data_type());
+        }
     }
 
     #[test]

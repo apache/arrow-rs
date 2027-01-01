@@ -1825,8 +1825,8 @@ mod tests {
         let dense_union = builder.build().unwrap();
 
         let field = [
-            &Arc::new(Field::new("a", DataType::Int32, false)),
-            &Arc::new(Field::new("b", DataType::Int8, false)),
+            &Arc::new(Field::new("a", DataType::Int32, true)),
+            &Arc::new(Field::new("b", DataType::Int8, true)),
         ];
         let (union_fields, type_ids, offsets, children) = dense_union.into_parts();
         assert_eq!(
