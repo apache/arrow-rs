@@ -19,39 +19,76 @@ mod infer;
 mod json_type;
 
 /// Configures how to infer the [`Schema`] of a JSON file.
-#[derive(Clone, Default)]
+///
+/// Pass this to [`infer_json_schema_with_options`].
+///
+/// # Examples
+/// ```
+/// use arrow_json::reader::InferJsonSchemaOptions;
+///
+/// let options = InferJsonSchemaOptions::new()
+///     .with_max_read_records(512)
+///     .with_flatten(true);
+/// ```
+#[derive(Debug, Clone, Default)]
 pub struct InferJsonSchemaOptions {
-    /// The maximum number of records to read to infer the schema.
+    max_read_records: Option<usize>,
+    num_fields: Option<usize>,
+    flatten_top_level_arrays: bool,
+    single_field: Option<String>,
+}
+
+impl InferJsonSchemaOptions {
+    /// Create a new [`InferJsonSchemaOptions`] with the default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum number of records to read to infer the schema.
     ///
-    /// If set to `None`, the whole file will be read. Defaults to `None`.
-    pub max_read_records: Option<usize>,
-    /// The estimated number of fields per row, if known.
+    /// By default, the whole file is read.
+    pub fn with_max_read_records(mut self, max_read_records: usize) -> Self {
+        self.max_read_records = Some(max_read_records);
+        self
+    }
+
+    /// Sets the estimated number of fields per row.
     ///
     /// This is purely an optimization hint, with no effect on the output schema.
     /// It is used to size the buffers allocated before any input is read, so a
     /// value far above the real field count wastes memory, and one too large to
-    /// allocate for is an error. Defaults to `None`.
-    pub num_fields: Option<usize>,
-    /// Whether to flatten top-level arrays such that their elements
+    /// allocate for is an error.
+    pub fn with_num_fields(mut self, num_fields: usize) -> Self {
+        self.num_fields = Some(num_fields);
+        self
+    }
+
+    /// Sets whether to flatten top-level arrays such that their elements
     /// are treated as individual rows.
     ///
     /// See [`ReaderBuilder::with_flatten`] for more detail. Defaults to `false`.
     ///
     /// [`ReaderBuilder::with_flatten`]: super::ReaderBuilder::with_flatten
-    pub flatten_top_level_arrays: bool,
-    /// Whether to treat each row as the value for a single field in
-    /// the resulting schema. This allows each row of the file to contain
-    /// any JSON value rather than requiring an object.
+    pub fn with_flatten(mut self, flatten_top_level_arrays: bool) -> Self {
+        self.flatten_top_level_arrays = flatten_top_level_arrays;
+        self
+    }
+
+    /// Treats each row as the value for a single field called `name` in the
+    /// resulting schema, whose type is the type of each row in the JSON file.
+    /// This allows each row of the file to contain any JSON value rather than
+    /// requiring an object.
     ///
-    /// * If set to `Some(name)`, the resulting schema will contain a single field
-    ///   called `name` whose type is the type of each row in the JSON file.
-    /// * If set to `None`, then each row of the JSON file is expected to be an object,
-    ///   whose keys will become the fields in the resulting schema.
+    /// By default, each row of the JSON file is expected to be an object, whose
+    /// keys become the fields in the resulting schema.
     ///
-    /// See [`ReaderBuilder::new_with_field`] for more detail. Defaults to `None`.
+    /// See [`ReaderBuilder::new_with_field`] for more detail.
     ///
     /// [`ReaderBuilder::new_with_field`]: super::ReaderBuilder::new_with_field
-    pub single_field: Option<String>,
+    pub fn with_single_field(mut self, name: impl Into<String>) -> Self {
+        self.single_field = Some(name.into());
+        self
+    }
 }
 
 /// Infer the fields of a JSON file by reading the first n records of the file, with
@@ -172,11 +209,9 @@ pub fn infer_json_schema<R: BufRead>(
 /// let mut file = std::fs::File::open("test/data/arrays.json").unwrap();
 /// let mut reader = std::io::BufReader::new(file);
 ///
-/// let options = InferJsonSchemaOptions {
-///     max_read_records: Some(512),
-///     single_field: Some("data".into()),
-///     ..Default::default()
-/// };
+/// let options = InferJsonSchemaOptions::new()
+///     .with_max_read_records(512)
+///     .with_single_field("data");
 /// let inferred_schema = infer_json_schema_with_options(&mut reader, options).unwrap();
 /// ```
 pub fn infer_json_schema_with_options<R: BufRead>(
@@ -612,10 +647,7 @@ mod tests {
     fn test_infer_empty_array() {
         let (inferred_schema, _) = infer_json_schema_with_options(
             b"[]" as &[u8],
-            InferJsonSchemaOptions {
-                flatten_top_level_arrays: true,
-                ..Default::default()
-            },
+            InferJsonSchemaOptions::new().with_flatten(true),
         )
         .unwrap();
         let schema = Schema::new([]);
@@ -627,11 +659,9 @@ mod tests {
         let infer = |input: &str, flatten_top_level_arrays| {
             infer_json_schema_with_options(
                 input.as_bytes(),
-                InferJsonSchemaOptions {
-                    single_field: Some("x".into()),
-                    flatten_top_level_arrays,
-                    ..Default::default()
-                },
+                InferJsonSchemaOptions::new()
+                    .with_single_field("x")
+                    .with_flatten(flatten_top_level_arrays),
             )
             .unwrap()
         };
@@ -643,24 +673,27 @@ mod tests {
 
     #[test]
     fn test_infer_num_fields_hint() {
-        let infer = |num_fields| {
+        let infer = |options| {
             infer_json_schema_with_options(
                 BufReader::new(File::open("test/data/basic.json").unwrap()),
-                InferJsonSchemaOptions {
-                    num_fields,
-                    ..Default::default()
-                },
+                options,
             )
         };
+        let options = InferJsonSchemaOptions::new();
 
         // The hint has no effect on the result, whether it is too low or too high
-        let expected = infer(None).unwrap();
+        let expected = infer(options.clone()).unwrap();
         for num_fields in [0, 1, 1000] {
-            assert_eq!(infer(Some(num_fields)).unwrap(), expected);
+            assert_eq!(
+                infer(options.clone().with_num_fields(num_fields)).unwrap(),
+                expected
+            );
         }
 
         // A hint too large to allocate for is an error, not a panic
-        let err = infer(Some(usize::MAX)).unwrap_err().to_string();
+        let err = infer(options.with_num_fields(usize::MAX))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("capacity overflow"), "{err}");
     }
 

@@ -4698,10 +4698,7 @@ mod tests {
 
         let (schema, read) = infer_json_schema_with_options(
             BufReader::new(buf.as_bytes()),
-            InferJsonSchemaOptions {
-                flatten_top_level_arrays: true,
-                ..Default::default()
-            },
+            InferJsonSchemaOptions::new().with_flatten(true),
         )
         .unwrap();
 
@@ -4941,10 +4938,7 @@ mod tests {
 
         let (schema, read) = infer_json_schema_with_options(
             BufReader::new(buf.as_bytes()),
-            InferJsonSchemaOptions {
-                single_field: Some("arr".into()),
-                ..Default::default()
-            },
+            InferJsonSchemaOptions::new().with_single_field("arr"),
         )
         .unwrap();
 
