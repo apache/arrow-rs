@@ -1099,6 +1099,130 @@ mod tests {
         Ok(())
     }
 
+    /// Union with type ids 2 (int) and 5 (string): `[1, "a", null, 2, null]`
+    fn nullable_union_array() -> UnionArray {
+        let fields = UnionFields::try_new(
+            vec![2, 5],
+            vec![
+                Field::new("v_int", DataType::Int32, true),
+                Field::new("v_str", DataType::Utf8, true),
+            ],
+        )
+        .unwrap();
+        UnionArray::try_new(
+            fields,
+            vec![2_i8, 5, 2, 2, 5].into(),
+            Some(vec![0_i32, 0, 1, 2, 1].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(2)])),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// The reader adds a Null child for the Avro `null` branch, so compare row by row.
+    fn assert_union_values_eq(actual: &dyn Array, expected: &UnionArray) {
+        let actual = actual.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for row in 0..expected.len() {
+            let (actual, expected) = (actual.value(row), expected.value(row));
+            if expected.is_null(0) {
+                assert_eq!(actual.data_type(), &DataType::Null, "row {row}");
+            } else {
+                assert_eq!(&actual, &expected, "row {row}");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::default_order(None, 0)]
+    #[case::null_first(Some(r#"["null","int","string"]"#), 0)]
+    #[case::null_middle(Some(r#"["int","null","string"]"#), 1)]
+    #[case::null_second(Some(r#"["int","string","null"]"#), 2)]
+    fn test_nullable_union_roundtrip(
+        #[case] avro_type: Option<&str>,
+        #[case] null_branch: i8,
+        #[values((0, 5), (1, 3))] (offset, len): (usize, usize),
+    ) -> Result<(), AvroError> {
+        let union = nullable_union_array();
+        let mut schema = Schema::new(vec![Field::new("u", union.data_type().clone(), true)]);
+        if let Some(t) = avro_type {
+            schema.metadata.insert(
+                SCHEMA_METADATA_KEY.to_string(),
+                format!(r#"{{"type":"record","name":"r","fields":[{{"name":"u","type":{t}}}]}}"#),
+            );
+        }
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(union.clone())])?;
+        let actual = roundtrip_ocf(&batch.slice(offset, len))?;
+        let actual = actual.column(0);
+        assert_union_values_eq(actual, &union.slice(offset, len));
+        let actual = actual.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(actual.type_id(2 - offset), null_branch);
+        Ok(())
+    }
+
+    #[test]
+    fn test_nullable_union_in_struct_and_list_roundtrip() -> Result<(), AvroError> {
+        let union = nullable_union_array();
+        let field = Arc::new(Field::new("u", union.data_type().clone(), true));
+        let structs = StructArray::from(vec![(field.clone(), Arc::new(union.clone()) as ArrayRef)]);
+        let lists = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([2, 0, 1, 0, 2]),
+            Arc::new(union.clone()),
+            None,
+        );
+        let schema = Schema::new(vec![
+            Field::new("s", structs.data_type().clone(), false),
+            Field::new("l", lists.data_type().clone(), false),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(structs), Arc::new(lists.clone())],
+        )?;
+        let actual = roundtrip_ocf(&batch)?;
+        assert_union_values_eq(actual.column(0).as_struct().column(0), &union);
+        let actual_lists = actual.column(1).as_list::<i32>();
+        assert_eq!(actual_lists.offsets(), lists.offsets());
+        assert_union_values_eq(actual_lists.values(), &union);
+        Ok(())
+    }
+
+    #[test]
+    fn test_nullable_union_with_null_child_roundtrip() -> Result<(), AvroError> {
+        let fields = UnionFields::try_new(
+            vec![0, 1, 2],
+            vec![
+                Field::new("v_int", DataType::Int32, true),
+                Field::new("v_null", DataType::Null, true),
+                Field::new("v_str", DataType::Utf8, true),
+            ],
+        )?;
+        let union = UnionArray::try_new(
+            fields,
+            vec![0_i8, 1, 2].into(),
+            Some(vec![0_i32, 0, 0].into()),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                arrow_array::new_null_array(&DataType::Null, 1),
+                Arc::new(StringArray::from(vec!["a"])),
+            ],
+        )?;
+        let schema = Schema::new(vec![Field::new("u", union.data_type().clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(union.clone())])?;
+        let actual = roundtrip_ocf(&batch)?;
+        let actual = actual
+            .column(0)
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .unwrap();
+        assert_eq!(actual.type_ids(), union.type_ids());
+        assert_eq!(&actual.value(0), &union.value(0));
+        assert_eq!(&actual.value(2), &union.value(2));
+        Ok(())
+    }
+
     #[rstest]
     #[case::id32(
         FingerprintStrategy::Id(42),

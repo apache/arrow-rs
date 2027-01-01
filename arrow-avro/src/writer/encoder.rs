@@ -627,13 +627,20 @@ impl<'a> FieldEncoder<'a> {
                     )));
                 }
             },
-            FieldPlan::Union { bindings } => {
+            FieldPlan::Union {
+                bindings,
+                added_null_branch,
+            } => {
                 let arr = array
                     .as_any()
                     .downcast_ref::<UnionArray>()
                     .ok_or_else(|| AvroError::SchemaError("Expected UnionArray".into()))?;
 
-                Encoder::Union(Box::new(UnionEncoder::try_new(arr, bindings)?))
+                Encoder::Union(Box::new(UnionEncoder::try_new(
+                    arr,
+                    bindings,
+                    *added_null_branch,
+                )?))
             }
             FieldPlan::RunEndEncoded {
                 values_nullability,
@@ -783,7 +790,11 @@ enum FieldPlan {
     /// exactly equal and ordered as the Avro enum `symbols`.
     Enum { symbols: Arc<[String]> },
     /// Avro union, maps to Arrow Union.
-    Union { bindings: Vec<FieldBinding> },
+    Union {
+        bindings: Vec<FieldBinding>,
+        /// Position of the Avro `null` branch that has no matching Arrow child
+        added_null_branch: Option<usize>,
+    },
     /// Avro RunEndEncoded site. Values are encoded per logical row by mapping the
     /// row index to its containing run and emitting that run's value with `value_plan`.
     RunEndEncoded {
@@ -1194,7 +1205,20 @@ impl FieldPlan {
                         )));
                     }
                 };
-                if avro_branches.len() != arrow_union_fields.len() {
+                // A nullable Arrow union without a Null child gets an extra Avro `null` branch.
+                let added_null_branch = if arrow_union_fields
+                    .iter()
+                    .any(|(_, f)| f.data_type().is_null())
+                {
+                    None
+                } else {
+                    avro_branches
+                        .iter()
+                        .position(|b| matches!(b.codec(), Codec::Null))
+                };
+                let expected_branches =
+                    arrow_union_fields.len() + usize::from(added_null_branch.is_some());
+                if avro_branches.len() != expected_branches {
                     return Err(AvroError::SchemaError(format!(
                         "Mismatched number of branches between Avro union ({}) and Arrow union ({}) for field '{}'",
                         avro_branches.len(),
@@ -1204,6 +1228,9 @@ impl FieldPlan {
                 }
                 let bindings = avro_branches
                     .iter()
+                    .enumerate()
+                    .filter(|(branch, _)| Some(*branch) != added_null_branch)
+                    .map(|(_, avro_branch)| avro_branch)
                     .zip(arrow_union_fields.iter())
                     .enumerate()
                     .map(|(i, (avro_branch, (_, arrow_child_field)))| {
@@ -1214,7 +1241,10 @@ impl FieldPlan {
                         })
                     })
                     .collect::<Result<Vec<_>, AvroError>>()?;
-                Ok(FieldPlan::Union { bindings })
+                Ok(FieldPlan::Union {
+                    bindings,
+                    added_null_branch,
+                })
             }
             Codec::Union(_, _, UnionMode::Sparse) => Err(AvroError::NYI(
                 "Sparse Arrow unions are not yet supported".to_string(),
@@ -1877,10 +1907,17 @@ struct UnionEncoder<'a> {
     encoders: Vec<FieldEncoder<'a>>,
     array: &'a UnionArray,
     type_id_to_encoder_index: Vec<Option<usize>>,
+    added_null_branch: Option<usize>,
+    /// Logical nulls of each child, only filled when there is an added null branch
+    child_nulls: Vec<Option<NullBuffer>>,
 }
 
 impl<'a> UnionEncoder<'a> {
-    fn try_new(array: &'a UnionArray, field_bindings: &[FieldBinding]) -> Result<Self, AvroError> {
+    fn try_new(
+        array: &'a UnionArray,
+        field_bindings: &[FieldBinding],
+        added_null_branch: Option<usize>,
+    ) -> Result<Self, AvroError> {
         let DataType::Union(fields, UnionMode::Dense) = array.data_type() else {
             return Err(AvroError::SchemaError("Expected Dense UnionArray".into()));
         };
@@ -1895,21 +1932,26 @@ impl<'a> UnionEncoder<'a> {
         let mut type_id_to_encoder_index: Vec<Option<usize>> =
             vec![None; (max_type_id + 1) as usize];
         let mut encoders = Vec::with_capacity(fields.len());
+        let mut child_nulls = Vec::with_capacity(fields.len());
         for (i, (type_id, _)) in fields.iter().enumerate() {
             let binding = field_bindings
                 .get(i)
                 .ok_or_else(|| AvroError::SchemaError("Binding and field mismatch".to_string()))?;
+            let child = array.child(type_id);
             encoders.push(FieldEncoder::make_encoder(
-                array.child(type_id).as_ref(),
+                child.as_ref(),
                 &binding.plan,
                 binding.nullability,
             )?);
+            child_nulls.push(added_null_branch.and_then(|_| child.logical_nulls()));
             type_id_to_encoder_index[type_id as usize] = Some(i);
         }
         Ok(Self {
             encoders,
             array,
             type_id_to_encoder_index,
+            added_null_branch,
+            child_nulls,
         })
     }
 
@@ -1924,11 +1966,25 @@ impl<'a> UnionEncoder<'a> {
             .get(type_id as usize)
             .and_then(|opt| *opt)
             .ok_or_else(|| AvroError::SchemaError(format!("Invalid type_id {type_id}")))?;
-        write_int(out, encoder_index as i32)?;
+        let value_offset = self.array.value_offset(idx);
+        let mut branch = encoder_index;
+        if let Some(null_branch) = self.added_null_branch {
+            if self.child_nulls[encoder_index]
+                .as_ref()
+                .is_some_and(|nulls| nulls.is_null(value_offset))
+            {
+                return write_int(out, null_branch as i32);
+            }
+            // Branches at or after the added null are one position later than their Arrow child.
+            if encoder_index >= null_branch {
+                branch += 1;
+            }
+        }
+        write_int(out, branch as i32)?;
         let encoder = self.encoders.get_mut(encoder_index).ok_or_else(|| {
             AvroError::SchemaError(format!("Invalid encoder index {encoder_index}"))
         })?;
-        encoder.encode(out, self.array.value_offset(idx))
+        encoder.encode(out, value_offset)
     }
 }
 
@@ -3006,6 +3062,7 @@ mod tests {
                     plan: FieldPlan::Scalar,
                 },
             ],
+            added_null_branch: None,
         };
 
         let got = encode_all(&union_array, &plan, None);
@@ -3073,6 +3130,7 @@ mod tests {
                     plan: FieldPlan::Scalar,
                 },
             ],
+            added_null_branch: None,
         };
 
         let got = encode_all(&union_array, &plan, None);
@@ -3597,6 +3655,7 @@ mod tests {
                     plan: FieldPlan::Scalar,
                 },
             ],
+            added_null_branch: None,
         };
         let got = encode_all(&union_array, &plan, None);
         let mut expected = Vec::new();
