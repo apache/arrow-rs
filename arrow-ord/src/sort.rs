@@ -1235,6 +1235,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
     use rand::{Rng, RngExt, SeedableRng};
+    use rstest::rstest;
 
     fn create_decimal_array<T: DecimalType>(
         data: Vec<Option<usize>>,
@@ -1253,64 +1254,6 @@ mod tests {
             .collect::<Decimal256Array>()
             .with_precision_and_scale(53, 6)
             .unwrap()
-    }
-
-    fn test_sort_to_indices_decimal_array<T: DecimalType>(
-        data: Vec<Option<usize>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<u32>,
-        precision: u8,
-        scale: i8,
-    ) {
-        let output = create_decimal_array::<T>(data, precision, scale);
-        let expected = UInt32Array::from(expected_data);
-        let output = sort_to_indices(&output, options, limit).unwrap();
-        assert_eq!(output, expected)
-    }
-
-    fn test_sort_to_indices_decimal256_array(
-        data: Vec<Option<i256>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<u32>,
-    ) {
-        let output = create_decimal256_array(data);
-        let expected = UInt32Array::from(expected_data);
-        let output = sort_to_indices(&output, options, limit).unwrap();
-        assert_eq!(output, expected)
-    }
-
-    fn test_sort_decimal_array<T: DecimalType>(
-        data: Vec<Option<usize>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<Option<usize>>,
-        p: u8,
-        s: i8,
-    ) {
-        let output = create_decimal_array::<T>(data, p, s);
-        let expected = Arc::new(create_decimal_array::<T>(expected_data, p, s)) as ArrayRef;
-        let output = match limit {
-            Some(_) => sort_limit(&output, options, limit).unwrap(),
-            _ => sort(&output, options).unwrap(),
-        };
-        assert_eq!(&output, &expected)
-    }
-
-    fn test_sort_decimal256_array(
-        data: Vec<Option<i256>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<Option<i256>>,
-    ) {
-        let output = create_decimal256_array(data);
-        let expected = Arc::new(create_decimal256_array(expected_data)) as ArrayRef;
-        let output = match limit {
-            Some(_) => sort_limit(&output, options, limit).unwrap(),
-            _ => sort(&output, options).unwrap(),
-        };
-        assert_eq!(&output, &expected)
     }
 
     fn test_sort_to_indices_boolean_arrays(
@@ -1356,50 +1299,6 @@ mod tests {
             _ => sort(&output, options).unwrap(),
         };
         assert_eq!(&output, &expected)
-    }
-
-    fn test_sort_to_indices_string_arrays(
-        data: Vec<Option<&str>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<u32>,
-    ) {
-        let output = StringArray::from(data);
-        let expected = UInt32Array::from(expected_data);
-        let output = sort_to_indices(&output, options, limit).unwrap();
-        assert_eq!(output, expected)
-    }
-
-    /// Tests both Utf8 and LargeUtf8
-    fn test_sort_string_arrays(
-        data: Vec<Option<&str>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<Option<&str>>,
-    ) {
-        let output = StringArray::from(data.clone());
-        let expected = Arc::new(StringArray::from(expected_data.clone())) as ArrayRef;
-        let output = match limit {
-            Some(_) => sort_limit(&output, options, limit).unwrap(),
-            _ => sort(&output, options).unwrap(),
-        };
-        assert_eq!(&output, &expected);
-
-        let output = LargeStringArray::from(data.clone());
-        let expected = Arc::new(LargeStringArray::from(expected_data.clone())) as ArrayRef;
-        let output = match limit {
-            Some(_) => sort_limit(&output, options, limit).unwrap(),
-            _ => sort(&output, options).unwrap(),
-        };
-        assert_eq!(&output, &expected);
-
-        let output = StringViewArray::from(data);
-        let expected = Arc::new(StringViewArray::from(expected_data)) as ArrayRef;
-        let output = match limit {
-            Some(_) => sort_limit(&output, options, limit).unwrap(),
-            _ => sort(&output, options).unwrap(),
-        };
-        assert_eq!(&output, &expected);
     }
 
     fn test_sort_string_dict_arrays<T: ArrowDictionaryKeyType>(
@@ -1583,64 +1482,6 @@ mod tests {
             .into_iter()
             .map(|array| array.slice(offset, length))
             .collect()
-    }
-
-    fn test_sort_binary_arrays(
-        data: Vec<Option<Vec<u8>>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<Option<Vec<u8>>>,
-        fixed_length: Option<i32>,
-    ) {
-        // Fixed size binary array
-        if let Some(length) = fixed_length {
-            let input = Arc::new(
-                FixedSizeBinaryArray::try_from_sparse_iter_with_size(data.iter().cloned(), length)
-                    .unwrap(),
-            );
-            let sorted = match limit {
-                Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
-                None => sort(&(input as ArrayRef), options).unwrap(),
-            };
-            let expected = Arc::new(
-                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-                    expected_data.iter().cloned(),
-                    length,
-                )
-                .unwrap(),
-            ) as ArrayRef;
-
-            assert_eq!(&sorted, &expected);
-        }
-
-        // Generic size binary array
-        fn make_generic_binary_array<S: OffsetSizeTrait>(
-            data: &[Option<Vec<u8>>],
-        ) -> Arc<GenericBinaryArray<S>> {
-            Arc::new(GenericBinaryArray::<S>::from_opt_vec(
-                data.iter()
-                    .map(|binary| binary.as_ref().map(Vec::as_slice))
-                    .collect(),
-            ))
-        }
-
-        // BinaryArray
-        let input = make_generic_binary_array::<i32>(&data);
-        let sorted = match limit {
-            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
-            None => sort(&(input as ArrayRef), options).unwrap(),
-        };
-        let expected = make_generic_binary_array::<i32>(&expected_data) as ArrayRef;
-        assert_eq!(&sorted, &expected);
-
-        // LargeBinaryArray
-        let input = make_generic_binary_array::<i64>(&data);
-        let sorted = match limit {
-            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
-            None => sort(&(input as ArrayRef), options).unwrap(),
-        };
-        let expected = make_generic_binary_array::<i64>(&expected_data) as ArrayRef;
-        assert_eq!(&sorted, &expected);
     }
 
     #[test]
@@ -2393,121 +2234,85 @@ mod tests {
         );
     }
 
-    fn test_sort_indices_decimal<T: DecimalType>(precision: u8, scale: i8) {
-        // decimal default
-        test_sort_to_indices_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            None,
-            None,
-            vec![0, 6, 4, 2, 3, 5, 1],
-            precision,
-            scale,
-        );
-        // decimal descending
-        test_sort_to_indices_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![1, 5, 3, 2, 4, 0, 6],
-            precision,
-            scale,
-        );
-        // decimal null_first and descending
-        test_sort_to_indices_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 6, 1, 5, 3, 2, 4],
-            precision,
-            scale,
-        );
-        // decimal null_first
-        test_sort_to_indices_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 6, 4, 2, 3, 5, 1],
-            precision,
-            scale,
-        );
-        // limit
-        test_sort_to_indices_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            None,
-            Some(3),
-            vec![0, 6, 4],
-            precision,
-            scale,
-        );
-        // limit descending
-        test_sort_to_indices_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![1, 5, 3],
-            precision,
-            scale,
-        );
-        // limit descending null_first
-        test_sort_to_indices_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![0, 6, 1],
-            precision,
-            scale,
-        );
-        // limit null_first
-        test_sort_to_indices_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![0, 6, 4],
-            precision,
-            scale,
-        );
+    #[rstest]
+    #[case::default(
+        None, None,
+        vec![0, 6, 4, 2, 3, 5, 1]
+    )]
+    #[case::descending_nulls_last(
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![1, 5, 3, 2, 4, 0, 6]
+    )]
+    #[case::descending_nulls_first(
+        Some(SortOptions { descending: true, nulls_first: true }), None,
+        vec![0, 6, 1, 5, 3, 2, 4]
+    )]
+    #[case::ascending_nulls_first(
+        Some(SortOptions { descending: false, nulls_first: true }), None,
+        vec![0, 6, 4, 2, 3, 5, 1]
+    )]
+    #[case::default_limit(
+        None, Some(3),
+        vec![0, 6, 4]
+    )]
+    #[case::descending_nulls_last_limit(
+        Some(SortOptions { descending: true, nulls_first: false }), Some(3),
+        vec![1, 5, 3]
+    )]
+    #[case::descending_nulls_first_limit(
+        Some(SortOptions { descending: true, nulls_first: true }), Some(3),
+        vec![0, 6, 1]
+    )]
+    #[case::ascending_nulls_first_limit(
+        Some(SortOptions { descending: false, nulls_first: true }), Some(3),
+        vec![0, 6, 4]
+    )]
+    fn test_sort_indices_decimal<T: DecimalType>(
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<u32>,
+        #[values(
+            (Decimal32Type {}, 8, 3),
+            (Decimal64Type {}, 17, 5),
+            (Decimal128Type {}, 23, 6),
+            (Decimal256Type {}, 53, 6)
+        )]
+        decimal_config: (T, u8, i8),
+    ) {
+        let (_, precision, scale) = decimal_config;
+        let data = vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None];
+        let array = create_decimal_array::<T>(data, precision, scale);
+        let expected = UInt32Array::from(expected_data);
+        let actual = sort_to_indices(&array, options, limit).unwrap();
+        assert_eq!(actual, expected);
     }
 
-    #[test]
-    fn test_sort_indices_decimal32() {
-        test_sort_indices_decimal::<Decimal32Type>(8, 3);
-    }
-
-    #[test]
-    fn test_sort_indices_decimal64() {
-        test_sort_indices_decimal::<Decimal64Type>(17, 5);
-    }
-
-    #[test]
-    fn test_sort_indices_decimal128() {
-        test_sort_indices_decimal::<Decimal128Type>(23, 6);
-    }
-
-    #[test]
-    fn test_sort_indices_decimal256() {
-        test_sort_indices_decimal::<Decimal256Type>(53, 6);
-    }
-
-    #[test]
-    fn test_sort_indices_decimal256_max_min() {
+    #[rstest]
+    #[case::ascending(
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![0, 1, 4, 2, 3]
+    )]
+    #[case::descending(
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![0, 3, 2, 4, 1]
+    )]
+    #[case::ascending_limit(
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(4),
+        vec![0, 1, 4, 2]
+    )]
+    #[case::descending_limit(
+        Some(SortOptions { descending: true, nulls_first: true }),
+        Some(4),
+        vec![0, 3, 2, 4]
+    )]
+    fn test_sort_indices_decimal256_max_min(
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<u32>,
+    ) {
         let data = vec![
             None,
             Some(i256::MIN),
@@ -2515,243 +2320,110 @@ mod tests {
             Some(i256::MAX),
             Some(i256::from_i128(-1)),
         ];
-        test_sort_to_indices_decimal256_array(
-            data.clone(),
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 1, 4, 2, 3],
-        );
-
-        test_sort_to_indices_decimal256_array(
-            data.clone(),
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 3, 2, 4, 1],
-        );
-
-        test_sort_to_indices_decimal256_array(
-            data.clone(),
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(4),
-            vec![0, 1, 4, 2],
-        );
-
-        test_sort_to_indices_decimal256_array(
-            data.clone(),
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(4),
-            vec![0, 3, 2, 4],
-        );
+        let output = create_decimal256_array(data);
+        let expected = UInt32Array::from(expected_data);
+        let output = sort_to_indices(&output, options, limit).unwrap();
+        assert_eq!(output, expected)
     }
 
-    fn test_sort_decimal<T: DecimalType>(precision: u8, scale: i8) {
-        // decimal default
-        test_sort_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            None,
-            None,
-            vec![None, None, Some(1), Some(2), Some(3), Some(4), Some(5)],
-            precision,
-            scale,
-        );
-        // decimal descending
-        test_sort_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(5), Some(4), Some(3), Some(2), Some(1), None, None],
-            precision,
-            scale,
-        );
-        // decimal null_first and descending
-        test_sort_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(5), Some(4), Some(3), Some(2), Some(1)],
-            precision,
-            scale,
-        );
-        // decimal null_first
-        test_sort_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(1), Some(2), Some(3), Some(4), Some(5)],
-            precision,
-            scale,
-        );
-        // limit
-        test_sort_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            None,
-            Some(3),
-            vec![None, None, Some(1)],
-            precision,
-            scale,
-        );
-        // limit descending
-        test_sort_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![Some(5), Some(4), Some(3)],
-            precision,
-            scale,
-        );
-        // limit descending null_first
-        test_sort_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some(5)],
-            precision,
-            scale,
-        );
-        // limit null_first
-        test_sort_decimal_array::<T>(
-            vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some(1)],
-            precision,
-            scale,
-        );
+    #[rstest]
+    #[case::default(
+        None, None,
+        vec![None, None, Some(1), Some(2), Some(3), Some(4), Some(5)]
+    )]
+    #[case::descending_nulls_last(
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![Some(5), Some(4), Some(3), Some(2), Some(1), None, None]
+    )]
+    #[case::descending_nulls_first(
+        Some(SortOptions { descending: true, nulls_first: true }), None,
+        vec![None, None, Some(5), Some(4), Some(3), Some(2), Some(1)]
+    )]
+    #[case::ascending_nulls_first(
+        Some(SortOptions { descending: false, nulls_first: true }), None,
+        vec![None, None, Some(1), Some(2), Some(3), Some(4), Some(5)]
+    )]
+    #[case::default_limit(
+        None, Some(3),
+        vec![None, None, Some(1)]
+    )]
+    #[case::descending_nulls_last_limit(
+        Some(SortOptions { descending: true, nulls_first: false }), Some(3),
+        vec![Some(5), Some(4), Some(3)]
+    )]
+    #[case::descending_nulls_first_limit(
+        Some(SortOptions { descending: true, nulls_first: true }), Some(3),
+        vec![None, None, Some(5)]
+    )]
+    #[case::ascending_nulls_first_limit(
+        Some(SortOptions { descending: false, nulls_first: true }), Some(3),
+        vec![None, None, Some(1)]
+    )]
+    fn test_sort_decimal<T: DecimalType>(
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<usize>>,
+        #[values(
+            (Decimal32Type {}, 8, 3),
+            (Decimal64Type {}, 17, 5),
+            (Decimal128Type {}, 23, 6),
+            (Decimal256Type {}, 53, 6)
+        )]
+        decimal_config: (T, u8, i8),
+    ) {
+        let (_, precision, scale) = decimal_config;
+        let data = vec![None, Some(5), Some(2), Some(3), Some(1), Some(4), None];
+        let array = create_decimal_array::<T>(data, precision, scale);
+        let expected =
+            Arc::new(create_decimal_array::<T>(expected_data, precision, scale)) as ArrayRef;
+        let actual = match limit {
+            Some(_) => sort_limit(&array, options, limit).unwrap(),
+            None => sort(&array, options).unwrap(),
+        };
+        assert_eq!(&actual, &expected);
     }
 
-    #[test]
-    fn test_sort_decimal32() {
-        test_sort_decimal::<Decimal32Type>(8, 3);
-    }
-
-    #[test]
-    fn test_sort_decimal64() {
-        test_sort_decimal::<Decimal64Type>(17, 5);
-    }
-
-    #[test]
-    fn test_sort_decimal128() {
-        test_sort_decimal::<Decimal128Type>(23, 6);
-    }
-
-    #[test]
-    fn test_sort_decimal256() {
-        test_sort_decimal::<Decimal256Type>(53, 6);
-    }
-
-    #[test]
-    fn test_sort_decimal256_max_min() {
-        test_sort_decimal256_array(
-            vec![
-                None,
-                Some(i256::MIN),
-                Some(i256::from_i128(1)),
-                Some(i256::MAX),
-                Some(i256::from_i128(-1)),
-                None,
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
+    #[rstest]
+    #[case::ascending(
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(i256::MIN), Some(i256::from_i128(-1)), Some(i256::from_i128(1)), Some(i256::MAX)]
+    )]
+    #[case::descending(
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![None, None, Some(i256::MAX), Some(i256::from_i128(1)), Some(i256::from_i128(-1)), Some(i256::MIN)]
+    )]
+    #[case::ascending_limit(
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(4),
+        vec![None, None, Some(i256::MIN), Some(i256::from_i128(-1))]
+    )]
+    #[case::descending_limit(
+        Some(SortOptions { descending: true, nulls_first: true }),
+        Some(4),
+        vec![None, None, Some(i256::MAX), Some(i256::from_i128(1))]
+    )]
+    fn test_sort_decimal256_max_min(
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<i256>>,
+    ) {
+        let data = vec![
             None,
-            vec![
-                None,
-                None,
-                Some(i256::MIN),
-                Some(i256::from_i128(-1)),
-                Some(i256::from_i128(1)),
-                Some(i256::MAX),
-            ],
-        );
-
-        test_sort_decimal256_array(
-            vec![
-                None,
-                Some(i256::MIN),
-                Some(i256::from_i128(1)),
-                Some(i256::MAX),
-                Some(i256::from_i128(-1)),
-                None,
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
+            Some(i256::MIN),
+            Some(i256::from_i128(1)),
+            Some(i256::MAX),
+            Some(i256::from_i128(-1)),
             None,
-            vec![
-                None,
-                None,
-                Some(i256::MAX),
-                Some(i256::from_i128(1)),
-                Some(i256::from_i128(-1)),
-                Some(i256::MIN),
-            ],
-        );
-
-        test_sort_decimal256_array(
-            vec![
-                None,
-                Some(i256::MIN),
-                Some(i256::from_i128(1)),
-                Some(i256::MAX),
-                Some(i256::from_i128(-1)),
-                None,
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(4),
-            vec![None, None, Some(i256::MIN), Some(i256::from_i128(-1))],
-        );
-
-        test_sort_decimal256_array(
-            vec![
-                None,
-                Some(i256::MIN),
-                Some(i256::from_i128(1)),
-                Some(i256::MAX),
-                Some(i256::from_i128(-1)),
-                None,
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(4),
-            vec![None, None, Some(i256::MAX), Some(i256::from_i128(1))],
-        );
+        ];
+        let output = create_decimal256_array(data);
+        let expected = Arc::new(create_decimal256_array(expected_data)) as ArrayRef;
+        let output = match limit {
+            Some(_) => sort_limit(&output, options, limit).unwrap(),
+            _ => sort(&output, options).unwrap(),
+        };
+        assert_eq!(&output, &expected)
     }
 
     #[test]
@@ -3074,314 +2746,125 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sort_to_indices_strings() {
-        test_sort_to_indices_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            None,
-            None,
-            vec![0, 3, 5, 1, 4, 2],
-        );
-
-        test_sort_to_indices_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 4, 1, 5, 0, 3],
-        );
-
-        test_sort_to_indices_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 3, 5, 1, 4, 2],
-        );
-
-        test_sort_to_indices_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 3, 2, 4, 1, 5],
-        );
-
-        test_sort_to_indices_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![0, 3, 2],
-        );
-
-        // valid values less than limit with extra nulls
-        test_sort_to_indices_string_arrays(
-            vec![Some("def"), None, None, Some("abc")],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![3, 0, 1],
-        );
-
-        test_sort_to_indices_string_arrays(
-            vec![Some("def"), None, None, Some("abc")],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![1, 2, 3],
-        );
-
-        // more nulls than limit
-        test_sort_to_indices_string_arrays(
-            vec![Some("def"), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(2),
-            vec![1, 2],
-        );
-
-        test_sort_to_indices_string_arrays(
-            vec![Some("def"), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(2),
-            vec![0, 1],
-        );
+    #[rstest]
+    #[case::default(
+        vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        None, None,
+        vec![0, 3, 5, 1, 4, 2]
+    )]
+    #[case::descending_nulls_last(
+        vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![2, 4, 1, 5, 0, 3]
+    )]
+    #[case::ascending_nulls_first(
+        vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        Some(SortOptions { descending: false, nulls_first: true }), None,
+        vec![0, 3, 5, 1, 4, 2]
+    )]
+    #[case::descending_nulls_first(
+        vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: true }), None,
+        vec![0, 3, 2, 4, 1, 5]
+    )]
+    #[case::descending_nulls_first_limit(
+        vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: true }), Some(3),
+        vec![0, 3, 2]
+    )]
+    #[case::valid_count_below_limit_nulls_last(
+        vec![Some("def"), None, None, Some("abc")],
+        Some(SortOptions { descending: false, nulls_first: false }), Some(3),
+        vec![3, 0, 1]
+    )]
+    #[case::valid_count_below_limit_nulls_first(
+        vec![Some("def"), None, None, Some("abc")],
+        Some(SortOptions { descending: false, nulls_first: true }), Some(3),
+        vec![1, 2, 3]
+    )]
+    #[case::null_count_above_limit_nulls_first(
+        vec![Some("def"), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: true }), Some(2),
+        vec![1, 2]
+    )]
+    #[case::null_count_above_limit_nulls_last(
+        vec![Some("def"), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: false }), Some(2),
+        vec![0, 1]
+    )]
+    fn test_sort_to_indices_strings(
+        #[case] data: Vec<Option<&'static str>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<u32>,
+    ) {
+        let array = StringArray::from(data);
+        let expected = UInt32Array::from(expected_data);
+        let actual = sort_to_indices(&array, options, limit).unwrap();
+        assert_eq!(actual, expected);
     }
 
-    #[test]
-    fn test_sort_strings() {
-        test_sort_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                Some("long string longer than 12 bytes"),
-                None,
-                Some("glad"),
-                Some("lang string longer than 12 bytes"),
-                Some("-ad"),
-            ],
-            None,
-            None,
-            vec![
-                None,
-                None,
-                Some("-ad"),
-                Some("bad"),
-                Some("glad"),
-                Some("lang string longer than 12 bytes"),
-                Some("long string longer than 12 bytes"),
-                Some("sad"),
-            ],
-        );
-
-        test_sort_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                Some("long string longer than 12 bytes"),
-                None,
-                Some("glad"),
-                Some("lang string longer than 12 bytes"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some("sad"),
-                Some("long string longer than 12 bytes"),
-                Some("lang string longer than 12 bytes"),
-                Some("glad"),
-                Some("bad"),
-                Some("-ad"),
-                None,
-                None,
-            ],
-        );
-
-        test_sort_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("long string longer than 12 bytes"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("lang string longer than 12 bytes"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![
-                None,
-                None,
-                Some("-ad"),
-                Some("bad"),
-                Some("glad"),
-                Some("lang string longer than 12 bytes"),
-                Some("long string longer than 12 bytes"),
-                Some("sad"),
-            ],
-        );
-
-        test_sort_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("long string longer than 12 bytes"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("lang string longer than 12 bytes"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![
-                None,
-                None,
-                Some("sad"),
-                Some("long string longer than 12 bytes"),
-                Some("lang string longer than 12 bytes"),
-                Some("glad"),
-                Some("bad"),
-                Some("-ad"),
-            ],
-        );
-
-        test_sort_string_arrays(
-            vec![
-                None,
-                Some("bad"),
-                Some("long string longer than 12 bytes"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("lang string longer than 12 bytes"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some("sad")],
-        );
-
-        // valid values less than limit with extra nulls
-        test_sort_string_arrays(
-            vec![
-                Some("def long string longer than 12"),
-                None,
-                None,
-                Some("abc"),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![Some("abc"), Some("def long string longer than 12"), None],
-        );
-
-        test_sort_string_arrays(
-            vec![
-                Some("def long string longer than 12"),
-                None,
-                None,
-                Some("abc"),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some("abc")],
-        );
-
-        // more nulls than limit
-        test_sort_string_arrays(
-            vec![Some("def long string longer than 12"), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(2),
-            vec![None, None],
-        );
-
-        test_sort_string_arrays(
-            vec![Some("def long string longer than 12"), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(2),
-            vec![Some("def long string longer than 12"), None],
-        );
+    #[rstest]
+    #[case::default(
+        vec![None, Some("bad"), Some("sad"), Some("long string longer than 12 bytes"), None, Some("glad"), Some("lang string longer than 12 bytes"), Some("-ad")],
+        None, None,
+        vec![None, None, Some("-ad"), Some("bad"), Some("glad"), Some("lang string longer than 12 bytes"), Some("long string longer than 12 bytes"), Some("sad")]
+    )]
+    #[case::descending_nulls_last(
+        vec![None, Some("bad"), Some("sad"), Some("long string longer than 12 bytes"), None, Some("glad"), Some("lang string longer than 12 bytes"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![Some("sad"), Some("long string longer than 12 bytes"), Some("lang string longer than 12 bytes"), Some("glad"), Some("bad"), Some("-ad"), None, None]
+    )]
+    #[case::ascending_nulls_first(
+        vec![None, Some("bad"), Some("long string longer than 12 bytes"), Some("sad"), None, Some("glad"), Some("lang string longer than 12 bytes"), Some("-ad")],
+        Some(SortOptions { descending: false, nulls_first: true }), None,
+        vec![None, None, Some("-ad"), Some("bad"), Some("glad"), Some("lang string longer than 12 bytes"), Some("long string longer than 12 bytes"), Some("sad")]
+    )]
+    #[case::descending_nulls_first(
+        vec![None, Some("bad"), Some("long string longer than 12 bytes"), Some("sad"), None, Some("glad"), Some("lang string longer than 12 bytes"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: true }), None,
+        vec![None, None, Some("sad"), Some("long string longer than 12 bytes"), Some("lang string longer than 12 bytes"), Some("glad"), Some("bad"), Some("-ad")]
+    )]
+    #[case::descending_nulls_first_limit(
+        vec![None, Some("bad"), Some("long string longer than 12 bytes"), Some("sad"), None, Some("glad"), Some("lang string longer than 12 bytes"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: true }), Some(3),
+        vec![None, None, Some("sad")]
+    )]
+    #[case::valid_count_below_limit_nulls_last(
+        vec![Some("def long string longer than 12"), None, None, Some("abc")],
+        Some(SortOptions { descending: false, nulls_first: false }), Some(3),
+        vec![Some("abc"), Some("def long string longer than 12"), None]
+    )]
+    #[case::valid_count_below_limit_nulls_first(
+        vec![Some("def long string longer than 12"), None, None, Some("abc")],
+        Some(SortOptions { descending: false, nulls_first: true }), Some(3),
+        vec![None, None, Some("abc")]
+    )]
+    #[case::null_count_above_limit_nulls_first(
+        vec![Some("def long string longer than 12"), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: true }), Some(2),
+        vec![None, None]
+    )]
+    #[case::null_count_above_limit_nulls_last(
+        vec![Some("def long string longer than 12"), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: false }), Some(2),
+        vec![Some("def long string longer than 12"), None]
+    )]
+    fn test_sort_strings<A: Array + 'static>(
+        #[case] data: Vec<Option<&'static str>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<&'static str>>,
+        #[values(StringArray::from, LargeStringArray::from, StringViewArray::from)]
+        make_array: fn(Vec<Option<&'static str>>) -> A,
+    ) {
+        let array = make_array(data);
+        let expected = Arc::new(make_array(expected_data)) as ArrayRef;
+        let actual = match limit {
+            Some(_) => sort_limit(&array, options, limit).unwrap(),
+            None => sort(&array, options).unwrap(),
+        };
+        assert_eq!(&actual, &expected);
     }
 
     #[test]
@@ -3882,202 +3365,119 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sort_binary() {
-        test_sort_binary_arrays(
-            vec![
-                Some(vec![0, 0, 0]),
-                Some(vec![0, 0, 5]),
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 7]),
-                Some(vec![0, 0, 1]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![0, 0, 0]),
-                Some(vec![0, 0, 1]),
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 5]),
-                Some(vec![0, 0, 7]),
-            ],
-            Some(3),
-        );
+    #[rstest]
+    #[case::fixed_width(
+        vec![Some(vec![0, 0, 0]), Some(vec![0, 0, 5]), Some(vec![0, 0, 3]), Some(vec![0, 0, 7]), Some(vec![0, 0, 1])],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![Some(vec![0, 0, 0]), Some(vec![0, 0, 1]), Some(vec![0, 0, 3]), Some(vec![0, 0, 5]), Some(vec![0, 0, 7])],
+        Some(3)
+    )]
+    #[case::fixed_width_nulls_last(
+        vec![Some(vec![0, 0, 0]), None, Some(vec![0, 0, 3]), Some(vec![0, 0, 7]), Some(vec![0, 0, 1]), None],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![Some(vec![0, 0, 0]), Some(vec![0, 0, 1]), Some(vec![0, 0, 3]), Some(vec![0, 0, 7]), None, None],
+        Some(3)
+    )]
+    #[case::fixed_width_different_prefixes(
+        vec![Some(vec![3, 5, 7]), None, Some(vec![1, 7, 1]), Some(vec![2, 7, 3]), None, Some(vec![1, 4, 3])],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![Some(vec![1, 4, 3]), Some(vec![1, 7, 1]), Some(vec![2, 7, 3]), Some(vec![3, 5, 7]), None, None],
+        Some(3)
+    )]
+    #[case::fixed_width_descending(
+        vec![Some(vec![0, 0, 0]), None, Some(vec![0, 0, 3]), Some(vec![0, 0, 7]), Some(vec![0, 0, 1]), None],
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![Some(vec![0, 0, 7]), Some(vec![0, 0, 3]), Some(vec![0, 0, 1]), Some(vec![0, 0, 0]), None, None],
+        Some(3)
+    )]
+    #[case::fixed_width_nulls_first(
+        vec![Some(vec![0, 0, 0]), None, Some(vec![0, 0, 3]), Some(vec![0, 0, 7]), Some(vec![0, 0, 1]), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(vec![0, 0, 0]), Some(vec![0, 0, 1]), Some(vec![0, 0, 3]), Some(vec![0, 0, 7])],
+        Some(3)
+    )]
+    #[case::fixed_width_limit(
+        vec![Some(vec![0, 0, 0]), None, Some(vec![0, 0, 3]), Some(vec![0, 0, 7]), Some(vec![0, 0, 1]), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(4),
+        vec![None, None, Some(vec![0, 0, 0]), Some(vec![0, 0, 1])],
+        Some(3)
+    )]
+    #[case::variable_width(
+        vec![Some(b"Hello".to_vec()), None, Some(b"from".to_vec()), Some(b"Apache".to_vec()), Some(b"Arrow-rs".to_vec()), None],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![Some(b"Apache".to_vec()), Some(b"Arrow-rs".to_vec()), Some(b"Hello".to_vec()), Some(b"from".to_vec()), None, None],
+        None
+    )]
+    #[case::variable_width_limit(
+        vec![Some(b"Hello".to_vec()), None, Some(b"from".to_vec()), Some(b"Apache".to_vec()), Some(b"Arrow-rs".to_vec()), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(4),
+        vec![None, None, Some(b"Apache".to_vec()), Some(b"Arrow-rs".to_vec())],
+        None
+    )]
+    fn test_sort_binary(
+        #[case] data: Vec<Option<Vec<u8>>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<Vec<u8>>>,
+        #[case] fixed_length: Option<i32>,
+    ) {
+        // Fixed size binary array
+        if let Some(length) = fixed_length {
+            let input = Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(data.iter().cloned(), length)
+                    .unwrap(),
+            );
+            let sorted = match limit {
+                Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
+                None => sort(&(input as ArrayRef), options).unwrap(),
+            };
+            let expected = Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    expected_data.iter().cloned(),
+                    length,
+                )
+                .unwrap(),
+            ) as ArrayRef;
 
-        // with nulls
-        test_sort_binary_arrays(
-            vec![
-                Some(vec![0, 0, 0]),
-                None,
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 7]),
-                Some(vec![0, 0, 1]),
-                None,
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![0, 0, 0]),
-                Some(vec![0, 0, 1]),
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 7]),
-                None,
-                None,
-            ],
-            Some(3),
-        );
+            assert_eq!(&sorted, &expected);
+        }
 
-        test_sort_binary_arrays(
-            vec![
-                Some(vec![3, 5, 7]),
-                None,
-                Some(vec![1, 7, 1]),
-                Some(vec![2, 7, 3]),
-                None,
-                Some(vec![1, 4, 3]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![1, 4, 3]),
-                Some(vec![1, 7, 1]),
-                Some(vec![2, 7, 3]),
-                Some(vec![3, 5, 7]),
-                None,
-                None,
-            ],
-            Some(3),
-        );
+        // Generic size binary array
+        fn make_generic_binary_array<S: OffsetSizeTrait>(
+            data: &[Option<Vec<u8>>],
+        ) -> Arc<GenericBinaryArray<S>> {
+            Arc::new(GenericBinaryArray::<S>::from_opt_vec(
+                data.iter()
+                    .map(|binary| binary.as_ref().map(Vec::as_slice))
+                    .collect(),
+            ))
+        }
 
-        // descending
-        test_sort_binary_arrays(
-            vec![
-                Some(vec![0, 0, 0]),
-                None,
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 7]),
-                Some(vec![0, 0, 1]),
-                None,
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![0, 0, 7]),
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 1]),
-                Some(vec![0, 0, 0]),
-                None,
-                None,
-            ],
-            Some(3),
-        );
+        // BinaryArray
+        let input = make_generic_binary_array::<i32>(&data);
+        let sorted = match limit {
+            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
+            None => sort(&(input as ArrayRef), options).unwrap(),
+        };
+        let expected = make_generic_binary_array::<i32>(&expected_data) as ArrayRef;
+        assert_eq!(&sorted, &expected);
 
-        // nulls first
-        test_sort_binary_arrays(
-            vec![
-                Some(vec![0, 0, 0]),
-                None,
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 7]),
-                Some(vec![0, 0, 1]),
-                None,
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![
-                None,
-                None,
-                Some(vec![0, 0, 0]),
-                Some(vec![0, 0, 1]),
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 7]),
-            ],
-            Some(3),
-        );
-
-        // limit
-        test_sort_binary_arrays(
-            vec![
-                Some(vec![0, 0, 0]),
-                None,
-                Some(vec![0, 0, 3]),
-                Some(vec![0, 0, 7]),
-                Some(vec![0, 0, 1]),
-                None,
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(4),
-            vec![None, None, Some(vec![0, 0, 0]), Some(vec![0, 0, 1])],
-            Some(3),
-        );
-
-        // var length
-        test_sort_binary_arrays(
-            vec![
-                Some(b"Hello".to_vec()),
-                None,
-                Some(b"from".to_vec()),
-                Some(b"Apache".to_vec()),
-                Some(b"Arrow-rs".to_vec()),
-                None,
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(b"Apache".to_vec()),
-                Some(b"Arrow-rs".to_vec()),
-                Some(b"Hello".to_vec()),
-                Some(b"from".to_vec()),
-                None,
-                None,
-            ],
-            None,
-        );
-
-        // limit
-        test_sort_binary_arrays(
-            vec![
-                Some(b"Hello".to_vec()),
-                None,
-                Some(b"from".to_vec()),
-                Some(b"Apache".to_vec()),
-                Some(b"Arrow-rs".to_vec()),
-                None,
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(4),
-            vec![
-                None,
-                None,
-                Some(b"Apache".to_vec()),
-                Some(b"Arrow-rs".to_vec()),
-            ],
-            None,
-        );
+        // LargeBinaryArray
+        let input = make_generic_binary_array::<i64>(&data);
+        let sorted = match limit {
+            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
+            None => sort(&(input as ArrayRef), options).unwrap(),
+        };
+        let expected = make_generic_binary_array::<i64>(&expected_data) as ArrayRef;
+        assert_eq!(&sorted, &expected);
     }
 
     #[test]
