@@ -304,6 +304,7 @@ fn print_logical_and_converted(
             LogicalType::Uuid => "UUID".to_string(),
             LogicalType::Enum => "ENUM".to_string(),
             LogicalType::List => "LIST".to_string(),
+            LogicalType::FiniteVector(vector) => format!("FINITE_VECTOR({})", vector.num_elements),
             LogicalType::Map => "MAP".to_string(),
             LogicalType::Float16 => "FLOAT16".to_string(),
             LogicalType::Variant(VariantType {
@@ -1199,5 +1200,21 @@ mod tests {
   }
 }";
         assert_eq!(&mut s, expected);
+    }
+
+    #[test]
+    fn test_print_finite_vector() {
+        let schema = "message schema {
+  OPTIONAL group embedding (FINITE_VECTOR(768)) {
+    REPEATED group list {
+      REQUIRED FLOAT element;
+    }
+  }
+}";
+        let message = parse_message_type(schema).unwrap();
+        let mut printed = String::new();
+        Printer::new(&mut printed).print(&message);
+        assert_eq!(printed, schema);
+        assert_print_parse_message(message);
     }
 }
