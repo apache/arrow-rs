@@ -101,7 +101,76 @@ impl Eq for Buffer {}
 unsafe impl Send for Buffer where Bytes: Send {}
 unsafe impl Sync for Buffer where Bytes: Sync {}
 
+struct StoredOwner<O>(O);
+
 impl Buffer {
+    /// Creates a buffer from `owner.as_ref()` without copying the slice.
+    ///
+    /// # Example
+    /// ```
+    /// # use arrow_buffer::Buffer;
+    /// let mut values = Vec::with_capacity(8);
+    /// values.extend([1_u32, 2, 3]);
+    /// let buffer = Buffer::from_owner(values);
+    /// assert_eq!(buffer.len(), 12);
+    /// // The view length, not the capacity of the `Vec`
+    /// assert_eq!(buffer.capacity(), 12);
+    /// ```
+    pub fn from_owner<T, O>(owner: O) -> Self
+    where
+        T: ArrowNativeType,
+        O: AsRef<[T]> + Allocation + 'static,
+    {
+        let owner = Arc::new(StoredOwner(owner));
+        let (ptr, len) = {
+            let slice = owner.0.as_ref();
+            let len = std::mem::size_of_val(slice);
+            let ptr = if len == 0 {
+                NonNull::<T>::dangling().cast::<u8>()
+            } else {
+                NonNull::from(slice).cast::<u8>()
+            };
+            (ptr, len)
+        };
+        let owner: Arc<dyn Allocation> = owner;
+        // SAFETY: The stored owner is fixed, the view is read-only, and its length is valid.
+        unsafe { Self::build_with_arguments(ptr, len, Deallocation::Custom(owner, len)) }
+    }
+
+    /// Recovers the owner when this buffer uniquely owns its complete view.
+    pub fn try_into_owner<O: Allocation + 'static>(self) -> Result<O, Self> {
+        if self.ptr != self.data.ptr().as_ptr() || self.length != self.data.len() {
+            return Err(self);
+        }
+        if Arc::strong_count(&self.data) != 1 {
+            return Err(self);
+        }
+        let typed = match self.data.deallocation() {
+            Deallocation::Custom(owner, _) => Arc::clone(owner)
+                .into_any_allocation()
+                .and_then(|owner| owner.downcast::<StoredOwner<O>>().ok()),
+            Deallocation::Standard(_) => None,
+        };
+        let Some(typed) = typed else {
+            return Err(self);
+        };
+        let ptr = self.ptr;
+        let length = self.length;
+        match Arc::try_unwrap(self.data) {
+            Ok(bytes) => {
+                drop(bytes);
+                Ok(Arc::try_unwrap(typed)
+                    .ok()
+                    .expect("private StoredOwner has no other strong references")
+                    .0)
+            }
+            Err(data) => {
+                drop(typed);
+                Err(Self { data, ptr, length })
+            }
+        }
+    }
+
     /// Returns the offset, in bytes, of `Self::ptr` to `Self::data`
     ///
     /// self.ptr and self.data can be different after slicing or advancing the buffer.
@@ -183,8 +252,14 @@ impl Buffer {
         self.length
     }
 
-    /// Returns the capacity of this buffer.
-    /// For externally owned buffers, this returns zero
+    /// Returns the capacity of this buffer, in bytes.
+    ///
+    /// For buffers allocated with the standard allocator this is the size of the
+    /// underlying allocation, which may be larger than [`Self::len`].
+    ///
+    /// For buffers created with [`Self::from_owner`] or
+    /// [`Self::from_custom_allocation`], this is the byte length of the original
+    /// view.
     #[inline]
     pub fn capacity(&self) -> usize {
         self.data.capacity()
