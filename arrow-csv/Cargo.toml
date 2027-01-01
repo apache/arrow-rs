@@ -28,7 +28,7 @@ arrow-schema = { workspace = true }
 chrono = { workspace = true }
 csv = { version = "1.1", default-features = false }
 csv-core = { version = "0.1" }
-regex = { version = "1.7.0", default-features = false, features = ["std", "unicode", "perf"] }
+regex = { workspace = true, features = ["std", "unicode", "perf"] }
 
 [dev-dependencies]
 rstest = { workspace = true }
@@ -36,11 +36,11 @@ rstest = { workspace = true }
 # `America/New_York`, which is where DST transitions can be observed.
 arrow-array = { workspace = true, features = ["chrono-tz"] }
 arrow-buffer = { workspace = true }
-tempfile = "3.3"
-futures = "0.3"
-tokio = { version = "1.27", default-features = false, features = ["io-util"] }
-bytes = "1.4"
-half = { version = "2.1", default-features = false }
+tempfile = { workspace = true, default-features = true }
+futures = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["io-util"] }
+bytes = { workspace = true, default-features = true }
+half = { workspace = true }
 
 [lints]
 workspace = true

@@ -40,8 +40,8 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 arrow-string = { workspace = true }
 
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"], optional = true }
-half = { version = "2.1", default-features = false, optional = true }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"], optional = true }
+half = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -78,12 +78,12 @@ pool = ["arrow-array/pool"]
 [dev-dependencies]
 chrono = { workspace = true }
 criterion = { workspace = true, default-features = false }
-half = { version = "2.1", default-features = false }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
-serde = { version = "1.0", default-features = false, features = ["derive"] }
+half = { workspace = true }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+serde = { workspace = true, features = ["derive"] }
 # used in examples
-memmap2 = "0.9.3"
-bytes = "1.9"
+memmap2 = { workspace = true, default-features = true }
+bytes = { workspace = true, default-features = true }
 
 [build-dependencies]
 

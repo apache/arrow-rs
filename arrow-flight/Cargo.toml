@@ -25,22 +25,22 @@ arrow-row = { workspace = true, optional = true }
 arrow-select = { workspace = true, optional = true }
 arrow-schema = { workspace = true }
 arrow-string = { workspace = true, optional = true }
-base64 = { version = "0.23", default-features = false, features = ["std"] }
-bytes = { version = "1", default-features = false }
-futures = { version = "0.3", default-features = false, features = ["alloc"] }
-prost = { version = "0.14.1", default-features = false, features = ["derive"] }
+base64 = { workspace = true, features = ["std"] }
+bytes = { workspace = true }
+futures = { workspace = true, features = ["alloc"] }
+prost = { workspace = true, features = ["derive"] }
 # For Timestamp type
 prost-types = { version = "0.14.1", default-features = false }
-tokio = { version = "1.0", default-features = false, features = ["macros", "rt", "rt-multi-thread"], optional = true }
-tonic = { version = "=0.14.11", default-features = false, features = ["transport", "codegen", "router"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"], optional = true }
+tonic = { workspace = true, features = ["transport", "codegen", "router"] }
 tonic-prost = { version = "=0.14.11", default-features = false }
 tonic-reflection = { version = "0.14.9", default-features = false, features = ["server"], optional = true }
 
 # CLI-related dependencies
 anyhow = { version = "1.0", optional = true }
-clap = { version = "4.4.6", default-features = false, features = ["std", "derive", "env", "help", "error-context", "usage", "wrap_help", "color", "suggestions"], optional = true }
+clap = { workspace = true, features = ["std", "derive", "env", "help", "error-context", "usage", "wrap_help", "color", "suggestions"], optional = true }
 tracing-log = { version = "0.2", optional = true }
-tracing-subscriber = { version = "0.3.1", default-features = false, features = ["ansi", "env-filter", "fmt"], optional = true }
+tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -68,11 +68,11 @@ http-body = "1.0.0"
 hyper-util = "0.1"
 pin-project-lite = "0.2"
 rstest = { workspace = true }
-tempfile = "3.3"
-tokio = { version = "1.0", default-features = false, features = ["macros", "rt", "rt-multi-thread"] }
+tempfile = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tower = { version = "0.5.0", features = ["util"] }
-uuid = { version = "1.10.0", features = ["v4"] }
+uuid = { workspace = true, default-features = true, features = ["v4"] }
 
 [[example]]
 name = "flight_sql_server"

@@ -15,12 +15,12 @@ edition = { workspace = true }
 rust-version = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-ahash = { version = "0.8", default-features = false, features = ["compile-time-rng"] }
+ahash = { workspace = true, features = ["compile-time-rng"] }
 # See https://github.com/briansmith/ring/issues/918#issuecomment-2077788925
 ring = { version = "0.17", default-features = false, features = ["wasm32_unknown_unknown_js", "std"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-ahash = { version = "0.8", default-features = false, features = ["runtime-rng"] }
+ahash = { workspace = true, features = ["runtime-rng"] }
 
 [dependencies]
 arrow-array = { workspace = true, optional = true }
@@ -37,28 +37,28 @@ parquet-variant-compute = { workspace = true, optional = true }
 
 object_store = { workspace = true, optional = true, features = ["tokio"] }
 
-bytes = { version = "1.1", default-features = false, features = ["std"] }
-snap = { version = "1.0", default-features = false, optional = true }
+bytes = { workspace = true, features = ["std"] }
+snap = { workspace = true, optional = true }
 brotli = { version = "9.0", default-features = false, features = ["std"], optional = true }
 # To use `flate2` you must enable either the `flate2-zlib-rs` or `flate2-rust_backend` backends
-flate2 = { version = "1.1", default-features = false, optional = true }
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"], optional = true }
-zstd = { version = "0.14", optional = true, default-features = false }
-num-bigint = { version = "0.5", default-features = false }
-num-integer = { version = "0.1.46", default-features = false, features = ["std"] }
-num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
-base64 = { version = "0.23", default-features = false, features = ["std", ], optional = true }
-clap = { version = "4.1", default-features = false, features = ["std", "derive", "env", "help", "error-context", "usage"], optional = true }
-serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }
-serde_json = { version = "1.0", default-features = false, features = ["std"], optional = true }
+flate2 = { workspace = true, optional = true }
+lz4_flex = { workspace = true, features = ["std", "frame"], optional = true }
+zstd = { workspace = true, optional = true }
+num-bigint = { workspace = true }
+num-integer = { workspace = true, features = ["std"] }
+num-traits = { workspace = true, features = ["std"] }
+base64 = { workspace = true, features = ["std"], optional = true }
+clap = { workspace = true, features = ["std", "derive", "env", "help", "error-context", "usage"], optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, features = ["std"], optional = true }
 seq-macro = { version = "0.3", default-features = false }
-futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
-tokio = { version = "1.0", optional = true, default-features = false, features = ["macros", "rt", "io-util"] }
+futures = { workspace = true, features = ["std"], optional = true }
+tokio = { workspace = true, features = ["macros", "rt", "io-util"], optional = true }
 # `inline-more` marks `HashTable::entry` `#[inline]`, so the dictionary encoder's
 # hash probe is compiled into `Interner::intern` (see the note there).
-hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
+hashbrown = { workspace = true, features = ["inline-more"] }
 twox-hash = { version = "2.0", default-features = false, features = ["xxhash64"] }
-half = { version = "2.1", default-features = false, features = ["num-traits"] }
+half = { workspace = true, features = ["num-traits"] }
 crc32fast = { version = "1.4.2", optional = true, default-features = false }
 simdutf8 = { workspace = true , optional = true }
 ring = { version = "0.17", default-features = false, features = ["std"], optional = true }
@@ -68,23 +68,23 @@ ctr = { version = "0.10", default-features = false, optional = true }
 [dev-dependencies]
 chrono = { workspace = true }
 mimalloc = { version = "3.7", default-features = false }
-base64 = { version = "0.23", default-features = false, features = ["std"] }
+base64 = { workspace = true, features = ["std"] }
 criterion = { workspace = true, default-features = false, features = ["async_futures"]  }
-snap = { version = "1.0", default-features = false }
-tempfile = { version = "3.0", default-features = false }
+snap = { workspace = true }
+tempfile = { workspace = true }
 insta = { workspace = true, default-features = true }
-proptest = { version = "1.0", default-features = false, features = ["std"] }
+proptest = { workspace = true, features = ["std"] }
 brotli = { version = "9.0", default-features = false, features = ["std"] }
-flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
-zstd = { version = "0.14", default-features = false }
-serde_json = { version = "1.0", features = ["std"], default-features = false }
+flate2 = { workspace = true, features = ["rust_backend"] }
+lz4_flex = { workspace = true, features = ["std", "frame"] }
+zstd = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
 arrow = { workspace = true, features = ["ipc", "test_utils", "prettyprint", "json"] }
 arrow-cast = { workspace = true }
-tokio = { version = "1.0", default-features = false, features = ["macros", "rt-multi-thread", "io-util", "fs", "sync"] }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "fs", "sync"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 object_store = { workspace = true, features = ["azure", "fs"] }
-opendal = { version = "0.60.0", default-features = false, features = ["services-memory"] }
+opendal = { workspace = true, features = ["services-memory"] }
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 rstest = { workspace = true }
 [package.metadata.docs.rs]

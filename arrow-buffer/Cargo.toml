@@ -31,14 +31,14 @@ force_validate = []
 
 [dependencies]
 arrow-bit-utils = { workspace = true }
-bytes = { version = "1.9" }
-num-bigint = { version = "0.5.0", default-features = false, features = ["std"] }
-num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
-half = { version = "2.1", default-features = false }
+bytes = { workspace = true, default-features = true }
+num-bigint = { workspace = true, features = ["std"] }
+num-traits = { workspace = true, features = ["std"] }
+half = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true, default-features = false }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 rstest = { workspace = true }
 
 [[bench]]
