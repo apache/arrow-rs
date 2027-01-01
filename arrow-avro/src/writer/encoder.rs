@@ -19,7 +19,7 @@ use arrow_array::types::{
     UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, BinaryViewArray, Decimal128Array, Decimal256Array, DictionaryArray,
+    AnyDictionaryArray, Array, BinaryViewArray, Decimal128Array, Decimal256Array, DictionaryArray,
     FixedSizeBinaryArray, FixedSizeListArray, GenericBinaryArray, GenericListArray,
     GenericListViewArray, GenericStringArray, LargeListArray, LargeListViewArray, ListArray,
     ListViewArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, RunArray, StringArray,
@@ -684,6 +684,19 @@ impl<'a> FieldEncoder<'a> {
                 };
                 build(array)?
             }
+            FieldPlan::Dictionary { value_plan } => {
+                let dictionary = array.as_any_dictionary_opt().ok_or_else(|| {
+                    AvroError::SchemaError(format!(
+                        "Expected DictionaryArray, found: {:?}",
+                        array.data_type()
+                    ))
+                })?;
+                Encoder::Dictionary(Box::new(DictionaryEncoder::try_new(
+                    dictionary,
+                    value_plan.as_ref(),
+                    nullability,
+                )?))
+            }
             FieldPlan::Duration => match array.data_type() {
                 DataType::Interval(IntervalUnit::MonthDayNano) => {
                     Encoder::IntervalMonthDayNanoDuration(DurationEncoder(
@@ -713,9 +726,11 @@ impl<'a> FieldEncoder<'a> {
                 }
             },
         };
-        #[cfg(not(feature = "avro_custom_types"))]
         let nullability = match plan {
+            #[cfg(not(feature = "avro_custom_types"))]
             FieldPlan::RunEndEncoded { .. } => None,
+            // `DictionaryEncoder` writes the union branch, as the value behind a key can be null
+            FieldPlan::Dictionary { .. } => None,
             _ => nullability,
         };
         // Compute the effective null state from writer-declared nullability and data nulls.
@@ -790,6 +805,9 @@ enum FieldPlan {
         values_nullability: Option<Nullability>,
         value_plan: Box<FieldPlan>,
     },
+    /// Arrow Dictionary at a site that is not an Avro enum. Each row is encoded
+    /// as the value its key points to, with `value_plan`.
+    Dictionary { value_plan: Box<FieldPlan> },
     /// Standard Avro `duration` logical type (`fixed(12)`, three LE u32 values).
     /// Used when `Codec::Interval` is resolved, ensuring the 12-byte duration encoder
     /// is selected regardless of the `avro_custom_types` feature flag.
@@ -1020,6 +1038,16 @@ impl FieldPlan {
             return Ok(FieldPlan::RunEndEncoded {
                 values_nullability,
                 value_plan: Box::new(FieldPlan::build(value_site_dt, values_field.as_ref())?),
+            });
+        }
+        if let DataType::Dictionary(_, value_type) = arrow_field.data_type()
+            && !matches!(avro_dt.codec(), Codec::Enum(_))
+        {
+            let value_field = arrow_field
+                .clone()
+                .with_data_type(value_type.as_ref().clone());
+            return Ok(FieldPlan::Dictionary {
+                value_plan: Box::new(FieldPlan::build(avro_dt, &value_field)?),
             });
         }
         if let DataType::FixedSizeBinary(len) = arrow_field.data_type() {
@@ -1301,6 +1329,8 @@ enum Encoder<'a> {
     RunEncoded16(Box<RunEncodedEncoder16<'a>>),
     RunEncoded32(Box<RunEncodedEncoder32<'a>>),
     RunEncoded64(Box<RunEncodedEncoder64<'a>>),
+    /// Dictionary encoded values at a site that is not an Avro `enum`
+    Dictionary(Box<DictionaryEncoder<'a>>),
     Null,
     #[cfg(feature = "avro_custom_types")]
     Int8(Int8Encoder<'a>),
@@ -1401,6 +1431,7 @@ impl Encoder<'_> {
             Encoder::RunEncoded16(e) => (e).encode(out, idx),
             Encoder::RunEncoded32(e) => (e).encode(out, idx),
             Encoder::RunEncoded64(e) => (e).encode(out, idx),
+            Encoder::Dictionary(e) => (e).encode(out, idx),
             Encoder::Null => Ok(()),
             #[cfg(feature = "avro_custom_types")]
             Encoder::Int8(e) => e.encode(out, idx),
@@ -1870,6 +1901,51 @@ struct EnumEncoder<'a> {
 impl EnumEncoder<'_> {
     fn encode<W: Write + ?Sized>(&self, out: &mut W, row: usize) -> Result<(), AvroError> {
         write_int(out, self.keys.value(row))
+    }
+}
+
+/// Encoder for Arrow dictionary arrays that do not map to an Avro `enum`.
+/// Avro has no dictionary type, so the value behind each key is written out.
+struct DictionaryEncoder<'a> {
+    dictionary: &'a dyn AnyDictionaryArray,
+    keys: Vec<usize>,
+    values: FieldEncoder<'a>,
+    nullability: Option<Nullability>,
+}
+
+impl<'a> DictionaryEncoder<'a> {
+    fn try_new(
+        dictionary: &'a dyn AnyDictionaryArray,
+        value_plan: &FieldPlan,
+        nullability: Option<Nullability>,
+    ) -> Result<Self, AvroError> {
+        let values = dictionary.values();
+        // `normalized_keys` panics without values, in which case every key is null
+        let keys = if values.is_empty() {
+            Vec::new()
+        } else {
+            dictionary.normalized_keys()
+        };
+        Ok(Self {
+            dictionary,
+            keys,
+            values: FieldEncoder::make_encoder(values.as_ref(), value_plan, nullability)?,
+            nullability,
+        })
+    }
+
+    fn encode<W: Write + ?Sized>(&mut self, out: &mut W, idx: usize) -> Result<(), AvroError> {
+        let key_is_null = self.dictionary.keys().is_null(idx);
+        match self.nullability {
+            Some(null_order) if key_is_null => write_optional_index(out, true, null_order),
+            None if key_is_null || self.dictionary.values().is_null(self.keys[idx]) => {
+                Err(AvroError::InvalidArgument(format!(
+                    "Dictionary array has a null at index {idx}, but its Avro field is not nullable"
+                )))
+            }
+            // A null value is handled by the null state of `values`
+            _ => self.values.encode(out, self.keys[idx]),
+        }
     }
 }
 

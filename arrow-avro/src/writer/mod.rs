@@ -799,12 +799,12 @@ mod tests {
     };
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-        Decimal128Array, Float16Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeListArray,
-        ListArray, MapArray, PrimitiveArray, RecordBatch, RunArray, StringArray, StructArray,
-        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray, UInt8Array,
-        UInt16Array, UInt32Array, UInt64Array, UnionArray,
+        Decimal128Array, DictionaryArray, Float16Array, Int8Array, Int16Array, Int32Array,
+        Int64Array, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
+        LargeListArray, ListArray, MapArray, PrimitiveArray, RecordBatch, RunArray, StringArray,
+        StructArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+        Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
     };
     use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer, OffsetBuffer};
     #[cfg(not(feature = "avro_custom_types"))]
@@ -2516,6 +2516,110 @@ mod tests {
         ] {
             assert_eq!(list.as_primitive::<Int32Type>(), &expected_list);
         }
+        Ok(())
+    }
+
+    fn assert_dictionary_roundtrip(columns: Vec<(&str, ArrayRef, bool)>) -> Result<(), AvroError> {
+        let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
+        let out = roundtrip_ocf(&batch)?;
+        for (input, output) in batch.columns().iter().zip(out.columns()) {
+            let expected = arrow::compute::cast(input, output.data_type())?;
+            assert_eq!(output, &expected);
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::int8(DataType::Int8)]
+    #[case::int16(DataType::Int16)]
+    #[case::int32(DataType::Int32)]
+    #[case::int64(DataType::Int64)]
+    #[case::uint8(DataType::UInt8)]
+    #[case::uint16(DataType::UInt16)]
+    #[case::uint32(DataType::UInt32)]
+    #[case::uint64(DataType::UInt64)]
+    fn test_dictionary_roundtrip_writer(#[case] key_type: DataType) -> Result<(), AvroError> {
+        let keys = Int32Array::from(vec![Some(2), Some(0), None, Some(1), Some(2)]);
+        let keys = arrow::compute::cast(&keys, &key_type)?;
+        let strings = StringArray::from(vec![Some("a"), None, Some("c")]);
+        let binary = BinaryArray::from(vec![Some(b"a".as_ref()), None, Some(b"c")]);
+        let numbers = Int64Array::from(vec![Some(10), None, Some(30)]);
+        let decimals = Decimal128Array::from(vec![Some(125), None, Some(-5)])
+            .with_precision_and_scale(10, 2)?;
+        let values: [ArrayRef; 4] = [
+            Arc::new(strings),
+            Arc::new(binary),
+            Arc::new(numbers),
+            Arc::new(decimals),
+        ];
+        for values in values {
+            let data_type = DataType::Dictionary(
+                Box::new(key_type.clone()),
+                Box::new(values.data_type().clone()),
+            );
+            let data = keys
+                .to_data()
+                .into_builder()
+                .data_type(data_type)
+                .add_child_data(values.to_data())
+                .build()?;
+            let dictionary = arrow_array::make_array(data);
+            assert_dictionary_roundtrip(vec![("d", dictionary.clone(), true)])?;
+            assert_dictionary_roundtrip(vec![("d", dictionary.slice(1, 3), true)])?;
+            // Rows 0 and 1 hold no nulls
+            assert_dictionary_roundtrip(vec![("d", dictionary.slice(0, 2), false)])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_dictionary_without_values_roundtrip_writer() -> Result<(), AvroError> {
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::new_null(3),
+            Arc::new(StringArray::new_null(0)),
+        )?;
+        assert_dictionary_roundtrip(vec![("d", Arc::new(dictionary), true)])
+    }
+
+    #[test]
+    fn test_nested_dictionary_roundtrip_writer() -> Result<(), AvroError> {
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(1), Some(0), None, Some(2), Some(1)]),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+        )?);
+        let field = Arc::new(Field::new("item", dictionary.data_type().clone(), true));
+        let list = ListArray::new(
+            field.clone(),
+            OffsetBuffer::from_lengths([2, 0, 3]),
+            dictionary.clone(),
+            None,
+        );
+        let nested = StructArray::new(
+            Fields::from(vec![field]),
+            vec![dictionary.slice(1, 3)],
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        assert_dictionary_roundtrip(vec![
+            ("l", Arc::new(list), false),
+            ("s", Arc::new(nested), true),
+        ])
+    }
+
+    #[test]
+    fn test_dictionary_null_value_in_required_field_errors() -> Result<(), AvroError> {
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            Arc::new(StringArray::from(vec![Some("a"), None])),
+        )?;
+        let schema = Schema::new(vec![Field::new("d", dictionary.data_type().clone(), false)]);
+        // `RecordBatch` rejects null keys here, but not null values
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(dictionary)])?;
+        let mut writer = AvroWriter::new(Vec::<u8>::new(), schema)?;
+        let err = writer.write(&batch).unwrap_err().to_string();
+        assert!(
+            err.contains("null at index 1, but its Avro field is not nullable"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 
