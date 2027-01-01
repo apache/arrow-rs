@@ -1195,7 +1195,6 @@ impl MaskWordsConsumer for CompressBits<'_> {
         packed_buffer(out, self.count)
     }
 
-    #[inline(always)]
     fn consume_bitmap(self, mask: &BooleanBuffer) -> Buffer {
         let mask_chunks = mask.bit_chunks();
         let values = &self.values;
@@ -1223,7 +1222,6 @@ impl MaskWordsConsumer for CompressBits<'_> {
 }
 
 /// The buffer of `count` bits packed in `words`
-#[inline(always)]
 fn packed_buffer(words: Vec<u64>, count: usize) -> Buffer {
     let mut out = MutableBuffer::from(words);
     out.truncate(bit_util::ceil(count, 8));
@@ -1241,13 +1239,11 @@ struct PackedWriter<'a> {
 
 impl<'a> PackedWriter<'a> {
     /// The output buffer for `count` bits
-    #[inline(always)]
     fn alloc(count: usize) -> Vec<u64> {
         // One word beyond the complete ones for the trailing partial word
         Vec::with_capacity(count / 64 + 1)
     }
 
-    #[inline(always)]
     fn new(out: &'a mut Vec<u64>) -> Self {
         Self {
             out: out.spare_capacity_mut(),
@@ -1256,6 +1252,7 @@ impl<'a> PackedWriter<'a> {
         }
     }
 
+    // Called for every mask word, but too large to be inlined with `#[inline]`
     #[inline(always)]
     fn push(&mut self, values: u64, mask: u64) {
         if let Some(complete) = self.packer.push(values, mask) {
@@ -1265,7 +1262,6 @@ impl<'a> PackedWriter<'a> {
     }
 
     /// Write the trailing partial word, and return the number of words written
-    #[inline(always)]
     fn finish(mut self) -> usize {
         if let Some((pending, _)) = self.packer.finish() {
             self.out[self.idx].write(pending);
