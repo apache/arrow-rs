@@ -910,7 +910,7 @@ fn add_benchmark(c: &mut Criterion) {
         with_nulls.iter().map(|v| v.unwrap_or(f64::NAN)).collect(),
         with_nulls.nulls().cloned(),
     );
-    // From 2^52 up, a `Float64` holds no fraction.
+    // Values from 2^51 up fit, but run the checked kernel after the vectorized one.
     let integral = 2f64.powi(52)..2f64.powi(62);
     let integral = create_primitive_array_range::<Float64Type>(ROWS, 0.0, integral);
     for (name, input, safe) in [

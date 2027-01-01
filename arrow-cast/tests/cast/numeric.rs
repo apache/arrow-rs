@@ -1835,27 +1835,29 @@ fn test_cast_between_integers_overflow_positions() {
 }
 
 /// Returns `v` truncated toward zero, or `None` for NaN and infinity.
-fn truncate_to_i128(v: f64) -> Option<i128> {
+fn truncate_to_i128(v: impl Into<f64>) -> Option<i128> {
+    let v = v.into();
     v.is_finite().then(|| v.trunc() as i128)
 }
 
-/// Calls `$check::<$from, T>($arg, $to_i128)` for every integer type `T`.
+/// Calls `$check::<$from, T>($arg, truncate_to_i128)` for every integer type `T`.
 macro_rules! check_float_to_integers {
-    ($check:ident, $from:ty, $arg:expr, $to_i128:expr) => {
+    ($check:ident, $from:ty, $arg:expr) => {
         check_float_to_integers!(
-            $check, $from, $arg, $to_i128, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+            $check, $from, $arg, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
             UInt16Type, UInt32Type, UInt64Type
         )
     };
-    ($check:ident, $from:ty, $arg:expr, $to_i128:expr, $($to:ty),*) => {$(
-        $check::<$from, $to>($arg, $to_i128);
+    ($check:ident, $from:ty, $arg:expr, $($to:ty),*) => {$(
+        $check::<$from, $to>($arg, truncate_to_i128);
     )*};
 }
 
 #[test]
 fn test_cast_float_to_integer() {
-    // The limits of the integer types, and the magnitudes from which `f32` and `f64`
-    // no longer hold a fraction or every integer.
+    // The limits of the integer types, the magnitudes from which `f32` and `f64` no
+    // longer hold a fraction or every integer, and 2^51, where the checked kernel
+    // takes over.
     let limits = [7, 8, 15, 16, 23, 24, 31, 32, 51, 52, 53, 63, 64].map(|e| 2f64.powi(e));
     let mut values = vec![0.0, f64::MIN_POSITIVE, f64::MAX, f64::INFINITY, f64::NAN];
     for limit in limits {
@@ -1887,44 +1889,19 @@ fn test_cast_float_to_integer() {
         .filter(|v| v.abs() < 2f32.powi(51))
         .collect();
     for values in [f64s, small_f64s] {
-        check_float_to_integers!(
-            check_edges_cast_to_integer,
-            Float64Type,
-            values.clone(),
-            truncate_to_i128
-        );
+        check_float_to_integers!(check_edges_cast_to_integer, Float64Type, values.clone());
     }
     for values in [f32s, small_f32s] {
-        check_float_to_integers!(
-            check_edges_cast_to_integer,
-            Float32Type,
-            values.clone(),
-            |v: f32| truncate_to_i128(v.into())
-        );
+        check_float_to_integers!(check_edges_cast_to_integer, Float32Type, values.clone());
     }
-    check_float_to_integers!(
-        check_edges_cast_to_integer,
-        Float16Type,
-        f16s.clone(),
-        |v: f16| truncate_to_i128(v.into())
-    );
+    check_float_to_integers!(check_edges_cast_to_integer, Float16Type, f16s.clone());
 }
 
 #[test]
 #[cfg_attr(miri, ignore)] // Checks the lanes of vectorized loops, which Miri doesn't run
 fn test_cast_float_to_integer_bad_value_positions() {
     for bad in [f64::NAN, f64::INFINITY, -1e30] {
-        check_float_to_integers!(
-            check_bad_value_positions,
-            Float64Type,
-            bad,
-            truncate_to_i128
-        );
-        check_float_to_integers!(
-            check_bad_value_positions,
-            Float32Type,
-            bad as f32,
-            |v: f32| truncate_to_i128(v.into())
-        );
+        check_float_to_integers!(check_bad_value_positions, Float64Type, bad);
+        check_float_to_integers!(check_bad_value_positions, Float32Type, bad as f32);
     }
 }

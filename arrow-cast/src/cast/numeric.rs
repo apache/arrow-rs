@@ -81,7 +81,8 @@ where
     // magnitude leaves the integer in the low bits of the sum.
     const LIMIT: f64 = (1_u64 << 51) as f64;
     const SHIFT: f64 = 3.0 * LIMIT;
-    // The exclusive bounds of the values that truncate to an integer that fits.
+    // The exclusive bounds of the values that truncate to an integer that fits and
+    // that the addition converts. `LIMIT` is the tighter bound for 64-bit targets.
     let (low, high) = const {
         let to = <TO::Native as NumericNative>::KIND;
         let high = (1_u128 << (to.bits - to.signed as u32)) as f64;
