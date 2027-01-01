@@ -9,6 +9,7 @@ use crate::basic::{
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::{BasicTypeInfo, Type};
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, IntervalUnit, TimeUnit};
+use std::sync::Arc;
 
 /// Converts [`Type`] to [`DataType`] with an optional `arrow_type_hint`
 /// provided by the arrow schema
@@ -44,6 +45,12 @@ fn apply_hint(parquet: DataType, hint: DataType, options: &ArrowSchemaOptions) -
 
         // Timestamps of the same resolution can be converted to a a different timezone.
         (DataType::Timestamp(p, _), DataType::Timestamp(h, Some(_))) if p == h => hint,
+
+        // The stored resolution can differ from the arrow one, e.g. as parquet has no seconds.
+        // Keep the stored resolution and restore the timezone.
+        (DataType::Timestamp(p, Some(_)), DataType::Timestamp(_, Some(tz))) => {
+            DataType::Timestamp(*p, Some(Arc::clone(tz)))
+        }
 
         // INT96 default to Timestamp(TimeUnit::Nanosecond, None) (see from_parquet below).
         // Allow different resolutions to support larger date ranges.

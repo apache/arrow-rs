@@ -12,13 +12,6 @@
 //! - [`VariantBuilder`]: For building `Variant` values.
 //! - [`VariantView`]: Reads a few values out of encoded variant bytes without validating the rest.
 //!
-//! ## 🚧 Work In Progress
-//!
-//! This crate is under active development and is not yet ready for production use.
-//! If you are interested in helping, you can find more information on the GitHub [Variant issue]
-//!
-//! [Variant issue]: https://github.com/apache/arrow-rs/issues/6736
-//!
 //! # Platform Support
 //!
 //! Only little-endian platforms are officially supported and tested in CI.

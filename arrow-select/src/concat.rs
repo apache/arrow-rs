@@ -18,19 +18,23 @@
 //! ```
 
 use crate::dictionary::{KeyMapping, merge_dictionary_values, should_merge_dictionary_values};
-use arrow_array::builder::{
-    BooleanBuilder, GenericByteBuilder, GenericByteViewBuilder, PrimitiveBuilder,
-};
+use ahash::RandomState;
+use arrow_array::builder::{BooleanBuilder, GenericByteBuilder, PrimitiveBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{
-    ArrowNativeType, BooleanBufferBuilder, MutableBuffer, NullBuffer, OffsetBuffer, RunEndBuffer,
-    ScalarBuffer,
+    ArrowNativeType, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer, NullBufferBuilder,
+    OffsetBuffer, RunEndBuffer, ScalarBuffer,
 };
+use arrow_data::MAX_INLINE_VIEW_LEN;
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{ArrowError, DataType, FieldRef, Fields, SchemaRef};
-use std::{collections::HashSet, ops::Add, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Add,
+    sync::Arc,
+};
 
 fn binary_capacity<T: ByteArrayType>(arrays: &[&dyn Array]) -> Result<Capacities, ArrowError> {
     let mut item_capacity = 0usize;
@@ -85,13 +89,62 @@ fn fixed_size_list_capacity(
     }
 }
 
+/// Concatenates the views without copying the strings they point to.
+///
+/// Slices of one array share its buffer list, so each distinct list is added once. Adding it per
+/// input would make N one-row slices of an array with B buffers list N * B buffers, and
+/// concatenating N slices of that result N * N * B.
 fn concat_byte_view<B: ByteViewType>(arrays: &[&dyn Array]) -> Result<ArrayRef, ArrowError> {
-    let mut builder =
-        GenericByteViewBuilder::<B>::with_capacity(arrays.iter().map(|a| a.len()).sum());
-    for &array in arrays {
-        builder.append_array(array.as_byte_view());
+    let len = arrays.iter().map(|a| a.len()).sum();
+    let mut views: Vec<u128> = Vec::with_capacity(len);
+    let mut nulls = NullBufferBuilder::new(len);
+    let mut buffers: Vec<Buffer> = Vec::new();
+    // Address of each buffer list added so far -> index of its first buffer in `buffers`.
+    // `arrays` keeps the lists alive, so two of them can't have the same address.
+    let mut added: HashMap<*const Buffer, u32, RandomState> =
+        HashMap::with_capacity_and_hasher(arrays.len(), RandomState::with_seeds(0, 0, 0, 0));
+
+    for array in arrays {
+        let array = array.as_byte_view::<B>();
+        let list = array.data_buffers();
+        let first_buffer = if list.is_empty() {
+            0
+        } else {
+            *added.entry(list.as_ptr()).or_insert_with(|| {
+                let first_buffer = buffers.len() as u32;
+                buffers.extend_from_slice(list);
+                assert!(u32::try_from(buffers.len()).is_ok(), "Too many blocks");
+                first_buffer
+            })
+        };
+
+        if first_buffer == 0 {
+            views.extend_from_slice(array.views());
+        } else {
+            views.extend(array.views().iter().map(|v| {
+                // Inline views have no buffer index
+                let offset = if *v as u32 > MAX_INLINE_VIEW_LEN {
+                    first_buffer
+                } else {
+                    0
+                };
+                // The buffer index is bits 64 to 95 of a view. The sum is an index into
+                // `buffers`, so it fits in 32 bits and never carries into bit 96.
+                v + ((offset as u128) << 64)
+            }));
+        }
+
+        match array.nulls() {
+            Some(n) => nulls.append_buffer(n),
+            None => nulls.append_n_non_nulls(array.len()),
+        }
     }
-    Ok(Arc::new(builder.finish()))
+
+    // SAFETY: each view is inline or points at the same bytes as in its input
+    let array = unsafe {
+        GenericByteViewArray::<B>::new_unchecked(views.into(), buffers.into(), nulls.finish())
+    };
+    Ok(Arc::new(array))
 }
 
 fn concat_dictionaries<K: ArrowDictionaryKeyType>(
@@ -712,55 +765,50 @@ mod tests {
     use super::*;
     use arrow_array::builder::{
         GenericListBuilder, Int32Builder as Int32ArrayBuilder, Int64Builder, ListViewBuilder,
-        MapBuilder, StringBuilder, StringDictionaryBuilder,
+        MapBuilder, StringBuilder, StringDictionaryBuilder, StringViewBuilder, make_view,
     };
+    use arrow_data::ArrayData;
     use arrow_schema::{DataType, Field, Schema, UnionFields};
+    use rstest::rstest;
     use std::fmt::Debug;
 
-    #[test]
-    fn test_dict_overflow_9366() {
+    #[rstest]
+    #[case::uint8(UInt8Type {}, 128, 256)]
+    #[case::int8(Int8Type {}, 64, 128)]
+    fn test_dict_key_capacity_boundary_9366<K: ArrowDictionaryKeyType>(
+        #[case] key_type: K,
+        #[case] batch_len: usize,
+        #[case] expected_len: usize,
+    ) {
+        let _ = key_type;
         let schema = Arc::new(Schema::new(vec![Field::new(
             "a",
             DataType::Dictionary(
-                Box::new(DataType::UInt8),
+                Box::new(K::DATA_TYPE),
                 Box::new(DataType::FixedSizeBinary(8)),
             ),
             false,
         )]));
         let make = |vals: std::ops::Range<u64>| {
             let dict = FixedSizeBinaryArray::try_from_iter(vals.map(|i| i.to_le_bytes())).unwrap();
-            let keys = UInt8Array::from_iter_values(0..128);
+            let keys = PrimitiveArray::<K>::from_iter_values(
+                (0..batch_len).map(|i| K::Native::from_usize(i).unwrap()),
+            );
             let arr = DictionaryArray::try_new(keys, Arc::new(dict)).unwrap();
             RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)]).unwrap()
         };
-        // 256 distinct values fit in u8 keys (0..=255): concat must succeed.
-        let out = concat_batches(&schema, &[make(0..128), make(128..256)]).unwrap();
-        assert_eq!(out.num_rows(), 256);
-        let dict = out.column(0).as_dictionary::<UInt8Type>();
-        assert_eq!(dict.values().len(), 256);
-    }
-
-    #[test]
-    fn test_dict_overflow_i8_9366() {
-        // Same boundary for a signed key type: i8 holds 128 keys (0..=127).
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "a",
-            DataType::Dictionary(
-                Box::new(DataType::Int8),
-                Box::new(DataType::FixedSizeBinary(8)),
-            ),
-            false,
-        )]));
-        let make = |vals: std::ops::Range<u64>| {
-            let dict = FixedSizeBinaryArray::try_from_iter(vals.map(|i| i.to_le_bytes())).unwrap();
-            let keys = Int8Array::from_iter_values(0..64);
-            let arr = DictionaryArray::try_new(keys, Arc::new(dict)).unwrap();
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)]).unwrap()
-        };
-        let out = concat_batches(&schema, &[make(0..64), make(64..128)]).unwrap();
-        assert_eq!(out.num_rows(), 128);
-        let dict = out.column(0).as_dictionary::<Int8Type>();
-        assert_eq!(dict.values().len(), 128);
+        // All nonnegative keys fit: 256 distinct values for u8, 128 for i8.
+        let out = concat_batches(
+            &schema,
+            &[
+                make(0..batch_len as u64),
+                make(batch_len as u64..expected_len as u64),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out.num_rows(), expected_len);
+        let dict = out.column(0).as_dictionary::<K>();
+        assert_eq!(dict.values().len(), expected_len);
     }
 
     #[test]
@@ -814,87 +862,53 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_concat_10_incompatible_datatypes_should_include_all_of_them() {
-        let re = concat(&[
-            &PrimitiveArray::<Int64Type>::from(vec![Some(-1), Some(2), None]),
-            // 2 string to make sure we only mention unique types
-            &StringArray::from(vec![Some("hello"), Some("bar"), Some("world")]),
-            &StringArray::from(vec![Some("hey"), Some(""), Some("you")]),
-            // Another type to make sure we are showing all the incompatible types
-            &PrimitiveArray::<Int32Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<Int8Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<Int16Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<UInt8Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt16Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt32Type>::from(vec![Some(1), Some(2), None]),
-            // Non unique
-            &PrimitiveArray::<UInt16Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt64Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<Float32Type>::from(vec![Some(1.0), Some(2.0), None]),
-        ]);
-
-        assert_eq!(
-            re.unwrap_err().to_string(),
-            "Invalid argument error: It is not possible to concatenate arrays of different data types (Int64, Utf8, Int32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Float32)."
-        );
-    }
-
-    #[test]
-    fn test_concat_11_incompatible_datatypes_should_only_include_10() {
-        let re = concat(&[
-            &PrimitiveArray::<Int64Type>::from(vec![Some(-1), Some(2), None]),
-            // 2 string to make sure we only mention unique types
-            &StringArray::from(vec![Some("hello"), Some("bar"), Some("world")]),
-            &StringArray::from(vec![Some("hey"), Some(""), Some("you")]),
-            // Another type to make sure we are showing all the incompatible types
-            &PrimitiveArray::<Int32Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<Int8Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<Int16Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<UInt8Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt16Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt32Type>::from(vec![Some(1), Some(2), None]),
-            // Non unique
-            &PrimitiveArray::<UInt16Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt64Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<Float32Type>::from(vec![Some(1.0), Some(2.0), None]),
-            &PrimitiveArray::<Float64Type>::from(vec![Some(1.0), Some(2.0), None]),
-        ]);
-
-        assert_eq!(
-            re.unwrap_err().to_string(),
-            "Invalid argument error: It is not possible to concatenate arrays of different data types (Int64, Utf8, Int32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Float32, ...)."
-        );
-    }
-
-    #[test]
+    #[rstest]
+    #[case::ten_types(
+        vec![],
+        "Invalid argument error: It is not possible to concatenate arrays of different data types (Int64, Utf8, Int32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Float32).",
+    )]
+    #[case::eleven_types(
+        vec![Arc::new(Float64Array::from(vec![Some(1.0), Some(2.0), None])) as ArrayRef],
+        "Invalid argument error: It is not possible to concatenate arrays of different data types (Int64, Utf8, Int32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Float32, ...).",
+    )]
     #[cfg_attr(miri, ignore)] // Unsupported inline assembly
-    fn test_concat_13_incompatible_datatypes_should_not_include_all_of_them() {
-        let re = concat(&[
-            &PrimitiveArray::<Int64Type>::from(vec![Some(-1), Some(2), None]),
+    #[case::thirteen_types(
+        vec![
+            Arc::new(Float64Array::from(vec![Some(1.0), Some(2.0), None])) as ArrayRef,
+            Arc::new(Float16Array::new_null(3)),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+        ],
+        "Invalid argument error: It is not possible to concatenate arrays of different data types (Int64, Utf8, Int32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Float32, ...).",
+    )]
+    fn test_concat_incompatible_datatypes_display_limit(
+        #[case] additional_arrays: Vec<ArrayRef>,
+        #[case] expected_error: &str,
+    ) {
+        let mut arrays: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![Some(-1), Some(2), None])),
             // 2 string to make sure we only mention unique types
-            &StringArray::from(vec![Some("hello"), Some("bar"), Some("world")]),
-            &StringArray::from(vec![Some("hey"), Some(""), Some("you")]),
+            Arc::new(StringArray::from(vec![
+                Some("hello"),
+                Some("bar"),
+                Some("world"),
+            ])),
+            Arc::new(StringArray::from(vec![Some("hey"), Some(""), Some("you")])),
             // Another type to make sure we are showing all the incompatible types
-            &PrimitiveArray::<Int32Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<Int8Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<Int16Type>::from(vec![Some(-1), Some(2), None]),
-            &PrimitiveArray::<UInt8Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt16Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt32Type>::from(vec![Some(1), Some(2), None]),
+            Arc::new(Int32Array::from(vec![Some(-1), Some(2), None])),
+            Arc::new(Int8Array::from(vec![Some(-1), Some(2), None])),
+            Arc::new(Int16Array::from(vec![Some(-1), Some(2), None])),
+            Arc::new(UInt8Array::from(vec![Some(1), Some(2), None])),
+            Arc::new(UInt16Array::from(vec![Some(1), Some(2), None])),
+            Arc::new(UInt32Array::from(vec![Some(1), Some(2), None])),
             // Non unique
-            &PrimitiveArray::<UInt16Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<UInt64Type>::from(vec![Some(1), Some(2), None]),
-            &PrimitiveArray::<Float32Type>::from(vec![Some(1.0), Some(2.0), None]),
-            &PrimitiveArray::<Float64Type>::from(vec![Some(1.0), Some(2.0), None]),
-            &PrimitiveArray::<Float16Type>::new_null(3),
-            &BooleanArray::from(vec![Some(true), Some(false), None]),
-        ]);
-
-        assert_eq!(
-            re.unwrap_err().to_string(),
-            "Invalid argument error: It is not possible to concatenate arrays of different data types (Int64, Utf8, Int32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Float32, ...)."
-        );
+            Arc::new(UInt16Array::from(vec![Some(1), Some(2), None])),
+            Arc::new(UInt64Array::from(vec![Some(1), Some(2), None])),
+            Arc::new(Float32Array::from(vec![Some(1.0), Some(2.0), None])),
+        ];
+        arrays.extend(additional_arrays);
+        let arrays: Vec<&dyn Array> = arrays.iter().map(|array| array.as_ref()).collect();
+        let err = concat(&arrays).unwrap_err();
+        assert_eq!(err.to_string(), expected_error);
     }
 
     #[test]
@@ -943,6 +957,154 @@ mod tests {
         ])) as ArrayRef;
 
         assert_eq!(&arr, &expected_output);
+    }
+
+    /// The number of data buffers listed by each view array in `data`, nested or not
+    fn view_buffer_counts(data: &ArrayData) -> Vec<usize> {
+        match data.data_type() {
+            DataType::Utf8View | DataType::BinaryView => vec![data.buffers().len() - 1],
+            _ => data
+                .child_data()
+                .iter()
+                .flat_map(view_buffer_counts)
+                .collect(),
+        }
+    }
+
+    /// 24 strings of 32 bytes, each in its own buffer. With `mixed`, every fourth value is null
+    /// and every fourth is stored inline, which leaves 12 buffers.
+    fn one_buffer_per_string(mixed: bool) -> StringViewArray {
+        let mut builder = StringViewBuilder::new().with_fixed_block_size(32);
+        for i in 0..24 {
+            match i % 4 {
+                2 if mixed => builder.append_value("inline"),
+                3 if mixed => builder.append_null(),
+                _ => builder.append_value(format!("a string longer than 12 bytes {i:02}")),
+            }
+        }
+        builder.finish()
+    }
+
+    #[test]
+    fn test_concat_slices_lists_view_buffers_once() {
+        let values = one_buffer_per_string(true);
+        let keys = one_buffer_per_string(false);
+        let field = |name: &str, array: &dyn Array| {
+            Arc::new(Field::new(
+                name,
+                array.data_type().clone(),
+                array.is_nullable(),
+            ))
+        };
+        let offsets = || OffsetBuffer::from_lengths([2; 12]);
+        let nulls = |len| Some(NullBuffer::from_iter((0..len).map(|i| i % 5 != 0)));
+        let entries = StructArray::from(vec![
+            (field("keys", &keys), Arc::new(keys) as ArrayRef),
+            (field("values", &values), Arc::new(values.clone()) as _),
+        ]);
+
+        let cases: Vec<(ArrayRef, &[usize])> = vec![
+            (Arc::new(values.clone()), &[12]),
+            (Arc::new(values.clone().to_binary_view()), &[12]),
+            (
+                Arc::new(StructArray::new(
+                    vec![field("a", &values)].into(),
+                    vec![Arc::new(values.clone())],
+                    nulls(24),
+                )),
+                &[12],
+            ),
+            (
+                Arc::new(ListArray::new(
+                    field("item", &values),
+                    offsets(),
+                    Arc::new(values),
+                    nulls(12),
+                )),
+                &[12],
+            ),
+            (
+                Arc::new(MapArray::new(
+                    field("entries", &entries),
+                    offsets(),
+                    entries,
+                    nulls(12),
+                    false,
+                )),
+                &[24, 12],
+            ),
+        ];
+
+        for (array, expected_counts) in cases {
+            assert_eq!(view_buffer_counts(&array.to_data()), expected_counts);
+            let mut result = Arc::clone(&array);
+            // The second pass concatenates slices of a concatenated array
+            for _ in 0..2 {
+                let slices = (0..array.len())
+                    .map(|i| result.slice(i, 1))
+                    .chain([result.slice(3, 0)])
+                    .collect::<Vec<_>>();
+                let slices = slices.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+                result = concat(&slices).unwrap();
+                result.to_data().validate_full().unwrap();
+                assert_eq!(&result, &array);
+                assert_eq!(view_buffer_counts(&result.to_data()), expected_counts);
+            }
+        }
+    }
+
+    #[test]
+    fn test_concat_slices_of_different_view_arrays() {
+        let a = one_buffer_per_string(true).to_binary_view();
+        let bytes = Buffer::from(b"0123456789abcdefghijklmnopqrstuvwxyz");
+        // Two buffers with the same address and different lengths. The last value is null, and its
+        // view points into a buffer.
+        let b = BinaryViewArray::new(
+            vec![
+                make_view(&bytes[..20], 1, 0),
+                make_view(&bytes[10..36], 0, 10),
+                make_view(&bytes[..13], 1, 0),
+            ]
+            .into(),
+            vec![bytes.clone(), bytes.slice_with_length(0, 20)],
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        let inline = BinaryViewArray::from_iter_values([b"inline"]);
+        assert!(inline.data_buffers().is_empty());
+
+        let result = concat(&[
+            &a.slice(4, 3),
+            &b.slice(0, 1),
+            &inline,
+            &a.slice(1, 1),
+            &b.slice(1, 2),
+        ])
+        .unwrap();
+        result.to_data().validate_full().unwrap();
+
+        let result = result.as_binary_view();
+        let expected = BinaryViewArray::from_iter([
+            Some(b"a string longer than 12 bytes 04".as_slice()),
+            Some(b"a string longer than 12 bytes 05"),
+            Some(b"inline"),
+            Some(&bytes[..20]),
+            Some(b"inline"),
+            Some(b"a string longer than 12 bytes 01"),
+            Some(&bytes[10..36]),
+            None,
+        ]);
+        assert_eq!(result, &expected);
+
+        // The buffers of `a`, then those of `b`, not copied
+        let address = |b: &Buffer| (b.as_ptr(), b.len());
+        let input_buffers = a.data_buffers().iter().chain(b.data_buffers().iter());
+        assert!(
+            result
+                .data_buffers()
+                .iter()
+                .map(address)
+                .eq(input_buffers.map(address))
+        );
     }
 
     #[test]
@@ -1447,28 +1609,23 @@ mod tests {
         assert_eq!(arr.null_count(), 10);
     }
 
-    #[test]
-    fn test_string_array_slices() {
-        let input_1 = StringArray::from(vec!["hello", "A", "B", "C"]);
-        let input_2 = StringArray::from(vec!["world", "D", "E", "Z"]);
-
+    #[rstest]
+    #[case::without_nulls(
+        StringArray::from(vec!["hello", "A", "B", "C"]),
+        StringArray::from(vec!["world", "D", "E", "Z"]),
+        StringArray::from(vec!["A", "B", "C", "D", "E"])
+    )]
+    #[case::with_nulls(
+        StringArray::from(vec![Some("hello"), None, Some("A"), Some("C")]),
+        StringArray::from(vec![None, Some("world"), Some("D"), None]),
+        StringArray::from(vec![None, Some("A"), Some("C"), Some("world"), Some("D")])
+    )]
+    fn test_string_array_slices(
+        #[case] input_1: StringArray,
+        #[case] input_2: StringArray,
+        #[case] expected_output: StringArray,
+    ) {
         let arr = concat(&[&input_1.slice(1, 3), &input_2.slice(1, 2)]).unwrap();
-
-        let expected_output = StringArray::from(vec!["A", "B", "C", "D", "E"]);
-
-        let actual_output = arr.as_any().downcast_ref::<StringArray>().unwrap();
-        assert_eq!(actual_output, &expected_output);
-    }
-
-    #[test]
-    fn test_string_array_with_null_slices() {
-        let input_1 = StringArray::from(vec![Some("hello"), None, Some("A"), Some("C")]);
-        let input_2 = StringArray::from(vec![None, Some("world"), Some("D"), None]);
-
-        let arr = concat(&[&input_1.slice(1, 3), &input_2.slice(1, 2)]).unwrap();
-
-        let expected_output =
-            StringArray::from(vec![None, Some("A"), Some("C"), Some("world"), Some("D")]);
 
         let actual_output = arr.as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!(actual_output, &expected_output);
@@ -2022,38 +2179,59 @@ mod tests {
         );
     }
 
-    // Test the simple case of concatenating two RunArrays
-    #[test]
-    fn test_concat_run_array() {
-        // Create simple run arrays
-        let run_ends1 = Int32Array::from(vec![2, 4]);
-        let values1 = Int32Array::from(vec![10, 20]);
-        let array1 = RunArray::try_new(&run_ends1, &values1).unwrap();
+    #[rstest]
+    #[case::two_arrays(
+        vec![(vec![2, 4], vec![10, 20]), (vec![1, 4], vec![30, 40])],
+        8,
+        vec![2, 4, 5, 8],
+        vec![10, 20, 30, 40]
+    )]
+    #[case::single_array(
+        vec![(vec![2, 4], vec![10, 20])],
+        4,
+        vec![2, 4],
+        vec![10, 20]
+    )]
+    #[case::three_arrays(
+        vec![
+            (vec![2, 4], vec![10, 20]),
+            (vec![1, 4], vec![30, 40]),
+            (vec![1, 4], vec![50, 60]),
+        ],
+        12,
+        vec![2, 4, 5, 8, 9, 12],
+        vec![10, 20, 30, 40, 50, 60]
+    )]
+    #[case::matching_boundary_values(
+        vec![(vec![2, 4, 7], vec![10, 20, 30]), (vec![3, 5], vec![30, 40])],
+        12,
+        vec![2, 4, 7, 10, 12],
+        vec![10, 20, 30, 30, 40]
+    )]
+    fn test_concat_run_array(
+        #[case] inputs: Vec<(Vec<i32>, Vec<i32>)>,
+        #[case] expected_len: usize,
+        #[case] expected_run_ends: Vec<i32>,
+        #[case] expected_values: Vec<i32>,
+    ) {
+        let arrays: Vec<RunArray<Int32Type>> = inputs
+            .into_iter()
+            .map(|(run_ends, values)| {
+                RunArray::try_new(&Int32Array::from(run_ends), &Int32Array::from(values)).unwrap()
+            })
+            .collect();
+        let arrays: Vec<&dyn Array> = arrays.iter().map(|array| array as &dyn Array).collect();
+        let result = concat(&arrays).unwrap();
+        let result = result.as_run::<Int32Type>();
 
-        let run_ends2 = Int32Array::from(vec![1, 4]);
-        let values2 = Int32Array::from(vec![30, 40]);
-        let array2 = RunArray::try_new(&run_ends2, &values2).unwrap();
+        assert_eq!(result.len(), expected_len);
+        let run_ends = result.run_ends().values();
+        assert_eq!(run_ends.len(), expected_run_ends.len());
+        assert_eq!(run_ends, expected_run_ends.as_slice());
 
-        // Concatenate the arrays - this should now work properly
-        let result = concat(&[&array1, &array2]).unwrap();
-        let result_run_array: &arrow_array::RunArray<Int32Type> = result.as_run();
-
-        // Check that the result has the correct length
-        assert_eq!(result_run_array.len(), 8); // 4 + 4
-
-        // Check the run ends
-        let run_ends = result_run_array.run_ends().values();
-        assert_eq!(run_ends.len(), 4);
-        assert_eq!(&[2, 4, 5, 8], run_ends);
-
-        // Check the values
-        let values = result_run_array
-            .values()
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        assert_eq!(values.len(), 4);
-        assert_eq!(&[10, 20, 30, 40], values.values());
+        let values = result.values().as_primitive::<Int32Type>();
+        assert_eq!(values.len(), expected_values.len());
+        assert_eq!(values.values().as_ref(), expected_values.as_slice());
     }
 
     #[test]
@@ -2152,41 +2330,6 @@ mod tests {
     }
 
     #[test]
-    fn test_concat_run_array_matching_first_last_value() {
-        // Create a run array with run ends [2, 4, 7] and values [10, 20, 30]
-        let run_ends1 = Int32Array::from(vec![2, 4, 7]);
-        let values1 = Int32Array::from(vec![10, 20, 30]);
-        let array1 = RunArray::try_new(&run_ends1, &values1).unwrap();
-
-        // Create another run array with run ends [3, 5] and values [30, 40]
-        let run_ends2 = Int32Array::from(vec![3, 5]);
-        let values2 = Int32Array::from(vec![30, 40]);
-        let array2 = RunArray::try_new(&run_ends2, &values2).unwrap();
-
-        // Concatenate the two arrays
-        let result = concat(&[&array1, &array2]).unwrap();
-        let result_run_array: &arrow_array::RunArray<Int32Type> = result.as_run();
-
-        // The result should have length 12 (7 + 5)
-        assert_eq!(result_run_array.len(), 12);
-
-        // Check that the run ends are correct
-        let run_ends = result_run_array.run_ends().values();
-        assert_eq!(&[2, 4, 7, 10, 12], run_ends);
-
-        // Check that the values are correct
-        assert_eq!(
-            &[10, 20, 30, 30, 40],
-            result_run_array
-                .values()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .values()
-        );
-    }
-
-    #[test]
     fn test_concat_run_array_with_nulls() {
         // Create values array with nulls
         let values1 = Int32Array::from(vec![Some(10), None, Some(30)]);
@@ -2225,70 +2368,6 @@ mod tests {
         assert_eq!(actual.len(), expected.len());
         assert_eq!(actual.null_count(), expected.null_count());
         assert_eq!(actual.values(), expected.values());
-    }
-
-    #[test]
-    fn test_concat_run_array_single() {
-        // Create a run array with run ends [2, 4] and values [10, 20]
-        let run_ends1 = Int32Array::from(vec![2, 4]);
-        let values1 = Int32Array::from(vec![10, 20]);
-        let array1 = RunArray::try_new(&run_ends1, &values1).unwrap();
-
-        // Concatenate the single array
-        let result = concat(&[&array1]).unwrap();
-        let result_run_array: &arrow_array::RunArray<Int32Type> = result.as_run();
-
-        // The result should have length 4
-        assert_eq!(result_run_array.len(), 4);
-
-        // Check that the run ends are correct
-        let run_ends = result_run_array.run_ends().values();
-        assert_eq!(&[2, 4], run_ends);
-
-        // Check that the values are correct
-        assert_eq!(
-            &[10, 20],
-            result_run_array
-                .values()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .values()
-        );
-    }
-
-    #[test]
-    fn test_concat_run_array_with_3_arrays() {
-        let run_ends1 = Int32Array::from(vec![2, 4]);
-        let values1 = Int32Array::from(vec![10, 20]);
-        let array1 = RunArray::try_new(&run_ends1, &values1).unwrap();
-        let run_ends2 = Int32Array::from(vec![1, 4]);
-        let values2 = Int32Array::from(vec![30, 40]);
-        let array2 = RunArray::try_new(&run_ends2, &values2).unwrap();
-        let run_ends3 = Int32Array::from(vec![1, 4]);
-        let values3 = Int32Array::from(vec![50, 60]);
-        let array3 = RunArray::try_new(&run_ends3, &values3).unwrap();
-
-        // Concatenate the arrays
-        let result = concat(&[&array1, &array2, &array3]).unwrap();
-        let result_run_array: &arrow_array::RunArray<Int32Type> = result.as_run();
-
-        // Check that the result has the correct length
-        assert_eq!(result_run_array.len(), 12); // 4 + 4 + 4
-
-        // Check the run ends
-        let run_ends = result_run_array.run_ends().values();
-        assert_eq!(run_ends.len(), 6);
-        assert_eq!(&[2, 4, 5, 8, 9, 12], run_ends);
-
-        // Check the values
-        let values = result_run_array
-            .values()
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        assert_eq!(values.len(), 6);
-        assert_eq!(&[10, 20, 30, 40, 50, 60], values.values());
     }
 
     #[test]

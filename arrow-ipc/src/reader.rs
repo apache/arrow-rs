@@ -1977,9 +1977,12 @@ impl<R: Read> MessageReader<R> {
             return Ok(None);
         };
 
-        // `read_to_end` on a `Take` grows with the bytes that arrive, so an implausible
-        // `meta_len` costs a short read rather than the allocation it asks for.
+        // An implausible `meta_len` costs one bounded allocation and then a short read, as in
+        // `read_body_bounded`. Past the bound, `read_to_end` grows with the bytes that arrive.
         self.buf.clear();
+        self.buf
+            .try_reserve(meta_len.min(MAX_PREALLOC_BYTES))
+            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
         let read = (&mut self.reader)
             .take(meta_len as u64)
             .read_to_end(&mut self.buf)?;
@@ -4544,6 +4547,25 @@ mod tests {
                 "unexpected error for body_length {body_length}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_message_reader_reserves_metadata_length() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let stream = StreamWriter::try_new(Vec::new(), &schema)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+
+        let mut reader = MessageReader::new(std::io::Cursor::new(&stream));
+        let meta_len = reader.read_meta_len().unwrap().unwrap();
+
+        let mut reader = MessageReader::new(std::io::Cursor::new(&stream));
+        reader.maybe_next().unwrap().unwrap();
+
+        let mut reserved = Vec::<u8>::new();
+        reserved.try_reserve(meta_len).unwrap();
+        assert_eq!(reader.buf.capacity(), reserved.capacity());
     }
 
     /// The metadata length is untrusted for the same reason as the body length.

@@ -10,9 +10,9 @@ use arrow_array::types::{
     Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Float16Array, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, ArrowNativeTypeOp, BooleanArray, Date32Array, Float16Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, PrimitiveArray,
+    StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_cast::display::FormatOptions;
@@ -23,6 +23,7 @@ use arrow_schema::DataType::{
     UInt32, UInt64, Utf8, Utf8View,
 };
 use half::f16;
+use rstest::rstest;
 
 #[test]
 fn test_cast_i32_to_f64() {
@@ -137,21 +138,10 @@ fn test_cast_float_to_utf8view() {
     }
 }
 
-#[test]
-fn test_cast_utf8_to_i32() {
-    let array = StringArray::from(vec!["5", "6", "seven", "8", "9.1"]);
-    let b = cast(&array, &DataType::Int32).unwrap();
-    let c = b.as_primitive::<Int32Type>();
-    assert_eq!(5, c.value(0));
-    assert_eq!(6, c.value(1));
-    assert!(!c.is_valid(2));
-    assert_eq!(8, c.value(3));
-    assert!(!c.is_valid(4));
-}
-
-#[test]
-fn test_cast_utf8view_to_i32() {
-    let array = StringViewArray::from(vec!["5", "6", "seven", "8", "9.1"]);
+#[rstest]
+#[case::utf8(Arc::new(StringArray::from(vec!["5", "6", "seven", "8", "9.1"])))]
+#[case::utf8view(Arc::new(StringViewArray::from(vec!["5", "6", "seven", "8", "9.1"])))]
+fn test_cast_string_to_i32(#[case] array: ArrayRef) {
     let b = cast(&array, &DataType::Int32).unwrap();
     let c = b.as_primitive::<Int32Type>();
     assert_eq!(5, c.value(0));
@@ -296,6 +286,84 @@ fn test_cast_f64_to_f16_long_sliced_array_with_nulls() {
 }
 
 #[test]
+fn test_cast_every_f16_to_f32_and_f64() {
+    let input = Float16Array::from_iter_values((0..=u16::MAX).map(f16::from_bits));
+    let f32s = cast(&input, &Float32).unwrap();
+    let f64s = cast(&input, &Float64).unwrap();
+    let f32s = f32s.as_primitive::<Float32Type>().values();
+    let f64s = f64s.as_primitive::<Float64Type>().values();
+    assert_eq!((f32s.len(), f64s.len()), (input.len(), input.len()));
+    for (i, v) in input.values().iter().enumerate() {
+        // The `const` conversions never use the CPU's `f16` instructions.
+        if v.is_nan() {
+            assert!(f32s[i].is_nan() && f64s[i].is_nan(), "{i:#x}");
+        } else {
+            assert_eq!(f32s[i].to_bits(), v.to_f32_const().to_bits(), "{i:#x}");
+            assert_eq!(f64s[i].to_bits(), v.to_f64_const().to_bits(), "{i:#x}");
+        }
+    }
+}
+
+// Every midpoint of two adjacent f16 values, and of f16::MAX and 2^16, ties to
+// even, and the f32 on each side of it rounds to that side.
+#[test]
+#[cfg_attr(miri, ignore)] // Takes too long
+fn test_cast_f32_to_f16_at_every_midpoint() {
+    let mut input = vec![
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        f32::MIN,
+    ];
+    let mut expected = vec![0, 0x8000, 0x7c00, 0xfc00, 0x7c00, 0xfc00];
+    for bits in 0..=0x7bffu16 {
+        let low = f16::from_bits(bits).to_f32_const();
+        let high = match bits {
+            0x7bff => 65536.0,
+            _ => f16::from_bits(bits + 1).to_f32_const(),
+        };
+        let midpoint = f32::midpoint(low, high);
+        for (sign, s) in [(0, 1.0), (0x8000, -1.0)] {
+            input.extend([midpoint.next_down(), midpoint, midpoint.next_up()].map(|v| s * v));
+            expected.extend([bits, bits + (bits & 1), bits + 1].map(|bits| bits | sign));
+        }
+    }
+    let out = cast(&Float32Array::from(input.clone()), &Float16).unwrap();
+    let out = out.as_primitive::<Float16Type>().values();
+    assert_eq!(out.len(), input.len());
+    for ((v, out), expected) in input.iter().zip(out).zip(expected) {
+        assert_eq!(out.to_bits(), expected, "{v:e}");
+    }
+
+    let nan = cast(&Float32Array::from(vec![f32::NAN, -f32::NAN]), &Float16).unwrap();
+    let nan = nan.as_primitive::<Float16Type>().values();
+    assert!(nan.iter().all(|v| v.is_nan()));
+}
+
+// Lengths on both sides of the 4 and 8 value vectors `half` uses, sliced, and with
+// nulls.
+#[test]
+fn test_cast_f16_to_and_from_wider_floats_short_sliced_arrays() {
+    let values = (0..40).map(|i| (i % 3 != 0).then_some(i as f64 - 20.5));
+    let f64s: ArrayRef = Arc::new(Float64Array::from_iter(values));
+    let f32s = cast(&f64s, &Float32).unwrap();
+    let f16s = Float16Array::from_iter(
+        f64s.as_primitive::<Float64Type>()
+            .iter()
+            .map(|v| v.map(f16::from_f64_const)),
+    );
+    let f16s: ArrayRef = Arc::new(f16s);
+    for (from, to) in [(&f16s, &f32s), (&f16s, &f64s), (&f32s, &f16s)] {
+        for len in 0..=33 {
+            let out = cast(&from.slice(5, len), to.data_type()).unwrap();
+            assert_eq!(&out, &to.slice(5, len), "{len}");
+        }
+    }
+}
+
+#[test]
 fn test_cast_with_options_utf8_to_i32() {
     let array = StringArray::from(vec!["5", "6", "seven", "8", "9.1"]);
     let result = cast_with_options(
@@ -318,17 +386,10 @@ fn test_cast_with_options_utf8_to_i32() {
     }
 }
 
-#[test]
-fn test_cast_utf8_to_bool() {
-    let strings = StringArray::from(vec!["true", "false", "invalid", " Y ", ""]);
-    let casted = cast(&strings, &DataType::Boolean).unwrap();
-    let expected = BooleanArray::from(vec![Some(true), Some(false), None, Some(true), None]);
-    assert_eq!(*as_boolean_array(&casted), expected);
-}
-
-#[test]
-fn test_cast_utf8view_to_bool() {
-    let strings = StringViewArray::from(vec!["true", "false", "invalid", " Y ", ""]);
+#[rstest]
+#[case::utf8(Arc::new(StringArray::from(vec!["true", "false", "invalid", " Y ", ""])))]
+#[case::utf8view(Arc::new(StringViewArray::from(vec!["true", "false", "invalid", " Y ", ""])))]
+fn test_cast_string_to_bool(#[case] strings: ArrayRef) {
     let casted = cast(&strings, &DataType::Boolean).unwrap();
     let expected = BooleanArray::from(vec![Some(true), Some(false), None, Some(true), None]);
     assert_eq!(*as_boolean_array(&casted), expected);
@@ -366,35 +427,34 @@ fn test_cast_bool_to_i32() {
     assert!(!c.is_valid(2));
 }
 
-#[test]
-fn test_cast_bool_numeric_sliced() {
-    for nulls in [
-        None,
-        Some(NullBuffer::from(
-            [false, true, true, false, true, true].repeat(12),
-        )),
-        Some(NullBuffer::new_null(72)),
-    ] {
-        // Include true values under nulls and slices crossing a bitmap word boundary.
-        let booleans = BooleanArray::new(
-            BooleanBuffer::from([true, false, true, false, true, false].repeat(12)),
-            nulls.clone(),
-        );
-        let numbers = Int32Array::new([1, 0, 1, 0, 1, 0].repeat(12).into(), nulls);
-        for data_type in [
-            Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64,
-        ] {
-            let expected = cast(&numbers, &data_type).unwrap();
-            for offset in [0, 3, 63, 72] {
-                let input = booleans.slice(offset, 72 - offset);
-                let expected = expected.slice(offset, 72 - offset);
-                let actual = cast(&input, &data_type).unwrap();
-                assert_eq!(actual.as_ref(), expected.as_ref());
+#[rstest]
+#[case::no_nulls(None)]
+#[case::mixed_nulls(Some(NullBuffer::from(
+    [false, true, true, false, true, true].repeat(12),
+)))]
+#[case::all_nulls(Some(NullBuffer::new_null(72)))]
+fn test_cast_bool_numeric_sliced(
+    #[case] nulls: Option<NullBuffer>,
+    #[values(
+        Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64
+    )]
+    data_type: DataType,
+) {
+    // Include true values under nulls and slices crossing a bitmap word boundary.
+    let booleans = BooleanArray::new(
+        BooleanBuffer::from([true, false, true, false, true, false].repeat(12)),
+        nulls.clone(),
+    );
+    let numbers = Int32Array::new([1, 0, 1, 0, 1, 0].repeat(12).into(), nulls);
+    let expected = cast(&numbers, &data_type).unwrap();
+    for offset in [0, 3, 63, 72] {
+        let input = booleans.slice(offset, 72 - offset);
+        let expected = expected.slice(offset, 72 - offset);
+        let actual = cast(&input, &data_type).unwrap();
+        assert_eq!(actual.as_ref(), expected.as_ref());
 
-                let actual = cast(expected.as_ref(), &Boolean).unwrap();
-                assert_eq!(actual.as_ref(), &input);
-            }
-        }
+        let actual = cast(expected.as_ref(), &Boolean).unwrap();
+        assert_eq!(actual.as_ref(), &input);
     }
 }
 
@@ -417,35 +477,33 @@ fn test_cast_float_to_bool_special_values() {
     }
 }
 
-#[test]
-fn test_cast_bool_to_string() {
-    for nulls in [
-        None,
-        Some(NullBuffer::from([false, false, true, true].repeat(18))),
-        Some(NullBuffer::new_null(72)),
-    ] {
-        // Include both Boolean values under nulls, an unaligned slice, and an empty slice.
-        let array = BooleanArray::new(BooleanBuffer::from([true, false].repeat(36)), nulls);
-        let expected: Vec<_> = ["true", "false"]
-            .repeat(36)
-            .into_iter()
-            .enumerate()
-            .map(|(i, value)| array.is_valid(i).then_some(value))
-            .collect();
-        for (offset, len) in [(0, 72), (3, 65), (72, 0)] {
-            let input = array.slice(offset, len);
-            for data_type in [Utf8, LargeUtf8, Utf8View] {
-                let actual = cast(&input, &data_type).unwrap();
-                let values: Vec<_> = match data_type {
-                    Utf8 => actual.as_string::<i32>().iter().collect(),
-                    LargeUtf8 => actual.as_string::<i64>().iter().collect(),
-                    Utf8View => actual.as_string_view().iter().collect(),
-                    _ => unreachable!(),
-                };
-                assert_eq!(values, expected[offset..offset + len]);
-            }
-        }
-    }
+#[rstest]
+#[case::no_nulls(None)]
+#[case::mixed_nulls(Some(NullBuffer::from([false, false, true, true].repeat(18))))]
+#[case::all_nulls(Some(NullBuffer::new_null(72)))]
+fn test_cast_bool_to_string(
+    #[case] nulls: Option<NullBuffer>,
+    #[values((0, 72), (3, 65), (72, 0))] slice: (usize, usize),
+    #[values(Utf8, LargeUtf8, Utf8View)] data_type: DataType,
+) {
+    // Include both Boolean values under nulls, an unaligned slice, and an empty slice.
+    let array = BooleanArray::new(BooleanBuffer::from([true, false].repeat(36)), nulls);
+    let expected: Vec<_> = ["true", "false"]
+        .repeat(36)
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| array.is_valid(i).then_some(value))
+        .collect();
+    let (offset, len) = slice;
+    let input = array.slice(offset, len);
+    let actual = cast(&input, &data_type).unwrap();
+    let values: Vec<_> = match data_type {
+        Utf8 => actual.as_string::<i32>().iter().collect(),
+        LargeUtf8 => actual.as_string::<i64>().iter().collect(),
+        Utf8View => actual.as_string_view().iter().collect(),
+        _ => unreachable!(),
+    };
+    assert_eq!(values, expected[offset..offset + len]);
 }
 
 #[test]
@@ -1596,4 +1654,154 @@ where
         }
     }
     v
+}
+
+/// Asserts that casting `array` to `T` nulls the values that don't fit with
+/// `safe: true`, and returns an error for the first of them with `safe: false`.
+///
+/// `i128` holds every value of both types, so `try_from` on it decides what fits
+/// without using the cast under test.
+fn check_integer_cast<F, T>(array: &PrimitiveArray<F>)
+where
+    F: ArrowPrimitiveType<Native: Into<i128>>,
+    T: ArrowPrimitiveType<Native: TryFrom<i128>>,
+{
+    let convert = |v: F::Native| T::Native::try_from(v.into()).ok();
+    let expected: PrimitiveArray<T> = array.iter().map(|v| v.and_then(convert)).collect();
+    let cast = |safe| {
+        let options = CastOptions {
+            safe,
+            ..Default::default()
+        };
+        cast_with_options(array, &T::DATA_TYPE, &options)
+    };
+
+    let safe = cast(true).unwrap();
+    assert_eq!(safe.as_primitive::<T>(), &expected);
+    if array.nulls().is_none() && expected.null_count() == 0 {
+        assert!(safe.nulls().is_none());
+    }
+    match array.iter().flatten().find(|&v| convert(v).is_none()) {
+        Some(v) => assert_eq!(
+            cast(false).unwrap_err().to_string(),
+            format!(
+                "Cast error: Can't cast value {v:?} to type {}",
+                T::DATA_TYPE
+            )
+        ),
+        None => assert_eq!(cast(false).unwrap().as_primitive::<T>(), &expected),
+    }
+}
+
+fn check_integer_pair<F, T>()
+where
+    F: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
+    T: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
+{
+    let bounds: [i128; 5] = [
+        0,
+        F::Native::MIN_TOTAL_ORDER.into(),
+        F::Native::MAX_TOTAL_ORDER.into(),
+        T::Native::MIN_TOTAL_ORDER.into(),
+        T::Native::MAX_TOTAL_ORDER.into(),
+    ];
+    let edges: Vec<F::Native> = bounds
+        .iter()
+        .flat_map(|b| [b - 1, *b, b + 1])
+        .filter_map(|v| F::Native::try_from(v).ok())
+        .collect();
+    let fits = |v: &F::Native| T::Native::try_from((*v).into()).is_ok();
+    let (fitting, overflowing): (Vec<_>, Vec<_>) = edges.iter().copied().partition(fits);
+
+    let no_nulls = |values: &[F::Native]| PrimitiveArray::<F>::new(values.to_vec().into(), None);
+    let with_nulls = |valid: &[F::Native], null: &[F::Native]| {
+        let nulls = [vec![true; valid.len()], vec![false; null.len()]].concat();
+        PrimitiveArray::<F>::new([valid, null].concat().into(), Some(nulls.into()))
+    };
+    let edges_with_nulls = with_nulls(&edges, &edges);
+    for i in 0..edges_with_nulls.len() {
+        check_integer_cast::<F, T>(&edges_with_nulls.slice(i, 1));
+    }
+    for array in [
+        edges_with_nulls,
+        no_nulls(&edges),
+        no_nulls(&fitting),
+        with_nulls(&fitting, &fitting),
+        with_nulls(&fitting, &overflowing),
+        // Enough null slots to keep the checked kernels
+        with_nulls(&edges, &edges.repeat(4)),
+        with_nulls(&[], &edges),
+    ] {
+        check_integer_cast::<F, T>(&array);
+        check_integer_cast::<F, T>(&array.slice(1, array.len() - 1));
+        check_integer_cast::<F, T>(&array.slice(0, 0));
+    }
+}
+
+/// Moves one out-of-range value through every lane of the vector loop and its
+/// remainder, in a valid slot and in a null one.
+fn check_integer_overflow_positions<F, T>()
+where
+    F: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
+    T: ArrowPrimitiveType<Native: Into<i128> + TryFrom<i128>>,
+{
+    let Some(bad) = [F::Native::MIN_TOTAL_ORDER, F::Native::MAX_TOTAL_ORDER]
+        .into_iter()
+        .find(|&v| T::Native::try_from(v.into()).is_err())
+    else {
+        return;
+    };
+    // Two iterations of a 128-row loop, 32 `i8` lanes of AVX2 unrolled four times, and a remainder.
+    const LEN: usize = 300;
+    for i in 0..LEN {
+        let next = (i + 1) % LEN;
+        for (bad_slots, null_slot) in [(&[i][..], None), (&[i], Some(i)), (&[i, next], Some(next))]
+        {
+            let mut values = vec![F::Native::default(); LEN];
+            bad_slots.iter().for_each(|&slot| values[slot] = bad);
+            let nulls = null_slot.map(|null| (0..LEN).map(|slot| slot != null).collect());
+            let array = PrimitiveArray::<F>::new(values.into(), nulls);
+            check_integer_cast::<F, T>(&array);
+            check_integer_cast::<F, T>(&array.slice(3, LEN - 3));
+        }
+    }
+}
+
+/// Calls `$check` for every pair of integer types.
+macro_rules! check_integer_pairs {
+    ($check:ident) => {
+        check_integer_pairs!(
+            $check, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+            UInt64Type
+        )
+    };
+    ($check:ident, $($from:ty),*) => {$(
+        $check::<$from, Int8Type>();
+        $check::<$from, Int16Type>();
+        $check::<$from, Int32Type>();
+        $check::<$from, Int64Type>();
+        $check::<$from, UInt8Type>();
+        $check::<$from, UInt16Type>();
+        $check::<$from, UInt32Type>();
+        $check::<$from, UInt64Type>();
+    )*};
+}
+
+#[test]
+fn test_cast_between_integers() {
+    check_integer_pairs!(check_integer_pair);
+}
+
+#[test]
+fn test_cast_between_integers_drops_empty_null_buffer() {
+    let array = Int64Array::from(vec![None, Some(1), Some(2)]).slice(1, 2);
+    assert!(array.nulls().is_some());
+    let cast = cast(&array, &DataType::Int32).unwrap();
+    assert!(cast.nulls().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Checks the lanes of vectorized loops, which Miri doesn't run
+fn test_cast_between_integers_overflow_positions() {
+    check_integer_pairs!(check_integer_overflow_positions);
 }

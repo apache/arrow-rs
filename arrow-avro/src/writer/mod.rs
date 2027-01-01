@@ -789,8 +789,6 @@ mod tests {
     use arrow::util::pretty::pretty_format_batches;
     #[cfg(not(feature = "avro_custom_types"))]
     use arrow_array::Float32Array;
-    #[cfg(feature = "avro_custom_types")]
-    use arrow_array::RunArray;
     use arrow_array::builder::{Int32Builder, ListBuilder};
     use arrow_array::cast::AsArray;
     #[cfg(feature = "avro_custom_types")]
@@ -802,13 +800,13 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
         Decimal128Array, Float16Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, PrimitiveArray,
-        RecordBatch, StringArray, StructArray, Time32MillisecondArray, Time32SecondArray,
-        Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array, UnionArray,
+        IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeListArray,
+        ListArray, MapArray, PrimitiveArray, RecordBatch, RunArray, StringArray, StructArray,
+        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array, UnionArray,
     };
-    use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer};
+    use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer, OffsetBuffer};
     #[cfg(not(feature = "avro_custom_types"))]
     use arrow_schema::{DataType, Field, Schema};
     #[cfg(feature = "avro_custom_types")]
@@ -1349,6 +1347,66 @@ mod tests {
         let round_trip =
             arrow::compute::concat_batches(&rt_schema, &rt_batches).expect("concat round_trip");
         assert_eq!(round_trip, original);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::fixed(
+        json!({"type": "fixed", "name": "Id", "size": 16, "logicalType": "uuid"}),
+        b"0123456789abcdef"
+    )]
+    #[case::nullable_fixed(
+        json!(["null", {"type": "fixed", "name": "Id", "size": 16, "logicalType": "uuid"}]),
+        b"\x020123456789abcdef"
+    )]
+    #[case::string(
+        json!({"type": "string", "logicalType": "uuid"}),
+        b"\x4830313233-3435-3637-3839-616263646566"
+    )]
+    fn test_uuid_encoding_with_explicit_avro_schema(
+        #[case] avro_type: Value,
+        #[case] expected: &[u8],
+    ) -> Result<(), AvroError> {
+        use crate::reader::DecoderMode;
+        use crate::writer::format::AvroBinaryFormat;
+        use arrow_array::FixedSizeBinaryArray;
+
+        let nullable = avro_type.is_array();
+        let avro_json = json!({
+            "type": "record", "name": "r", "fields": [{"name": "id", "type": avro_type}]
+        });
+        let field = Field::new("id", DataType::FixedSizeBinary(16), nullable)
+            .with_metadata(HashMap::from([("logicalType".into(), "uuid".into())]));
+        let schema = Schema::new_with_metadata(
+            vec![field],
+            HashMap::from([(SCHEMA_METADATA_KEY.into(), avro_json.to_string())]),
+        );
+        let mut values = vec![Some(b"0123456789abcdef")];
+        if nullable {
+            values.push(None);
+        }
+        let ids = FixedSizeBinaryArray::try_from(values)?;
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(ids)])?;
+        let mut encoder = WriterBuilder::new(schema).build_encoder::<AvroBinaryFormat>()?;
+        encoder.encode(&batch)?;
+        let rows = encoder.flush();
+        assert_eq!(rows.row(0)?.as_ref(), expected);
+        if nullable {
+            assert_eq!(rows.row(1)?.as_ref(), &[0]);
+        }
+
+        let mut store = SchemaStore::new();
+        let fp = store.register(AvroSchema::new(avro_json.to_string()))?;
+        let mut decoder = ReaderBuilder::new()
+            .with_writer_schema_store(store)
+            .with_active_fingerprint(fp)
+            .with_decoder_mode(DecoderMode::UnframedDatum)
+            .build_decoder()?;
+        for row in rows.iter() {
+            assert_eq!(decoder.decode(&row)?, row.len());
+        }
+        let decoded = decoder.flush()?.unwrap();
+        assert_eq!(decoded.column(0), batch.column(0));
         Ok(())
     }
 
@@ -2181,8 +2239,8 @@ mod tests {
         let run_ends = Int32Array::from(vec![3, 5, 7, 8]);
         let run_values = Int32Array::from(vec![Some(1), Some(2), None, Some(3)]);
         let base = RunArray::<Int32Type>::try_new(&run_ends, &run_values)?;
-        let offset = 1usize;
-        let length = 6usize;
+        let offset = 3usize;
+        let length = 5usize;
         let base_values = base.values().as_primitive::<Int32Type>();
         let mut logical_window: Vec<Option<i32>> = Vec::with_capacity(length);
         for i in offset..offset + length {
@@ -2195,41 +2253,11 @@ mod tests {
             logical_window.push(v);
         }
 
-        fn compress_run_ends_i32(vals: &[Option<i32>]) -> (Int32Array, Int32Array) {
-            if vals.is_empty() {
-                return (Int32Array::new_null(0), Int32Array::new_null(0));
-            }
-            let mut run_ends_out: Vec<i32> = Vec::new();
-            let mut run_vals_out: Vec<Option<i32>> = Vec::new();
-            let mut cur = vals[0];
-            let mut len = 1i32;
-            for v in &vals[1..] {
-                if *v == cur {
-                    len += 1;
-                } else {
-                    let last_end = run_ends_out.last().copied().unwrap_or(0);
-                    run_ends_out.push(last_end + len);
-                    run_vals_out.push(cur);
-                    cur = *v;
-                    len = 1;
-                }
-            }
-            let last_end = run_ends_out.last().copied().unwrap_or(0);
-            run_ends_out.push(last_end + len);
-            run_vals_out.push(cur);
-            (
-                Int32Array::from(run_ends_out),
-                Int32Array::from(run_vals_out),
-            )
-        }
-        let (owned_run_ends, owned_run_values) = compress_run_ends_i32(&logical_window);
-        let owned_slice = RunArray::<Int32Type>::try_new(&owned_run_ends, &owned_run_values)?;
-        let field = Field::new("x", owned_slice.data_type().clone(), true);
+        let sliced = base.slice(offset, length);
+        let field = Field::new("x", sliced.data_type().clone(), true);
         let schema = Schema::new(vec![field]);
-        let batch = RecordBatch::try_new(
-            Arc::new(schema.clone()),
-            vec![Arc::new(owned_slice.clone()) as ArrayRef],
-        )?;
+        let batch =
+            RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(sliced) as ArrayRef])?;
         let mut writer = AvroWriter::new(Vec::<u8>::new(), schema.clone())?;
         writer.write(&batch)?;
         writer.finish()?;
@@ -2408,8 +2436,10 @@ mod tests {
         )?;
         let field = Field::new("x", ree.data_type().clone(), true);
         let schema = Schema::new(vec![field]);
-        let batch =
-            RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(ree) as ArrayRef])?;
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(ree.slice(3, 3)) as ArrayRef],
+        )?;
         let mut writer = AvroWriter::new(Vec::<u8>::new(), schema.clone())?;
         writer.write(&batch)?;
         writer.finish()?;
@@ -2419,11 +2449,133 @@ mod tests {
         let batches = reader.collect::<Result<Vec<_>, _>>()?;
         let out = arrow::compute::concat_batches(&out_schema, &batches).expect("concat output");
         assert_eq!(out.num_columns(), 1);
-        assert_eq!(out.num_rows(), 6);
+        assert_eq!(out.num_rows(), 3);
         assert_eq!(out.schema().field(0).data_type(), &DataType::Int32);
         let got = out.column(0).as_primitive::<Int32Type>();
-        let expected = Int32Array::from(vec![Some(1), Some(1), Some(2), Some(2), None, None]);
+        let expected = Int32Array::from(vec![Some(2), None, None]);
         assert_eq!(got, &expected);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "avro_custom_types"))]
+    #[test]
+    fn test_run_end_encoded_nullable_struct_child_roundtrip_writer_feature_off()
+    -> Result<(), AvroError> {
+        let run_ends = Int32Array::from(vec![2, 3, 5]);
+        let run_values = StringArray::from(vec![Some("a"), None, Some("c")]);
+        let ree = arrow_array::RunArray::<Int32Type>::try_new(&run_ends, &run_values)?;
+        let fields = Fields::from(vec![Field::new("r", ree.data_type().clone(), true)]);
+        let nested = StructArray::new(fields.clone(), vec![Arc::new(ree) as ArrayRef], None);
+        let schema = Schema::new(vec![Field::new("s", DataType::Struct(fields), false)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(nested) as ArrayRef])?;
+        let out = roundtrip_ocf(&batch)?;
+        let got = out.column(0).as_struct().column(0).as_string::<i32>();
+        let expected = StringArray::from(vec![Some("a"), Some("a"), None, Some("c"), Some("c")]);
+        assert_eq!(got, &expected);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "avro_custom_types"))]
+    #[test]
+    fn test_run_end_encoded_list_items_revisited_roundtrip_writer_feature_off()
+    -> Result<(), AvroError> {
+        let items = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 2, 3, 4]),
+            &Int32Array::from(vec![10, 20, 10, 20]),
+        )?;
+        let lists = ListArray::new(
+            Arc::new(Field::new("item", items.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([0, 2, 2]),
+            Arc::new(items),
+            None,
+        );
+        // Sliced inside a nullable struct: the null row is skipped, so the
+        // rows after it visit physical lists 2, 2 and item indices 2, 3, 2, 3.
+        let sliced =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 3, 5]), &lists)?.slice(1, 4);
+        let fields = Fields::from(vec![Field::new("r", sliced.data_type().clone(), false)]);
+        let nested = StructArray::new(
+            fields,
+            vec![Arc::new(sliced) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        // Unsliced, one outer run repeating the same list twice.
+        let repeated = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 3, 4]), &lists)?;
+        let batch = RecordBatch::try_from_iter([
+            ("s", Arc::new(nested) as ArrayRef),
+            ("r", Arc::new(repeated) as ArrayRef),
+        ])?;
+        let out = roundtrip_ocf(&batch)?;
+        let expected_list = Int32Array::from(vec![10, 20]);
+        let sliced_out = out.column(0).as_struct().column(0).as_list::<i32>();
+        let repeated_out = out.column(1).as_list::<i32>();
+        for list in [
+            sliced_out.value(2),
+            sliced_out.value(3),
+            repeated_out.value(2),
+        ] {
+            assert_eq!(list.as_primitive::<Int32Type>(), &expected_list);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sliced_list_and_map_values_roundtrip_writer() -> Result<(), AvroError> {
+        let run_ends = Int32Array::from(vec![2, 3, 6, 8]);
+        let run_values = StringArray::from(vec!["x", "y", "z", "w"]);
+        let ree: ArrayRef = Arc::new(arrow_array::RunArray::<Int32Type>::try_new(
+            &run_ends,
+            &run_values,
+        )?);
+        let booleans: ArrayRef = Arc::new(BooleanArray::from(vec![
+            true, true, false, true, false, false,
+        ]));
+        for values in [ree.slice(2, 4), booleans.slice(2, 4)] {
+            let item = Arc::new(Field::new("item", values.data_type().clone(), false));
+            let list = ListArray::new(
+                item.clone(),
+                OffsetBuffer::from_lengths([2, 2]),
+                values.clone(),
+                None,
+            );
+            let large_list = LargeListArray::new(
+                item,
+                OffsetBuffer::from_lengths([2, 2]),
+                values.clone(),
+                None,
+            );
+            let entries = StructArray::new(
+                Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", values.data_type().clone(), false),
+                ]),
+                vec![
+                    Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                    values,
+                ],
+                None,
+            );
+            let map = MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::from_lengths([2, 2]),
+                entries,
+                None,
+                false,
+            );
+            let batch = RecordBatch::try_from_iter([
+                ("l", Arc::new(list) as ArrayRef),
+                ("ll", Arc::new(large_list) as ArrayRef),
+                ("m", Arc::new(map) as ArrayRef),
+            ])?;
+            let out = roundtrip_ocf(&batch)?;
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(out.columns())
+                .map(|(input, output)| arrow::compute::cast(input, output.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(out, RecordBatch::try_new(out.schema(), columns)?);
+        }
         Ok(())
     }
 

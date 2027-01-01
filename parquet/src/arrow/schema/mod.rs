@@ -1247,7 +1247,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, UnionFields, UnionMode};
     #[cfg(feature = "arrow_canonical_extension_types")]
     use arrow_schema::extension::{Json, Uuid};
-    #[cfg(feature = "variant_experimental")]
+    #[cfg(feature = "variant")]
     use parquet_variant_compute::VariantType;
 
     #[test]
@@ -2720,6 +2720,41 @@ mod tests {
     }
 
     #[test]
+    fn test_timestamp_of_other_resolution_keeps_timezone() {
+        let message_type = "
+        message test_schema {
+            OPTIONAL INT64 a (TIMESTAMP(MICROS, true));
+            OPTIONAL INT64 b (TIMESTAMP_MILLIS);
+            OPTIONAL INT64 c (TIMESTAMP(MICROS, false));
+        }
+        ";
+        let parquet_group_type = parse_message_type(message_type).unwrap();
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_group_type));
+
+        let schema = |a, b, c| {
+            let timezone = Some("America/New_York".into());
+            Schema::new(vec![
+                Field::new("a", DataType::Timestamp(a, timezone.clone()), true),
+                Field::new("b", DataType::Timestamp(b, timezone), true),
+                Field::new("c", DataType::Timestamp(c, None), true),
+            ])
+        };
+        let arrow_schema = schema(TimeUnit::Nanosecond, TimeUnit::Second, TimeUnit::Nanosecond);
+        let key_value_metadata = vec![KeyValue::new(
+            crate::arrow::ARROW_SCHEMA_META_KEY.to_owned(),
+            encode_arrow_schema(&arrow_schema),
+        )];
+
+        let converted = parquet_to_arrow_schema(&parquet_schema, Some(&key_value_metadata));
+        let expected = schema(
+            TimeUnit::Microsecond,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+        );
+        assert_eq!(converted.unwrap(), expected);
+    }
+
+    #[test]
     fn test_arrow_schema_roundtrip() -> Result<()> {
         let meta = |a: &[(&str, &str)]| -> HashMap<String, String> {
             a.iter()
@@ -3072,7 +3107,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "variant_experimental")]
+    #[cfg(feature = "variant")]
     fn arrow_variant_to_parquet_variant() -> Result<()> {
         let variant_fields = Fields::from(vec![
             Field::new("metadata", DataType::BinaryView, false),

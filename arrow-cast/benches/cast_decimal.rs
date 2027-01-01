@@ -263,12 +263,24 @@ fn to_integer(c: &mut Criterion) {
     let mut group = c.benchmark_group("decimal_to_int64");
     for (name, inputs) in [
         (
+            "decimal32 (9, 4) 9 digits",
+            inputs::<Decimal32Type>(9, 9, 4),
+        ),
+        (
             "decimal64 (18, 6) 18 digits",
             inputs::<Decimal64Type>(18, 18, 6),
         ),
         (
+            "decimal128 (38, 0) 18 digits",
+            inputs::<Decimal128Type>(18, 38, 0),
+        ),
+        (
             "decimal128 (38, 10) 18 digits",
             inputs::<Decimal128Type>(18, 38, 10),
+        ),
+        (
+            "decimal128 (38, 10) 28 digits",
+            inputs::<Decimal128Type>(28, 38, 10),
         ),
         (
             "decimal128 (38, 20) 38 digits",
@@ -288,5 +300,84 @@ fn to_integer(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, downscale, downscale_small, to_integer);
+/// Small arrays, where the cost of setting up a division can outweigh the per-value work
+fn to_integer_small(c: &mut Criterion) {
+    let mut group = c.benchmark_group("decimal_to_int64_small");
+    for len in [1, 16, 128] {
+        let cases: [(&str, ArrayRef); 5] = [
+            (
+                "decimal32 (9, 4) 9 digits",
+                Arc::new(decimal_array::<Decimal32Type>(len, 9, 9, 4)),
+            ),
+            (
+                "decimal64 (18, 6) 18 digits",
+                Arc::new(decimal_array::<Decimal64Type>(len, 18, 18, 6)),
+            ),
+            (
+                "decimal128 (38, 10) 18 digits",
+                Arc::new(decimal_array::<Decimal128Type>(len, 18, 38, 10)),
+            ),
+            (
+                "decimal128 (38, 20) 38 digits",
+                Arc::new(decimal_array::<Decimal128Type>(len, 38, 38, 20)),
+            ),
+            (
+                "decimal256 (76, 40) 58 digits",
+                Arc::new(decimal_array::<Decimal256Type>(len, 58, 76, 40)),
+            ),
+        ];
+        for (name, array) in cases {
+            bench_cast(
+                &mut group,
+                &format!("{name}/{len}"),
+                vec![("no_nulls", array)],
+                DataType::Int64,
+                &[true, false],
+            );
+        }
+    }
+    group.finish();
+}
+
+fn to_float(c: &mut Criterion) {
+    let mut group = c.benchmark_group("decimal_to_float");
+    bench_cast(
+        &mut group,
+        "decimal128 (15, 6) -> float64 all fast-path",
+        inputs::<Decimal128Type>(15, 38, 6),
+        DataType::Float64,
+        &[true],
+    );
+    bench_cast(
+        &mut group,
+        "decimal128 (38, 6) -> float64 large values",
+        inputs::<Decimal128Type>(38, 38, 6),
+        DataType::Float64,
+        &[true],
+    );
+    bench_cast(
+        &mut group,
+        "decimal256 (60, 20) -> float64 large values",
+        inputs::<Decimal256Type>(60, 76, 20),
+        DataType::Float64,
+        &[true],
+    );
+    bench_cast(
+        &mut group,
+        "decimal128 (38, 6) -> float32 large values",
+        inputs::<Decimal128Type>(38, 38, 6),
+        DataType::Float32,
+        &[true],
+    );
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    downscale,
+    downscale_small,
+    to_integer,
+    to_integer_small,
+    to_float
+);
 criterion_main!(benches);

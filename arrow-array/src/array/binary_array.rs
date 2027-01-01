@@ -2,10 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::types::{ByteArrayType, GenericBinaryType};
+use crate::cast::AsArray;
+use crate::types::{GenericBinaryType, UInt8Type};
 use crate::{Array, GenericByteArray, GenericListArray, GenericStringArray, OffsetSizeTrait};
-use arrow_data::ArrayData;
-use arrow_schema::DataType;
 
 /// A [`GenericByteArray`] for storing `[u8]`
 pub type GenericBinaryArray<OffsetSize> = GenericByteArray<GenericBinaryType<OffsetSize>>;
@@ -21,44 +20,6 @@ impl<OffsetSize: OffsetSizeTrait> GenericBinaryArray<OffsetSize> {
     /// Creates a [GenericBinaryArray] from a vector of Optional (null) byte slices
     pub fn from_opt_vec(v: Vec<Option<&[u8]>>) -> Self {
         v.into_iter().collect()
-    }
-
-    fn from_list(v: GenericListArray<OffsetSize>) -> Self {
-        let v = v.into_data();
-        assert_eq!(
-            v.child_data().len(),
-            1,
-            "BinaryArray can only be created from list array of u8 values \
-             (i.e. List<PrimitiveArray<u8>>)."
-        );
-        let child_data = &v.child_data()[0];
-
-        assert_eq!(
-            child_data.child_data().len(),
-            0,
-            "BinaryArray can only be created from list array of u8 values \
-             (i.e. List<PrimitiveArray<u8>>)."
-        );
-        assert_eq!(
-            child_data.data_type(),
-            &DataType::UInt8,
-            "BinaryArray can only be created from List<u8> arrays, mismatched data types."
-        );
-        assert_eq!(
-            child_data.null_count(),
-            0,
-            "The child array cannot contain null values."
-        );
-
-        let builder = ArrayData::builder(Self::DATA_TYPE)
-            .len(v.len())
-            .offset(v.offset())
-            .add_buffer(v.buffers()[0].clone())
-            .add_buffer(child_data.buffers()[0].slice(child_data.offset()))
-            .nulls(v.nulls().cloned());
-
-        let data = unsafe { builder.build_unchecked() };
-        Self::from(data)
     }
 
     /// Returns an iterator that returns the values of `array.value(i)` for an iterator with each element `i`
@@ -95,7 +56,20 @@ impl<OffsetSize: OffsetSizeTrait> From<Vec<&[u8]>> for GenericBinaryArray<Offset
 
 impl<T: OffsetSizeTrait> From<GenericListArray<T>> for GenericBinaryArray<T> {
     fn from(v: GenericListArray<T>) -> Self {
-        Self::from_list(v)
+        let (_field, offsets, values, nulls) = v.into_parts();
+
+        let values = values.as_primitive_opt::<UInt8Type>().expect(
+            "BinaryArray can only be created from list array of u8 values \
+                (i.e. List<PrimitiveArray<u8>>)",
+        );
+        assert_eq!(
+            values.null_count(),
+            0,
+            "The child array cannot contain null values."
+        );
+
+        let values = values.values().clone().into_inner();
+        Self::new(offsets, values, nulls)
     }
 }
 
@@ -103,14 +77,8 @@ impl<OffsetSize: OffsetSizeTrait> From<GenericStringArray<OffsetSize>>
     for GenericBinaryArray<OffsetSize>
 {
     fn from(value: GenericStringArray<OffsetSize>) -> Self {
-        let builder = value
-            .into_data()
-            .into_builder()
-            .data_type(GenericBinaryType::<OffsetSize>::DATA_TYPE);
-
-        // Safety:
-        // A StringArray is a valid BinaryArray
-        Self::from(unsafe { builder.build_unchecked() })
+        let (offsets, values, nulls) = value.into_parts();
+        Self::new(offsets, values, nulls)
     }
 }
 
@@ -201,7 +169,8 @@ mod tests {
     use super::*;
     use crate::{ListArray, StringArray};
     use arrow_buffer::Buffer;
-    use arrow_schema::Field;
+    use arrow_data::ArrayData;
+    use arrow_schema::{DataType, Field};
     use std::sync::Arc;
 
     #[test]
@@ -513,9 +482,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(
-        expected = "BinaryArray can only be created from List<u8> arrays, mismatched data types."
-    )]
+    #[should_panic(expected = "BinaryArray can only be created from list array of u8 values")]
     fn test_binary_array_from_incorrect_list_array() {
         let values: [u32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let values_data = ArrayData::builder(DataType::UInt32)

@@ -5,8 +5,64 @@
 //! Cast support for numeric and boolean arrays.
 
 use crate::cast::*;
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
+use num_traits::AsPrimitive;
+use std::ops::BitOr;
+
+/// Casts every slot of an integer array. Skipping null slots or stopping at a
+/// value that is out of range would need a branch per value, which keeps the loop
+/// from vectorizing.
+///
+/// Returns `None` if `safe` is false and a valid value is out of range, so that
+/// the caller reruns the checked kernel to report the error.
+fn cast_integers<FROM, TO>(from: &PrimitiveArray<FROM>, safe: bool) -> Option<PrimitiveArray<TO>>
+where
+    FROM: ArrowPrimitiveType,
+    TO: ArrowPrimitiveType,
+    FROM::Native: NumCast + NumericNative + AsPrimitive<TO::Native>,
+    TO::Native: NumCast + NumericNative,
+{
+    let input = from.values();
+    let fits = |v: FROM::Native| num_cast::<_, TO::Native>(v).is_some();
+
+    let zero = FROM::Native::ZERO;
+    let minus_one = zero.sub_wrapping(FROM::Native::ONE);
+    // By bit OR'ing all FROM inputs we can capture the highest bit set in the input;
+    // this lets us determine if an overflow occurs since it means the input's bit
+    // range doesn't cleanly fit into the target bit range. This is exact because the
+    // maximum of every integer type is one less than a power of two.
+    //
+    // A flag per value would be as wide as FROM, and narrowing it on every iteration
+    // slows the vector loop down.
+    let mut used_bits: FROM::Native = zero;
+    // If both are signed, we need to mirror the negative values into the positive
+    // range via bit flip (e.g. for i8: [-128, -1] -> [127, 0]) as otherwise two's
+    // complement leading 1 bits would swallow actual overflow values.
+    //
+    // (For signed -> unsigned we don't need to bit flip negatives as they don't fit
+    // and thus should set the highest bit to capture this).
+    let both_signed = const {
+        <FROM::Native as NumericNative>::KIND.signed && <TO::Native as NumericNative>::KIND.signed
+    };
+    let mut values = Vec::with_capacity(input.len());
+    values.extend(input.iter().map(|&v| {
+        let flip = both_signed && v.is_lt(zero);
+        used_bits = used_bits.bit_or(if flip { minus_one.sub_wrapping(v) } else { v });
+        v.as_()
+    }));
+    if fits(used_bits) {
+        let nulls = from.nulls().filter(|n| n.null_count() > 0).cloned();
+        return Some(PrimitiveArray::new(values.into(), nulls));
+    }
+
+    let fits = NullBuffer::new(BooleanBuffer::collect_bool(input.len(), |i| fits(input[i])));
+    let nulls = NullBuffer::union(from.nulls(), Some(&fits));
+    let array = PrimitiveArray::new(values.into(), nulls);
+    let only_null_slots_overflow = array.null_count() == from.null_count();
+    (safe || only_null_slots_overflow).then_some(array)
+}
 
 /// Convert Array into a PrimitiveArray of type, and apply numeric cast
 pub(crate) fn cast_numeric_arrays<FROM, TO>(
@@ -16,10 +72,23 @@ pub(crate) fn cast_numeric_arrays<FROM, TO>(
 where
     FROM: ArrowPrimitiveType,
     TO: ArrowPrimitiveType,
-    FROM::Native: NumCast + NumericNative,
+    FROM::Native: NumCast + NumericNative + AsPrimitive<TO::Native>,
     TO::Native: NumCast + NumericNative,
 {
     let from = from.as_primitive::<FROM>();
+    let is_fallible_integer_cast = const {
+        let from = <FROM::Native as NumericNative>::KIND;
+        let to = <TO::Native as NumericNative>::KIND;
+        !from.float && !to.float && !is_infallible_numeric_cast(from, to)
+    };
+    // The checked kernels convert only the valid slots, so they are faster when most
+    // slots are null. The slowest casts here break even at about three quarters null.
+    if is_fallible_integer_cast
+        && from.null_count() <= from.len() / 4 * 3
+        && let Some(array) = cast_integers::<FROM, TO>(from, cast_options.safe)
+    {
+        return Ok(Arc::new(array));
+    }
     let array: PrimitiveArray<TO> = if const {
         is_infallible_numeric_cast(
             <FROM::Native as NumericNative>::KIND,
@@ -54,32 +123,40 @@ pub(crate) struct NumericKind {
 /// A native type with a [`NumericKind`].
 pub(crate) trait NumericNative {
     const KIND: NumericKind;
+
+    /// ORs the bit patterns of two values.
+    fn bit_or(self, rhs: Self) -> Self;
 }
 
 macro_rules! numeric_native {
-    ($($t:ty => $float:literal, $signed:literal;)*) => {$(
+    ($($t:ty => $float:literal, $signed:literal, $bit_or:expr;)*) => {$(
         impl NumericNative for $t {
             const KIND: NumericKind = NumericKind {
                 float: $float,
                 signed: $signed,
                 bits: 8 * std::mem::size_of::<$t>() as u32,
             };
+
+            #[inline]
+            fn bit_or(self, rhs: Self) -> Self {
+                $bit_or(self, rhs)
+            }
         }
     )*};
 }
 
 numeric_native! {
-    u8 => false, false;
-    u16 => false, false;
-    u32 => false, false;
-    u64 => false, false;
-    i8 => false, true;
-    i16 => false, true;
-    i32 => false, true;
-    i64 => false, true;
-    half::f16 => true, true;
-    f32 => true, true;
-    f64 => true, true;
+    u8 => false, false, BitOr::bitor;
+    u16 => false, false, BitOr::bitor;
+    u32 => false, false, BitOr::bitor;
+    u64 => false, false, BitOr::bitor;
+    i8 => false, true, BitOr::bitor;
+    i16 => false, true, BitOr::bitor;
+    i32 => false, true, BitOr::bitor;
+    i64 => false, true, BitOr::bitor;
+    half::f16 => true, true, |l: Self, r: Self| Self::from_bits(l.to_bits() | r.to_bits());
+    f32 => true, true, |l: Self, r: Self| Self::from_bits(l.to_bits() | r.to_bits());
+    f64 => true, true, |l: Self, r: Self| Self::from_bits(l.to_bits() | r.to_bits());
 }
 
 /// Returns true if [`num_cast`] succeeds for every value of `from` when casting
@@ -166,6 +243,28 @@ fn narrow_f64_to_f16(wide: &[f64]) -> Vec<f16> {
         narrow_chunk_to_f16(chunk, out, &mut narrowed);
     }
     values
+}
+
+// `half`'s slice conversions need an initialized output. Zeroing it is wasted where LLVM
+// already vectorizes `half`'s single value conversions, or where `half` converts in software,
+// so `cast_with_options` checks the target features first.
+
+pub(crate) fn cast_f16_to_f32(array: &PrimitiveArray<Float16Type>) -> PrimitiveArray<Float32Type> {
+    let mut values = vec![0f32; array.len()];
+    array.values().convert_to_f32_slice(&mut values);
+    PrimitiveArray::new(values.into(), array.nulls().cloned())
+}
+
+pub(crate) fn cast_f16_to_f64(array: &PrimitiveArray<Float16Type>) -> PrimitiveArray<Float64Type> {
+    let mut values = vec![0f64; array.len()];
+    array.values().convert_to_f64_slice(&mut values);
+    PrimitiveArray::new(values.into(), array.nulls().cloned())
+}
+
+pub(crate) fn cast_f32_to_f16(array: &PrimitiveArray<Float32Type>) -> PrimitiveArray<Float16Type> {
+    let mut values = vec![f16::ZERO; array.len()];
+    values.convert_from_f32_slice(array.values());
+    PrimitiveArray::new(values.into(), array.nulls().cloned())
 }
 
 pub(crate) fn cast_f64_to_f16(array: &PrimitiveArray<Float64Type>) -> PrimitiveArray<Float16Type> {
