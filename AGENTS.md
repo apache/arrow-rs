@@ -91,3 +91,17 @@ guidance in CONTRIBUTING.md:
 - If the requesting user's GitHub identity is unclear, ask; if there are
   multiple assignees, any assignee other than that user triggers the
   restriction.
+
+## PR guidelines
+
+Follow the [pull request template](.github/pull_request_template.md). If asked to
+automatically create the PR, ensure you notify the user they **MUST** enable actions
+on their fork per our contribution policy.
+
+Ensure PR bodies are filled in according to the template. As the template states,
+**YOU MUST NOT** post the commands run to locally verify and test. This is **UNNECESSARY**
+information since our CI checks this, unless there is good reason to include this
+information. **YOU MUST NOT** post anything further than "No" for the significant
+user-facing changes section if **THERE ARE NO SUCH CHANGES**. Simply state "No"
+and do not attempt to justify this if it is clearly obvious. **ONLY FILL IN THAT
+SECTION WITH A JUSTIFICATION** according to what it asks for.
