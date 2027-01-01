@@ -320,10 +320,43 @@ impl<'a> IntoIterator for &'a Fields {
 /// Invariants:
 /// - All type ids are unique
 /// - All type ids are non-negative
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct UnionFields(Arc<[(i8, FieldRef)]>);
+
+fn union_fields_sorted(fields: &UnionFields) -> Vec<&(i8, FieldRef)> {
+    let mut items: Vec<_> = fields.0.iter().collect();
+    // Type ids are unique, so this is a canonical order for equality.
+    items.sort_by_key(|entry| entry.0);
+    items
+}
+
+impl PartialEq for UnionFields {
+    fn eq(&self, other: &Self) -> bool {
+        union_fields_sorted(self) == union_fields_sorted(other)
+    }
+}
+
+impl Eq for UnionFields {}
+
+impl PartialOrd for UnionFields {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UnionFields {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        union_fields_sorted(self).cmp(&union_fields_sorted(other))
+    }
+}
+
+impl std::hash::Hash for UnionFields {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        union_fields_sorted(self).hash(state);
+    }
+}
 
 // Manual implementation to enforce invariants per docstring above
 #[cfg(feature = "serde")]
@@ -988,6 +1021,40 @@ mod tests {
             union_fields.iter().map(|(id, _)| id).collect::<Vec<_>>(),
             vec![1, 6, 7]
         );
+    }
+
+    #[test]
+    fn test_union_fields_eq_ignores_type_id_order() {
+        let left = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Utf8, true),
+            ],
+        )
+        .unwrap();
+        let right = UnionFields::try_new(
+            vec![1, 0],
+            vec![
+                Field::new("b", DataType::Utf8, true),
+                Field::new("a", DataType::Int32, false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(left, right);
+        let mut set = std::collections::HashSet::new();
+        set.insert(left.clone());
+        assert!(set.contains(&right));
+
+        let different = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Int64, true),
+            ],
+        )
+        .unwrap();
+        assert_ne!(left, different);
     }
 
     #[test]
