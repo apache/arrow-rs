@@ -1256,18 +1256,6 @@ mod tests {
             .unwrap()
     }
 
-    fn test_sort_to_indices_boolean_arrays(
-        data: Vec<Option<bool>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<u32>,
-    ) {
-        let output = BooleanArray::from(data);
-        let expected = UInt32Array::from(expected_data);
-        let output = sort_to_indices(&output, options, limit).unwrap();
-        assert_eq!(output, expected)
-    }
-
     fn test_sort_to_indices_primitive_arrays<T>(
         data: Vec<Option<T::Native>>,
         options: Option<SortOptions>,
@@ -1299,169 +1287,6 @@ mod tests {
             _ => sort(&output, options).unwrap(),
         };
         assert_eq!(&output, &expected)
-    }
-
-    fn test_sort_string_dict_arrays<T: ArrowDictionaryKeyType>(
-        data: Vec<Option<&str>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<Option<&str>>,
-    ) {
-        let array = data.into_iter().collect::<DictionaryArray<T>>();
-        let array_values = array.values().clone();
-        let dict = array_values
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("Unable to get dictionary values");
-
-        let sorted = match limit {
-            Some(_) => sort_limit(&array, options, limit).unwrap(),
-            _ => sort(&array, options).unwrap(),
-        };
-        let sorted = sorted
-            .as_any()
-            .downcast_ref::<DictionaryArray<T>>()
-            .unwrap();
-        let sorted_values = sorted.values();
-        let sorted_dict = sorted_values
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("Unable to get dictionary values");
-        let sorted_keys = sorted.keys();
-
-        assert_eq!(sorted_dict, dict);
-
-        let sorted_strings = StringArray::from_iter((0..sorted.len()).map(|i| {
-            if sorted.is_valid(i) {
-                Some(sorted_dict.value(sorted_keys.value(i).as_usize()))
-            } else {
-                None
-            }
-        }));
-        let expected = StringArray::from(expected_data);
-
-        assert_eq!(sorted_strings, expected)
-    }
-
-    fn test_sort_primitive_dict_arrays<K: ArrowDictionaryKeyType, T: ArrowPrimitiveType>(
-        keys: PrimitiveArray<K>,
-        values: PrimitiveArray<T>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<Option<T::Native>>,
-    ) where
-        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
-    {
-        let array = DictionaryArray::<K>::new(keys, Arc::new(values));
-        let array_values = array.values().clone();
-        let dict = array_values.as_primitive::<T>();
-
-        let sorted = match limit {
-            Some(_) => sort_limit(&array, options, limit).unwrap(),
-            _ => sort(&array, options).unwrap(),
-        };
-        let sorted = sorted
-            .as_any()
-            .downcast_ref::<DictionaryArray<K>>()
-            .unwrap();
-        let sorted_values = sorted.values();
-        let sorted_dict = sorted_values
-            .as_any()
-            .downcast_ref::<PrimitiveArray<T>>()
-            .expect("Unable to get dictionary values");
-        let sorted_keys = sorted.keys();
-
-        assert_eq!(sorted_dict, dict);
-
-        let sorted_values: PrimitiveArray<T> = From::<Vec<Option<T::Native>>>::from(
-            (0..sorted.len())
-                .map(|i| {
-                    let key = sorted_keys.value(i).as_usize();
-                    if sorted.is_valid(i) && sorted_dict.is_valid(key) {
-                        Some(sorted_dict.value(key))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<Option<T::Native>>>(),
-        );
-        let expected: PrimitiveArray<T> = From::<Vec<Option<T::Native>>>::from(expected_data);
-
-        assert_eq!(sorted_values, expected)
-    }
-
-    fn test_sort_list_arrays<T>(
-        data: Vec<Option<Vec<Option<T::Native>>>>,
-        options: Option<SortOptions>,
-        limit: Option<usize>,
-        expected_data: Vec<Option<Vec<Option<T::Native>>>>,
-        fixed_length: Option<i32>,
-    ) where
-        T: ArrowPrimitiveType,
-        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
-    {
-        // for FixedSizedList
-        if let Some(length) = fixed_length {
-            let input = Arc::new(FixedSizeListArray::from_iter_primitive::<T, _, _>(
-                data.clone(),
-                length,
-            ));
-            let sorted = match limit {
-                Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
-                _ => sort(&(input as ArrayRef), options).unwrap(),
-            };
-            let expected = Arc::new(FixedSizeListArray::from_iter_primitive::<T, _, _>(
-                expected_data.clone(),
-                length,
-            )) as ArrayRef;
-
-            assert_eq!(&sorted, &expected);
-        }
-
-        // for List
-        let input = Arc::new(ListArray::from_iter_primitive::<T, _, _>(data.clone()));
-        let sorted = match limit {
-            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
-            _ => sort(&(input as ArrayRef), options).unwrap(),
-        };
-        let expected = Arc::new(ListArray::from_iter_primitive::<T, _, _>(
-            expected_data.clone(),
-        )) as ArrayRef;
-
-        assert_eq!(&sorted, &expected);
-
-        // for ListView
-        let input = Arc::new(ListViewArray::from_iter_primitive::<T, _, _>(data.clone()));
-        let sorted = match limit {
-            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
-            _ => sort(&(input as ArrayRef), options).unwrap(),
-        };
-        let expected = Arc::new(ListViewArray::from_iter_primitive::<T, _, _>(
-            expected_data.clone(),
-        )) as ArrayRef;
-        assert_eq!(&sorted, &expected);
-
-        // for LargeList
-        let input = Arc::new(LargeListArray::from_iter_primitive::<T, _, _>(data.clone()));
-        let sorted = match limit {
-            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
-            _ => sort(&(input as ArrayRef), options).unwrap(),
-        };
-        let expected = Arc::new(LargeListArray::from_iter_primitive::<T, _, _>(
-            expected_data.clone(),
-        )) as ArrayRef;
-        assert_eq!(&sorted, &expected);
-
-        // for LargeListView
-        let input = Arc::new(LargeListViewArray::from_iter_primitive::<T, _, _>(data));
-        let sorted = match limit {
-            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
-            _ => sort(&(input as ArrayRef), options).unwrap(),
-        };
-        let expected = Arc::new(LargeListViewArray::from_iter_primitive::<T, _, _>(
-            expected_data,
-        )) as ArrayRef;
-        assert_eq!(&sorted, &expected);
     }
 
     fn test_lex_sort_arrays(
@@ -1644,90 +1469,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sort_boolean() {
-        // boolean
-        test_sort_to_indices_boolean_arrays(
-            vec![None, Some(false), Some(true), Some(true), Some(false), None],
-            None,
-            None,
-            vec![0, 5, 1, 4, 2, 3],
-        );
-
-        // boolean, descending
-        test_sort_to_indices_boolean_arrays(
-            vec![None, Some(false), Some(true), Some(true), Some(false), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 3, 1, 4, 0, 5],
-        );
-
-        // boolean, descending, nulls first
-        test_sort_to_indices_boolean_arrays(
-            vec![None, Some(false), Some(true), Some(true), Some(false), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 5, 2, 3, 1, 4],
-        );
-
-        // boolean, descending, nulls first, limit
-        test_sort_to_indices_boolean_arrays(
-            vec![None, Some(false), Some(true), Some(true), Some(false), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![0, 5, 2],
-        );
-
-        // valid values less than limit with extra nulls
-        test_sort_to_indices_boolean_arrays(
-            vec![Some(true), None, None, Some(false)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![3, 0, 1],
-        );
-
-        test_sort_to_indices_boolean_arrays(
-            vec![Some(true), None, None, Some(false)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![1, 2, 3],
-        );
-
-        // more nulls than limit
-        test_sort_to_indices_boolean_arrays(
-            vec![Some(true), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(2),
-            vec![1, 2],
-        );
-
-        test_sort_to_indices_boolean_arrays(
-            vec![Some(true), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(2),
-            vec![0, 1],
-        );
+    #[rstest]
+    #[case::default(
+        vec![None, Some(false), Some(true), Some(true), Some(false), None],
+        None, None,
+        vec![0, 5, 1, 4, 2, 3]
+    )]
+    #[case::descending_nulls_last(
+        vec![None, Some(false), Some(true), Some(true), Some(false), None],
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![2, 3, 1, 4, 0, 5]
+    )]
+    #[case::descending_nulls_first(
+        vec![None, Some(false), Some(true), Some(true), Some(false), None],
+        Some(SortOptions { descending: true, nulls_first: true }), None,
+        vec![0, 5, 2, 3, 1, 4]
+    )]
+    #[case::descending_nulls_first_limit(
+        vec![None, Some(false), Some(true), Some(true), Some(false), None],
+        Some(SortOptions { descending: true, nulls_first: true }), Some(3),
+        vec![0, 5, 2]
+    )]
+    #[case::valid_count_below_limit_nulls_last(
+        vec![Some(true), None, None, Some(false)],
+        Some(SortOptions { descending: false, nulls_first: false }), Some(3),
+        vec![3, 0, 1]
+    )]
+    #[case::valid_count_below_limit_nulls_first(
+        vec![Some(true), None, None, Some(false)],
+        Some(SortOptions { descending: false, nulls_first: true }), Some(3),
+        vec![1, 2, 3]
+    )]
+    #[case::null_count_above_limit_nulls_first(
+        vec![Some(true), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: true }), Some(2),
+        vec![1, 2]
+    )]
+    #[case::null_count_above_limit_nulls_last(
+        vec![Some(true), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: false }), Some(2),
+        vec![0, 1]
+    )]
+    fn test_sort_boolean(
+        #[case] data: Vec<Option<bool>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<u32>,
+    ) {
+        let array = BooleanArray::from(data);
+        let expected = UInt32Array::from(expected_data);
+        let actual = sort_to_indices(&array, options, limit).unwrap();
+        assert_eq!(actual, expected);
     }
 
     /// Test sort boolean on each permutation of with/without limit and GenericListArray/FixedSizeListArray
@@ -2795,390 +2587,345 @@ mod tests {
         assert_eq!(expected, actual)
     }
 
-    #[test]
-    fn test_sort_string_dicts() {
-        test_sort_string_dict_arrays::<Int8Type>(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            None,
-            None,
-            vec![
-                None,
-                None,
-                Some("-ad"),
-                Some("bad"),
-                Some("glad"),
-                Some("sad"),
-            ],
-        );
+    #[rstest]
+    #[case::default(
+        Int8Type {}, vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        None, None,
+        vec![None, None, Some("-ad"), Some("bad"), Some("glad"), Some("sad")]
+    )]
+    #[case::descending_nulls_last(
+        Int16Type {}, vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![Some("sad"), Some("glad"), Some("bad"), Some("-ad"), None, None]
+    )]
+    #[case::ascending_nulls_first(
+        Int32Type {}, vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        Some(SortOptions { descending: false, nulls_first: true }), None,
+        vec![None, None, Some("-ad"), Some("bad"), Some("glad"), Some("sad")]
+    )]
+    #[case::descending_nulls_first(
+        Int16Type {}, vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: true }), None,
+        vec![None, None, Some("sad"), Some("glad"), Some("bad"), Some("-ad")]
+    )]
+    #[case::descending_nulls_first_limit(
+        Int16Type {}, vec![None, Some("bad"), Some("sad"), None, Some("glad"), Some("-ad")],
+        Some(SortOptions { descending: true, nulls_first: true }), Some(3),
+        vec![None, None, Some("sad")]
+    )]
+    #[case::valid_count_below_limit_nulls_last(
+        Int16Type {}, vec![Some("def"), None, None, Some("abc")],
+        Some(SortOptions { descending: false, nulls_first: false }), Some(3),
+        vec![Some("abc"), Some("def"), None]
+    )]
+    #[case::valid_count_below_limit_nulls_first(
+        Int16Type {}, vec![Some("def"), None, None, Some("abc")],
+        Some(SortOptions { descending: false, nulls_first: true }), Some(3),
+        vec![None, None, Some("abc")]
+    )]
+    #[case::null_count_above_limit_nulls_first(
+        Int16Type {}, vec![Some("def"), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: true }), Some(2),
+        vec![None, None]
+    )]
+    #[case::null_count_above_limit_nulls_last(
+        Int16Type {}, vec![Some("def"), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: false }), Some(2),
+        vec![Some("def"), None]
+    )]
+    fn test_sort_string_dicts<T: ArrowDictionaryKeyType>(
+        #[case] key_type: T,
+        #[case] data: Vec<Option<&str>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<&str>>,
+    ) {
+        let _ = key_type;
+        let array = data.into_iter().collect::<DictionaryArray<T>>();
+        let array_values = array.values().clone();
+        let dict = array_values
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("Unable to get dictionary values");
 
-        test_sort_string_dict_arrays::<Int16Type>(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some("sad"),
-                Some("glad"),
-                Some("bad"),
-                Some("-ad"),
-                None,
-                None,
-            ],
-        );
+        let sorted = match limit {
+            Some(_) => sort_limit(&array, options, limit).unwrap(),
+            _ => sort(&array, options).unwrap(),
+        };
+        let sorted = sorted
+            .as_any()
+            .downcast_ref::<DictionaryArray<T>>()
+            .unwrap();
+        let sorted_values = sorted.values();
+        let sorted_dict = sorted_values
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("Unable to get dictionary values");
+        let sorted_keys = sorted.keys();
 
-        test_sort_string_dict_arrays::<Int32Type>(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![
-                None,
-                None,
-                Some("-ad"),
-                Some("bad"),
-                Some("glad"),
-                Some("sad"),
-            ],
-        );
+        assert_eq!(sorted_dict, dict);
 
-        test_sort_string_dict_arrays::<Int16Type>(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![
-                None,
-                None,
-                Some("sad"),
-                Some("glad"),
-                Some("bad"),
-                Some("-ad"),
-            ],
-        );
+        let sorted_strings = StringArray::from_iter((0..sorted.len()).map(|i| {
+            if sorted.is_valid(i) {
+                Some(sorted_dict.value(sorted_keys.value(i).as_usize()))
+            } else {
+                None
+            }
+        }));
+        let expected = StringArray::from(expected_data);
 
-        test_sort_string_dict_arrays::<Int16Type>(
-            vec![
-                None,
-                Some("bad"),
-                Some("sad"),
-                None,
-                Some("glad"),
-                Some("-ad"),
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some("sad")],
-        );
-
-        // valid values less than limit with extra nulls
-        test_sort_string_dict_arrays::<Int16Type>(
-            vec![Some("def"), None, None, Some("abc")],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![Some("abc"), Some("def"), None],
-        );
-
-        test_sort_string_dict_arrays::<Int16Type>(
-            vec![Some("def"), None, None, Some("abc")],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some("abc")],
-        );
-
-        // more nulls than limit
-        test_sort_string_dict_arrays::<Int16Type>(
-            vec![Some("def"), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(2),
-            vec![None, None],
-        );
-
-        test_sort_string_dict_arrays::<Int16Type>(
-            vec![Some("def"), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(2),
-            vec![Some("def"), None],
-        );
+        assert_eq!(sorted_strings, expected)
     }
 
-    #[test]
+    #[rstest]
+    #[case::int8_fixed_width(
+        Int8Type {},
+        vec![Some(vec![Some(1)]), Some(vec![Some(4)]), Some(vec![Some(2)]), Some(vec![Some(3)])],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![Some(vec![Some(1)]), Some(vec![Some(2)]), Some(vec![Some(3)]), Some(vec![Some(4)])],
+        Some(1)
+    )]
+    #[case::float16_variable_width(
+        Float16Type {},
+        vec![
+            Some(vec![Some(f16::from_f32(1.0)), Some(f16::from_f32(0.0))]),
+            Some(vec![
+                Some(f16::from_f32(4.0)),
+                Some(f16::from_f32(3.0)),
+                Some(f16::from_f32(2.0)),
+                Some(f16::from_f32(1.0)),
+            ]),
+            Some(vec![Some(f16::from_f32(2.0)), Some(f16::from_f32(3.0)), Some(f16::from_f32(4.0))]),
+            Some(vec![
+                Some(f16::from_f32(3.0)),
+                Some(f16::from_f32(3.0)),
+                Some(f16::from_f32(3.0)),
+                Some(f16::from_f32(3.0)),
+            ]),
+            Some(vec![Some(f16::from_f32(1.0)), Some(f16::from_f32(1.0))]),
+        ],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![
+            Some(vec![Some(f16::from_f32(1.0)), Some(f16::from_f32(0.0))]),
+            Some(vec![Some(f16::from_f32(1.0)), Some(f16::from_f32(1.0))]),
+            Some(vec![Some(f16::from_f32(2.0)), Some(f16::from_f32(3.0)), Some(f16::from_f32(4.0))]),
+            Some(vec![
+                Some(f16::from_f32(3.0)),
+                Some(f16::from_f32(3.0)),
+                Some(f16::from_f32(3.0)),
+                Some(f16::from_f32(3.0)),
+            ]),
+            Some(vec![
+                Some(f16::from_f32(4.0)),
+                Some(f16::from_f32(3.0)),
+                Some(f16::from_f32(2.0)),
+                Some(f16::from_f32(1.0)),
+            ]),
+        ],
+        None
+    )]
+    #[case::float32_variable_width(
+        Float32Type {},
+        vec![
+            Some(vec![Some(1.0), Some(0.0)]),
+            Some(vec![Some(4.0), Some(3.0), Some(2.0), Some(1.0)]),
+            Some(vec![Some(2.0), Some(3.0), Some(4.0)]),
+            Some(vec![Some(3.0), Some(3.0), Some(3.0), Some(3.0)]),
+            Some(vec![Some(1.0), Some(1.0)]),
+        ],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![
+            Some(vec![Some(1.0), Some(0.0)]),
+            Some(vec![Some(1.0), Some(1.0)]),
+            Some(vec![Some(2.0), Some(3.0), Some(4.0)]),
+            Some(vec![Some(3.0), Some(3.0), Some(3.0), Some(3.0)]),
+            Some(vec![Some(4.0), Some(3.0), Some(2.0), Some(1.0)]),
+        ],
+        None
+    )]
+    #[case::float64_variable_width(
+        Float64Type {},
+        vec![
+            Some(vec![Some(1.0), Some(0.0)]),
+            Some(vec![Some(4.0), Some(3.0), Some(2.0), Some(1.0)]),
+            Some(vec![Some(2.0), Some(3.0), Some(4.0)]),
+            Some(vec![Some(3.0), Some(3.0), Some(3.0), Some(3.0)]),
+            Some(vec![Some(1.0), Some(1.0)]),
+        ],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![
+            Some(vec![Some(1.0), Some(0.0)]),
+            Some(vec![Some(1.0), Some(1.0)]),
+            Some(vec![Some(2.0), Some(3.0), Some(4.0)]),
+            Some(vec![Some(3.0), Some(3.0), Some(3.0), Some(3.0)]),
+            Some(vec![Some(4.0), Some(3.0), Some(2.0), Some(1.0)]),
+        ],
+        None
+    )]
+    #[case::int32_variable_width(
+        Int32Type {},
+        vec![
+            Some(vec![Some(1), Some(0)]),
+            Some(vec![Some(4), Some(3), Some(2), Some(1)]),
+            Some(vec![Some(2), Some(3), Some(4)]),
+            Some(vec![Some(3), Some(3), Some(3), Some(3)]),
+            Some(vec![Some(1), Some(1)]),
+        ],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![
+            Some(vec![Some(1), Some(0)]),
+            Some(vec![Some(1), Some(1)]),
+            Some(vec![Some(2), Some(3), Some(4)]),
+            Some(vec![Some(3), Some(3), Some(3), Some(3)]),
+            Some(vec![Some(4), Some(3), Some(2), Some(1)]),
+        ],
+        None
+    )]
+    #[case::int32_fixed_width_with_nulls(
+        Int32Type {},
+        vec![
+            None,
+            Some(vec![Some(4), None, Some(2)]),
+            Some(vec![Some(2), Some(3), Some(4)]),
+            None,
+            Some(vec![Some(3), Some(3), None]),
+        ],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        None,
+        vec![
+            Some(vec![Some(2), Some(3), Some(4)]),
+            Some(vec![Some(3), Some(3), None]),
+            Some(vec![Some(4), None, Some(2)]),
+            None,
+            None,
+        ],
+        Some(3)
+    )]
+    #[case::int32_variable_width_limit(
+        Int32Type {},
+        vec![
+            Some(vec![Some(1), Some(0)]),
+            Some(vec![Some(4), Some(3), Some(2), Some(1)]),
+            Some(vec![Some(2), Some(3), Some(4)]),
+            Some(vec![Some(3), Some(3), Some(3), Some(3)]),
+            Some(vec![Some(1), Some(1)]),
+        ],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        Some(2),
+        vec![Some(vec![Some(1), Some(0)]), Some(vec![Some(1), Some(1)])],
+        None
+    )]
+    #[case::valid_values_below_limit_nulls_last(
+        Int32Type {},
+        vec![Some(vec![Some(1)]), None, None, Some(vec![Some(2)])],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        Some(3),
+        vec![Some(vec![Some(1)]), Some(vec![Some(2)]), None],
+        None
+    )]
+    #[case::valid_values_below_limit_nulls_first(
+        Int32Type {},
+        vec![Some(vec![Some(1)]), None, None, Some(vec![Some(2)])],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(3),
+        vec![None, None, Some(vec![Some(1)])],
+        None
+    )]
+    #[case::nulls_exceed_limit_nulls_first(
+        Int32Type {},
+        vec![Some(vec![Some(1)]), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(2),
+        vec![None, None],
+        None
+    )]
+    #[case::nulls_exceed_limit_nulls_last(
+        Int32Type {},
+        vec![Some(vec![Some(1)]), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        Some(2),
+        vec![Some(vec![Some(1)]), None],
+        None
+    )]
     #[cfg_attr(miri, ignore)] // Unsupported inline assembly
-    fn test_sort_list() {
-        test_sort_list_arrays::<Int8Type>(
-            vec![
-                Some(vec![Some(1)]),
-                Some(vec![Some(4)]),
-                Some(vec![Some(2)]),
-                Some(vec![Some(3)]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![Some(1)]),
-                Some(vec![Some(2)]),
-                Some(vec![Some(3)]),
-                Some(vec![Some(4)]),
-            ],
-            Some(1),
-        );
+    fn test_sort_list<T: ArrowPrimitiveType>(
+        #[case] data_type: T,
+        #[case] data: Vec<Option<Vec<Option<T::Native>>>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<Vec<Option<T::Native>>>>,
+        #[case] fixed_length: Option<i32>,
+    ) where
+        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+    {
+        let _ = data_type;
+        // for FixedSizedList
+        if let Some(length) = fixed_length {
+            let input = Arc::new(FixedSizeListArray::from_iter_primitive::<T, _, _>(
+                data.clone(),
+                length,
+            ));
+            let sorted = match limit {
+                Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
+                _ => sort(&(input as ArrayRef), options).unwrap(),
+            };
+            let expected = Arc::new(FixedSizeListArray::from_iter_primitive::<T, _, _>(
+                expected_data.clone(),
+                length,
+            )) as ArrayRef;
 
-        test_sort_list_arrays::<Float16Type>(
-            vec![
-                Some(vec![Some(f16::from_f32(1.0)), Some(f16::from_f32(0.0))]),
-                Some(vec![
-                    Some(f16::from_f32(4.0)),
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(2.0)),
-                    Some(f16::from_f32(1.0)),
-                ]),
-                Some(vec![
-                    Some(f16::from_f32(2.0)),
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(4.0)),
-                ]),
-                Some(vec![
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(3.0)),
-                ]),
-                Some(vec![Some(f16::from_f32(1.0)), Some(f16::from_f32(1.0))]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![Some(f16::from_f32(1.0)), Some(f16::from_f32(0.0))]),
-                Some(vec![Some(f16::from_f32(1.0)), Some(f16::from_f32(1.0))]),
-                Some(vec![
-                    Some(f16::from_f32(2.0)),
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(4.0)),
-                ]),
-                Some(vec![
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(3.0)),
-                ]),
-                Some(vec![
-                    Some(f16::from_f32(4.0)),
-                    Some(f16::from_f32(3.0)),
-                    Some(f16::from_f32(2.0)),
-                    Some(f16::from_f32(1.0)),
-                ]),
-            ],
-            None,
-        );
+            assert_eq!(&sorted, &expected);
+        }
 
-        test_sort_list_arrays::<Float32Type>(
-            vec![
-                Some(vec![Some(1.0), Some(0.0)]),
-                Some(vec![Some(4.0), Some(3.0), Some(2.0), Some(1.0)]),
-                Some(vec![Some(2.0), Some(3.0), Some(4.0)]),
-                Some(vec![Some(3.0), Some(3.0), Some(3.0), Some(3.0)]),
-                Some(vec![Some(1.0), Some(1.0)]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![Some(1.0), Some(0.0)]),
-                Some(vec![Some(1.0), Some(1.0)]),
-                Some(vec![Some(2.0), Some(3.0), Some(4.0)]),
-                Some(vec![Some(3.0), Some(3.0), Some(3.0), Some(3.0)]),
-                Some(vec![Some(4.0), Some(3.0), Some(2.0), Some(1.0)]),
-            ],
-            None,
-        );
+        // for List
+        let input = Arc::new(ListArray::from_iter_primitive::<T, _, _>(data.clone()));
+        let sorted = match limit {
+            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
+            _ => sort(&(input as ArrayRef), options).unwrap(),
+        };
+        let expected = Arc::new(ListArray::from_iter_primitive::<T, _, _>(
+            expected_data.clone(),
+        )) as ArrayRef;
 
-        test_sort_list_arrays::<Float64Type>(
-            vec![
-                Some(vec![Some(1.0), Some(0.0)]),
-                Some(vec![Some(4.0), Some(3.0), Some(2.0), Some(1.0)]),
-                Some(vec![Some(2.0), Some(3.0), Some(4.0)]),
-                Some(vec![Some(3.0), Some(3.0), Some(3.0), Some(3.0)]),
-                Some(vec![Some(1.0), Some(1.0)]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![Some(1.0), Some(0.0)]),
-                Some(vec![Some(1.0), Some(1.0)]),
-                Some(vec![Some(2.0), Some(3.0), Some(4.0)]),
-                Some(vec![Some(3.0), Some(3.0), Some(3.0), Some(3.0)]),
-                Some(vec![Some(4.0), Some(3.0), Some(2.0), Some(1.0)]),
-            ],
-            None,
-        );
+        assert_eq!(&sorted, &expected);
 
-        test_sort_list_arrays::<Int32Type>(
-            vec![
-                Some(vec![Some(1), Some(0)]),
-                Some(vec![Some(4), Some(3), Some(2), Some(1)]),
-                Some(vec![Some(2), Some(3), Some(4)]),
-                Some(vec![Some(3), Some(3), Some(3), Some(3)]),
-                Some(vec![Some(1), Some(1)]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![Some(1), Some(0)]),
-                Some(vec![Some(1), Some(1)]),
-                Some(vec![Some(2), Some(3), Some(4)]),
-                Some(vec![Some(3), Some(3), Some(3), Some(3)]),
-                Some(vec![Some(4), Some(3), Some(2), Some(1)]),
-            ],
-            None,
-        );
+        // for ListView
+        let input = Arc::new(ListViewArray::from_iter_primitive::<T, _, _>(data.clone()));
+        let sorted = match limit {
+            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
+            _ => sort(&(input as ArrayRef), options).unwrap(),
+        };
+        let expected = Arc::new(ListViewArray::from_iter_primitive::<T, _, _>(
+            expected_data.clone(),
+        )) as ArrayRef;
+        assert_eq!(&sorted, &expected);
 
-        test_sort_list_arrays::<Int32Type>(
-            vec![
-                None,
-                Some(vec![Some(4), None, Some(2)]),
-                Some(vec![Some(2), Some(3), Some(4)]),
-                None,
-                Some(vec![Some(3), Some(3), None]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![
-                Some(vec![Some(2), Some(3), Some(4)]),
-                Some(vec![Some(3), Some(3), None]),
-                Some(vec![Some(4), None, Some(2)]),
-                None,
-                None,
-            ],
-            Some(3),
-        );
+        // for LargeList
+        let input = Arc::new(LargeListArray::from_iter_primitive::<T, _, _>(data.clone()));
+        let sorted = match limit {
+            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
+            _ => sort(&(input as ArrayRef), options).unwrap(),
+        };
+        let expected = Arc::new(LargeListArray::from_iter_primitive::<T, _, _>(
+            expected_data.clone(),
+        )) as ArrayRef;
+        assert_eq!(&sorted, &expected);
 
-        test_sort_list_arrays::<Int32Type>(
-            vec![
-                Some(vec![Some(1), Some(0)]),
-                Some(vec![Some(4), Some(3), Some(2), Some(1)]),
-                Some(vec![Some(2), Some(3), Some(4)]),
-                Some(vec![Some(3), Some(3), Some(3), Some(3)]),
-                Some(vec![Some(1), Some(1)]),
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(2),
-            vec![Some(vec![Some(1), Some(0)]), Some(vec![Some(1), Some(1)])],
-            None,
-        );
-
-        // valid values less than limit with extra nulls
-        test_sort_list_arrays::<Int32Type>(
-            vec![Some(vec![Some(1)]), None, None, Some(vec![Some(2)])],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![Some(vec![Some(1)]), Some(vec![Some(2)]), None],
-            None,
-        );
-
-        test_sort_list_arrays::<Int32Type>(
-            vec![Some(vec![Some(1)]), None, None, Some(vec![Some(2)])],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some(vec![Some(1)])],
-            None,
-        );
-
-        // more nulls than limit
-        test_sort_list_arrays::<Int32Type>(
-            vec![Some(vec![Some(1)]), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(2),
-            vec![None, None],
-            None,
-        );
-
-        test_sort_list_arrays::<Int32Type>(
-            vec![Some(vec![Some(1)]), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(2),
-            vec![Some(vec![Some(1)]), None],
-            None,
-        );
+        // for LargeListView
+        let input = Arc::new(LargeListViewArray::from_iter_primitive::<T, _, _>(data));
+        let sorted = match limit {
+            Some(_) => sort_limit(&(input as ArrayRef), options, limit).unwrap(),
+            _ => sort(&(input as ArrayRef), options).unwrap(),
+        };
+        let expected = Arc::new(LargeListViewArray::from_iter_primitive::<T, _, _>(
+            expected_data,
+        )) as ArrayRef;
+        assert_eq!(&sorted, &expected);
     }
 
     #[rstest]
@@ -3816,272 +3563,149 @@ mod tests {
         assert_eq!(&d[0..last], &before[0..last]);
     }
 
-    #[test]
-    fn test_sort_int8_dicts() {
-        let keys = Int8Array::from(vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)]);
-        let values = Int8Array::from(vec![1, 3, 5]);
-        test_sort_primitive_dict_arrays::<Int8Type, Int8Type>(
-            keys,
-            values,
-            None,
-            None,
-            vec![None, None, Some(1), Some(3), Some(5), Some(5)],
-        );
+    #[rstest]
+    #[case::int8_default(
+        vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)],
+        Int8Array::from(vec![1, 3, 5]),
+        None, None,
+        vec![None, None, Some(1), Some(3), Some(5), Some(5)]
+    )]
+    #[case::int8_descending_nulls_last(
+        vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)],
+        Int8Array::from(vec![1, 3, 5]),
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![Some(5), Some(5), Some(3), Some(1), None, None]
+    )]
+    #[case::int8_ascending_nulls_last(
+        vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)],
+        Int8Array::from(vec![1, 3, 5]),
+        Some(SortOptions { descending: false, nulls_first: false }), None,
+        vec![Some(1), Some(3), Some(5), Some(5), None, None]
+    )]
+    #[case::int8_descending_nulls_first_limit(
+        vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)],
+        Int8Array::from(vec![1, 3, 5]),
+        Some(SortOptions { descending: true, nulls_first: true }), Some(3),
+        vec![None, None, Some(5)]
+    )]
+    #[case::int8_null_values_default(
+        vec![Some(1_i8), None, Some(3), None, Some(2), Some(3), Some(0)],
+        Int8Array::from(vec![Some(1), Some(3), None, Some(5)]),
+        None, None,
+        vec![None, None, None, Some(1), Some(3), Some(5), Some(5)]
+    )]
+    #[case::int8_null_values_ascending_nulls_last(
+        vec![Some(1_i8), None, Some(3), None, Some(2), Some(3), Some(0)],
+        Int8Array::from(vec![Some(1), Some(3), None, Some(5)]),
+        Some(SortOptions { descending: false, nulls_first: false }), None,
+        vec![Some(1), Some(3), Some(5), Some(5), None, None, None]
+    )]
+    #[case::int8_null_values_descending_nulls_last(
+        vec![Some(1_i8), None, Some(3), None, Some(2), Some(3), Some(0)],
+        Int8Array::from(vec![Some(1), Some(3), None, Some(5)]),
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![Some(5), Some(5), Some(3), Some(1), None, None, None]
+    )]
+    #[case::int8_null_values_descending_nulls_first(
+        vec![Some(1_i8), None, Some(3), None, Some(2), Some(3), Some(0)],
+        Int8Array::from(vec![Some(1), Some(3), None, Some(5)]),
+        Some(SortOptions { descending: true, nulls_first: true }), None,
+        vec![None, None, None, Some(5), Some(5), Some(3), Some(1)]
+    )]
+    #[case::float32_default(
+        vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)],
+        Float32Array::from(vec![1.2, 3.0, 5.1]),
+        None, None,
+        vec![None, None, Some(1.2), Some(3.0), Some(5.1), Some(5.1)]
+    )]
+    #[case::float32_descending_nulls_last(
+        vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)],
+        Float32Array::from(vec![1.2, 3.0, 5.1]),
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![Some(5.1), Some(5.1), Some(3.0), Some(1.2), None, None]
+    )]
+    #[case::float32_ascending_nulls_last(
+        vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)],
+        Float32Array::from(vec![1.2, 3.0, 5.1]),
+        Some(SortOptions { descending: false, nulls_first: false }), None,
+        vec![Some(1.2), Some(3.0), Some(5.1), Some(5.1), None, None]
+    )]
+    #[case::float32_descending_nulls_first_limit(
+        vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)],
+        Float32Array::from(vec![1.2, 3.0, 5.1]),
+        Some(SortOptions { descending: true, nulls_first: true }), Some(3),
+        vec![None, None, Some(5.1)]
+    )]
+    #[case::float32_null_values_default(
+        vec![Some(1_i8), None, Some(3), None, Some(2), Some(3), Some(0)],
+        Float32Array::from(vec![Some(1.2), Some(3.0), None, Some(5.1)]),
+        None, None,
+        vec![None, None, None, Some(1.2), Some(3.0), Some(5.1), Some(5.1)]
+    )]
+    #[case::float32_null_values_ascending_nulls_last(
+        vec![Some(1_i8), None, Some(3), None, Some(2), Some(3), Some(0)],
+        Float32Array::from(vec![Some(1.2), Some(3.0), None, Some(5.1)]),
+        Some(SortOptions { descending: false, nulls_first: false }), None,
+        vec![Some(1.2), Some(3.0), Some(5.1), Some(5.1), None, None, None]
+    )]
+    #[case::float32_null_values_descending_nulls_last(
+        vec![Some(1_i8), None, Some(3), None, Some(2), Some(3), Some(0)],
+        Float32Array::from(vec![Some(1.2), Some(3.0), None, Some(5.1)]),
+        Some(SortOptions { descending: true, nulls_first: false }), None,
+        vec![Some(5.1), Some(5.1), Some(3.0), Some(1.2), None, None, None]
+    )]
+    #[case::float32_null_values_descending_nulls_first(
+        vec![Some(1_i8), None, Some(3), None, Some(2), Some(3), Some(0)],
+        Float32Array::from(vec![Some(1.2), Some(3.0), None, Some(5.1)]),
+        Some(SortOptions { descending: true, nulls_first: true }), None,
+        vec![None, None, None, Some(5.1), Some(5.1), Some(3.0), Some(1.2)]
+    )]
+    fn test_sort_primitive_dicts<T: ArrowPrimitiveType>(
+        #[case] keys: Vec<Option<i8>>,
+        #[case] values: PrimitiveArray<T>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<T::Native>>,
+    ) where
+        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+    {
+        let keys = Int8Array::from(keys);
+        let array = DictionaryArray::<Int8Type>::new(keys, Arc::new(values));
+        let array_values = array.values().clone();
+        let dict = array_values.as_primitive::<T>();
 
-        let keys = Int8Array::from(vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)]);
-        let values = Int8Array::from(vec![1, 3, 5]);
-        test_sort_primitive_dict_arrays::<Int8Type, Int8Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(5), Some(5), Some(3), Some(1), None, None],
-        );
+        let sorted = match limit {
+            Some(_) => sort_limit(&array, options, limit).unwrap(),
+            _ => sort(&array, options).unwrap(),
+        };
+        let sorted = sorted
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int8Type>>()
+            .unwrap();
+        let sorted_values = sorted.values();
+        let sorted_dict = sorted_values
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .expect("Unable to get dictionary values");
+        let sorted_keys = sorted.keys();
 
-        let keys = Int8Array::from(vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)]);
-        let values = Int8Array::from(vec![1, 3, 5]);
-        test_sort_primitive_dict_arrays::<Int8Type, Int8Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(1), Some(3), Some(5), Some(5), None, None],
-        );
+        assert_eq!(sorted_dict, dict);
 
-        let keys = Int8Array::from(vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)]);
-        let values = Int8Array::from(vec![1, 3, 5]);
-        test_sort_primitive_dict_arrays::<Int8Type, Int8Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some(5)],
+        let sorted_values: PrimitiveArray<T> = From::<Vec<Option<T::Native>>>::from(
+            (0..sorted.len())
+                .map(|i| {
+                    let key = sorted_keys.value(i).as_usize();
+                    if sorted.is_valid(i) && sorted_dict.is_valid(key) {
+                        Some(sorted_dict.value(key))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<Option<T::Native>>>(),
         );
+        let expected: PrimitiveArray<T> = From::<Vec<Option<T::Native>>>::from(expected_data);
 
-        // Values have `None`.
-        let keys = Int8Array::from(vec![
-            Some(1_i8),
-            None,
-            Some(3),
-            None,
-            Some(2),
-            Some(3),
-            Some(0),
-        ]);
-        let values = Int8Array::from(vec![Some(1), Some(3), None, Some(5)]);
-        test_sort_primitive_dict_arrays::<Int8Type, Int8Type>(
-            keys,
-            values,
-            None,
-            None,
-            vec![None, None, None, Some(1), Some(3), Some(5), Some(5)],
-        );
-
-        let keys = Int8Array::from(vec![
-            Some(1_i8),
-            None,
-            Some(3),
-            None,
-            Some(2),
-            Some(3),
-            Some(0),
-        ]);
-        let values = Int8Array::from(vec![Some(1), Some(3), None, Some(5)]);
-        test_sort_primitive_dict_arrays::<Int8Type, Int8Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(1), Some(3), Some(5), Some(5), None, None, None],
-        );
-
-        let keys = Int8Array::from(vec![
-            Some(1_i8),
-            None,
-            Some(3),
-            None,
-            Some(2),
-            Some(3),
-            Some(0),
-        ]);
-        let values = Int8Array::from(vec![Some(1), Some(3), None, Some(5)]);
-        test_sort_primitive_dict_arrays::<Int8Type, Int8Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(5), Some(5), Some(3), Some(1), None, None, None],
-        );
-
-        let keys = Int8Array::from(vec![
-            Some(1_i8),
-            None,
-            Some(3),
-            None,
-            Some(2),
-            Some(3),
-            Some(0),
-        ]);
-        let values = Int8Array::from(vec![Some(1), Some(3), None, Some(5)]);
-        test_sort_primitive_dict_arrays::<Int8Type, Int8Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, None, Some(5), Some(5), Some(3), Some(1)],
-        );
-    }
-
-    #[test]
-    fn test_sort_f32_dicts() {
-        let keys = Int8Array::from(vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)]);
-        let values = Float32Array::from(vec![1.2, 3.0, 5.1]);
-        test_sort_primitive_dict_arrays::<Int8Type, Float32Type>(
-            keys,
-            values,
-            None,
-            None,
-            vec![None, None, Some(1.2), Some(3.0), Some(5.1), Some(5.1)],
-        );
-
-        let keys = Int8Array::from(vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)]);
-        let values = Float32Array::from(vec![1.2, 3.0, 5.1]);
-        test_sort_primitive_dict_arrays::<Int8Type, Float32Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(5.1), Some(5.1), Some(3.0), Some(1.2), None, None],
-        );
-
-        let keys = Int8Array::from(vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)]);
-        let values = Float32Array::from(vec![1.2, 3.0, 5.1]);
-        test_sort_primitive_dict_arrays::<Int8Type, Float32Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(1.2), Some(3.0), Some(5.1), Some(5.1), None, None],
-        );
-
-        let keys = Int8Array::from(vec![Some(1_i8), None, Some(2), None, Some(2), Some(0)]);
-        let values = Float32Array::from(vec![1.2, 3.0, 5.1]);
-        test_sort_primitive_dict_arrays::<Int8Type, Float32Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some(5.1)],
-        );
-
-        // Values have `None`.
-        let keys = Int8Array::from(vec![
-            Some(1_i8),
-            None,
-            Some(3),
-            None,
-            Some(2),
-            Some(3),
-            Some(0),
-        ]);
-        let values = Float32Array::from(vec![Some(1.2), Some(3.0), None, Some(5.1)]);
-        test_sort_primitive_dict_arrays::<Int8Type, Float32Type>(
-            keys,
-            values,
-            None,
-            None,
-            vec![None, None, None, Some(1.2), Some(3.0), Some(5.1), Some(5.1)],
-        );
-
-        let keys = Int8Array::from(vec![
-            Some(1_i8),
-            None,
-            Some(3),
-            None,
-            Some(2),
-            Some(3),
-            Some(0),
-        ]);
-        let values = Float32Array::from(vec![Some(1.2), Some(3.0), None, Some(5.1)]);
-        test_sort_primitive_dict_arrays::<Int8Type, Float32Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(1.2), Some(3.0), Some(5.1), Some(5.1), None, None, None],
-        );
-
-        let keys = Int8Array::from(vec![
-            Some(1_i8),
-            None,
-            Some(3),
-            None,
-            Some(2),
-            Some(3),
-            Some(0),
-        ]);
-        let values = Float32Array::from(vec![Some(1.2), Some(3.0), None, Some(5.1)]);
-        test_sort_primitive_dict_arrays::<Int8Type, Float32Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(5.1), Some(5.1), Some(3.0), Some(1.2), None, None, None],
-        );
-
-        let keys = Int8Array::from(vec![
-            Some(1_i8),
-            None,
-            Some(3),
-            None,
-            Some(2),
-            Some(3),
-            Some(0),
-        ]);
-        let values = Float32Array::from(vec![Some(1.2), Some(3.0), None, Some(5.1)]);
-        test_sort_primitive_dict_arrays::<Int8Type, Float32Type>(
-            keys,
-            values,
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, None, Some(5.1), Some(5.1), Some(3.0), Some(1.2)],
-        );
+        assert_eq!(sorted_values, expected)
     }
 
     #[test]
