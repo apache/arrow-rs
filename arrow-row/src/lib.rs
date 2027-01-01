@@ -1272,8 +1272,7 @@ impl RowConverter {
         let offsets: Vec<usize> = offsets.iter().map(|&i| i.as_usize()).collect();
         // Try zero-copy, if it does not succeed, fall back to copying the values.
         let mut buffer: Vec<u8> = values.into_vec().unwrap_or_else(|values| values.to_vec());
-        // The values of a sliced array can extend past its last offset, but `push`
-        // appends to the end of the buffer
+        // The values of a sliced array can extend past its last offset
         buffer.truncate(offsets[offsets.len() - 1]);
         Rows {
             buffer,
