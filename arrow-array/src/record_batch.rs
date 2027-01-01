@@ -720,7 +720,7 @@ impl RecordBatch {
         // https://github.com/rust-lang/rust/issues/50133 is no longer an
         // issue
         let iter = value.into_iter().map(|(field_name, array)| {
-            let nullable = array.null_count() > 0;
+            let nullable = array.logical_null_count() > 0;
             (field_name, array, nullable)
         });
 
@@ -1727,10 +1727,20 @@ mod tests {
             format!("{}", maybe_batch.err().unwrap())
         );
     }
+
     #[test]
     fn test_logical_nulls_in_non_nullable_field() {
-        use crate::types::{Int8Type, Int32Type};
-        use crate::{ArrayRef, DictionaryArray, Int8Array, NullArray, RunArray};
+        use crate::builder::UnionBuilder;
+        use crate::types::{Float64Type, Int8Type};
+        use crate::{DictionaryArray, NullArray, RunArray};
+
+        // a row that selects a null child value, in a sparse and in a dense union
+        let mut sparse = UnionBuilder::new_sparse();
+        sparse.append::<Int32Type>("a", 1).unwrap();
+        sparse.append_null::<Float64Type>("b").unwrap();
+        let mut dense = UnionBuilder::new_dense();
+        dense.append::<Int32Type>("a", 1).unwrap();
+        dense.append_null::<Float64Type>("b").unwrap();
 
         let columns: Vec<ArrayRef> = vec![
             // valid keys pointing to a null dictionary value
@@ -1750,6 +1760,8 @@ mod tests {
                 .unwrap(),
             ),
             Arc::new(NullArray::new(2)),
+            Arc::new(sparse.build().unwrap()),
+            Arc::new(dense.build().unwrap()),
         ];
         for column in columns {
             let schema = Arc::new(Schema::new(vec![Field::new(
@@ -1767,21 +1779,59 @@ mod tests {
 
     #[test]
     fn test_no_logical_nulls_in_non_nullable_field() {
-        use crate::types::Int8Type;
-        use crate::{DictionaryArray, Int8Array};
+        use crate::builder::UnionBuilder;
+        use crate::types::{Float64Type, Int8Type};
+        use crate::{DictionaryArray, RunArray};
 
-        // the null dictionary value is not referenced by any key
+        // a sparse union stores a null in each child that a row does not select
+        let mut union = UnionBuilder::new_sparse();
+        union.append::<Int32Type>("a", 1).unwrap();
+        union.append::<Float64Type>("b", 2.0).unwrap();
+        let run = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![2, 4]),
+            &Int32Array::from(vec![None, Some(1)]),
+        )
+        .unwrap();
+        let columns: Vec<ArrayRef> = vec![
+            // the null dictionary value is not referenced by any key
+            Arc::new(
+                DictionaryArray::<Int8Type>::try_new(
+                    Int8Array::from(vec![1, 1]),
+                    Arc::new(Int32Array::from(vec![None, Some(7)])),
+                )
+                .unwrap(),
+            ),
+            // the slice starts after the null run
+            Arc::new(run.slice(2, 2)),
+            Arc::new(union.build().unwrap()),
+        ];
+        for column in columns {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                column.data_type().clone(),
+                false,
+            )]));
+            RecordBatch::try_new(schema, vec![column]).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_try_from_iter_logical_nulls_are_nullable() {
+        use crate::types::Int8Type;
+        use crate::{DictionaryArray, NullArray};
+
         let dict = DictionaryArray::<Int8Type>::try_new(
-            Int8Array::from(vec![1, 1]),
+            Int8Array::from(vec![0, 1]),
             Arc::new(Int32Array::from(vec![None, Some(7)])),
         )
         .unwrap();
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "a",
-            dict.data_type().clone(),
-            false,
-        )]));
-        RecordBatch::try_new(schema, vec![Arc::new(dict)]).unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("n", Arc::new(NullArray::new(2)) as ArrayRef),
+            ("d", Arc::new(dict) as ArrayRef),
+        ])
+        .unwrap();
+        assert!(batch.schema().field(0).is_nullable());
+        assert!(batch.schema().field(1).is_nullable());
     }
 
     #[test]

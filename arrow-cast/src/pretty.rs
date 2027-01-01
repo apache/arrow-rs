@@ -857,15 +857,18 @@ mod tests {
         builder.append_null::<Int32Type>("a").unwrap();
         let union = builder.build().unwrap();
 
-        let schema = Schema::new(vec![Field::new_union(
-            "Teamsters",
-            vec![0, 1],
-            vec![
-                Field::new("a", DataType::Int32, false),
-                Field::new("b", DataType::Float64, false),
-            ],
-            UnionMode::Dense,
-        )]);
+        let schema = Schema::new(vec![
+            Field::new_union(
+                "Teamsters",
+                vec![0, 1],
+                vec![
+                    Field::new("a", DataType::Int32, false),
+                    Field::new("b", DataType::Float64, false),
+                ],
+                UnionMode::Dense,
+            )
+            .with_nullable(true),
+        ]);
 
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(union)]).unwrap();
         let table = pretty_format_batches(&[batch]).unwrap().to_string();
@@ -891,15 +894,18 @@ mod tests {
         builder.append_null::<Int32Type>("a").unwrap();
         let union = builder.build().unwrap();
 
-        let schema = Schema::new(vec![Field::new_union(
-            "Teamsters",
-            vec![0, 1],
-            vec![
-                Field::new("a", DataType::Int32, false),
-                Field::new("b", DataType::Float64, false),
-            ],
-            UnionMode::Sparse,
-        )]);
+        let schema = Schema::new(vec![
+            Field::new_union(
+                "Teamsters",
+                vec![0, 1],
+                vec![
+                    Field::new("a", DataType::Int32, false),
+                    Field::new("b", DataType::Float64, false),
+                ],
+                UnionMode::Sparse,
+            )
+            .with_nullable(true),
+        ]);
 
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(union)]).unwrap();
         let table = pretty_format_batches(&[batch]).unwrap().to_string();
@@ -952,12 +958,15 @@ mod tests {
 
         let outer = UnionArray::try_new(union_fields, type_ids, None, children).unwrap();
 
-        let schema = Schema::new(vec![Field::new_union(
-            "Teamsters",
-            vec![0, 1],
-            vec![Field::new("a", DataType::Int32, true), inner_field],
-            UnionMode::Sparse,
-        )]);
+        let schema = Schema::new(vec![
+            Field::new_union(
+                "Teamsters",
+                vec![0, 1],
+                vec![Field::new("a", DataType::Int32, true), inner_field],
+                UnionMode::Sparse,
+            )
+            .with_nullable(true),
+        ]);
 
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(outer)]).unwrap();
         let table = pretty_format_batches(&[batch]).unwrap().to_string();

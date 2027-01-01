@@ -8984,7 +8984,7 @@ mod test {
         let uf_arr_items = UnionFields::try_new(
             vec![0, 1, 2],
             vec![
-                Field::new("null", DataType::Null, false),
+                Field::new("null", DataType::Null, true),
                 Field::new("string", DataType::Utf8, false),
                 Field::new("long", DataType::Int64, false),
             ],
@@ -9000,7 +9000,7 @@ mod test {
             vec![
                 Field::new("string", DataType::Utf8, false),
                 Field::new("double", DataType::Float64, false),
-                Field::new("null", DataType::Null, false),
+                Field::new("null", DataType::Null, true),
             ],
         )
         .unwrap();
@@ -9194,7 +9194,7 @@ mod test {
         let uf_kv_val = UnionFields::try_new(
             vec![0, 1, 2],
             vec![
-                Field::new("null", DataType::Null, false),
+                Field::new("null", DataType::Null, true),
                 Field::new("int", DataType::Int32, false),
                 Field::new("long", DataType::Int64, false),
             ],
@@ -10247,5 +10247,37 @@ mod test {
         let heartbeat = out.column(1).as_struct();
         assert_eq!(heartbeat.num_columns(), 0);
         assert_eq!(heartbeat.len(), 2);
+    }
+
+    #[test]
+    fn test_null_type_round_trip() {
+        let item = Arc::new(Field::new_list_field(DataType::Null, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Null, true),
+            Field::new("l", DataType::List(item.clone()), false),
+        ]));
+        let list = ListArray::new(
+            item,
+            OffsetBuffer::from_lengths([2, 1]),
+            Arc::new(NullArray::new(3)),
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(NullArray::new(2)), Arc::new(list)],
+        )
+        .unwrap();
+        let mut writer = AvroWriter::new(Vec::new(), schema.as_ref().clone()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let bytes = writer.into_inner();
+        // fails if `n` is written as the union `["null", "null"]`
+        apache_avro::Reader::new(&bytes[..]).unwrap();
+        let read = ReaderBuilder::new()
+            .build(Cursor::new(bytes))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(read, vec![batch]);
     }
 }
