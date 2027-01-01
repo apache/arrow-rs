@@ -104,5 +104,10 @@ harness = false
 name = "run_array"
 harness = false
 
+[[bench]]
+name = "ffi_stream"
+harness = false
+required-features = ["ffi"]
+
 [lints]
 workspace = true

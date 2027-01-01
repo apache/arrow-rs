@@ -12,6 +12,9 @@
 //! whose top-level type is `Struct` can be read as `RecordBatch` by [`RecordBatchStreamReader`];
 //! a stream of any type can be read as `ArrayRef` by [`ArrayStreamReader`].
 //!
+//! To export a stream, use [`FFI_ArrowArrayStream::new`] for a [`RecordBatchReader`] and
+//! [`FFI_ArrowArrayStream::from_array_reader`] for an [`ArrayReader`].
+//!
 //! ```ignore
 //! # use std::fs::File;
 //! # use std::sync::Arc;
@@ -44,10 +47,12 @@
 
 use arrow_schema::DataType;
 use std::ffi::CStr;
-use std::ptr::addr_of;
 use std::{
+    any::Any,
+    cell::OnceCell,
     ffi::CString,
     os::raw::{c_char, c_int, c_void},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
 };
 
@@ -114,14 +119,162 @@ unsafe extern "C" fn release_stream(stream: *mut FFI_ArrowArrayStream) {
     stream.get_last_error = None;
 
     let private_data = unsafe { Box::from_raw(stream.private_data.cast::<StreamPrivateData>()) };
-    drop(private_data);
+    // Unwinding out of an `extern "C"` function aborts the process, so a panic in the
+    // reader's destructor must stop here.
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(private_data))) {
+        drop(panic_message(payload));
+    }
 
     stream.release = None;
 }
 
+/// The reader behind an exported stream.
+enum StreamSource {
+    RecordBatches(Box<dyn RecordBatchReader + Send>),
+    Arrays {
+        reader: Box<dyn ArrayReader + Send>,
+        /// The reader's field, read only once: the consumer interprets every chunk using the
+        /// field it was given, but a reader may return a different one on each call.
+        field: OnceCell<FieldRef>,
+    },
+}
+
+impl StreamSource {
+    fn export_schema(&self) -> Result<FFI_ArrowSchema> {
+        match self {
+            Self::RecordBatches(reader) => FFI_ArrowSchema::try_from(reader.schema().as_ref()),
+            Self::Arrays { reader, field } => {
+                FFI_ArrowSchema::try_from(field.get_or_init(|| reader.field().clone()).as_ref())
+            }
+        }
+    }
+
+    fn next_array(&mut self) -> Option<Result<FFI_ArrowArray>> {
+        match self {
+            Self::RecordBatches(reader) => Some(
+                reader
+                    .next()?
+                    .map(|batch| FFI_ArrowArray::new(&StructArray::from(batch).to_data())),
+            ),
+            Self::Arrays { reader, field } => Some(reader.next()?.and_then(|array| {
+                validate_chunk(&array, field.get_or_init(|| reader.field().clone()))?;
+                Ok(FFI_ArrowArray::new(&array.to_data()))
+            })),
+        }
+    }
+}
+
+/// Checks that `array` can be exported as a chunk of a stream declared as `field`.
+///
+/// Consumers trust the declared type, so exporting any other array is unsound. `ArrayReader`
+/// is a safe trait, so its implementations cannot be relied on to get this right.
+fn validate_chunk(array: &dyn Array, field: &Field) -> Result<()> {
+    let (actual, expected) = (array.data_type(), field.data_type());
+    if !actual.equals_datatype(expected) || !same_union_order(actual, expected) {
+        return Err(ArrowError::InvalidArgumentError(format!(
+            "array type must match the stream's field '{}', expected {expected} but found {actual}",
+            field.name()
+        )));
+    }
+    if !field.is_nullable() && array.null_count() > 0 {
+        return Err(ArrowError::InvalidArgumentError(format!(
+            "stream field '{}' is declared as non-nullable but the array contains null values",
+            field.name()
+        )));
+    }
+    Ok(())
+}
+
+/// Returns whether all unions within two types, already known to satisfy
+/// [`DataType::equals_datatype`], list their children in the same order.
+///
+/// `equals_datatype` ignores that order, but the C Data Interface identifies children by
+/// position.
+fn same_union_order(a: &DataType, b: &DataType) -> bool {
+    match (a, b) {
+        (DataType::List(a), DataType::List(b))
+        | (DataType::LargeList(a), DataType::LargeList(b))
+        | (DataType::ListView(a), DataType::ListView(b))
+        | (DataType::LargeListView(a), DataType::LargeListView(b))
+        | (DataType::FixedSizeList(a, _), DataType::FixedSizeList(b, _))
+        | (DataType::Map(a, _), DataType::Map(b, _))
+        | (DataType::RunEndEncoded(_, a), DataType::RunEndEncoded(_, b)) => {
+            same_union_order(a.data_type(), b.data_type())
+        }
+        (DataType::Dictionary(_, a), DataType::Dictionary(_, b)) => same_union_order(a, b),
+        (DataType::Struct(a), DataType::Struct(b)) => a
+            .iter()
+            .zip(b)
+            .all(|(a, b)| same_union_order(a.data_type(), b.data_type())),
+        (DataType::Union(a, _), DataType::Union(b, _)) => {
+            a.iter().zip(b.iter()).all(|((a_id, a), (b_id, b))| {
+                a_id == b_id && same_union_order(a.data_type(), b.data_type())
+            })
+        }
+        _ => true,
+    }
+}
+
 struct StreamPrivateData {
-    batch_reader: Box<dyn RecordBatchReader + Send>,
+    source: StreamSource,
     last_error: Option<CString>,
+    /// Set once the reader has panicked. It may be left half-mutated, so it is not used again.
+    poisoned: bool,
+}
+
+impl StreamPrivateData {
+    /// Runs `f` on the source, turning errors and panics into an error code and recording the
+    /// message for `get_last_error`.
+    fn call<T>(
+        &mut self,
+        f: impl FnOnce(&mut StreamSource) -> Result<T>,
+    ) -> std::result::Result<T, c_int> {
+        let (code, message) = if self.poisoned {
+            let message = "stream cannot be used after its reader panicked".to_string();
+            (EIO, message)
+        } else {
+            let source = &mut self.source;
+            // Formatting and dropping an `ArrowError::ExternalError` runs the reader's code
+            // too, so both happen inside the closure.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                f(source).map_err(|err| (get_error_code(&err), err.to_string()))
+            }));
+            match result {
+                Ok(Ok(value)) => {
+                    self.last_error = None;
+                    return Ok(value);
+                }
+                Ok(Err(error)) => error,
+                Err(payload) => {
+                    self.poisoned = true;
+                    (EIO, panic_message(payload))
+                }
+            }
+        };
+        self.last_error = Some(to_c_string(&message));
+        Err(code)
+    }
+}
+
+/// Returns the message of a caught panic, consuming its payload without panicking again.
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    let payload = match payload.downcast::<String>() {
+        Ok(message) => return *message,
+        Err(payload) => payload,
+    };
+    match payload.downcast::<&'static str>() {
+        Ok(message) => (*message).to_string(),
+        Err(payload) => {
+            // Leaked because the destructor of an arbitrary payload may itself panic.
+            std::mem::forget(payload);
+            "reader panicked with a non-string payload".to_string()
+        }
+    }
+}
+
+/// Converts `message` to a C string, escaping any NUL bytes.
+fn to_c_string(message: &str) -> CString {
+    CString::new(message.replace('\0', "\\0")).expect("NUL bytes are escaped")
 }
 
 // The callback used to get array schema
@@ -162,10 +315,53 @@ impl Drop for FFI_ArrowArrayStream {
 
 impl FFI_ArrowArrayStream {
     /// Creates a new [`FFI_ArrowArrayStream`].
+    ///
+    /// To export arrays that are not record batches, see [`Self::from_array_reader`].
     pub fn new(batch_reader: Box<dyn RecordBatchReader + Send>) -> Self {
+        Self::from_source(StreamSource::RecordBatches(batch_reader))
+    }
+
+    /// Creates a new [`FFI_ArrowArrayStream`] that exports the arrays of `reader`.
+    ///
+    /// The stream's schema is the reader's [`field`](ArrayReader::field), which may be of any
+    /// data type. An array that does not match it, either in data type or by having nulls when
+    /// the field is not nullable, is reported to the consumer as an error.
+    ///
+    /// Read the stream with [`ArrayStreamReader`]. If the field is a [`DataType::Struct`],
+    /// [`RecordBatchStreamReader`] can read it too, but it discards the top-level nulls of
+    /// each struct array, which [`ArrayStreamReader`] keeps.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::ffi_stream::{ArrayStreamReader, FFI_ArrowArrayStream};
+    /// # use arrow_array::{ArrayIterator, ArrayRef, Int32Array};
+    /// # use arrow_schema::{DataType, Field};
+    /// let chunks: Vec<ArrayRef> = vec![
+    ///     Arc::new(Int32Array::from(vec![1, 2])),
+    ///     Arc::new(Int32Array::from(vec![3])),
+    /// ];
+    /// let field = Arc::new(Field::new("x", DataType::Int32, true));
+    /// let reader = ArrayIterator::new(chunks.clone().into_iter().map(Ok), field);
+    ///
+    /// let stream = FFI_ArrowArrayStream::from_array_reader(Box::new(reader));
+    ///
+    /// let imported = ArrayStreamReader::try_new(stream).unwrap();
+    /// assert_eq!(imported.collect::<Result<Vec<_>, _>>().unwrap(), chunks);
+    /// ```
+    pub fn from_array_reader(reader: Box<dyn ArrayReader + Send>) -> Self {
+        Self::from_source(StreamSource::Arrays {
+            reader,
+            field: OnceCell::new(),
+        })
+    }
+
+    fn from_source(source: StreamSource) -> Self {
         let private_data = Box::new(StreamPrivateData {
-            batch_reader,
+            source,
             last_error: None,
+            poisoned: false,
         });
 
         Self {
@@ -326,51 +522,33 @@ impl ExportedArrayStream {
     }
 
     pub fn get_schema(&mut self, out: *mut FFI_ArrowSchema) -> i32 {
-        let private_data = self.get_private_data();
-        let reader = &private_data.batch_reader;
-
-        let schema = FFI_ArrowSchema::try_from(reader.schema().as_ref());
-
-        match schema {
+        if self.stream.is_null() || out.is_null() {
+            return EINVAL;
+        }
+        match self.get_private_data().call(|s| s.export_schema()) {
             Ok(schema) => {
-                unsafe { std::ptr::copy(addr_of!(schema), out, 1) };
-                std::mem::forget(schema);
+                unsafe { std::ptr::write(out, schema) };
                 0
             }
-            Err(ref err) => {
-                private_data.last_error = Some(
-                    CString::new(err.to_string()).expect("Error string has a null byte in it."),
-                );
-                get_error_code(err)
-            }
+            Err(code) => code,
         }
     }
 
     pub fn get_next(&mut self, out: *mut FFI_ArrowArray) -> i32 {
-        let private_data = self.get_private_data();
-        let reader = &mut private_data.batch_reader;
-
-        match reader.next() {
-            None => {
-                // Marks ArrowArray released to indicate reaching the end of stream.
-                unsafe { std::ptr::write(out, FFI_ArrowArray::empty()) }
+        if self.stream.is_null() || out.is_null() {
+            return EINVAL;
+        }
+        match self.get_private_data().call(|s| s.next_array().transpose()) {
+            Ok(Some(array)) => {
+                unsafe { std::ptr::write(out, array) };
                 0
             }
-            Some(next_batch) => {
-                if let Ok(batch) = next_batch {
-                    let struct_array = StructArray::from(batch);
-                    let array = FFI_ArrowArray::new(&struct_array.to_data());
-
-                    unsafe { std::ptr::write_unaligned(out, array) };
-                    0
-                } else {
-                    let err = &next_batch.unwrap_err();
-                    private_data.last_error = Some(
-                        CString::new(err.to_string()).expect("Error string has a null byte in it."),
-                    );
-                    get_error_code(err)
-                }
+            Ok(None) => {
+                // Marks ArrowArray released to indicate reaching the end of stream.
+                unsafe { std::ptr::write(out, FFI_ArrowArray::empty()) };
+                0
             }
+            Err(code) => code,
         }
     }
 
@@ -1225,5 +1403,686 @@ mod tests {
             err.to_string(),
             "C Data interface error: Unable to interpret C data struct as a Schema"
         );
+    }
+
+    /// Tests for [`FFI_ArrowArrayStream::from_array_reader`], and for the error and panic
+    /// handling it shares with [`FFI_ArrowArrayStream::new`].
+    mod from_array_reader {
+        use super::*;
+
+        use std::cell::Cell;
+        use std::panic::panic_any;
+        use std::sync::Once;
+        use std::sync::atomic::AtomicUsize;
+
+        use arrow_buffer::{NullBuffer, ScalarBuffer};
+        use arrow_schema::{UnionFields, UnionMode};
+
+        use crate::array::{
+            BooleanArray, DictionaryArray, ListArray, NullArray, StringArray, StringViewArray,
+            UnionArray,
+        };
+        use crate::array_reader::ArrayIterator;
+        use crate::types::Int32Type;
+
+        #[derive(Clone, Default)]
+        struct Calls {
+            field: Arc<AtomicUsize>,
+            next: Arc<AtomicUsize>,
+            drop: Arc<AtomicUsize>,
+        }
+
+        impl Calls {
+            fn reads(&self) -> (usize, usize) {
+                (
+                    self.field.load(Ordering::SeqCst),
+                    self.next.load(Ordering::SeqCst),
+                )
+            }
+
+            fn drops(&self) -> usize {
+                self.drop.load(Ordering::SeqCst)
+            }
+        }
+
+        type Chunks = Box<dyn Iterator<Item = Result<ArrayRef>> + Send>;
+
+        /// A hand-written [`ArrayReader`] that counts its calls and can misbehave.
+        struct TestReader {
+            /// The fields returned by successive calls, repeating the last. Panics if empty.
+            fields: Vec<FieldRef>,
+            chunks: Chunks,
+            panic_on_drop: bool,
+            calls: Calls,
+        }
+
+        impl TestReader {
+            fn new(field: Field, chunks: Vec<Result<ArrayRef>>) -> Self {
+                Self::from_iter(field, chunks.into_iter())
+            }
+
+            fn from_iter(
+                field: Field,
+                chunks: impl Iterator<Item = Result<ArrayRef>> + Send + 'static,
+            ) -> Self {
+                Self {
+                    fields: vec![Arc::new(field)],
+                    chunks: Box::new(chunks),
+                    panic_on_drop: false,
+                    calls: Calls::default(),
+                }
+            }
+
+            fn export(self) -> (FFI_ArrowArrayStream, Calls) {
+                let calls = self.calls.clone();
+                (
+                    FFI_ArrowArrayStream::from_array_reader(Box::new(self)),
+                    calls,
+                )
+            }
+        }
+
+        impl Iterator for TestReader {
+            type Item = Result<ArrayRef>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                self.calls.next.fetch_add(1, Ordering::SeqCst);
+                self.chunks.next()
+            }
+        }
+
+        impl ArrayReader for TestReader {
+            fn field(&self) -> &FieldRef {
+                let call = self.calls.field.fetch_add(1, Ordering::SeqCst);
+                self.fields
+                    .get(call)
+                    .or_else(|| self.fields.last())
+                    .expect("field panicked")
+            }
+        }
+
+        impl Drop for TestReader {
+            fn drop(&mut self) {
+                self.calls.drop.fetch_add(1, Ordering::SeqCst);
+                assert!(!self.panic_on_drop, "drop panicked");
+            }
+        }
+
+        /// Runs `f` without printing the panics of this thread. The hook is global, so other
+        /// tests running at the same time must keep their output.
+        fn quiet_panics<T>(f: impl FnOnce() -> T) -> T {
+            thread_local! {
+                static QUIET: Cell<bool> = const { Cell::new(false) };
+            }
+            static INSTALL: Once = Once::new();
+
+            INSTALL.call_once(|| {
+                let default_hook = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    if !QUIET.get() {
+                        default_hook(info);
+                    }
+                }));
+            });
+            QUIET.set(true);
+            let result = f();
+            QUIET.set(false);
+            result
+        }
+
+        fn read_schema(stream: &mut FFI_ArrowArrayStream) -> std::result::Result<Field, c_int> {
+            let mut out = FFI_ArrowSchema::empty();
+            match unsafe { stream.get_schema.unwrap()(&raw mut *stream, &raw mut out) } {
+                0 => Ok(Field::try_from(&out).unwrap()),
+                code => Err(code),
+            }
+        }
+
+        /// Reads the next array, asserting that a failing call leaves `out` untouched.
+        fn read_next(
+            stream: &mut FFI_ArrowArrayStream,
+        ) -> std::result::Result<Option<FFI_ArrowArray>, c_int> {
+            let mut out = FFI_ArrowArray::empty();
+            let marker = std::ptr::without_provenance_mut::<c_void>(0xA110);
+            unsafe { out.set_private_data(marker) };
+
+            match unsafe { stream.get_next.unwrap()(&raw mut *stream, &raw mut out) } {
+                0 => {
+                    assert_ne!(out.private_data(), marker);
+                    Ok((!out.is_released()).then_some(out))
+                }
+                code => {
+                    assert_eq!(out.private_data(), marker);
+                    assert!(out.is_released());
+                    Err(code)
+                }
+            }
+        }
+
+        fn last_error(stream: &mut FFI_ArrowArrayStream) -> Option<String> {
+            unsafe { producer_error(&raw mut *stream) }
+        }
+
+        fn int32(values: Vec<Option<i32>>) -> ArrayRef {
+            Arc::new(Int32Array::from(values))
+        }
+
+        fn int32_field() -> Field {
+            Field::new("a", DataType::Int32, true)
+        }
+
+        fn round_trip(field: &Field, chunks: &[ArrayRef]) -> Vec<ArrayRef> {
+            let chunks = chunks.to_vec();
+            let reader = ArrayIterator::new(chunks.into_iter().map(Ok), Arc::new(field.clone()));
+            let stream = FFI_ArrowArrayStream::from_array_reader(Box::new(reader));
+            let imported = ArrayStreamReader::try_new(stream).unwrap();
+            assert_eq!(imported.field().as_ref(), field);
+            imported.collect::<Result<_>>().unwrap()
+        }
+
+        /// Round trips `array` whole and sliced at offsets within and on a byte boundary,
+        /// checking that its buffers are shared rather than copied.
+        fn assert_round_trips(array: ArrayRef) {
+            assert!(array.len() > 8);
+            let chunks = [
+                array.clone(),
+                array.slice(3, array.len() - 3),
+                array.slice(8, array.len() - 8),
+            ];
+            let field = Field::new("a", array.data_type().clone(), true);
+
+            let imported = round_trip(&field, &chunks);
+
+            assert_eq!(imported, chunks);
+            for (imported, chunk) in imported.iter().zip(&chunks) {
+                imported.to_data().validate_full().unwrap();
+                assert_eq!(buffer_ptrs(imported), buffer_ptrs(chunk));
+            }
+        }
+
+        fn buffer_ptrs(array: &ArrayRef) -> Vec<*const u8> {
+            fn collect(data: &arrow_data::ArrayData, out: &mut Vec<*const u8>) {
+                out.extend(data.buffers().iter().map(|b| b.as_ptr()));
+                for child in data.child_data() {
+                    collect(child, out);
+                }
+            }
+            let mut out = vec![];
+            collect(&array.to_data(), &mut out);
+            out
+        }
+
+        const STRINGS: [Option<&str>; 10] = [
+            Some("a"),
+            None,
+            Some("longer than twelve bytes"),
+            Some(""),
+            None,
+            Some("b"),
+            Some("another string stored out of line"),
+            Some("c"),
+            None,
+            Some("d"),
+        ];
+
+        #[test]
+        fn round_trips_int32() {
+            assert_round_trips(int32((0..10).map(|i| (i % 3 != 1).then_some(i)).collect()));
+        }
+
+        #[test]
+        fn round_trips_boolean() {
+            let array = (0..10).map(|i| (i % 3 != 1).then_some(i % 2 == 0));
+            assert_round_trips(Arc::new(array.collect::<BooleanArray>()));
+        }
+
+        #[test]
+        fn round_trips_utf8() {
+            assert_round_trips(Arc::new(StringArray::from_iter(STRINGS)));
+        }
+
+        #[test]
+        fn round_trips_utf8_view() {
+            assert_round_trips(Arc::new(StringViewArray::from_iter(STRINGS)));
+        }
+
+        #[test]
+        fn round_trips_list() {
+            let lists = (0..10).map(|i| (i % 3 != 1).then(|| vec![Some(i), None]));
+            let array = ListArray::from_iter_primitive::<Int32Type, _, _>(lists);
+            assert_round_trips(Arc::new(array));
+        }
+
+        #[test]
+        fn round_trips_dictionary() {
+            let array = STRINGS.into_iter().collect::<DictionaryArray<Int32Type>>();
+            assert_round_trips(Arc::new(array));
+        }
+
+        #[test]
+        fn round_trips_null() {
+            assert_round_trips(Arc::new(NullArray::new(10)));
+        }
+
+        fn struct_with_nulls() -> StructArray {
+            StructArray::new(
+                vec![int32_field()].into(),
+                vec![int32((0..10).map(Some).collect())],
+                Some((0..10).map(|i| i % 3 != 1).collect::<NullBuffer>()),
+            )
+        }
+
+        #[test]
+        fn round_trips_struct_with_top_level_nulls() {
+            assert_round_trips(Arc::new(struct_with_nulls()));
+        }
+
+        #[test]
+        fn record_batch_reader_discards_top_level_struct_nulls() {
+            let array = struct_with_nulls();
+            let field = Field::new("a", array.data_type().clone(), true);
+            let (stream, _) =
+                TestReader::new(field, vec![Ok(Arc::new(array.clone()) as _)]).export();
+
+            let batches = RecordBatchStreamReader::try_new(stream)
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), 10);
+            assert_eq!(batches[0].column(0), array.column(0));
+        }
+
+        #[test]
+        fn preserves_field_details() {
+            let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+            for nullable in [true, false] {
+                let field =
+                    Field::new("name", DataType::Int32, nullable).with_metadata(metadata.clone());
+                let chunks = [int32(vec![Some(1)])];
+                assert_eq!(round_trip(&field, &chunks), chunks);
+            }
+        }
+
+        #[test]
+        fn empty_stream_has_a_schema() {
+            let (mut stream, _) = TestReader::new(int32_field(), vec![]).export();
+            assert_eq!(read_schema(&mut stream).unwrap(), int32_field());
+            assert!(read_next(&mut stream).unwrap().is_none());
+            assert_eq!(last_error(&mut stream), None);
+        }
+
+        #[test]
+        fn zero_length_chunk_is_not_the_end() {
+            let chunks = [int32(vec![Some(1)]), int32(vec![]), int32(vec![Some(2)])];
+            assert_eq!(round_trip(&int32_field(), &chunks), chunks);
+        }
+
+        #[test]
+        fn reader_error_does_not_end_the_stream() {
+            let good = int32(vec![Some(1)]);
+            let (mut stream, calls) = TestReader::new(
+                int32_field(),
+                vec![
+                    Ok(good.clone()),
+                    Err(ArrowError::MemoryError("out of\0memory".to_string())),
+                    Ok(good),
+                ],
+            )
+            .export();
+
+            assert!(read_next(&mut stream).unwrap().is_some());
+            assert_eq!(read_next(&mut stream).unwrap_err(), ENOMEM);
+            assert_eq!(
+                last_error(&mut stream).unwrap(),
+                "Memory error: out of\\0memory"
+            );
+
+            // A later success clears the error.
+            assert!(read_next(&mut stream).unwrap().is_some());
+            assert_eq!(last_error(&mut stream), None);
+            assert!(read_next(&mut stream).unwrap().is_none());
+            drop(stream);
+            assert_eq!(calls.drops(), 1);
+        }
+
+        #[test]
+        fn get_schema_success_clears_the_error() {
+            let error = Err(ArrowError::ComputeError("failed".to_string()));
+            let (mut stream, _) = TestReader::new(int32_field(), vec![error]).export();
+
+            assert_eq!(read_next(&mut stream).unwrap_err(), EINVAL);
+            assert!(last_error(&mut stream).is_some());
+            read_schema(&mut stream).unwrap();
+            assert_eq!(last_error(&mut stream), None);
+        }
+
+        #[test]
+        fn record_batch_error_with_nul_is_escaped() {
+            let error = Err(ArrowError::ComputeError("a\0b".to_string()));
+            let reader = TestRecordBatchReader::new(
+                Arc::new(Schema::empty()),
+                Box::new(vec![error].into_iter()),
+            );
+            let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
+
+            assert_eq!(read_next(&mut stream).unwrap_err(), EINVAL);
+            assert_eq!(last_error(&mut stream).unwrap(), "Compute error: a\\0b");
+        }
+
+        #[test]
+        fn wrong_chunk_type_is_an_error() {
+            let wrong: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+            let good = int32(vec![Some(1)]);
+            let chunks = || vec![Ok(wrong.clone()), Ok(good.clone())];
+            let iterator = ArrayIterator::new(chunks(), Arc::new(int32_field()));
+            let custom = TestReader::new(int32_field(), chunks());
+
+            let readers: [Box<dyn ArrayReader + Send>; 2] = [Box::new(iterator), Box::new(custom)];
+            for reader in readers {
+                let mut stream = FFI_ArrowArrayStream::from_array_reader(reader);
+                assert_eq!(read_next(&mut stream).unwrap_err(), EINVAL);
+                assert_eq!(
+                    last_error(&mut stream).unwrap(),
+                    "Invalid argument error: array type must match the stream's field 'a', \
+                     expected Int32 but found Utf8"
+                );
+                assert!(read_next(&mut stream).unwrap().is_some());
+            }
+        }
+
+        #[test]
+        fn nested_field_names_may_differ() {
+            let lists = vec![Some(vec![Some(1)])];
+            let array: ArrayRef =
+                Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(lists));
+            let element = Field::new("other", DataType::Int32, true);
+            let field = Field::new("a", DataType::List(Arc::new(element)), true);
+
+            let imported = round_trip(&field, &[array]);
+
+            assert_eq!(imported[0].data_type(), field.data_type());
+        }
+
+        #[test]
+        fn reordered_union_children_are_an_error() {
+            // Such types satisfy `equals_datatype`, but the consumer would read the `Int32`
+            // child as `Utf8`.
+            let ints = Arc::new(Field::new("i", DataType::Int32, true));
+            let strings = Arc::new(Field::new("s", DataType::Utf8, true));
+            let array: ArrayRef = Arc::new(
+                UnionArray::try_new(
+                    UnionFields::try_new([0, 1], [ints.clone(), strings.clone()]).unwrap(),
+                    ScalarBuffer::from(vec![0_i8, 1]),
+                    None,
+                    vec![
+                        int32(vec![Some(1), None]),
+                        Arc::new(StringArray::from(vec![None, Some("a")])),
+                    ],
+                )
+                .unwrap(),
+            );
+            let reordered = DataType::Union(
+                UnionFields::try_new([1, 0], [strings, ints]).unwrap(),
+                UnionMode::Sparse,
+            );
+            assert!(array.data_type().equals_datatype(&reordered));
+
+            let nested: ArrayRef = Arc::new(StructArray::new(
+                vec![Field::new("u", array.data_type().clone(), true)].into(),
+                vec![array.clone()],
+                None,
+            ));
+            let nested_reordered =
+                DataType::Struct(vec![Field::new("u", reordered.clone(), true)].into());
+
+            for (array, reordered) in [(array, reordered), (nested, nested_reordered)] {
+                let field = Field::new("a", array.data_type().clone(), true);
+                let chunks = [array.clone()];
+                assert_eq!(round_trip(&field, &chunks), chunks);
+
+                let field = Field::new("a", reordered, true);
+                let (mut stream, _) = TestReader::new(field, vec![Ok(array)]).export();
+                assert_eq!(read_next(&mut stream).unwrap_err(), EINVAL);
+            }
+        }
+
+        #[test]
+        fn chunks_are_checked_against_the_exported_field() {
+            let mut reader = TestReader::new(int32_field(), vec![]);
+            reader
+                .fields
+                .push(Arc::new(Field::new("a", DataType::Utf8, true)));
+            let wrong: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+            reader.chunks = Box::new(vec![Ok(wrong)].into_iter());
+            let (mut stream, _) = reader.export();
+
+            assert_eq!(read_schema(&mut stream).unwrap(), int32_field());
+            assert_eq!(read_next(&mut stream).unwrap_err(), EINVAL);
+            assert_eq!(read_schema(&mut stream).unwrap(), int32_field());
+        }
+
+        #[test]
+        fn nulls_in_a_non_nullable_field_are_an_error() {
+            let (mut stream, _) = TestReader::new(
+                Field::new("a", DataType::Int32, false),
+                vec![Ok(int32(vec![Some(1), None])), Ok(int32(vec![Some(1)]))],
+            )
+            .export();
+
+            assert_eq!(read_next(&mut stream).unwrap_err(), EINVAL);
+            assert_eq!(
+                last_error(&mut stream).unwrap(),
+                "Invalid argument error: stream field 'a' is declared as non-nullable but the \
+                 array contains null values"
+            );
+            assert!(read_next(&mut stream).unwrap().is_some());
+        }
+
+        #[test]
+        fn schema_failure_is_reported_by_get_schema() {
+            let field = Field::new("a\0b", DataType::Int32, true);
+            let (mut stream, _) = TestReader::new(field, vec![]).export();
+
+            let mut out = FFI_ArrowSchema::try_from(&int32_field()).unwrap();
+            let code = unsafe { get_schema(&raw mut stream, &raw mut out) };
+
+            assert_eq!(code, EINVAL);
+            assert_eq!(Field::try_from(&out).unwrap(), int32_field());
+            assert!(last_error(&mut stream).is_some());
+        }
+
+        #[test]
+        fn null_pointers_are_rejected() {
+            let (mut stream, calls) =
+                TestReader::new(int32_field(), vec![Ok(int32(vec![Some(1)]))]).export();
+            let null_stream = std::ptr::null_mut();
+            let mut schema = FFI_ArrowSchema::empty();
+            let mut array = FFI_ArrowArray::empty();
+
+            unsafe {
+                assert_eq!(get_schema(null_stream, &raw mut schema), EINVAL);
+                assert_eq!(get_schema(&raw mut stream, std::ptr::null_mut()), EINVAL);
+                assert_eq!(get_next(null_stream, &raw mut array), EINVAL);
+                assert_eq!(get_next(&raw mut stream, std::ptr::null_mut()), EINVAL);
+                release_stream(null_stream);
+            }
+
+            assert_eq!(calls.reads(), (0, 0));
+            assert!(read_next(&mut stream).unwrap().is_some());
+        }
+
+        /// Asserts that every call fails without reaching the reader, which is dropped once.
+        fn assert_poisoned(mut stream: FFI_ArrowArrayStream, calls: &Calls) {
+            let reads = calls.reads();
+            for _ in 0..2 {
+                assert_eq!(read_schema(&mut stream).unwrap_err(), EIO);
+                assert_eq!(read_next(&mut stream).unwrap_err(), EIO);
+                assert_eq!(
+                    last_error(&mut stream).unwrap(),
+                    "stream cannot be used after its reader panicked"
+                );
+            }
+            assert_eq!(calls.reads(), reads);
+            assert_eq!(calls.drops(), 0);
+            drop(stream);
+            assert_eq!(calls.drops(), 1);
+        }
+
+        #[test]
+        fn panic_in_field_poisons_the_stream() {
+            quiet_panics(|| {
+                let new_reader = || {
+                    let mut reader = TestReader::new(int32_field(), vec![Ok(int32(vec![Some(1)]))]);
+                    reader.fields.clear();
+                    reader.export()
+                };
+
+                let (mut stream, calls) = new_reader();
+                assert_eq!(read_schema(&mut stream).unwrap_err(), EIO);
+                assert_eq!(last_error(&mut stream).unwrap(), "field panicked");
+                assert_poisoned(stream, &calls);
+
+                let (mut stream, calls) = new_reader();
+                assert_eq!(read_next(&mut stream).unwrap_err(), EIO);
+                assert_eq!(last_error(&mut stream).unwrap(), "field panicked");
+                assert_poisoned(stream, &calls);
+            });
+        }
+
+        /// A panic payload whose destructor panics.
+        struct PanicOnDrop;
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("payload dropped");
+            }
+        }
+
+        #[test]
+        fn panic_in_next_poisons_the_stream() {
+            type Next = fn() -> Result<ArrayRef>;
+            let cases: [(Next, &str); 3] = [
+                (|| panic!("static\0message"), "static\\0message"),
+                (|| panic!("formatted {}", 1), "formatted 1"),
+                (
+                    || panic_any(PanicOnDrop),
+                    "reader panicked with a non-string payload",
+                ),
+            ];
+            for (next, message) in cases {
+                quiet_panics(|| {
+                    let chunks = std::iter::once_with(|| Ok(int32(vec![Some(1)])))
+                        .chain(std::iter::repeat_with(next));
+                    let (mut stream, calls) = TestReader::from_iter(int32_field(), chunks).export();
+
+                    assert!(read_next(&mut stream).unwrap().is_some());
+                    assert_eq!(read_next(&mut stream).unwrap_err(), EIO);
+                    assert_eq!(last_error(&mut stream).unwrap(), message);
+                    assert_poisoned(stream, &calls);
+                });
+            }
+        }
+
+        #[derive(Debug)]
+        struct PanicOnDisplay;
+
+        impl std::fmt::Display for PanicOnDisplay {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("display panicked")
+            }
+        }
+
+        impl std::error::Error for PanicOnDisplay {}
+
+        #[test]
+        fn panic_in_error_display_poisons_the_stream() {
+            quiet_panics(|| {
+                let error = Err(ArrowError::ExternalError(Box::new(PanicOnDisplay)));
+                let (mut stream, calls) = TestReader::new(int32_field(), vec![error]).export();
+                assert_eq!(read_next(&mut stream).unwrap_err(), EIO);
+                assert_eq!(last_error(&mut stream).unwrap(), "display panicked");
+                assert_poisoned(stream, &calls);
+            });
+        }
+
+        #[test]
+        fn panic_in_record_batch_reader_poisons_the_stream() {
+            quiet_panics(|| {
+                let reader = TestRecordBatchReader::new(
+                    Arc::new(Schema::empty()),
+                    Box::new(std::iter::repeat_with(|| panic!("next panicked"))),
+                );
+                let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
+
+                assert_eq!(read_next(&mut stream).unwrap_err(), EIO);
+                assert_eq!(last_error(&mut stream).unwrap(), "next panicked");
+                assert_eq!(read_schema(&mut stream).unwrap_err(), EIO);
+            });
+        }
+
+        #[test]
+        fn panic_in_destructor_still_releases_the_stream() {
+            quiet_panics(|| {
+                let mut reader = TestReader::new(int32_field(), vec![Ok(int32(vec![Some(1)]))]);
+                reader.panic_on_drop = true;
+                let (mut stream, calls) = reader.export();
+
+                unsafe { release_stream(&raw mut stream) };
+
+                assert!(stream.release().is_none());
+                assert_eq!(calls.drops(), 1);
+                drop(stream);
+                assert_eq!(calls.drops(), 1);
+            });
+        }
+
+        #[test]
+        fn reader_is_dropped_once_however_much_is_read() {
+            for reads in 0..=3 {
+                let chunk = int32(vec![Some(1)]);
+                let (mut stream, calls) =
+                    TestReader::new(int32_field(), vec![Ok(chunk.clone()), Ok(chunk.clone())])
+                        .export();
+                for _ in 0..reads {
+                    read_next(&mut stream).unwrap();
+                }
+                assert_eq!(calls.drops(), 0);
+                drop(stream);
+                assert_eq!(calls.drops(), 1);
+                // The unread chunks are gone too.
+                assert_eq!(Arc::strong_count(&chunk), 1);
+            }
+        }
+
+        #[test]
+        fn stream_can_move_to_another_thread() {
+            let chunk = int32(vec![Some(1), None]);
+            let (stream, calls) = TestReader::new(int32_field(), vec![Ok(chunk.clone())]).export();
+
+            let imported = std::thread::spawn(move || {
+                let reader = ArrayStreamReader::try_new(stream).unwrap();
+                reader.collect::<Result<Vec<_>>>().unwrap()
+            })
+            .join()
+            .unwrap();
+
+            assert_eq!(imported, [chunk]);
+            assert_eq!(calls.drops(), 1);
+        }
+
+        #[test]
+        fn arrays_outlive_the_stream() {
+            let chunks = vec![Ok(int32(vec![Some(1), None, Some(3)]))];
+            let (stream, calls) = TestReader::new(int32_field(), chunks).export();
+            let mut reader = ArrayStreamReader::try_new(stream).unwrap();
+
+            let array = reader.next().unwrap().unwrap();
+            drop(reader);
+
+            assert_eq!(calls.drops(), 1);
+            assert_eq!(&array, &int32(vec![Some(1), None, Some(3)]));
+        }
     }
 }
