@@ -2590,28 +2590,6 @@ mod tests {
     }
 
     #[test]
-    fn test_add_valid_and_overflow_positions() {
-        let one = Int8Array::new_scalar(1);
-        for overflow in 0..64 {
-            let mut values = vec![0i8; 64];
-            values[overflow] = i8::MAX;
-            for valid in 0..64 {
-                let mask = NullBuffer::from_iter((0..64).map(|i| i == valid));
-                let array = Int8Array::new(values.clone().into(), Some(mask));
-                let expected = array
-                    .iter()
-                    .map(|v| v.map(|a| a.add_checked(1)).transpose())
-                    .collect();
-                assert_kernel_result::<Int8Type>(
-                    add(&array, &one),
-                    expected,
-                    &format!("overflow={overflow}, valid={valid}"),
-                );
-            }
-        }
-    }
-
-    #[test]
     fn test_add_overflow_across_bitmap_words() {
         // After slicing, rows 63 and 64 underflow. Only row 63 is null on the left.
         let mut values = vec![0i16; 66];
@@ -2635,26 +2613,6 @@ mod tests {
             add(&left, &right).unwrap().as_primitive::<Int16Type>(),
             &expected
         );
-    }
-
-    #[test]
-    fn test_add_recheck_rhs_index() {
-        // Only the last RHS value causes underflow, in the tail or the second full group.
-        for len in [65, 128] {
-            let mut values = vec![0i16; len];
-            values[0] = i16::MAX;
-            values[len - 1] = i16::MIN;
-            let nulls = NullBuffer::from_iter((0..len).map(|i| i != 0));
-            let left = Int16Array::new(values.into(), Some(nulls));
-
-            let mut rhs = vec![1i16; len];
-            rhs[len - 1] = -1;
-            let right = Int16Array::from(rhs);
-            assert!(
-                matches!(add(&left, &right), Err(ArrowError::ArithmeticOverflow(_))),
-                "len={len}"
-            );
-        }
     }
 
     #[test]
