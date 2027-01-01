@@ -502,6 +502,21 @@ where
 // ----------------------------------------------------------------------
 // DELTA_BINARY_PACKED Decoding
 
+/// Slice `data` at a delta-length block's reported end.
+///
+/// [`DeltaBitPackDecoder::get_offset`] reports the end of the current block from
+/// the miniblock bit widths, which can run past a truncated page. `Bytes::slice`
+/// panics in that case, so reject it as a decode error instead.
+pub(crate) fn slice_after_delta_block(data: &Bytes, offset: usize) -> Result<Bytes> {
+    if offset > data.len() {
+        return Err(general_err!(
+            "Delta length block ends at byte {offset}, past the end of the page ({} bytes)",
+            data.len()
+        ));
+    }
+    Ok(data.slice(offset..))
+}
+
 /// Upper bound on the scratch buffer [`DeltaBitPackDecoder::skip`] decodes into.
 /// Matches the widest miniblock this crate writes, and the widest unpack
 /// [`BitReader::get_batch`] performs in one step for a 64 bit type.
@@ -977,7 +992,7 @@ impl<T: DataType> Decoder<T> for DeltaLengthByteArrayDecoder<T> {
                 self.lengths.resize(num_lengths, 0);
                 len_decoder.get(&mut self.lengths[..])?;
 
-                let data = data.slice(len_decoder.get_offset()..);
+                let data = slice_after_delta_block(&data, len_decoder.get_offset())?;
                 let mut total_bytes = 0usize;
                 for l in &self.lengths {
                     let len = usize::try_from(*l)
@@ -1127,8 +1142,10 @@ impl<T: DataType> Decoder<T> for DeltaByteArrayDecoder<T> {
                 prefix_len_decoder.get(&mut self.prefix_lengths[..])?;
 
                 let mut suffix_decoder = DeltaLengthByteArrayDecoder::new();
-                suffix_decoder
-                    .set_data(data.slice(prefix_len_decoder.get_offset()..), num_values)?;
+                suffix_decoder.set_data(
+                    slice_after_delta_block(&data, prefix_len_decoder.get_offset())?,
+                    num_values,
+                )?;
                 self.suffix_decoder = Some(suffix_decoder);
                 self.num_values = num_prefixes;
                 self.current_idx = 0;
@@ -1218,6 +1235,43 @@ mod tests {
 
     use crate::schema::types::{ColumnDescPtr, ColumnDescriptor, ColumnPath, Type as SchemaType};
     use crate::util::test_common::rand_gen::RandGen;
+
+    /// A length block whose miniblock bit widths claim bytes past the page.
+    fn truncated_delta_length_page() -> Bytes {
+        Bytes::from(vec![
+            0x80, 0x01, // block_size = 128
+            0x04, // mini_blocks_per_block = 4
+            0x02, // two values
+            0x00, // first value 0
+            0x00, // min delta 0
+            1, 0, 0, 0,    // first miniblock is 1 bit wide, so the block claims 4 data bytes
+            0x00, // one data byte
+        ])
+    }
+
+    #[test]
+    fn test_delta_length_byte_array_truncated_block_returns_error() {
+        let mut decoder = DeltaLengthByteArrayDecoder::<ByteArrayType>::new();
+        let err = decoder
+            .set_data(truncated_delta_length_page(), 2)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("past the end of the page"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_delta_byte_array_truncated_prefix_block_returns_error() {
+        let mut decoder = DeltaByteArrayDecoder::<ByteArrayType>::new();
+        let err = decoder
+            .set_data(truncated_delta_length_page(), 2)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("past the end of the page"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn test_delta_byte_array_invalid_prefix_len_returns_error() {
