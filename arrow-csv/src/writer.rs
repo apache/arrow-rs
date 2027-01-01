@@ -662,8 +662,8 @@ mod tests {
 
     use crate::ReaderBuilder;
     use arrow_array::builder::{
-        BinaryBuilder, Decimal32Builder, Decimal64Builder, Decimal128Builder, Decimal256Builder,
-        FixedSizeBinaryBuilder, LargeBinaryBuilder,
+        BinaryBuilder, BinaryViewBuilder, Decimal32Builder, Decimal64Builder, Decimal128Builder,
+        Decimal256Builder, FixedSizeBinaryBuilder, LargeBinaryBuilder,
     };
     use arrow_array::types::*;
     use arrow_array::{LargeStringArray, StringViewArray};
@@ -1078,6 +1078,7 @@ sed do eiusmod tempor,-556132.25,1,,2019-04-18T02:45:55.555,23:46:03,foo
             Field::new("c1", DataType::Binary, true),
             Field::new("c2", DataType::FixedSizeBinary(fixed_size), true),
             Field::new("c3", DataType::LargeBinary, true),
+            Field::new("c4", DataType::BinaryView, true),
         ]));
         let mut c1_builder = BinaryBuilder::new();
         c1_builder.append_value(b"Homer");
@@ -1094,13 +1095,19 @@ sed do eiusmod tempor,-556132.25,1,,2019-04-18T02:45:55.555,23:46:03,foo
         c3_builder.append_null();
         c3_builder.append_value(b"Comic Book Guy");
         c3_builder.append_null();
+        let mut c4_builder = BinaryViewBuilder::new();
+        c4_builder.append_value(b"Moe");
+        c4_builder.append_null();
+        c4_builder.append_value(b"longer than 12 bytes");
+        c4_builder.append_null();
 
         let batch = RecordBatch::try_new(
-            schema,
+            schema.clone(),
             vec![
                 Arc::new(c1_builder.finish()) as ArrayRef,
                 Arc::new(c2_builder.finish()) as ArrayRef,
                 Arc::new(c3_builder.finish()) as ArrayRef,
+                Arc::new(c4_builder.finish()) as ArrayRef,
             ],
         )
         .unwrap();
@@ -1112,14 +1119,20 @@ sed do eiusmod tempor,-556132.25,1,,2019-04-18T02:45:55.555,23:46:03,foo
         drop(writer);
         assert_eq!(
             "\
-            c1,c2,c3\n\
-            486f6d6572,53696d70736f6e20,\n\
-            42617274,53696d70736f6e20,\n\
-            ,,436f6d696320426f6f6b20477579\n\
-            426f62,466c616e64657273,\n\
+            c1,c2,c3,c4\n\
+            486f6d6572,53696d70736f6e20,,4d6f65\n\
+            42617274,53696d70736f6e20,,\n\
+            ,,436f6d696320426f6f6b20477579,6c6f6e676572207468616e203132206279746573\n\
+            426f62,466c616e64657273,,\n\
             ",
-            String::from_utf8(buf).unwrap()
+            str::from_utf8(&buf).unwrap()
         );
+
+        let mut reader = ReaderBuilder::new(schema)
+            .with_header(true)
+            .build(Cursor::new(buf))
+            .unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), batch);
     }
 
     #[rstest]
