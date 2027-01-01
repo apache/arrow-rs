@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use num_traits::AsPrimitive;
 
-use crate::local_time::resolve_local_offset;
+use arrow_array::local_time::resolve_local_offset;
 
 use super::{CastOptions, time_unit_multiple, units_per_day};
 

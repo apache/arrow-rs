@@ -3,7 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Checked calendar arithmetic for dates and datetimes.
-use chrono::{DateTime, Days, Months, NaiveDate, TimeZone};
+use crate::local_time::resolve_local_datetime;
+use chrono::{DateTime, Days, Months, NaiveDate, NaiveDateTime, Offset, TimeZone};
 use std::cmp::Ordering;
 
 /// Add the given number of months to the given date.
@@ -17,6 +18,47 @@ pub(crate) fn add_months_date(date: NaiveDate, months: i32) -> Option<NaiveDate>
     }
 }
 
+/// Applies `shift` to the local time of `dt` when chrono's own arithmetic returned `None`.
+///
+/// chrono does so if daylight saving time skips or repeats the result, which is resolved as
+/// described on [`resolve_local_offset`](crate::local_time::resolve_local_offset).
+#[cold]
+fn shift_local<Tz: TimeZone>(
+    dt: &DateTime<Tz>,
+    shift: impl FnOnce(NaiveDateTime) -> Option<NaiveDateTime>,
+) -> Option<DateTime<Tz>> {
+    let local = dt.naive_utc().checked_add_offset(dt.offset().fix())?;
+    let tz = dt.timezone();
+    let shifted = resolve_local_datetime(&tz, &shift(local)?)?;
+    // A skipped time is resolved with the offset before the transition. Look up the actual
+    // offset, so that a later step starts from the correct local time.
+    Some(tz.from_utc_datetime(&shifted.naive_utc()))
+}
+
+/// `months` is an `i64` so that any `i32` can be negated to subtract.
+fn shift_months<Tz: TimeZone>(dt: DateTime<Tz>, months: i64) -> Option<DateTime<Tz>> {
+    let delta = Months::new(months.unsigned_abs() as u32);
+    match months.cmp(&0) {
+        Ordering::Equal => Some(dt),
+        Ordering::Greater => (dt.clone().checked_add_months(delta))
+            .or_else(|| shift_local(&dt, |local| local.checked_add_months(delta))),
+        Ordering::Less => (dt.clone().checked_sub_months(delta))
+            .or_else(|| shift_local(&dt, |local| local.checked_sub_months(delta))),
+    }
+}
+
+/// `days` is an `i64` so that any `i32` can be negated to subtract.
+fn shift_days<Tz: TimeZone>(dt: DateTime<Tz>, days: i64) -> Option<DateTime<Tz>> {
+    let delta = Days::new(days.unsigned_abs());
+    match days.cmp(&0) {
+        Ordering::Equal => Some(dt),
+        Ordering::Greater => (dt.clone().checked_add_days(delta))
+            .or_else(|| shift_local(&dt, |local| local.checked_add_days(delta))),
+        Ordering::Less => (dt.clone().checked_sub_days(delta))
+            .or_else(|| shift_local(&dt, |local| local.checked_sub_days(delta))),
+    }
+}
+
 /// Add the given number of months to the given datetime.
 ///
 /// Returns `None` when it will result in overflow.
@@ -24,22 +66,14 @@ pub(crate) fn add_months_datetime<Tz: TimeZone>(
     dt: DateTime<Tz>,
     months: i32,
 ) -> Option<DateTime<Tz>> {
-    match months.cmp(&0) {
-        Ordering::Equal => Some(dt),
-        Ordering::Greater => dt.checked_add_months(Months::new(months as u32)),
-        Ordering::Less => dt.checked_sub_months(Months::new(months.unsigned_abs())),
-    }
+    shift_months(dt, months as i64)
 }
 
 /// Add the given number of days to the given datetime.
 ///
 /// Returns `None` when it will result in overflow.
 pub(crate) fn add_days_datetime<Tz: TimeZone>(dt: DateTime<Tz>, days: i32) -> Option<DateTime<Tz>> {
-    match days.cmp(&0) {
-        Ordering::Equal => Some(dt),
-        Ordering::Greater => dt.checked_add_days(Days::new(days as u64)),
-        Ordering::Less => dt.checked_sub_days(Days::new(days.unsigned_abs() as u64)),
-    }
+    shift_days(dt, days as i64)
 }
 
 /// Subtract the given number of months to the given datetime.
@@ -49,22 +83,14 @@ pub(crate) fn sub_months_datetime<Tz: TimeZone>(
     dt: DateTime<Tz>,
     months: i32,
 ) -> Option<DateTime<Tz>> {
-    match months.cmp(&0) {
-        Ordering::Equal => Some(dt),
-        Ordering::Greater => dt.checked_sub_months(Months::new(months as u32)),
-        Ordering::Less => dt.checked_add_months(Months::new(months.unsigned_abs())),
-    }
+    shift_months(dt, -(months as i64))
 }
 
 /// Subtract the given number of days to the given datetime.
 ///
 /// Returns `None` when it will result in overflow.
 pub(crate) fn sub_days_datetime<Tz: TimeZone>(dt: DateTime<Tz>, days: i32) -> Option<DateTime<Tz>> {
-    match days.cmp(&0) {
-        Ordering::Equal => Some(dt),
-        Ordering::Greater => dt.checked_sub_days(Days::new(days as u64)),
-        Ordering::Less => dt.checked_add_days(Days::new(days.unsigned_abs() as u64)),
-    }
+    shift_days(dt, -(days as i64))
 }
 
 #[cfg(test)]

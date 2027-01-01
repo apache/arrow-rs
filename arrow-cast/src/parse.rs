@@ -5,8 +5,8 @@
 //! [`Parser`] implementations for converting strings to Arrow types
 //!
 //! Used by the CSV and JSON readers to convert strings to Arrow types
-use crate::local_time::resolve_local_datetime;
 use arrow_array::ArrowNativeTypeOp;
+use arrow_array::local_time::resolve_local_datetime;
 use arrow_array::timezone::Tz;
 use arrow_array::types::*;
 use arrow_buffer::ArrowNativeType;

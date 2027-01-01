@@ -9,7 +9,7 @@ use arrow_array::temporal_conversions::as_datetime_with_timezone;
 use arrow_array::timezone::Tz;
 use arrow_array::types::*;
 use arrow_array::*;
-use chrono::{DateTime, TimeZone};
+use chrono::{DateTime, TimeZone, Utc};
 
 #[test]
 fn test_temporal_array_timestamp_hour_with_timezone_using_chrono_tz() {
@@ -174,4 +174,30 @@ fn test_timestamp_with_timezone() {
         test_timestamp_with_timezone_impl::<TimestampMicrosecondType>(timezone);
         test_timestamp_with_timezone_impl::<TimestampNanosecondType>(timezone);
     }
+}
+
+#[test]
+fn test_timestamp_interval_across_dst() {
+    let array = |values: [&str; 2]| {
+        let values = values.map(|x| x.parse::<DateTime<Utc>>().unwrap().timestamp());
+        TimestampSecondArray::from(values.to_vec()).with_timezone("America/New_York")
+    };
+    let day = IntervalMonthDayNanoArray::new_scalar(IntervalMonthDayNano::new(0, 1, 0));
+
+    // 02:30 does not exist on 2024-03-10, and 01:30 occurs twice on 2024-11-03
+    let expected = array(["2024-03-10T07:30:00Z", "2024-11-03T06:30:00Z"]);
+
+    let result = add(
+        &array(["2024-03-09T07:30:00Z", "2024-11-02T05:30:00Z"]),
+        &day,
+    )
+    .unwrap();
+    assert_eq!(result.as_primitive::<TimestampSecondType>(), &expected);
+
+    let result = sub(
+        &array(["2024-03-11T06:30:00Z", "2024-11-04T06:30:00Z"]),
+        &day,
+    )
+    .unwrap();
+    assert_eq!(result.as_primitive::<TimestampSecondType>(), &expected);
 }
