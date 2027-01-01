@@ -1233,6 +1233,7 @@ mod tests {
     use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_cast::display::{ArrayFormatter, FormatOptions};
     use arrow_schema::{Field, Fields};
+    use half::f16;
     use rstest::rstest;
     use serde_json::json;
     use std::fmt::Write;
@@ -3541,19 +3542,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_serialize_f32_into_string() {
+    #[rstest]
+    #[case(Arc::new(StringArray::from(vec!["1.5", "-2.25"])))]
+    #[case(Arc::new(StringViewArray::from(vec!["1.5", "-2.25"])))]
+    fn test_serialize_f32_into_string(#[case] expected: ArrayRef) {
         // Coercing an f32 into a string column must render the value, not its raw bit pattern.
-        let field = Field::new("f", DataType::Utf8, true);
+        let field = Field::new("f", expected.data_type().clone(), true);
         let mut decoder = ReaderBuilder::new_with_field(field)
             .with_coerce_primitive(true)
             .build_decoder()
             .unwrap();
         decoder.serialize(&[1.5_f32, -2.25_f32]).unwrap();
         let batch = decoder.flush().unwrap().unwrap();
-        let values = batch.column(0).as_string::<i32>();
-        assert_eq!(values.value(0), "1.5");
-        assert_eq!(values.value(1), "-2.25");
+        assert_eq!(batch.column(0), &expected);
     }
 
     // Parse the given `row` in `struct_mode` as a type given by fields.
@@ -4870,5 +4871,29 @@ mod tests {
             assert!(values.is_null(2));
             assert_eq!(text.value(row), r#"NaN "Infinity""#);
         }
+    }
+
+    #[test]
+    fn test_float16_single_rounding() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Float16, true)]));
+
+        let x = 1.0 + 2f64.powi(-11) + 2f64.powi(-40);
+        let y = 1.0 + 3.0 * 2f64.powi(-11) - 2f64.powi(-40);
+        let z = 65520.0_f64.next_down();
+        let mut decoder = ReaderBuilder::new(schema).build_decoder().unwrap();
+        decoder
+            .serialize(&[
+                json!({"a": x}),
+                json!({"a": -x}),
+                json!({"a": y}),
+                json!({"a": z}),
+            ])
+            .unwrap();
+        let batch = decoder.flush().unwrap().unwrap();
+        let a = batch.column(0).as_primitive::<Float16Type>();
+        assert_eq!(a.value(0).to_bits(), 0x3c01);
+        assert_eq!(a.value(1).to_bits(), 0xbc01);
+        assert_eq!(a.value(2).to_bits(), 0x3c01);
+        assert_eq!(a.value(3).to_bits(), f16::MAX.to_bits());
     }
 }

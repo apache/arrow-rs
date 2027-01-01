@@ -173,6 +173,7 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::iter::Map;
+use std::ops::Range;
 use std::slice::Windows;
 use std::sync::Arc;
 
@@ -1127,6 +1128,36 @@ impl RowConverter {
 
         let write_offset = rows.num_rows();
         let lengths = row_lengths(columns, &encoders);
+        // If every column is fixed width, row `i` starts at `start + i * length`, so
+        // encoding doesn't have to read and update an offset per row
+        if let LengthTracker::Fixed { length, num_rows } = lengths
+            && length > 0
+            && columns.iter().all(|c| encodes_strided(c.as_ref()))
+        {
+            let start = rows.offsets[write_offset];
+            let total = start + num_rows * length;
+            rows.offsets
+                .extend((1..=num_rows).map(|row| start + row * length));
+            rows.buffer.resize(total, 0);
+            // A row longer than a block gets a block of its own
+            let block_rows = (STRIDED_BLOCK_BYTES / length).max(1);
+            for first in (0..num_rows).step_by(block_rows) {
+                let block = first..num_rows.min(first + block_rows);
+                let bytes = start + block.start * length..start + block.end * length;
+                let mut at = 0;
+                for (column, field) in columns.iter().zip(self.fields.iter()) {
+                    at += encode_column_strided(
+                        &mut rows.buffer[bytes.clone()],
+                        length,
+                        at,
+                        column.as_ref(),
+                        block.clone(),
+                        field.options,
+                    );
+                }
+            }
+            return Ok(());
+        }
         let total = lengths.extend_offsets(rows.offsets[write_offset], &mut rows.offsets);
         rows.buffer.resize(total, 0);
 
@@ -1456,6 +1487,8 @@ impl Rows {
     /// Sets the length of this [`Rows`] to 0
     pub fn clear(&mut self) {
         self.offsets.truncate(1);
+        // The first offset is not 0 if the rows were created from a sliced array
+        self.offsets[0] = 0;
         self.buffer.clear();
     }
 
@@ -2104,6 +2137,41 @@ fn push_byte_view_array_lengths<T: ByteViewType>(
     }
 }
 
+/// Whether [`encode_column_strided`] can encode `column`
+fn encodes_strided(column: &dyn Array) -> bool {
+    column.data_type().is_primitive() || matches!(column.data_type(), DataType::Boolean)
+}
+
+/// Bytes of rows to encode at a time. Every column is written to one block of rows
+/// before the next block, so a block must stay in the L1 data cache of current
+/// x86-64 and aarch64 cores.
+const STRIDED_BLOCK_BYTES: usize = 16 * 1024;
+
+/// Encodes the values of `column` in `range` as one column of `rows`. See
+/// [`fixed::encode_strided`] for `stride`, `at`, and the return value.
+fn encode_column_strided(
+    rows: &mut [u8],
+    stride: usize,
+    at: usize,
+    column: &dyn Array,
+    range: Range<usize>,
+    opts: SortOptions,
+) -> usize {
+    let nulls = column.nulls().filter(|n| n.null_count() > 0);
+    let nulls = nulls.map(|n| n.inner().slice(range.start, range.len()));
+    downcast_primitive_array! {
+        column => {
+            let values = column.values()[range].iter().copied();
+            fixed::encode_strided(rows, stride, at, values, nulls.as_ref(), opts)
+        }
+        DataType::Boolean => {
+            let values = column.as_boolean().values().slice(range.start, range.len());
+            fixed::encode_strided(rows, stride, at, values.iter(), nulls.as_ref(), opts)
+        }
+        _ => unreachable!("encodes_strided returned true for {}", column.data_type()),
+    }
+}
+
 /// Encodes a column to the provided [`Rows`] incrementing the offsets as it progresses
 fn encode_column(
     data: &mut [u8],
@@ -2139,7 +2207,7 @@ fn encode_column(
                     variable::encode_generic_byte_array(data, offsets, as_generic_binary_array::<i32>(column), opts)
                 }
                 DataType::BinaryView => {
-                    variable::encode(data, offsets, column.as_binary_view().iter(), opts)
+                    variable::encode_byte_view_array(data, offsets, column.as_binary_view(), opts)
                 }
                 DataType::LargeBinary => {
                     variable::encode_generic_byte_array(data, offsets, as_generic_binary_array::<i64>(column), opts)
@@ -2154,11 +2222,9 @@ fn encode_column(
                     column.as_string::<i64>(),
                     opts,
                 ),
-                DataType::Utf8View => variable::encode(
-                    data, offsets,
-                    column.as_string_view().iter().map(|x| x.map(|x| x.as_bytes())),
-                    opts,
-                ),
+                DataType::Utf8View => {
+                    variable::encode_byte_view_array(data, offsets, column.as_string_view(), opts)
+                }
                 DataType::FixedSizeBinary(_) => {
                     let array = column.as_any().downcast_ref().unwrap();
                     fixed::encode_fixed_size_binary(data, offsets, array, opts)
@@ -3098,6 +3164,138 @@ mod tests {
         assert_eq!(rows.num_rows(), 10);
         // NULL element encoded as 2 bytes data
         assert_eq!(rows.row(1).data.len(), 2);
+    }
+
+    /// Covers every length of a partial last block, for mini blocks and full blocks.
+    /// The bytes of a value are distinct, so a byte copied to the wrong place changes
+    /// the row. Each non-empty value has a twin that differs only in its last byte,
+    /// so the order also depends on the end of the copy.
+    #[test]
+    fn test_variable_width_every_length() {
+        let values: Vec<Vec<u8>> = (0..=2 * variable::BLOCK_SIZE + 1)
+            .flat_map(|len| {
+                let value: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let mut changed = value.clone();
+                if let Some(last) = changed.last_mut() {
+                    *last ^= 1;
+                }
+                [value, changed]
+            })
+            .collect();
+        let binary = Arc::new(BinaryArray::from_iter_values(&values)) as ArrayRef;
+        let view = Arc::new(BinaryViewArray::from_iter_values(&values)) as ArrayRef;
+
+        for col in [binary, view] {
+            for descending in [false, true] {
+                let options = SortOptions::default().with_descending(descending);
+                let converter = RowConverter::new(vec![SortField::new_with_options(
+                    col.data_type().clone(),
+                    options,
+                )])
+                .unwrap();
+                let rows = converter.convert_columns(&[Arc::clone(&col)]).unwrap();
+                let decoded = converter.convert_rows(&rows).unwrap();
+                assert_eq!(&decoded[0], &col);
+
+                for i in 0..values.len() {
+                    for j in 0..values.len() {
+                        let expected = match descending {
+                            false => values[i].cmp(&values[j]),
+                            true => values[j].cmp(&values[i]),
+                        };
+                        assert_eq!(
+                            rows.row(i).cmp(&rows.row(j)),
+                            expected,
+                            "{:?} {descending} {i} {j}",
+                            col.data_type()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fixed-width keys are encoded a block of rows at a time. The rows must match the
+    /// ones encoded through the offsets, across a block boundary and when appended
+    /// after existing rows.
+    #[test]
+    fn test_rows_across_blocks() {
+        // An Int32, Boolean, and Int64 key encodes to 5 + 2 + 9 bytes
+        let row_len = 16;
+        let block_rows = STRIDED_BLOCK_BYTES / row_len;
+        // The second block has a full 64-bit validity word and a partial one
+        let len = block_rows + 66;
+        // The first and last row of each block and of a validity word
+        let null_rows = [0, 63, 64, block_rows - 1, block_rows, len - 1];
+        let nulls = NullBuffer::from_iter((0..len).map(|i| !null_rows.contains(&i)));
+
+        let mut rng = StdRng::seed_from_u64(0xB10C);
+        let ints = (0..len).map(|_| rng.random()).collect::<Vec<i32>>();
+        let bools = (0..len).map(|_| rng.random()).collect::<Vec<bool>>();
+        let longs = (0..len).map(|_| rng.random()).collect::<Vec<i64>>();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::new(ints.into(), Some(nulls.clone()))),
+            Arc::new(BooleanArray::new(bools.into(), Some(nulls))),
+            Arc::new(Int64Array::from(longs)),
+        ];
+        // A variable-length column sends the whole key through the offsets
+        let mut with_string = columns.clone();
+        with_string.push(Arc::new(StringArray::from(vec![""; len])));
+
+        for options in all_sort_options() {
+            let converter = |columns: &[ArrayRef]| {
+                let field =
+                    |c: &ArrayRef| SortField::new_with_options(c.data_type().clone(), options);
+                RowConverter::new(columns.iter().map(field).collect()).unwrap()
+            };
+            let expected = converter(&with_string)
+                .convert_columns(&with_string)
+                .unwrap();
+
+            let converter = converter(&columns);
+            let rows = converter.convert_columns(&columns).unwrap();
+            assert_eq!(converter.convert_rows(&rows).unwrap(), columns);
+
+            // The second append starts after an existing row and at an unaligned
+            // validity bit, and still crosses a block boundary
+            let mut appended = converter.empty_rows(len, 0);
+            for (offset, len) in [(0, 1), (1, len - 1)] {
+                let part: Vec<_> = columns.iter().map(|c| c.slice(offset, len)).collect();
+                converter.append(&mut appended, &part).unwrap();
+            }
+
+            assert_eq!(rows.num_rows(), len);
+            assert_eq!(appended.num_rows(), len);
+            for i in 0..len {
+                let expected = &expected.row(i).data[..row_len];
+                assert_eq!(rows.row(i).data, expected, "{options:?} row {i}");
+                assert_eq!(
+                    appended.row(i).data,
+                    expected,
+                    "{options:?} appended row {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_row_longer_than_block() {
+        // A Decimal256 value encodes to 33 bytes
+        let num_columns = STRIDED_BLOCK_BYTES / 33 + 1;
+        let column = Arc::new(Decimal256Array::from(vec![
+            Some(i256::MIN),
+            None,
+            Some(i256::MAX),
+        ])) as ArrayRef;
+        let columns = vec![column; num_columns];
+        let fields = columns
+            .iter()
+            .map(|c| SortField::new(c.data_type().clone()))
+            .collect();
+        let converter = RowConverter::new(fields).unwrap();
+        let rows = converter.convert_columns(&columns).unwrap();
+        assert!(rows.row(0).data.len() > STRIDED_BLOCK_BYTES);
+        assert_eq!(converter.convert_rows(&rows).unwrap(), columns);
     }
 
     #[test]
@@ -5898,6 +6096,34 @@ mod tests {
                 "For row {i}: expected {expected:?}, actual: {actual:?}",
             );
         }
+    }
+
+    #[test]
+    fn test_clear_from_sliced_binary() {
+        let converter = RowConverter::new(vec![SortField::new(DataType::Int32)]).unwrap();
+        let column = Arc::new(Int32Array::from_iter_values(0..30)) as ArrayRef;
+        let rows = converter.convert_columns(&[column]).unwrap();
+        // The offsets of a sliced array do not start at 0
+        let sliced = rows.try_into_binary().unwrap().slice(20, 10);
+
+        let next = Arc::new(Int32Array::from(vec![7, 8])) as ArrayRef;
+        let expected = converter
+            .convert_columns(std::slice::from_ref(&next))
+            .unwrap();
+
+        let mut pushed = converter.from_binary(sliced.clone());
+        pushed.clear();
+        assert_eq!(pushed.num_rows(), 0);
+        for row in &expected {
+            pushed.push(row);
+        }
+        assert!(pushed.iter().eq(expected.iter()));
+
+        let mut appended = converter.from_binary(sliced);
+        appended.clear();
+        converter.append(&mut appended, &[next]).unwrap();
+        assert!(appended.iter().eq(expected.iter()));
+        assert_eq!(appended.buffer, expected.buffer);
     }
 
     #[test]

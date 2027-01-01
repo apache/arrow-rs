@@ -719,21 +719,10 @@ impl ArrayAccessor for &BooleanArray {
 
 impl From<Vec<bool>> for BooleanArray {
     fn from(data: Vec<bool>) -> Self {
-        let mut mut_buf = MutableBuffer::new_null(data.len());
-        {
-            let mut_slice = mut_buf.as_slice_mut();
-            for (i, b) in data.iter().enumerate() {
-                if *b {
-                    bit_util::set_bit(mut_slice, i);
-                }
-            }
+        Self {
+            values: data.into(),
+            nulls: None,
         }
-        let array_data = ArrayData::builder(DataType::Boolean)
-            .len(data.len())
-            .add_buffer(mut_buf.into());
-
-        let array_data = unsafe { array_data.build_unchecked() };
-        BooleanArray::from(array_data)
     }
 }
 

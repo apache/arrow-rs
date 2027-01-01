@@ -429,7 +429,6 @@ impl MapArray {
         values: &dyn Array,
         entry_offsets: &[u32],
     ) -> Result<Self, ArrowError> {
-        let entry_offsets_buffer = Buffer::from(entry_offsets.to_byte_slice());
         let keys_data = StringArray::from_iter_values(keys);
 
         let keys_field = Arc::new(Field::new(
@@ -448,21 +447,32 @@ impl MapArray {
             (values_field, values.to_arc()),
         ]);
 
-        let map_data_type = DataType::Map(
-            Arc::new(Field::new(
-                Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
-                entry_struct.data_type().clone(),
-                false,
-            )),
+        let field = Arc::new(Field::new(
+            Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
+            entry_struct.data_type().clone(),
             false,
-        );
-        let map_data = ArrayData::builder(map_data_type)
-            .len(entry_offsets.len() - 1)
-            .add_buffer(entry_offsets_buffer)
-            .add_child_data(entry_struct.into_data())
-            .build()?;
+        ));
 
-        Ok(MapArray::from(map_data))
+        if entry_offsets.is_empty() {
+            return Err(ArrowError::InvalidArgumentError(
+                "offsets cannot be empty".to_string(),
+            ));
+        }
+        if entry_offsets.windows(2).any(|w| w[0] > w[1]) {
+            return Err(ArrowError::InvalidArgumentError(
+                "offsets must be monotonically increasing".to_string(),
+            ));
+        }
+        if *entry_offsets.last().unwrap() > i32::MAX as u32 {
+            return Err(ArrowError::InvalidArgumentError(
+                "offsets overflow i32".to_string(),
+            ));
+        }
+        // reinterpret u32 -> i32
+        let offsets = Buffer::from(entry_offsets.to_byte_slice());
+        let offsets = OffsetBuffer::new(offsets.into());
+
+        Self::try_new(field, offsets, entry_struct, None, false)
     }
 
     /// Helper to create [`MapArray`] from [`Vec`]s of entries so the code will look clean and straightforward
@@ -657,14 +667,8 @@ impl std::fmt::Debug for MapArray {
 
 impl From<MapArray> for ListArray {
     fn from(value: MapArray) -> Self {
-        let DataType::Map(field, _) = value.data_type() else {
-            unreachable!("This should be a map type.")
-        };
-        let data_type = DataType::List(field.clone());
-        let builder = value.into_data().into_builder().data_type(data_type);
-        let array_data = unsafe { builder.build_unchecked() };
-
-        ListArray::from(array_data)
+        let (field, offsets, entries, nulls, _ordered) = value.into_parts();
+        ListArray::new(field, offsets, Arc::new(entries), nulls)
     }
 }
 
@@ -1166,6 +1170,24 @@ mod tests {
             let expected_map = MapArray::new(field, offsets, entries, null_buffer, ordered);
 
             assert_eq!(map_array, expected_map);
+        }
+    }
+
+    #[test]
+    fn test_new_from_strings_invalid_offsets() {
+        let values = UInt32Array::from(vec![0u32, 10, 20]);
+        let overflow = i32::MAX as u32 + 1;
+        for (offsets, expected) in [
+            (vec![], "offsets cannot be empty"),
+            (vec![0, 2, 1], "offsets must be monotonically increasing"),
+            (vec![0, overflow], "offsets overflow i32"),
+        ] {
+            let err = MapArray::new_from_strings(["a", "b", "c"].into_iter(), &values, &offsets)
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid argument error: {expected}")
+            );
         }
     }
 }

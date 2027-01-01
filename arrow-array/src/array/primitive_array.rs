@@ -13,7 +13,9 @@ use crate::timezone::Tz;
 use crate::trusted_len::trusted_len_unzip;
 use crate::types::*;
 use crate::{Array, ArrayAccessor, ArrayRef, Scalar};
-use arrow_buffer::{ArrowNativeType, Buffer, NullBuffer, NullBufferBuilder, ScalarBuffer, i256};
+use arrow_buffer::{
+    ArrowNativeType, BooleanBuffer, Buffer, NullBuffer, NullBufferBuilder, ScalarBuffer, i256,
+};
 use arrow_data::bit_iterator::try_for_each_valid_idx;
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::{ArrowError, DataType};
@@ -807,17 +809,17 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
     }
 
     /// Creates a PrimitiveArray based on an iterator of values with provided nulls
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nulls` is `Some` and its length does not match the number of yielded values.
     pub fn from_iter_values_with_nulls<I: IntoIterator<Item = T::Native>>(
         iter: I,
         nulls: Option<NullBuffer>,
     ) -> Self {
         let val_buf: Buffer = iter.into_iter().collect();
         let len = val_buf.len() / std::mem::size_of::<T::Native>();
-        Self {
-            data_type: T::DATA_TYPE,
-            values: ScalarBuffer::new(val_buf, 0, len),
-            nulls,
-        }
+        Self::new(ScalarBuffer::new(val_buf, 0, len), nulls)
     }
 
     /// Creates a PrimitiveArray based on a constant value with `count` elements
@@ -1144,15 +1146,9 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
     /// `Err(self)`
     pub fn into_builder(self) -> Result<PrimitiveBuilder<T>, Self> {
         let len = self.len();
-        let data_type = self.data_type.clone();
-        let data = self.into_data();
-        let null_bit_buffer = data.nulls().map(|b| b.inner().sliced());
-
-        let element_len = std::mem::size_of::<T::Native>();
-        let buffer =
-            data.buffers()[0].slice_with_length(data.offset() * element_len, len * element_len);
-
-        drop(data);
+        let (data_type, values, nulls) = self.into_parts();
+        let null_bit_buffer = nulls.map(|b| b.into_inner().sliced());
+        let buffer = values.into_inner();
 
         let try_mutable_null_buffer = match null_bit_buffer {
             None => Ok(None),
@@ -1186,14 +1182,9 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
         match try_mutable_buffers {
             Ok(builder) => Ok(builder.with_data_type(data_type)),
             Err((buffer, null_bit_buffer)) => {
-                let builder = ArrayData::builder(data_type)
-                    .len(len)
-                    .add_buffer(buffer)
-                    .null_bit_buffer(null_bit_buffer);
-
-                let array_data = unsafe { builder.build_unchecked() };
-                let array = PrimitiveArray::<T>::from(array_data);
-
+                let nulls = null_bit_buffer.map(|buffer| BooleanBuffer::new(buffer, 0, len).into());
+                let array =
+                    PrimitiveArray::<T>::new(buffer.into(), nulls).with_data_type(data_type);
                 Err(array)
             }
         }
@@ -3258,5 +3249,29 @@ mod tests {
         .into_iter()
         .collect();
         let _ = array.into_builder();
+    }
+
+    #[test]
+    #[should_panic(expected = "Incorrect length of null buffer for PrimitiveArray")]
+    fn test_from_iter_values_with_nulls_longer_nulls() {
+        let nulls: NullBuffer = (0..100).map(|n| n > 0).collect();
+        let _ = Int32Array::from_iter_values_with_nulls([7], Some(nulls));
+    }
+
+    #[test]
+    #[should_panic(expected = "Incorrect length of null buffer for PrimitiveArray")]
+    fn test_from_iter_values_with_nulls_shorter_nulls() {
+        let nulls: NullBuffer = std::iter::once(true).collect();
+        let _ = Int32Array::from_iter_values_with_nulls([1, 2, 3], Some(nulls));
+    }
+
+    #[test]
+    fn test_from_iter_values_with_nulls_matching_len() {
+        let nulls: NullBuffer = [true, false, true].into_iter().collect();
+        let array = Int32Array::from_iter_values_with_nulls([1, 2, 3], Some(nulls));
+        assert_eq!(array.len(), 3);
+        assert_eq!(array.value(0), 1);
+        assert!(array.is_null(1));
+        assert_eq!(array.value(2), 3);
     }
 }

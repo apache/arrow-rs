@@ -713,6 +713,11 @@ impl<'a> FieldEncoder<'a> {
                 }
             },
         };
+        #[cfg(not(feature = "avro_custom_types"))]
+        let nullability = match plan {
+            FieldPlan::RunEndEncoded { .. } => None,
+            _ => nullability,
+        };
         // Compute the effective null state from writer-declared nullability and data nulls.
         let null_state = match nullability {
             None => NullState::NonNullable,
@@ -883,17 +888,10 @@ impl RecordEncoder {
             let array = arrays.get(arrow_index).ok_or_else(|| {
                 AvroError::SchemaError(format!("Column index {arrow_index} out of range"))
             })?;
-            #[cfg(not(feature = "avro_custom_types"))]
-            let site_nullability = match &col_plan.plan {
-                FieldPlan::RunEndEncoded { .. } => None,
-                _ => col_plan.nullability,
-            };
-            #[cfg(feature = "avro_custom_types")]
-            let site_nullability = col_plan.nullability;
             out.push(FieldEncoder::make_encoder(
                 array.as_ref(),
                 &col_plan.plan,
-                site_nullability,
+                col_plan.nullability,
             )?);
         }
         Ok(out)
@@ -1785,7 +1783,6 @@ struct MapEncoder<'a> {
     keys: KeyKind<'a>,
     values: FieldEncoder<'a>,
     keys_offset: usize,
-    values_offset: usize,
 }
 
 impl<'a> MapEncoder<'a> {
@@ -1813,7 +1810,6 @@ impl<'a> MapEncoder<'a> {
                 values_nullability,
             )?,
             keys_offset: keys_arr.offset(),
-            values_offset: map.values().offset(),
         })
     }
 
@@ -1840,10 +1836,7 @@ impl<'a> MapEncoder<'a> {
         let offsets = self.map.offsets();
         let start = offsets[idx] as usize;
         let end = offsets[idx + 1] as usize;
-        let write_item = |out: &mut W, j: usize| {
-            let j_val = j.saturating_sub(self.values_offset);
-            self.values.encode(out, j_val)
-        };
+        let write_item = |out: &mut W, j: usize| self.values.encode(out, j);
         match self.keys {
             KeyKind::Utf8(arr) => MapEncoder::<'a>::encode_map_entries(
                 out,
@@ -1999,7 +1992,6 @@ where
 struct ListEncoder<'a, O: OffsetSizeTrait> {
     list: &'a GenericListArray<O>,
     values: FieldEncoder<'a>,
-    values_offset: usize,
 }
 
 type ListEncoder32<'a> = ListEncoder<'a, i32>;
@@ -2018,7 +2010,6 @@ impl<'a, O: OffsetSizeTrait> ListEncoder<'a, O> {
                 item_plan,
                 items_nullability,
             )?,
-            values_offset: list.values().offset(),
         })
     }
 
@@ -2028,10 +2019,7 @@ impl<'a, O: OffsetSizeTrait> ListEncoder<'a, O> {
         start: usize,
         end: usize,
     ) -> Result<(), AvroError> {
-        encode_blocked_range(out, start, end, |out, row| {
-            self.values
-                .encode(out, row.saturating_sub(self.values_offset))
-        })
+        encode_blocked_range(out, start, end, |out, row| self.values.encode(out, row))
     }
 
     fn encode<W: Write + ?Sized>(&mut self, out: &mut W, idx: usize) -> Result<(), AvroError> {
@@ -2318,9 +2306,11 @@ type Decimal256Encoder<'a> = DecimalEncoder<'a, 32, Decimal256Array>;
 struct RunEncodedEncoder<'a, R: RunEndIndexType> {
     ends_slice: &'a [<R as ArrowPrimitiveType>::Native],
     base: usize,
+    offset: usize,
     len: usize,
     values: FieldEncoder<'a>,
-    // Cached run index used for sequential scans of rows [0..n)
+    // Cached run index; rows usually arrive in increasing order, but a parent
+    // list or REE that repeats a value encodes the same rows again.
     cur_run: usize,
     // Cached end (logical index, 1-based per spec) for the current run.
     cur_end: usize,
@@ -2334,12 +2324,22 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
     fn new(arr: &'a RunArray<R>, values: FieldEncoder<'a>) -> Self {
         let ends = arr.run_ends();
         let base = ends.get_start_physical_index();
+        let offset = ends.offset();
         let slice = ends.values();
-        let len = ends.len();
-        let cur_end = if len == 0 { 0 } else { slice[base].as_usize() };
+        let len = if ends.is_empty() {
+            0
+        } else {
+            ends.get_end_physical_index() + 1 - base
+        };
+        let cur_end = if len == 0 {
+            0
+        } else {
+            slice[base].as_usize() - offset
+        };
         Self {
             ends_slice: slice,
             base,
+            offset,
             len,
             values,
             cur_run: 0,
@@ -2347,17 +2347,25 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
         }
     }
 
-    /// Advance `cur_run` so that `idx` is within the run ending at `cur_end`.
+    /// Move `cur_run` so that `idx` is within the run ending at `cur_end`.
     /// Uses the REE invariant: run ends are strictly increasing, positive, and 1-based.
     #[inline(always)]
     fn advance_to_row(&mut self, idx: usize) -> Result<(), AvroError> {
         if idx < self.cur_end {
+            if self.cur_run == 0 || idx >= self.run_end(self.cur_run - 1) {
+                return Ok(());
+            }
+            // `idx` lies in an earlier run: find it by binary search.
+            let offset = self.offset;
+            self.cur_run = self.ends_slice[self.base..self.base + self.cur_run]
+                .partition_point(|end| end.as_usize() - offset <= idx);
+            self.cur_end = self.run_end(self.cur_run);
             return Ok(());
         }
         // Move forward across run boundaries until idx falls within cur_end
         while self.cur_run + 1 < self.len && idx >= self.cur_end {
             self.cur_run += 1;
-            self.cur_end = self.ends_slice[self.base + self.cur_run].as_usize();
+            self.cur_end = self.run_end(self.cur_run);
         }
         if idx < self.cur_end {
             Ok(())
@@ -2369,12 +2377,18 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
         }
     }
 
+    /// Slice-relative logical end of `run`, counted from `base`.
+    #[inline(always)]
+    fn run_end(&self, run: usize) -> usize {
+        self.ends_slice[self.base + run].as_usize() - self.offset
+    }
+
     #[inline(always)]
     fn encode<W: Write + ?Sized>(&mut self, out: &mut W, idx: usize) -> Result<(), AvroError> {
         self.advance_to_row(idx)?;
         // For REE values, the value for any logical row within a run is at
         // the physical index of that run.
-        self.values.encode(out, self.cur_run)
+        self.values.encode(out, self.base + self.cur_run)
     }
 }
 

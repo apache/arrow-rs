@@ -226,7 +226,7 @@ macro_rules! process_regexp_array_match {
                             Some(re) => re,
                             None => {
                                 let re = Regex::new(pattern.as_str()).map_err(|e| {
-                                    ArrowError::ComputeError(format!(
+                                    ArrowError::InvalidArgumentError(format!(
                                         "Regular expression did not compile: {e:?}"
                                     ))
                                 })?;
@@ -397,6 +397,15 @@ fn regexp_scalar_match_utf8view(
 /// The flags parameter is an optional text string containing zero or more single-letter flags
 /// that change the function's behavior.
 ///
+/// # Errors
+///
+/// Returns [`ArrowError::InvalidArgumentError`] if:
+///
+/// * the data types of the arguments are unsupported or do not match
+/// * only one of `regex_array` and `flags_array` is a scalar
+/// * `regex_array` or `flags_array` is an array whose length differs from that of `array`
+/// * a regular expression does not compile
+///
 /// # See Also
 /// * [`regexp_is_match`] for matching (rather than extracting) a regular expression against an array of strings
 ///
@@ -409,7 +418,7 @@ pub fn regexp_match(
     let (rhs, is_rhs_scalar) = regex_array.get();
 
     if array.data_type() != rhs.data_type() {
-        return Err(ArrowError::ComputeError(
+        return Err(ArrowError::InvalidArgumentError(
             "regexp_match() requires both array and pattern to be either Utf8, Utf8View or LargeUtf8"
                 .to_string(),
         ));
@@ -424,15 +433,29 @@ pub fn regexp_match(
     };
 
     if is_flags_scalar.is_some_and(|is_flags_scalar| is_rhs_scalar != is_flags_scalar) {
-        return Err(ArrowError::ComputeError(
+        return Err(ArrowError::InvalidArgumentError(
             "regexp_match() requires both pattern and flags to be either scalar or array"
                 .to_string(),
         ));
     }
 
     if flags.is_some_and(|flags| rhs.data_type() != flags.data_type()) {
-        return Err(ArrowError::ComputeError(
+        return Err(ArrowError::InvalidArgumentError(
             "regexp_match() requires both pattern and flags to be either Utf8, Utf8View or LargeUtf8"
+                .to_string(),
+        ));
+    }
+
+    // Array patterns and flags are matched row by row with the input.
+    if !is_rhs_scalar && rhs.len() != array.len() {
+        return Err(ArrowError::InvalidArgumentError(
+            "regexp_match() requires the pattern array to have the same length as the input array"
+                .to_string(),
+        ));
+    }
+    if !is_rhs_scalar && flags.is_some_and(|flags| flags.len() != array.len()) {
+        return Err(ArrowError::InvalidArgumentError(
+            "regexp_match() requires the flags array to have the same length as the input array"
                 .to_string(),
         ));
     }
@@ -444,7 +467,7 @@ pub fn regexp_match(
             DataType::Utf8 => get_scalar_pattern_flag::<i32>(rhs, flags),
             DataType::LargeUtf8 => get_scalar_pattern_flag::<i64>(rhs, flags),
             _ => {
-                return Err(ArrowError::ComputeError(
+                return Err(ArrowError::InvalidArgumentError(
                     "regexp_match() requires pattern to be either Utf8, Utf8View or LargeUtf8"
                         .to_string(),
                 ));
@@ -468,14 +491,14 @@ pub fn regexp_match(
         };
 
         let re = Regex::new(pattern.as_str()).map_err(|e| {
-            ArrowError::ComputeError(format!("Regular expression did not compile: {e:?}"))
+            ArrowError::InvalidArgumentError(format!("Regular expression did not compile: {e:?}"))
         })?;
 
         match array.data_type() {
             DataType::Utf8View => regexp_scalar_match_utf8view(array.as_string_view(), &re),
             DataType::Utf8 => regexp_scalar_match(array.as_string::<i32>(), &re),
             DataType::LargeUtf8 => regexp_scalar_match(array.as_string::<i64>(), &re),
-            _ => Err(ArrowError::ComputeError(
+            _ => Err(ArrowError::InvalidArgumentError(
                 "regexp_match() requires array to be either Utf8, Utf8View or LargeUtf8"
                     .to_string(),
             )),
@@ -497,7 +520,7 @@ pub fn regexp_match(
                 let flags_array = flags.map(|flags| flags.as_string());
                 regexp_array_match(array.as_string::<i64>(), regex_array, flags_array)
             }
-            _ => Err(ArrowError::ComputeError(
+            _ => Err(ArrowError::InvalidArgumentError(
                 "regexp_match() requires array to be either Utf8, Utf8View or LargeUtf8"
                     .to_string(),
             )),
@@ -821,7 +844,7 @@ mod tests {
             #[test]
             fn $test_name() {
                 let array: $array_type = <$array_type>::from($values);
-                let pattern: $array_type = <$array_type>::from(vec![$pattern]);
+                let pattern: $array_type = <$array_type>::from(vec![$pattern; array.len()]);
 
                 let actual = regexp_match(&array, &pattern, None).unwrap();
 
@@ -851,7 +874,7 @@ mod tests {
         r"foo",
         StringArray,
         GenericStringBuilder<i32>,
-        [Some("foo")]
+        [Some("foo"), None]
     );
     test_match_single_group_not_skip!(
         match_single_group_not_skip_stringview,
@@ -859,7 +882,7 @@ mod tests {
         r"foo",
         StringViewArray,
         StringViewBuilder,
-        [Some("foo")]
+        [Some("foo"), None]
     );
 
     macro_rules! test_flag_utf8 {
@@ -1061,4 +1084,48 @@ mod tests {
         regexp_is_match_scalar::<StringViewArray>,
         [true, true, false, false]
     );
+
+    #[test]
+    fn test_regexp_match_invalid_arguments() {
+        let array = StringArray::from(vec!["abc"]);
+        let pattern = StringArray::new_scalar("a");
+        let patterns = StringArray::from(vec!["a"]);
+        let invalid = StringArray::new_scalar("(");
+        let invalid_patterns = StringArray::from(vec!["("]);
+        let large = LargeStringArray::new_scalar("a");
+
+        let results = [
+            regexp_match(&array, &large, None),
+            regexp_match(&array, &pattern, Some(&patterns)),
+            regexp_match(&array, &pattern, Some(&large)),
+            regexp_match(&array, &invalid, None),
+            regexp_match(&array, &invalid_patterns, None),
+        ];
+        for result in results {
+            let err = result.unwrap_err();
+            assert!(matches!(err, ArrowError::InvalidArgumentError(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_regexp_match_rejects_length_mismatch() {
+        let array = StringArray::from(vec!["a", "b", "c"]);
+        let patterns = StringArray::from(vec!["a", "b", "c"]);
+        let short = StringArray::from(vec!["i"]);
+        let long = StringArray::from(vec!["i", "i", "i", "i"]);
+
+        for other in [&short, &long] {
+            let err = regexp_match(&array, other, None).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Invalid argument error: regexp_match() requires the pattern array to have the same length as the input array"
+            );
+
+            let err = regexp_match(&array, &patterns, Some(other)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Invalid argument error: regexp_match() requires the flags array to have the same length as the input array"
+            );
+        }
+    }
 }

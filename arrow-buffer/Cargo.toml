@@ -58,6 +58,10 @@ name = "offset"
 harness = false
 
 [[bench]]
+name = "run_end_buffer"
+harness = false
+
+[[bench]]
 name = "set_bit_counter"
 harness = false
 

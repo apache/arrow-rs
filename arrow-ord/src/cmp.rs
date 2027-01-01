@@ -842,23 +842,24 @@ impl<'a, T: ByteViewType> ArrayOrd for &'a GenericByteViewArray<T> {
             return false;
         }
 
-        // # Safety
-        // The index is within bounds as it is checked in value()
+        // SAFETY: Each non-inline view references a valid range in its buffer.
         unsafe {
             let l_buffer_idx = (*l_view >> 64) as u32;
-            let l_offset = (*l_view >> 96) as u32;
+            let l_offset = (*l_view >> 96) as usize;
             let r_buffer_idx = (*r_view >> 64) as u32;
-            let r_offset = (*r_view >> 96) as u32;
+            let r_offset = (*r_view >> 96) as usize;
 
+            debug_assert!((l_buffer_idx as usize) < l.0.data_buffers().len());
+            debug_assert!((r_buffer_idx as usize) < r.0.data_buffers().len());
             let l_data = l.0.data_buffers().get_unchecked(l_buffer_idx as usize);
             let r_data = r.0.data_buffers().get_unchecked(r_buffer_idx as usize);
 
-            let l_slice = l_data
-                .as_slice()
-                .get_unchecked(l_offset as usize..(l_offset + l_len) as usize);
-            let r_slice = r_data
-                .as_slice()
-                .get_unchecked(r_offset as usize..(r_offset + r_len) as usize);
+            let l_end = l_offset + l_len as usize;
+            let r_end = r_offset + r_len as usize;
+            debug_assert!(l_end <= l_data.len());
+            debug_assert!(r_end <= r_data.len());
+            let l_slice = l_data.as_slice().get_unchecked(l_offset..l_end);
+            let r_slice = r_data.as_slice().get_unchecked(r_offset..r_end);
             l_slice == r_slice
         }
     }
