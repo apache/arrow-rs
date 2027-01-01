@@ -150,10 +150,11 @@
 //! # Ok(()) }
 //! ```
 //!
-//! ## `async` Reading (`async` feature)
+//! ## Async reading and writing (`async` feature)
 //!
-//! The [`reader`] module provides async APIs for reading Avro files when the `async`
-//! feature is enabled.
+//! `writer::AsyncArrowWriter` writes Avro files and streams to Tokio writers
+//! or custom `writer::async_writer::AsyncFileWriter` sinks. Use
+//! [`writer::WriterBuilder`] with `build_async` to select SOE or configure OCF compression.
 //!
 //! [`AsyncAvroFileReader`] implements `Stream<Item = Result<RecordBatch, ArrowError>>`,
 //! allowing efficient async streaming of record batches. Any [`AsyncFileReader`]
@@ -167,21 +168,34 @@
 //! [`AsyncSeek`]: tokio::io::AsyncSeek
 //! [`tokio::fs::File`]: https://docs.rs/tokio/latest/tokio/fs/struct.File.html
 //!
-//! ```ignore
+//! This example writes an OCF file in memory and reads it back asynchronously.
+//!
+//! ```
+//! # #[cfg(feature = "async")]
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), arrow_avro::errors::AvroError> {
+//! use std::io::Cursor;
+//! use arrow_array::record_batch;
 //! use arrow_avro::reader::AsyncAvroFileReader;
+//! use arrow_avro::writer::AsyncArrowWriter;
 //! use futures::TryStreamExt;
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let file = tokio::fs::File::open("data/example.avro").await?;
-//! let file_size = file.metadata().await?.len();
+//! let batch = record_batch!(("id", Int64, [1, 2, 3]))?;
+//! let mut writer = AsyncArrowWriter::try_new(Vec::new(), batch.schema()).await?;
+//! writer.write(&batch).await?;
+//! writer.finish().await?;
 //!
-//! let stream = AsyncAvroFileReader::builder(file, file_size, 1024)
+//! let file_size = writer.bytes_written();
+//! let file = Cursor::new(writer.into_inner());
+//! let mut reader = AsyncAvroFileReader::builder(file, file_size, 1024)
 //!     .try_build()
 //!     .await?;
-//!
-//! let batches: Vec<_> = stream.try_collect().await?;
+//! let decoded = reader.try_next().await?.expect("one batch");
+//! assert_eq!(decoded.columns(), batch.columns());
 //! # Ok(())
 //! # }
+//! # #[cfg(not(feature = "async"))]
+//! # fn main() {}
 //! ```
 //!
 //! [object_store]: https://docs.rs/object_store/latest/object_store/
@@ -194,6 +208,7 @@
 //!   - With the `async` feature: [`AsyncAvroFileReader`] for async streaming reads,
 //!     from any [`AsyncFileReader`] source including cloud object storage.
 //! - [`writer`]: write Arrow `RecordBatch`es as Avro (OCF, SOE, Confluent, Apicurio).
+//!   - With the `async` feature, use `AsyncArrowWriter` for async output.
 //! - [`schema`]: Avro schema parsing / fingerprints / registries.
 //! - [`compression`]: codecs used for **OCF block compression** (i.e., Deflate, Snappy, Zstandard, BZip2, and XZ).
 //! - [`codec`]: internal Avro-Arrow type conversion and row decode/encode plans.
@@ -211,7 +226,7 @@
 //! - `xz` — enable XZ/LZMA block compression.
 //!
 //! **Async (opt‑in)**
-//! - `async` — enable async APIs for reading Avro (`AsyncAvroFileReader`, `AsyncFileReader` trait).
+//! - `async` — enable `AsyncAvroFileReader` and `AsyncArrowWriter`.
 //!   Cloud storage (S3, GCS, Azure Blob, etc.) can be integrated by implementing
 //!   `AsyncFileReader` on top of a client such as the [`object_store`] crate.
 //! - `object_store` (**deprecated**): enables the deprecated `AvroObjectReader`.

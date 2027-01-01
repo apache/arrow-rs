@@ -97,6 +97,16 @@ name = "opendal"
 required-features = ["async"]
 path = "./examples/opendal.rs"
 
+[[example]]
+name = "async_object_store"
+required-features = ["async"]
+path = "./examples/async_object_store.rs"
+
+[[example]]
+name = "async_opendal"
+required-features = ["async"]
+path = "./examples/async_opendal.rs"
+
 [[bench]]
 name = "avro_reader"
 harness = false

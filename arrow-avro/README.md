@@ -126,6 +126,36 @@ the example on the `AsyncFileReader` trait documentation.
 
 [`object_store`]: https://docs.rs/object_store/latest/object_store/
 
+### Async writing (`async` feature)
+
+On the `main` branch, `AsyncArrowWriter::try_new` writes an Object Container File
+to a Tokio writer. This example uses Tokio's `fs`, `macros` and `rt` features.
+
+```rust
+use arrow_array::record_batch;
+use arrow_avro::errors::AvroError;
+use arrow_avro::writer::AsyncArrowWriter;
+use tokio::fs::File;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), AvroError> {
+    let batch = record_batch!(("id", Int64, [1, 2, 3]))?;
+    let file = File::create_new("example.avro").await?;
+    let mut writer = AsyncArrowWriter::try_new(file, batch.schema()).await?;
+    writer.write(&batch).await?;
+    writer.close().await
+}
+```
+
+Each `write` encodes one batch on the calling thread and waits for the sink to
+accept it. Call `flush` to drain a buffered stream between batches and `finish`
+or `close` to finalize the output. For Single Object Encoding, use
+`WriterBuilder::new(schema).build_async::<_, AvroSoeFormat>(sink).await?`.
+
+See [object storage](examples/async_object_store.rs) for a borrowed Tokio sink
+and [OpenDAL](examples/async_opendal.rs) for a custom
+`arrow_avro::writer::async_writer::AsyncFileWriter` implementation.
+
 ---
 
 ## Feature Flags (what they do and when to use them)
@@ -153,7 +183,7 @@ the example on the `AsyncFileReader` trait documentation.
 
 | Feature        | Default | What it enables                                                             | When to use                                                                   |
 |----------------|--------:|-----------------------------------------------------------------------------|-------------------------------------------------------------------------------|
-| `async`        |       ⬜ | Async APIs for reading Avro via `futures` and `tokio`                       | Enable for non-blocking async Avro reading with `AsyncAvroFileReader`, including from cloud storage via a custom `AsyncFileReader`. |
+| `async`        |       ⬜ | Async Avro reading and writing via `futures` and `tokio`                      | Read files with `AsyncAvroFileReader` or write files and streams with `AsyncArrowWriter`. |
 | `object_store` |       ⬜ | **Deprecated**: the deprecated `AvroObjectReader` (implies `async`)         | Do not enable in new code; implement `AsyncFileReader` directly instead. Will be removed in a future release. |
 
 ### Schema fingerprints & custom logical type helpers
