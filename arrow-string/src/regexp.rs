@@ -34,6 +34,13 @@ use std::sync::Arc;
 /// See the documentation [here](https://docs.rs/regex/1.5.4/regex/#grouping-and-flags)
 /// for more information.
 ///
+/// # Errors
+///
+/// Returns [`ArrowError::InvalidArgumentError`] if:
+///
+/// * `regex_array` or `flags_array` is an array whose length differs from that of `array`
+/// * a regular expression does not compile
+///
 /// # See Also
 /// * [`regexp_is_match_scalar`] for matching a single regular expression against an array of strings
 /// * [`regexp_match`] for extracting groups from a string array based on a regular expression
@@ -65,8 +72,15 @@ where
     &'a S3: StringArrayType<'a>,
 {
     if array.len() != regex_array.len() {
-        return Err(ArrowError::ComputeError(
-            "Cannot perform comparison operation on arrays of different length".to_string(),
+        return Err(ArrowError::InvalidArgumentError(
+            "regexp_is_match() requires the regex array to have the same length as the input array"
+                .to_string(),
+        ));
+    }
+    if flags_array.is_some_and(|flags| flags.len() != array.len()) {
+        return Err(ArrowError::InvalidArgumentError(
+            "regexp_is_match() requires the flags array to have the same length as the input array"
+                .to_string(),
         ));
     }
 
@@ -76,7 +90,7 @@ where
 
     let compile = |pattern: &str| {
         Regex::new(pattern).map_err(|e| {
-            ArrowError::ComputeError(format!("Regular expression did not compile: {e:?}"))
+            ArrowError::InvalidArgumentError(format!("Regular expression did not compile: {e:?}"))
         })
     };
 
@@ -137,6 +151,10 @@ where
 ///
 /// See the documentation on [`regexp_is_match`] for more details on arguments
 ///
+/// # Errors
+///
+/// Returns [`ArrowError::InvalidArgumentError`] if a regular expression does not compile.
+///
 /// # See Also
 /// * [`regexp_is_match`] for matching an array of regular expression against an array of strings
 /// * [`regexp_match`] for extracting groups from a string array based on a regular expression
@@ -173,7 +191,7 @@ where
         result.append_n(array.len(), true);
     } else {
         let re = Regex::new(pattern.as_str()).map_err(|e| {
-            ArrowError::ComputeError(format!("Regular expression did not compile: {e:?}"))
+            ArrowError::InvalidArgumentError(format!("Regular expression did not compile: {e:?}"))
         })?;
         for i in 0..array.len() {
             let value = array.value(i);
@@ -1127,5 +1145,56 @@ mod tests {
                 "Invalid argument error: regexp_match() requires the flags array to have the same length as the input array"
             );
         }
+    }
+    #[test]
+    fn regexp_is_match_rejects_length_mismatch() {
+        macro_rules! check {
+            ($array_type:ty) => {{
+                let array = <$array_type>::from(vec!["arrow", "arrow"]);
+                let regex = <$array_type>::from(vec!["^ar", "^ar"]);
+                let short = <$array_type>::from(vec!["i"]);
+                let long = <$array_type>::from(vec!["i", "i", "i"]);
+                for other in [&short, &long] {
+                    let err = regexp_is_match(&array, other, None::<&$array_type>).unwrap_err();
+                    assert!(matches!(err, ArrowError::InvalidArgumentError(_)), "{err}");
+                    assert_eq!(
+                        err.to_string(),
+                        "Invalid argument error: regexp_is_match() requires the regex array to have the same length as the input array"
+                    );
+
+                    let err = regexp_is_match(&array, &regex, Some(other)).unwrap_err();
+                    assert!(matches!(err, ArrowError::InvalidArgumentError(_)), "{err}");
+                    assert_eq!(
+                        err.to_string(),
+                        "Invalid argument error: regexp_is_match() requires the flags array to have the same length as the input array"
+                    );
+                }
+            }};
+        }
+        check!(StringArray);
+        check!(LargeStringArray);
+        check!(StringViewArray);
+    }
+
+    #[test]
+    fn regexp_is_match_invalid_regex() {
+        macro_rules! check {
+            ($array_type:ty) => {{
+                let array = <$array_type>::from(vec!["arrow"]);
+                let invalid = <$array_type>::from(vec!["("]);
+                let valid = <$array_type>::from(vec!["^ar"]);
+
+                for err in [
+                    regexp_is_match(&array, &invalid, None::<&$array_type>).unwrap_err(),
+                    regexp_is_match(&array, &valid, Some(&invalid)).unwrap_err(),
+                    regexp_is_match_scalar(&array, "(", None).unwrap_err(),
+                ] {
+                    assert!(matches!(err, ArrowError::InvalidArgumentError(_)), "{err}");
+                }
+            }};
+        }
+        check!(StringArray);
+        check!(LargeStringArray);
+        check!(StringViewArray);
     }
 }

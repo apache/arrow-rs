@@ -51,7 +51,7 @@ fn regexp_is_match_invalid_patterns() {
         let flags = flag.map(|flag| StringArray::from(vec![flag]));
         let err = regexp_is_match(&values, &patterns, flags.as_ref()).unwrap_err();
         assert!(
-            matches!(err, ArrowError::ComputeError(msg) if msg.starts_with("Regular expression did not compile:"))
+            matches!(err, ArrowError::InvalidArgumentError(msg) if msg.starts_with("Regular expression did not compile:"))
         );
     }
 }
