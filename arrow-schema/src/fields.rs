@@ -609,42 +609,38 @@ impl UnionFields {
         self.iter().find(|&(_, f)| f.as_ref() == field)
     }
 
-    /// Merge this field into self if it is compatible.
+    /// Merge union fields by type ID, preserving the order of existing fields.
     ///
     /// See [`Field::try_merge`]
     pub(crate) fn try_merge(&mut self, other: &Self) -> Result<(), ArrowError> {
-        let mut output: Vec<_> = self.iter().map(|(id, f)| (id, f.clone())).collect();
-        for (field_type_id, from_field) in other.iter() {
-            let mut is_new_field = true;
-            for (self_type_id, self_field) in &mut output {
-                if from_field == self_field {
-                    // If the nested fields in two unions are the same, they must have same
-                    // type id.
-                    if *self_type_id != field_type_id {
-                        return Err(ArrowError::SchemaError(format!(
-                            "Fail to merge schema field '{}' because the self_type_id = {} does not equal field_type_id = {}",
-                            self_field.name(),
-                            self_type_id,
-                            field_type_id
-                        )));
-                    }
-
-                    is_new_field = false;
-                    break;
-                }
-            }
-
-            if is_new_field {
-                if let Some((_, self_field)) = output.iter().find(|(id, _)| *id == field_type_id) {
+        let mut output = self.0.to_vec();
+        for (type_id, from_field) in other.iter() {
+            if let Some((_, field)) = output.iter_mut().find(|(id, _)| *id == type_id) {
+                if field.name() != from_field.name() {
                     return Err(ArrowError::SchemaError(format!(
                         "Fail to merge schema field '{}' because type id {} is already used by field '{}'",
                         from_field.name(),
-                        field_type_id,
-                        self_field.name()
+                        type_id,
+                        field.name()
                     )));
                 }
-                output.push((field_type_id, from_field.clone()))
+                if field != from_field {
+                    Arc::make_mut(field).try_merge(from_field)?;
+                }
+                continue;
             }
+
+            // Use the original fields so earlier merges cannot hide a type ID conflict.
+            let mut existing = self.0.iter().chain(&output[self.len()..]);
+            if let Some((existing_id, _)) = existing.find(|(_, field)| field == from_field) {
+                return Err(ArrowError::SchemaError(format!(
+                    "Fail to merge schema field '{}' because the self_type_id = {} does not equal field_type_id = {}",
+                    from_field.name(),
+                    existing_id,
+                    type_id
+                )));
+            }
+            output.push((type_id, from_field.clone()));
         }
         *self = Self(output.into());
         Ok(())

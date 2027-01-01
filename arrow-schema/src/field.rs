@@ -748,6 +748,8 @@ impl Field {
     /// Merge this field into self if it is compatible.
     ///
     /// Struct fields are merged recursively.
+    /// Unions must have the same mode. Children with the same type ID must have
+    /// the same name and are merged recursively.
     ///
     /// NOTE: `self` may be updated to a partial / unexpected state in case of merge failure.
     ///
@@ -1118,6 +1120,77 @@ mod test {
                 mode,
             );
             assert_eq!(field, expected);
+        }
+    }
+
+    #[test]
+    fn test_merge_union_child_nullability() {
+        for mode in [UnionMode::Sparse, UnionMode::Dense] {
+            let union = |nullable| {
+                Field::new_union("u", [0], [Field::new("x", DataType::Int32, nullable)], mode)
+            };
+            let required = union(false);
+            let nullable = union(true);
+
+            for (mut field, other) in [(required.clone(), &nullable), (nullable.clone(), &required)]
+            {
+                field.try_merge(other).unwrap();
+                assert_eq!(field, nullable);
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_union_children_by_type_id() {
+        let record = |nullable| {
+            Field::new_struct(
+                "record",
+                vec![Field::new("x", DataType::Int32, nullable)],
+                false,
+            )
+        };
+        let text = Field::new("text", DataType::Utf8, false);
+        let flag = Field::new("flag", DataType::Boolean, false);
+        let mut field =
+            Field::new_union("u", [7, 2], [text.clone(), record(false)], UnionMode::Dense);
+        let other = Field::new_union(
+            "u",
+            [2, 7, 9],
+            [record(true), text.clone(), flag.clone()],
+            UnionMode::Dense,
+        );
+
+        field.try_merge(&other).unwrap();
+        assert_eq!(
+            field,
+            Field::new_union("u", [7, 2, 9], [text, record(true), flag], UnionMode::Dense)
+        );
+    }
+
+    #[test]
+    fn test_merge_union_child_conflicts() {
+        let child = Field::new("x", DataType::Int32, false).with_metadata([("unit", "m")]);
+        let nullable = child.clone().with_nullable(true);
+        let union = |id, field| Field::new_union("u", [id], [field], UnionMode::Dense);
+        let original = union(0, child.clone());
+        for other in [
+            union(0, child.clone().with_name("y")),
+            union(0, child.clone().with_data_type(DataType::Utf8)),
+            union(0, child.clone().with_metadata([("unit", "s")])),
+            union(1, child.clone()),
+            Field::new_union(
+                "u",
+                [0, 1],
+                [nullable.clone(), child.clone()],
+                UnionMode::Dense,
+            ),
+            Field::new_union("u", [1, 0], [child, nullable], UnionMode::Dense),
+        ] {
+            let mut field = original.clone();
+            assert!(matches!(
+                field.try_merge(&other),
+                Err(ArrowError::SchemaError(_))
+            ));
         }
     }
 
