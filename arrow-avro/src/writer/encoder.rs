@@ -713,6 +713,11 @@ impl<'a> FieldEncoder<'a> {
                 }
             },
         };
+        #[cfg(not(feature = "avro_custom_types"))]
+        let nullability = match plan {
+            FieldPlan::RunEndEncoded { .. } => None,
+            _ => nullability,
+        };
         // Compute the effective null state from writer-declared nullability and data nulls.
         let null_state = match nullability {
             None => NullState::NonNullable,
@@ -883,17 +888,10 @@ impl RecordEncoder {
             let array = arrays.get(arrow_index).ok_or_else(|| {
                 AvroError::SchemaError(format!("Column index {arrow_index} out of range"))
             })?;
-            #[cfg(not(feature = "avro_custom_types"))]
-            let site_nullability = match &col_plan.plan {
-                FieldPlan::RunEndEncoded { .. } => None,
-                _ => col_plan.nullability,
-            };
-            #[cfg(feature = "avro_custom_types")]
-            let site_nullability = col_plan.nullability;
             out.push(FieldEncoder::make_encoder(
                 array.as_ref(),
                 &col_plan.plan,
-                site_nullability,
+                col_plan.nullability,
             )?);
         }
         Ok(out)
@@ -1050,7 +1048,10 @@ impl FieldPlan {
                         "logicalType=uuid requires FixedSizeBinary(16)".into(),
                     ));
                 }
-                return Ok(FieldPlan::Uuid);
+                return Ok(match avro_dt.codec() {
+                    Codec::Fixed(16) => FieldPlan::Scalar,
+                    _ => FieldPlan::Uuid,
+                });
             }
         }
         match avro_dt.codec() {
@@ -1782,7 +1783,6 @@ struct MapEncoder<'a> {
     keys: KeyKind<'a>,
     values: FieldEncoder<'a>,
     keys_offset: usize,
-    values_offset: usize,
 }
 
 impl<'a> MapEncoder<'a> {
@@ -1810,7 +1810,6 @@ impl<'a> MapEncoder<'a> {
                 values_nullability,
             )?,
             keys_offset: keys_arr.offset(),
-            values_offset: map.values().offset(),
         })
     }
 
@@ -1837,10 +1836,7 @@ impl<'a> MapEncoder<'a> {
         let offsets = self.map.offsets();
         let start = offsets[idx] as usize;
         let end = offsets[idx + 1] as usize;
-        let write_item = |out: &mut W, j: usize| {
-            let j_val = j.saturating_sub(self.values_offset);
-            self.values.encode(out, j_val)
-        };
+        let write_item = |out: &mut W, j: usize| self.values.encode(out, j);
         match self.keys {
             KeyKind::Utf8(arr) => MapEncoder::<'a>::encode_map_entries(
                 out,
@@ -1996,7 +1992,6 @@ where
 struct ListEncoder<'a, O: OffsetSizeTrait> {
     list: &'a GenericListArray<O>,
     values: FieldEncoder<'a>,
-    values_offset: usize,
 }
 
 type ListEncoder32<'a> = ListEncoder<'a, i32>;
@@ -2015,7 +2010,6 @@ impl<'a, O: OffsetSizeTrait> ListEncoder<'a, O> {
                 item_plan,
                 items_nullability,
             )?,
-            values_offset: list.values().offset(),
         })
     }
 
@@ -2025,10 +2019,7 @@ impl<'a, O: OffsetSizeTrait> ListEncoder<'a, O> {
         start: usize,
         end: usize,
     ) -> Result<(), AvroError> {
-        encode_blocked_range(out, start, end, |out, row| {
-            self.values
-                .encode(out, row.saturating_sub(self.values_offset))
-        })
+        encode_blocked_range(out, start, end, |out, row| self.values.encode(out, row))
     }
 
     fn encode<W: Write + ?Sized>(&mut self, out: &mut W, idx: usize) -> Result<(), AvroError> {
@@ -2315,9 +2306,11 @@ type Decimal256Encoder<'a> = DecimalEncoder<'a, 32, Decimal256Array>;
 struct RunEncodedEncoder<'a, R: RunEndIndexType> {
     ends_slice: &'a [<R as ArrowPrimitiveType>::Native],
     base: usize,
+    offset: usize,
     len: usize,
     values: FieldEncoder<'a>,
-    // Cached run index used for sequential scans of rows [0..n)
+    // Cached run index; rows usually arrive in increasing order, but a parent
+    // list or REE that repeats a value encodes the same rows again.
     cur_run: usize,
     // Cached end (logical index, 1-based per spec) for the current run.
     cur_end: usize,
@@ -2331,12 +2324,22 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
     fn new(arr: &'a RunArray<R>, values: FieldEncoder<'a>) -> Self {
         let ends = arr.run_ends();
         let base = ends.get_start_physical_index();
+        let offset = ends.offset();
         let slice = ends.values();
-        let len = ends.len();
-        let cur_end = if len == 0 { 0 } else { slice[base].as_usize() };
+        let len = if ends.is_empty() {
+            0
+        } else {
+            ends.get_end_physical_index() + 1 - base
+        };
+        let cur_end = if len == 0 {
+            0
+        } else {
+            slice[base].as_usize() - offset
+        };
         Self {
             ends_slice: slice,
             base,
+            offset,
             len,
             values,
             cur_run: 0,
@@ -2344,17 +2347,25 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
         }
     }
 
-    /// Advance `cur_run` so that `idx` is within the run ending at `cur_end`.
+    /// Move `cur_run` so that `idx` is within the run ending at `cur_end`.
     /// Uses the REE invariant: run ends are strictly increasing, positive, and 1-based.
     #[inline(always)]
     fn advance_to_row(&mut self, idx: usize) -> Result<(), AvroError> {
         if idx < self.cur_end {
+            if self.cur_run == 0 || idx >= self.run_end(self.cur_run - 1) {
+                return Ok(());
+            }
+            // `idx` lies in an earlier run: find it by binary search.
+            let offset = self.offset;
+            self.cur_run = self.ends_slice[self.base..self.base + self.cur_run]
+                .partition_point(|end| end.as_usize() - offset <= idx);
+            self.cur_end = self.run_end(self.cur_run);
             return Ok(());
         }
         // Move forward across run boundaries until idx falls within cur_end
         while self.cur_run + 1 < self.len && idx >= self.cur_end {
             self.cur_run += 1;
-            self.cur_end = self.ends_slice[self.base + self.cur_run].as_usize();
+            self.cur_end = self.run_end(self.cur_run);
         }
         if idx < self.cur_end {
             Ok(())
@@ -2366,18 +2377,26 @@ impl<'a, R: RunEndIndexType> RunEncodedEncoder<'a, R> {
         }
     }
 
+    /// Slice-relative logical end of `run`, counted from `base`.
+    #[inline(always)]
+    fn run_end(&self, run: usize) -> usize {
+        self.ends_slice[self.base + run].as_usize() - self.offset
+    }
+
     #[inline(always)]
     fn encode<W: Write + ?Sized>(&mut self, out: &mut W, idx: usize) -> Result<(), AvroError> {
         self.advance_to_row(idx)?;
         // For REE values, the value for any logical row within a run is at
         // the physical index of that run.
-        self.values.encode(out, self.cur_run)
+        self.values.encode(out, self.base + self.cur_run)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::{AvroFieldBuilder, Codec};
+    use crate::schema::{AvroSchema, FingerprintAlgorithm};
     use arrow_array::types::Int32Type;
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int32Array,
@@ -2385,7 +2404,12 @@ mod tests {
         StringArray,
     };
     use arrow_buffer::Buffer;
+    use arrow_buffer::i256;
     use arrow_schema::{DataType, Field, Fields, UnionFields};
+    #[cfg(feature = "avro_custom_types")]
+    use rstest::rstest;
+    use std::collections::HashMap;
+    use std::io;
 
     fn zigzag_i64(v: i64) -> u64 {
         ((v << 1) ^ (v >> 63)) as u64
@@ -2657,7 +2681,6 @@ mod tests {
 
     #[test]
     fn decimal_bytes_256() {
-        use arrow_buffer::i256;
         // Use Decimal256 with small positives and negatives
         let dec = Decimal256Array::from(vec![
             i256::from_i128(1),
@@ -3112,49 +3135,21 @@ mod tests {
         assert_bytes_eq(&got_b, &expected_b);
     }
 
-    #[test]
     #[cfg(feature = "avro_custom_types")]
-    fn duration_encoding_seconds() {
-        let arr: PrimitiveArray<DurationSecondType> = vec![0i64, -1, 2].into();
+    #[rstest]
+    #[case::seconds(DurationSecondType {}, [0, -1, 2])]
+    #[case::milliseconds(DurationMillisecondType {}, [1, 0, -2])]
+    #[case::microseconds(DurationMicrosecondType {}, [5, -6, 7])]
+    #[case::nanoseconds(DurationNanosecondType {}, [8, 9, -10])]
+    fn duration_encoding<T: ArrowPrimitiveType<Native = i64>>(
+        #[case] duration_type: T,
+        #[case] values: [i64; 3],
+    ) {
+        let _ = duration_type;
+        let arr = PrimitiveArray::<T>::from_iter_values(values);
         let mut expected = Vec::new();
-        for v in [0i64, -1, 2] {
-            expected.extend_from_slice(&avro_long_bytes(v));
-        }
-        let got = encode_all(&arr, &FieldPlan::Scalar, None);
-        assert_bytes_eq(&got, &expected);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn duration_encoding_milliseconds() {
-        let arr: PrimitiveArray<DurationMillisecondType> = vec![1i64, 0, -2].into();
-        let mut expected = Vec::new();
-        for v in [1i64, 0, -2] {
-            expected.extend_from_slice(&avro_long_bytes(v));
-        }
-        let got = encode_all(&arr, &FieldPlan::Scalar, None);
-        assert_bytes_eq(&got, &expected);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn duration_encoding_microseconds() {
-        let arr: PrimitiveArray<DurationMicrosecondType> = vec![5i64, -6, 7].into();
-        let mut expected = Vec::new();
-        for v in [5i64, -6, 7] {
-            expected.extend_from_slice(&avro_long_bytes(v));
-        }
-        let got = encode_all(&arr, &FieldPlan::Scalar, None);
-        assert_bytes_eq(&got, &expected);
-    }
-
-    #[test]
-    #[cfg(feature = "avro_custom_types")]
-    fn duration_encoding_nanoseconds() {
-        let arr: PrimitiveArray<DurationNanosecondType> = vec![8i64, 9, -10].into();
-        let mut expected = Vec::new();
-        for v in [8i64, 9, -10] {
-            expected.extend_from_slice(&avro_long_bytes(v));
+        for value in values {
+            expected.extend_from_slice(&avro_long_bytes(value));
         }
         let got = encode_all(&arr, &FieldPlan::Scalar, None);
         assert_bytes_eq(&got, &expected);
@@ -3303,8 +3298,6 @@ mod tests {
     #[test]
     fn fieldplan_decimal_precision_scale_mismatch_errors() {
         // Avro expects (10,2), Arrow has (12,2)
-        use crate::codec::Codec;
-        use std::collections::HashMap;
         let arrow_field = Field::new("d", DataType::Decimal128(12, 2), true);
         let avro_dt = AvroDataType::new(Codec::Decimal(10, Some(2), None), HashMap::new(), None);
         let err = FieldPlan::build(&avro_dt, &arrow_field).unwrap_err();
@@ -3711,8 +3704,6 @@ mod tests {
 
     #[test]
     fn encode_rows_with_prefix() {
-        use crate::codec::AvroFieldBuilder;
-        use crate::schema::AvroSchema;
         let schema = ArrowSchema::new(vec![Field::new("x", DataType::Int32, false)]);
         let arr = Int32Array::from(vec![42]);
         let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(arr)]).unwrap();
@@ -3859,10 +3850,6 @@ mod tests {
 
     #[test]
     fn encode_prefix_write_error() {
-        use crate::codec::AvroFieldBuilder;
-        use crate::schema::{AvroSchema, FingerprintAlgorithm};
-        use std::io;
-
         struct FailWriter {
             failed: bool,
         }

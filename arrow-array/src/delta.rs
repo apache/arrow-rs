@@ -1,28 +1,8 @@
-// MIT License
-//
-// Copyright (c) 2020-2022 Oliver Margetts
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-// Copied from chronoutil crate
-
-//! Contains utility functions for shifting Date objects.
+//! Checked calendar arithmetic for dates and datetimes.
 use chrono::{DateTime, Days, Months, NaiveDate, TimeZone};
 use std::cmp::Ordering;
 
@@ -89,176 +69,101 @@ pub(crate) fn sub_days_datetime<Tz: TimeZone>(dt: DateTime<Tz>, days: i32) -> Op
 
 #[cfg(test)]
 mod tests {
-
-    use chrono::naive::NaiveDate;
+    use chrono::{Datelike, NaiveDate};
+    use rstest::rstest;
 
     use super::*;
 
-    #[test]
-    fn test_add_months_date() {
-        let base = NaiveDate::from_ymd_opt(2020, 1, 31).unwrap();
-
+    #[rstest]
+    #[case::identity(0, 2001, 6)]
+    #[case::next_month(1, 2001, 7)]
+    #[case::previous_month(-1, 2001, 5)]
+    #[case::next_year(12, 2002, 6)]
+    #[case::previous_year(-12, 2000, 6)]
+    #[case::forward_across_years(19, 2003, 1)]
+    #[case::backward_across_years(-19, 1999, 11)]
+    #[case::forward_over_a_century(100 * 12 + 7, 2102, 1)]
+    #[case::backward_over_a_century(-(100 * 12 + 7), 1900, 11)]
+    fn test_add_months_date_month_offset(
+        #[case] months: i32,
+        #[case] year: i32,
+        #[case] month: u32,
+    ) {
+        // The 15th exists in every month, isolating month offsets from day clamping.
+        let date = NaiveDate::from_ymd_opt(2001, 6, 15).unwrap();
+        let expected = NaiveDate::from_ymd_opt(year, month, 15).unwrap();
         assert_eq!(
-            add_months_date(base, 0),
-            NaiveDate::from_ymd_opt(2020, 1, 31)
+            add_months_date(date, months),
+            Some(expected),
+            "{date} shifted by {months} months"
         );
-        assert_eq!(
-            add_months_date(base, 1),
-            NaiveDate::from_ymd_opt(2020, 2, 29)
-        );
-        assert_eq!(
-            add_months_date(base, 2),
-            NaiveDate::from_ymd_opt(2020, 3, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 3),
-            NaiveDate::from_ymd_opt(2020, 4, 30)
-        );
-        assert_eq!(
-            add_months_date(base, 4),
-            NaiveDate::from_ymd_opt(2020, 5, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 5),
-            NaiveDate::from_ymd_opt(2020, 6, 30)
-        );
-        assert_eq!(
-            add_months_date(base, 6),
-            NaiveDate::from_ymd_opt(2020, 7, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 7),
-            NaiveDate::from_ymd_opt(2020, 8, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 8),
-            NaiveDate::from_ymd_opt(2020, 9, 30)
-        );
-        assert_eq!(
-            add_months_date(base, 9),
-            NaiveDate::from_ymd_opt(2020, 10, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 10),
-            NaiveDate::from_ymd_opt(2020, 11, 30)
-        );
-        assert_eq!(
-            add_months_date(base, 11),
-            NaiveDate::from_ymd_opt(2020, 12, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 12),
-            NaiveDate::from_ymd_opt(2021, 1, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 13),
-            NaiveDate::from_ymd_opt(2021, 2, 28)
-        );
-
-        assert_eq!(
-            add_months_date(base, -1),
-            NaiveDate::from_ymd_opt(2019, 12, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -2),
-            NaiveDate::from_ymd_opt(2019, 11, 30)
-        );
-        assert_eq!(
-            add_months_date(base, -3),
-            NaiveDate::from_ymd_opt(2019, 10, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -4),
-            NaiveDate::from_ymd_opt(2019, 9, 30)
-        );
-        assert_eq!(
-            add_months_date(base, -5),
-            NaiveDate::from_ymd_opt(2019, 8, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -6),
-            NaiveDate::from_ymd_opt(2019, 7, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -7),
-            NaiveDate::from_ymd_opt(2019, 6, 30)
-        );
-        assert_eq!(
-            add_months_date(base, -8),
-            NaiveDate::from_ymd_opt(2019, 5, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -9),
-            NaiveDate::from_ymd_opt(2019, 4, 30)
-        );
-        assert_eq!(
-            add_months_date(base, -10),
-            NaiveDate::from_ymd_opt(2019, 3, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -11),
-            NaiveDate::from_ymd_opt(2019, 2, 28)
-        );
-        assert_eq!(
-            add_months_date(base, -12),
-            NaiveDate::from_ymd_opt(2019, 1, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -13),
-            NaiveDate::from_ymd_opt(2018, 12, 31)
-        );
-
-        assert_eq!(
-            add_months_date(base, 1265),
-            NaiveDate::from_ymd_opt(2125, 6, 30)
-        );
-
-        // overflow handling
-        assert_eq!(add_months_date(base, i32::MAX), None);
-        assert_eq!(add_months_date(base, i32::MIN), None);
     }
 
-    #[test]
-    fn test_add_months_date_with_overflow() {
-        let base = NaiveDate::from_ymd_opt(2020, 12, 31).unwrap();
+    #[rstest]
+    #[case::common_year(2023)]
+    #[case::leap_year(2024)]
+    fn test_add_months_date_day_clamping(#[case] year: i32) {
+        for month in 1..=12 {
+            // These days cover both unchanged dates and every possible month-end clamp.
+            for day in 28..=31 {
+                let Some(date) = NaiveDate::from_ymd_opt(year, month, day) else {
+                    continue;
+                };
+                // Include century-spanning offsets with a nonzero remainder in months.
+                for months in (-24..=24).chain([-1265, 1265]) {
+                    let target = year * 12 + month as i32 - 1 + months;
+                    let target_year = target.div_euclid(12);
+                    let target_month = target.rem_euclid(12) as u32 + 1;
+                    // Find the last valid day at or below the original day without
+                    // using the month-shifting operations under test.
+                    let expected = (1..=day)
+                        .rev()
+                        .find_map(|day| NaiveDate::from_ymd_opt(target_year, target_month, day))
+                        .unwrap();
+                    assert_eq!(
+                        add_months_date(date, months),
+                        Some(expected),
+                        "{date} shifted by {months} months"
+                    );
+                }
+            }
+        }
+    }
 
-        assert_eq!(add_months_date(base, 0), Some(base));
+    #[rstest]
+    #[case::minimum_offset(
+        NaiveDate::from_ymd_opt(2001, 6, 15).unwrap(),
+        i32::MIN,
+        None,
+    )]
+    #[case::maximum_offset(
+        NaiveDate::from_ymd_opt(2001, 6, 15).unwrap(),
+        i32::MAX,
+        None,
+    )]
+    #[case::identity_at_lower_bound(NaiveDate::MIN, 0, Some(NaiveDate::MIN))]
+    #[case::identity_at_upper_bound(NaiveDate::MAX, 0, Some(NaiveDate::MAX))]
+    #[case::move_inside_lower_bound(
+        NaiveDate::MIN,
+        1,
+        Some(NaiveDate::from_ymd_opt(NaiveDate::MIN.year(), 2, 1).unwrap()),
+    )]
+    #[case::move_inside_upper_bound(
+        NaiveDate::MAX,
+        -1,
+        Some(NaiveDate::from_ymd_opt(NaiveDate::MAX.year(), 11, 30).unwrap()),
+    )]
+    #[case::move_beyond_lower_bound(NaiveDate::MIN, -1, None)]
+    #[case::move_beyond_upper_bound(NaiveDate::MAX, 1, None)]
+    fn test_add_months_date_range_limits(
+        #[case] date: NaiveDate,
+        #[case] months: i32,
+        #[case] expected: Option<NaiveDate>,
+    ) {
         assert_eq!(
-            add_months_date(base, 1),
-            NaiveDate::from_ymd_opt(2021, 1, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 2),
-            NaiveDate::from_ymd_opt(2021, 2, 28)
-        );
-        assert_eq!(
-            add_months_date(base, 12),
-            NaiveDate::from_ymd_opt(2021, 12, 31)
-        );
-        assert_eq!(
-            add_months_date(base, 18),
-            NaiveDate::from_ymd_opt(2022, 6, 30)
-        );
-
-        assert_eq!(
-            add_months_date(base, -1),
-            NaiveDate::from_ymd_opt(2020, 11, 30)
-        );
-        assert_eq!(
-            add_months_date(base, -2),
-            NaiveDate::from_ymd_opt(2020, 10, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -10),
-            NaiveDate::from_ymd_opt(2020, 2, 29)
-        );
-        assert_eq!(
-            add_months_date(base, -12),
-            NaiveDate::from_ymd_opt(2019, 12, 31)
-        );
-        assert_eq!(
-            add_months_date(base, -18),
-            NaiveDate::from_ymd_opt(2019, 6, 30)
+            add_months_date(date, months),
+            expected,
+            "{date} shifted by {months} months"
         );
     }
 }

@@ -560,6 +560,25 @@ impl FilterPredicate {
         }
     }
 
+    /// Returns true if any row selected by this predicate is null in `nulls`.
+    ///
+    /// The caller must check that `nulls` covers the filter, as `filter_nulls` does.
+    fn selects_null(&self, nulls: &NullBuffer) -> bool {
+        let len = self.filter.len();
+        // Below one selected row per word, probing the precomputed indices
+        // is cheaper than scanning the mask, as in `filter_bits`
+        if let IterationStrategy::Indices(indices) = &self.strategy
+            && self.count <= len / 64
+        {
+            return indices.iter().any(|&idx| nulls.is_null(idx));
+        }
+        let keep = self.filter.values().bit_chunks();
+        let valid = BitChunks::new(nulls.buffer(), nulls.offset(), len);
+        keep.iter_padded()
+            .zip(valid.iter_padded())
+            .any(|(keep, valid)| keep & !valid != 0)
+    }
+
     /// Filters the given `nulls` buffer using this predicate.
     ///
     /// Returns `None` when there is nothing to track in the output, either
@@ -586,14 +605,16 @@ impl FilterPredicate {
             _ => {}
         }
 
+        if !self.selects_null(nulls) {
+            return None;
+        }
+
         let nulls = filter_bits(nulls.inner(), self);
         // The filtered `nulls` has a length of `self.count` bits and therefore
         // the null count is this minus the number of valid bits
         let null_count = self.count - nulls.count_set_bits_offset(0, self.count);
-
-        if null_count == 0 {
-            return None;
-        }
+        // `selects_null` found a selected null, and `filter_bits` keeps it
+        debug_assert_ne!(null_count, 0);
 
         let buffer = BooleanBuffer::new(nulls, 0, self.count);
         debug_assert_eq!(null_count, buffer.len() - buffer.count_set_bits());
@@ -1016,16 +1037,6 @@ where
         self.src_offsets[idx].as_usize()
     }
 
-    /// Returns the start and end of the value at index `idx` along with its length
-    #[inline]
-    fn get_value_range(&self, idx: usize) -> (usize, usize, OffsetSize) {
-        // These can only fail if `array` contains invalid data
-        let start = self.get_value_offset(idx);
-        let end = self.get_value_offset(idx + 1);
-        let len = OffsetSize::from_usize(end - start).expect("illegal offset range");
-        (start, end, len)
-    }
-
     fn extend_offsets_idx(&mut self, iter: impl Iterator<Item = usize>) {
         self.dst_offsets.extend(iter.map(|idx| {
             let start = self.src_offsets[idx].as_usize();
@@ -1052,12 +1063,13 @@ where
     fn extend_offsets_slices(&mut self, iter: impl Iterator<Item = (usize, usize)>, count: usize) {
         self.dst_offsets.reserve_exact(count);
         for (start, end) in iter {
-            // These can only fail if `array` contains invalid data
-            for idx in start..end {
-                let (_, _, len) = self.get_value_range(idx);
-                self.cur_offset += len;
-                self.dst_offsets.push(self.cur_offset);
-            }
+            // Shift the source offsets of the slice so that it starts at
+            // `cur_offset`, which vectorizes better than summing the lengths
+            let src = &self.src_offsets[start..=end];
+            let shift = self.cur_offset - src[0];
+            self.dst_offsets
+                .extend(src[1..].iter().map(|&offset| offset + shift));
+            self.cur_offset += src[end - start] - src[0];
         }
     }
 
@@ -1313,6 +1325,7 @@ mod tests {
     use rand::distr::{Alphanumeric, StandardUniform};
     use rand::prelude::*;
     use rand::rng;
+    use rstest::rstest;
 
     #[test]
     fn test_filter_nulls_all() {
@@ -1328,49 +1341,45 @@ mod tests {
         assert_eq!(predicate.filter_nulls(Some(&nulls)), None);
     }
 
-    #[test]
-    fn test_filter_nulls_selection() {
+    #[rstest]
+    #[case::empty(vec![])]
+    #[case::single_row_prefix(vec![true])]
+    #[case::two_row_prefix(vec![true, true])]
+    #[case::all_rows(vec![true; 6])]
+    #[case::no_rows(vec![false; 6])]
+    #[case::sparse(vec![true, false, false, false, false, false])]
+    #[case::dense(vec![true, true, true, true, true, false])]
+    fn test_filter_nulls_selection(
+        #[case] filter: Vec<bool>,
+        #[values(0, 3, 9)] offset: usize,
+        #[values(false, true)] optimize: bool,
+    ) {
         // Cover full and partial prefixes, empty selections, and both general
         // iteration strategies, with and without materializing the selection.
-        let filters = [
-            vec![],
-            vec![true],
-            vec![true, true],
-            vec![true; 6],
-            vec![false; 6],
-            vec![true, false, false, false, false, false],
-            vec![true, true, true, true, true, false],
-        ];
-        for offset in [0, 3, 9] {
-            let mut validity = vec![false; offset];
-            validity.extend([true, false, true, false, true, false]);
-            let nulls = NullBuffer::from(validity).slice(offset, 6);
-            for filter in &filters {
-                let expected: NullBuffer = filter
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, selected)| **selected)
-                    .map(|(i, _)| nulls.is_valid(i))
-                    .collect();
-                let expected = (expected.null_count() != 0).then_some(expected);
-                let filter = BooleanArray::from(filter.clone());
-                for optimize in [false, true] {
-                    let builder = FilterBuilder::new(&filter);
-                    let predicate = if optimize {
-                        builder.optimize()
-                    } else {
-                        builder
-                    }
-                    .build();
-                    assert_eq!(predicate.filter_nulls(Some(&nulls)), expected);
-                    assert_eq!(predicate.filter_nulls(None), None);
-                    assert_eq!(
-                        predicate.filter_nulls(Some(&NullBuffer::new_valid(6))),
-                        None
-                    );
-                }
-            }
+        let mut validity = vec![false; offset];
+        validity.extend([true, false, true, false, true, false]);
+        let nulls = NullBuffer::from(validity).slice(offset, 6);
+        let expected: NullBuffer = filter
+            .iter()
+            .enumerate()
+            .filter(|(_, selected)| **selected)
+            .map(|(i, _)| nulls.is_valid(i))
+            .collect();
+        let expected = (expected.null_count() != 0).then_some(expected);
+        let filter = BooleanArray::from(filter);
+        let builder = FilterBuilder::new(&filter);
+        let predicate = if optimize {
+            builder.optimize()
+        } else {
+            builder
         }
+        .build();
+        assert_eq!(predicate.filter_nulls(Some(&nulls)), expected);
+        assert_eq!(predicate.filter_nulls(None), None);
+        assert_eq!(
+            predicate.filter_nulls(Some(&NullBuffer::new_valid(6))),
+            None
+        );
     }
 
     #[test]
@@ -1729,6 +1738,82 @@ mod tests {
         assert_eq!(9, d.value(1));
     }
 
+    // Three full 64-bit words and an 8-bit partial trailing word
+    const NULLS_LEN: usize = 200;
+    // The first row of the first two words, and the last row of the partial one
+    const NULL_ROWS: [usize; 3] = [0, 64, 199];
+    // A valid row in the partial trailing word
+    const SPARSE_ROW: usize = 192;
+
+    // Sliced at offset 1 so the null bits start off a byte boundary
+    fn nullable_values() -> Int32Array {
+        let mut values = vec![Some(0); NULLS_LEN + 1];
+        for row in NULL_ROWS {
+            values[row + 1] = None;
+        }
+        Int32Array::from(values).slice(1, NULLS_LEN)
+    }
+
+    // One case per path through `selects_null` and the filter strategies
+    fn keep_valid_rows(nulls: &NullBuffer) -> [Vec<bool>; 3] {
+        [
+            // Above FILTER_SLICES_SELECTIVITY_THRESHOLD, so a slices strategy
+            (0..NULLS_LEN).map(|i| nulls.is_valid(i)).collect(),
+            // Below it, so an index strategy that scans the mask
+            (0..NULLS_LEN)
+                .map(|i| i % 2 == 1 && nulls.is_valid(i))
+                .collect(),
+            // Under one row per word, so the optimized predicate probes its indices
+            (0..NULLS_LEN).map(|i| i == SPARSE_ROW).collect(),
+        ]
+    }
+
+    fn predicates(keep: &[bool]) -> Vec<FilterPredicate> {
+        let mask = BooleanArray::from(keep.to_vec());
+        // The same mask at offset 1, so its bits start off a byte boundary
+        let padded: BooleanArray = std::iter::once(false).chain(keep.iter().copied()).collect();
+        let offset_mask = padded.slice(1, keep.len());
+        [mask, offset_mask]
+            .iter()
+            .flat_map(|mask| {
+                [
+                    FilterBuilder::new(mask).build(),
+                    FilterBuilder::new(mask).optimize().build(),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_filter_nulls_selecting_only_valid_rows() {
+        let values = nullable_values();
+        let nulls = values.nulls().unwrap();
+        for keep in keep_valid_rows(nulls) {
+            for predicate in predicates(&keep) {
+                assert!(!predicate.selects_null(nulls));
+                let filtered = predicate.filter(&values).unwrap();
+                assert_eq!(filtered.nulls(), None);
+                assert_eq!(filtered.len(), keep.iter().filter(|k| **k).count());
+            }
+        }
+    }
+
+    #[test]
+    fn test_filter_nulls_selecting_one_null() {
+        let values = nullable_values();
+        let nulls = values.nulls().unwrap();
+        for null_row in NULL_ROWS {
+            for mut keep in keep_valid_rows(nulls) {
+                keep[null_row] = true;
+                for predicate in predicates(&keep) {
+                    assert!(predicate.selects_null(nulls));
+                    let filtered_nulls = predicate.filter_nulls(Some(nulls)).unwrap();
+                    assert_eq!(filtered_nulls.null_count(), 1);
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_filter_run_end_encoding_array() {
         let run_ends = Int64Array::from(vec![2, 3, 8]);
@@ -1947,115 +2032,102 @@ mod tests {
     /// produce the same output. Both are called directly rather than through
     /// [`filter_bits`], whose dispatch depends on the filter density, so both
     /// get coverage on every input
-    #[test]
-    fn test_filter_bits() {
-        let mut rng = StdRng::seed_from_u64(42);
+    #[rstest]
+    fn test_filter_bits(
+        // Partial words, exact word multiples, and carries across flushed words.
+        #[values(0, 1, 7, 63, 64, 65, 127, 128, 200, 1024, 4099)] len: usize,
+        // Empty, sparse, balanced, dense, and full masks.
+        #[values(0.0, 0.01, 0.5, 0.9, 1.0)] density: f64,
+        // Value-buffer bit offsets, including non-byte-aligned starts.
+        #[values(0, 3, 8, 67)] offset: usize,
+        // Filter-buffer bit offsets also exercise unaligned mask reads.
+        #[values(0, 5)] filter_offset: usize,
+    ) {
+        // Each parameter combination has reproducible data, independent of test order.
+        let seed = 0x2a
+            ^ (len as u64).rotate_left(8)
+            ^ density.to_bits().rotate_left(16)
+            ^ (offset as u64).rotate_left(32)
+            ^ (filter_offset as u64).rotate_left(48);
+        let mut rng = StdRng::seed_from_u64(seed);
 
-        // Lengths exercising partial words, exact word multiples, and the
-        // carry logic across flushed words
-        let lens = [0, 1, 7, 63, 64, 65, 127, 128, 200, 1024, 4099];
-        // Densities covering empty, sparse, balanced, dense and full masks
-        let densities = [0.0, 0.01, 0.5, 0.9, 1.0];
-        // Bit offsets of the value buffer, including non byte-aligned ones
-        let offsets = [0, 3, 8, 67];
-        // Bit offsets of the filter, so the mask words are read unaligned too
-        let filter_offsets = [0, 5];
+        let values: BooleanBuffer = (0..len + offset).map(|_| rng.random_bool(0.5)).collect();
+        let values = values.slice(offset, len);
+        let filter: BooleanArray = (0..len + filter_offset)
+            .map(|_| Some(rng.random_bool(density)))
+            .collect();
+        let filter = filter.slice(filter_offset, len);
 
-        for len in lens {
-            for density in densities {
-                for offset in offsets {
-                    for filter_offset in filter_offsets {
-                        let values: BooleanBuffer =
-                            (0..len + offset).map(|_| rng.random_bool(0.5)).collect();
-                        let values = values.slice(offset, len);
-                        let filter: BooleanArray = (0..len + filter_offset)
-                            .map(|_| Some(rng.random_bool(density)))
-                            .collect();
-                        let filter = filter.slice(filter_offset, len);
+        let expected: BooleanBuffer = values
+            .iter()
+            .zip(filter.values().iter())
+            .filter_map(|(value, keep)| keep.then_some(value))
+            .collect();
 
-                        let expected: BooleanBuffer = values
-                            .iter()
-                            .zip(filter.values().iter())
-                            .filter_map(|(value, keep)| keep.then_some(value))
-                            .collect();
+        // Lazy and precomputed strategies dispatch differently
+        let predicates = [
+            FilterBuilder::new(&filter).build(),
+            FilterBuilder::new(&filter).optimize().build(),
+        ];
+        for predicate in &predicates {
+            let case = format!(
+                "{:?}: len={len} density={density} offset={offset} filter_offset={filter_offset}",
+                predicate.strategy
+            );
 
-                        // Lazy and precomputed strategies dispatch differently
-                        let predicates = [
-                            FilterBuilder::new(&filter).build(),
-                            FilterBuilder::new(&filter).optimize().build(),
-                        ];
-                        for predicate in &predicates {
-                            let case = format!(
-                                "{:?}: len={len} density={density} offset={offset} filter_offset={filter_offset}",
-                                predicate.strategy
-                            );
+            let compressed = filter_bits_compress(&values, predicate);
+            let compressed = BooleanBuffer::new(compressed, 0, predicate.count);
+            assert_eq!(compressed, expected, "compress {case}");
 
-                            let compressed = filter_bits_compress(&values, predicate);
-                            let compressed = BooleanBuffer::new(compressed, 0, predicate.count);
-                            assert_eq!(compressed, expected, "compress {case}");
-
-                            // `filter_bits` is never reached with the `All` /
-                            // `None` strategies, they are short-circuited by
-                            // the callers
-                            if matches!(
-                                predicate.strategy,
-                                IterationStrategy::All | IterationStrategy::None
-                            ) {
-                                continue;
-                            }
-
-                            let strategy = filter_bits_strategy(&values, predicate);
-                            let strategy = BooleanBuffer::new(strategy, 0, predicate.count);
-                            assert_eq!(strategy, expected, "strategy {case}");
-
-                            // Also cover the dispatch between the two pathways
-                            let dispatched = filter_bits(&values, predicate);
-                            let dispatched = BooleanBuffer::new(dispatched, 0, predicate.count);
-                            assert_eq!(dispatched, expected, "dispatch {case}");
-                        }
-                    }
-                }
+            // `filter_bits` is never reached with the `All` /
+            // `None` strategies, they are short-circuited by
+            // the callers
+            if matches!(
+                predicate.strategy,
+                IterationStrategy::All | IterationStrategy::None
+            ) {
+                continue;
             }
+
+            let strategy = filter_bits_strategy(&values, predicate);
+            let strategy = BooleanBuffer::new(strategy, 0, predicate.count);
+            assert_eq!(strategy, expected, "strategy {case}");
+
+            // Also cover the dispatch between the two pathways
+            let dispatched = filter_bits(&values, predicate);
+            let dispatched = BooleanBuffer::new(dispatched, 0, predicate.count);
+            assert_eq!(dispatched, expected, "dispatch {case}");
         }
     }
 
-    #[test]
-    fn test_slice_iterator_bits() {
-        let filter_values = (0..64).map(|i| i == 1).collect::<Vec<bool>>();
+    #[rstest]
+    #[case::single_set_bit(
+        (0..64).map(|i| i == 1).collect(),
+        vec![(1, 2)],
+        1
+    )]
+    #[case::single_unset_bit(
+        (0..64).map(|i| i != 1).collect(),
+        vec![(0, 1), (2, 64)],
+        64 - 1
+    )]
+    #[case::across_words(
+        (0..130).map(|i| i % 62 != 0).collect(),
+        vec![(1, 62), (63, 124), (125, 130)],
+        61 + 61 + 5
+    )]
+    fn test_slice_iterator(
+        #[case] filter_values: Vec<bool>,
+        #[case] expected_chunks: Vec<(usize, usize)>,
+        #[case] expected_count: usize,
+    ) {
         let filter = BooleanArray::from(filter_values);
         let filter_count = filter.true_count();
-
         let iter = SlicesIterator::new(&filter);
         let chunks = iter.collect::<Vec<_>>();
 
-        assert_eq!(chunks, vec![(1, 2)]);
-        assert_eq!(filter_count, 1);
-    }
-
-    #[test]
-    fn test_slice_iterator_bits1() {
-        let filter_values = (0..64).map(|i| i != 1).collect::<Vec<bool>>();
-        let filter = BooleanArray::from(filter_values);
-        let filter_count = filter.true_count();
-
-        let iter = SlicesIterator::new(&filter);
-        let chunks = iter.collect::<Vec<_>>();
-
-        assert_eq!(chunks, vec![(0, 1), (2, 64)]);
-        assert_eq!(filter_count, 64 - 1);
-    }
-
-    #[test]
-    fn test_slice_iterator_chunk_and_bits() {
-        let filter_values = (0..130).map(|i| i % 62 != 0).collect::<Vec<bool>>();
-        let filter = BooleanArray::from(filter_values);
-        let filter_count = filter.true_count();
-
-        let iter = SlicesIterator::new(&filter);
-        let chunks = iter.collect::<Vec<_>>();
-
-        assert_eq!(chunks, vec![(1, 62), (63, 124), (125, 130)]);
-        assert_eq!(filter_count, 61 + 61 + 5);
+        assert_eq!(chunks, expected_chunks);
+        assert_eq!(filter_count, expected_count);
     }
 
     #[test]
@@ -2785,5 +2857,16 @@ mod tests {
         let predicate = BooleanArray::from(vec![false; 9]);
         let filter = FilterBuilder::new(&predicate).build();
         filter_native(&values, &filter);
+    }
+
+    #[test]
+    #[should_panic(expected = "nulls.len() >= self.filter.len()")]
+    fn test_filter_nulls_too_large() {
+        let nulls = NullBuffer::from(vec![true, false, true, true, true, true, true, true]);
+        let predicate = BooleanArray::from(vec![
+            true, false, false, false, false, false, false, false, false,
+        ]);
+        let filter = FilterBuilder::new(&predicate).optimize().build();
+        filter.filter_nulls(Some(&nulls));
     }
 }

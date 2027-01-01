@@ -10,6 +10,7 @@ use arrow::array::ArrayRef;
 use arrow::array::Int64Array;
 use arrow::compute::and;
 use arrow::compute::kernels::cmp::{gt, lt};
+use arrow::util::test_util::parquet_test_data;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{RecordBatch, StringArray, StringViewArray, StructArray};
@@ -155,6 +156,49 @@ async fn test_async_predicate_on_single_leaf_nullable_struct() {
          got {row_count_cached} cached vs {row_count_uncached} uncached. \
          single-leaf struct roots must stay out of the cache."
     );
+}
+
+/// Regression: cache must match no-cache for a repeated primitive root, which reads as a list.
+#[tokio::test]
+async fn test_async_predicate_on_repeated_primitive_root() {
+    // `REPEATED INT32 Int32_list` with rows [0, 1, 2, 3], [], [4], [5, 6, 7, 8]
+    let path = format!("{}/repeated_primitive_no_list.parquet", parquet_test_data());
+    let bytes = Bytes::from(std::fs::read(path).unwrap());
+
+    let count_non_empty_rows = |max_predicate_cache_size: Option<usize>| {
+        let bytes = bytes.clone();
+        async move {
+            let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+                TestReader::new(bytes),
+                ArrowReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+            let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
+            let mask = ProjectionMask::leaves(&schema_descr, vec![0]);
+            let predicate = ArrowPredicateFn::new(mask.clone(), |batch: RecordBatch| {
+                let values = batch.column(0).as_list::<i32>();
+                Ok((0..batch.num_rows())
+                    .map(|i| values.value_length(i) > 0)
+                    .collect::<arrow_array::BooleanArray>())
+            });
+            let mut builder = builder
+                .with_projection(mask)
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]));
+            if let Some(size) = max_predicate_cache_size {
+                builder = builder.with_max_predicate_cache_size(size);
+            }
+            let mut stream = builder.build().unwrap();
+            let mut rows = 0;
+            while let Some(batch) = stream.next().await {
+                rows += batch.unwrap().num_rows();
+            }
+            rows
+        }
+    };
+
+    assert_eq!(count_non_empty_rows(Some(0)).await, 3);
+    assert_eq!(count_non_empty_rows(None).await, 3);
 }
 
 // --  Begin test infrastructure --

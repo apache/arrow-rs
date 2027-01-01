@@ -15,11 +15,15 @@ use crate::encryption_util::{
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use futures::TryStreamExt;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path;
+use object_store_reader::ObjectStoreReader;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::arrow_writer::{
     ArrowColumnChunk, ArrowColumnWriter, ArrowLeafColumn, ArrowRowGroupWriterFactory,
     ArrowWriterOptions, compute_leaves,
 };
+use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::{ArrowSchemaConverter, AsyncArrowWriter, ParquetRecordBatchStreamBuilder};
 use parquet::encryption::decrypt::FileDecryptionProperties;
 use parquet::encryption::encrypt::FileEncryptionProperties;
@@ -114,11 +118,15 @@ async fn test_misspecified_encryption_keys() {
 
     // Too short footer key
     check_for_error(
-        format!("Parquet error: Invalid footer key. Error creating RingGcmBlockDecryptor with unsupported key length: {}", "bad_pwd".len()).as_str(),
+        format!(
+            "Parquet error: Invalid footer key. Unsupported AES key length: {}",
+            "bad_pwd".len()
+        )
+        .as_str(),
         b"bad_pwd",
         column_1_key,
         column_2_key,
-        empty_column_key
+        empty_column_key,
     )
     .await;
 
@@ -144,11 +152,7 @@ async fn test_misspecified_encryption_keys() {
 
     // Too short column key
     check_for_error(
-        format!(
-            "Parquet error: Error creating RingGcmBlockDecryptor with unsupported key length: {}",
-            "abc".len()
-        )
-        .as_str(),
+        format!("Parquet error: Unsupported AES key length: {}", "abc".len()).as_str(),
         footer_key,
         b"abc",
         column_2_key,
@@ -190,12 +194,17 @@ async fn test_misspecified_encryption_keys() {
 
     // Too short footer key
     check_for_error(
-        format!("Parquet error: Invalid footer key. Error creating RingGcmBlockDecryptor with unsupported key length: {}", "bad_pwd".len()).as_str(),
+        format!(
+            "Parquet error: Invalid footer key. Unsupported AES key length: {}",
+            "bad_pwd".len()
+        )
+        .as_str(),
         b"bad_pwd",
         aes256_column_1_key,
         aes256_column_2_key,
-        additional_column_keys
-    ).await;
+        additional_column_keys,
+    )
+    .await;
 
     // Wrong footer key
     check_for_error(
@@ -219,11 +228,7 @@ async fn test_misspecified_encryption_keys() {
 
     // Too short column key
     check_for_error(
-        format!(
-            "Parquet error: Error creating RingGcmBlockDecryptor with unsupported key length: {}",
-            "abc".len()
-        )
-        .as_str(),
+        format!("Parquet error: Unsupported AES key length: {}", "abc".len()).as_str(),
         aes256_footer_key,
         b"abc",
         aes256_column_2_key,
@@ -320,18 +325,9 @@ async fn test_aes_ctr_encryption() {
         }
         let decryption_properties = builder.build().unwrap();
 
-        let options =
-            ArrowReaderOptions::new().with_file_decryption_properties(decryption_properties);
-        let metadata = ArrowReaderMetadata::load_async(&mut file, options).await;
-
-        match metadata {
-            Err(ParquetError::NYI(s)) => {
-                assert!(s.contains("AES_GCM_CTR_V1"));
-            }
-            _ => {
-                panic!("Expected ParquetError::NYI");
-            }
-        }
+        verify_encryption_test_file_read_async(&mut file, decryption_properties)
+            .await
+            .unwrap();
     }
 
     aes_ctr_encryption(AES_128_FOOTER_KEY, AES_128_COLUMN_NAME_KEYS).await;
@@ -490,12 +486,6 @@ mod object_store_reader {
 
 #[tokio::test]
 async fn test_read_encrypted_file_from_object_store() {
-    use object_store::local::LocalFileSystem;
-    use object_store::path::Path;
-    use object_store_reader::ObjectStoreReader;
-    use parquet::arrow::async_reader::AsyncFileReader;
-    use std::sync::Arc;
-
     let test_data = arrow::util::test_util::parquet_test_data();
     let store = Arc::new(LocalFileSystem::new_with_prefix(test_data).unwrap());
     let path = Path::from("uniform_encryption.parquet.encrypted");

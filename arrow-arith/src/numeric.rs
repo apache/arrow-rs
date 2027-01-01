@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::fmt::Formatter;
+use std::ops::{BitXor, Shr};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -16,8 +17,8 @@ use arrow_array::timezone::Tz;
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{
-    ArrowNativeType, BooleanBuffer, DivisorI32, DivisorI64, DivisorU32, DivisorU64,
-    IntervalDayTime, IntervalMonthDayNano, NullBuffer, i256,
+    ArrowNativeType, BooleanBuffer, DivisorI32, DivisorI64, DivisorI128, DivisorI256, DivisorU32,
+    DivisorU64, IntervalDayTime, IntervalMonthDayNano, NullBuffer, i256,
 };
 use arrow_schema::{ArrowError, DataType, IntervalUnit, TimeUnit};
 use num_traits::{CheckedMul, ToPrimitive};
@@ -58,6 +59,9 @@ pub fn mul_wrapping(lhs: &dyn Datum, rhs: &dyn Datum) -> Result<ArrayRef, ArrowE
 ///
 /// Overflow or division by zero will result in an error, with exception to
 /// floating point numbers, which instead follow the IEEE 754 rules
+///
+/// Integer division truncates toward zero. Decimal division rounds the quotient half away
+/// from zero at the result scale
 pub fn div(lhs: &dyn Datum, rhs: &dyn Datum) -> Result<ArrayRef, ArrowError> {
     arithmetic_op(Op::Div, lhs, rhs)
 }
@@ -1417,6 +1421,265 @@ where
     (!divisor.is_zero() && !divisor.is_eq(minus_one)).then_some(divisor)
 }
 
+/// The bit operations that [`round_half_away`] needs, which every decimal native type has
+pub(crate) trait SignBits:
+    ArrowNativeTypeOp + Shr<u8, Output = Self> + BitXor<Output = Self>
+{
+}
+
+impl<T> SignBits for T where T: ArrowNativeTypeOp + Shr<u8, Output = T> + BitXor<Output = T> {}
+
+/// -1 if `v` is negative, otherwise 0, by an arithmetic shift of the sign bit across `v`. This is
+/// `XSIGN` in table 3.1 of
+/// [Granlund and Montgomery, "Division by Invariant Integers using Multiplication" (1994)](https://gmplib.org/~tege/divcnst-pldi94.pdf),
+/// and the shift that sections 2-4 and 2-10 of Warren, "Hacker's Delight", 2nd edition, start from
+#[inline]
+fn sign_mask<T: SignBits>(v: T) -> T {
+    // Below 256, so it fits the `u8` that `i256` shifts by
+    v >> (size_of::<T>() * 8 - 1) as u8
+}
+
+/// `-|v|`, which unlike `|v|` is defined for every `v`, including `MIN`. With `s = sign_mask(v)`,
+/// `v ^ s` is `v` when `v >= 0` and `-v - 1` when `v < 0`, so `s - (v ^ s)` is `-v` or `v`. This is
+/// `nabs` in section 2-4 of Warren, "Hacker's Delight", 2nd edition
+#[inline]
+pub(crate) fn neg_abs<T: SignBits>(v: T) -> T {
+    let s = sign_mask(v);
+    s.sub_wrapping(v ^ s)
+}
+
+/// Rounds `q`, the quotient of a division by `d` truncated toward zero, half away from zero,
+/// given the remainder `r` and `neg_abs_d`, which is `neg_abs(d)`.
+///
+/// Whether a value rounds depends on the data, so this uses only arithmetic and bit operations,
+/// leaving nothing that LLVM lowers to a branch:
+///
+/// - `excess` is `2|r| - |d|`, computed as `(-|d| + |r|) + |r|`. This is the test
+///   `|r| >= |d| - |r|` from
+///   [apache/arrow-rs#12426](https://github.com/apache/arrow-rs/issues/12426#issuecomment-7119576580),
+///   in negative magnitudes so that it holds for `d = MIN`. `|r| < |d|`, so both sums stay
+///   between `-|d|` and `|d|`, where `2 * |r|` would overflow for `|d|` above `MAX / 2`. When `r`
+///   is 0, `excess` is `-|d|`, which is negative.
+/// - `b` is 1 when `excess >= 0`, that is when `|r|` is at least half of `|d|`, and 0 otherwise,
+///   because `sign_mask(excess)` is 0 or -1.
+/// - `r` has the sign of the dividend whenever it isn't 0, so `s = sign_mask(r ^ d)` is -1 when
+///   the exact quotient is negative and 0 otherwise. `(b ^ s) - s` is then `b` or `-b`, the step
+///   away from zero. Because `b >= 0`, this is `ISIGN(b, r ^ d)`, computed as `(abs(x) ^ t) - t`
+///   with `t = y >> 31`, the transfer of sign function in section 2-10 of Warren, "Hacker's
+///   Delight", 2nd edition, which gives `b` the sign of `r ^ d`.
+///
+/// Simpler forms of the last step compiled to a branch on each value for `i128` on x86_64: an
+/// `if`, an AND of the step with a mask from the sign of `excess`, which LLVM turns into a
+/// select, and [`std::hint::select_unpredictable`], whose 128-bit select the backend lowers to
+/// a branch. The `if` also branched on aarch64.
+///
+/// Adding the step can't overflow: `b` is 1 only when `|d| >= 2`, and then `|q|` is at most
+/// `MAX / 2`
+#[inline]
+pub(crate) fn round_half_away<T: SignBits>(q: T, r: T, d: T, neg_abs_d: T) -> T {
+    let neg_abs_r = neg_abs(r);
+    let excess = neg_abs_d.sub_wrapping(neg_abs_r).sub_wrapping(neg_abs_r);
+    let b = sign_mask(excess).add_wrapping(T::ONE);
+    let s = sign_mask(r ^ d);
+    q.add_wrapping((b ^ s).sub_wrapping(s))
+}
+
+/// Divides the scaled values of a decimal array by a scalar with a precomputed divisor
+trait ScalarDivisor: SignBits {
+    /// Returns `l * mul / divisor`, rounded half away from zero, for [`Op::Div`] or
+    /// `l * mul % divisor` for [`Op::Rem`] for every valid slot of `l`. Returns `None` for
+    /// another op, or when it can't rule out that `l * mul` overflows for a slot it divides.
+    /// `mul` is positive, and `divisor` is neither 0 nor -1
+    fn div_rem_scaled<T: ArrowPrimitiveType<Native = Self>>(
+        op: Op,
+        l: &PrimitiveArray<T>,
+        mul: Self,
+        divisor: Self,
+    ) -> Option<PrimitiveArray<T>>;
+}
+
+/// Divides `$l` by `$d`, a `$divisor`, as `divisor_op!` does, and evaluates to the result.
+/// `$scaled` is the dividend computed from the slot `$n`. For [`Op::Div`], `$div` computes the
+/// quotient from the truncated quotient `$q` and the remainder `$r`, so that it can round.
+/// `$out` computes the result from that quotient, or from the remainder for [`Op::Rem`], as `$v`
+macro_rules! div_rem_unary {
+    (
+        $op:expr,
+        $l:expr,
+        $max_nulls:expr,
+        $d:expr,
+        $divisor:ident,
+        [$($variant:ident),+],
+        |$n:ident| $scaled:expr,
+        |$q:ident, $r:ident| $div:expr,
+        |$v:ident| $out:expr
+    ) => {{
+        let divisor = $d;
+        if $l.null_count() > $max_nulls {
+            // Calling the enum's `wrapping_div_rem`, which matches on the variant, keeps this to
+            // one `try_unary` per op
+            let Ok(array) = match $op {
+                Op::Div => $l.try_unary::<_, _, Infallible>(move |$n| {
+                    let ($q, $r) = divisor.wrapping_div_rem($scaled);
+                    let $v = $div;
+                    Ok($out)
+                }),
+                Op::Rem => $l.try_unary::<_, _, Infallible>(move |$n| {
+                    let $v = divisor.wrapping_div_rem($scaled).1;
+                    Ok($out)
+                }),
+                _ => return None,
+            };
+            return Some(array);
+        }
+        // Match on the variant once, outside the loop, and move it into the closure, so the loop
+        // doesn't branch on the variant. The `Op::Div` and `Op::Rem` arms after the variants
+        // cover variants that arrow-buffer may add later
+        let array = match ($op, divisor) {
+            $(
+                (Op::Div, $divisor::$variant(d)) => $l.unary(move |$n| {
+                    let ($q, $r) = d.wrapping_div_rem($scaled);
+                    let $v = $div;
+                    $out
+                }),
+                (Op::Rem, $divisor::$variant(d)) => $l.unary(move |$n| {
+                    let $v = d.wrapping_div_rem($scaled).1;
+                    $out
+                }),
+            )+
+            (Op::Div, d) => $l.unary(move |$n| {
+                let ($q, $r) = d.wrapping_div_rem($scaled);
+                let $v = $div;
+                $out
+            }),
+            (Op::Rem, d) => $l.unary(move |$n| {
+                let $v = d.wrapping_div_rem($scaled).1;
+                $out
+            }),
+            _ => return None,
+        };
+        Some(array)
+    }};
+}
+
+/// Implements [`ScalarDivisor`] for `$t` with `$divisor`, dividing every slot with `unary`
+/// unless the array has more than `$max_nulls` nulls, as `divisor_op!` does.
+///
+/// With `narrow`, a batch whose scaled values fit in `$narrow` divides in it with
+/// `$narrow_divisor`, which is faster, and switches to `try_unary` above `$narrow_max_nulls`
+/// nulls. `$as_narrow` converts a value of `$t` that fits
+macro_rules! impl_scalar_divisor {
+    (
+        $t:ty,
+        $divisor:ident,
+        |$len:ident| $max_nulls:expr,
+        [$($variant:ident),+]
+        $(,
+            narrow: $narrow_divisor:ident($narrow:ty),
+            |$narrow_len:ident| $narrow_max_nulls:expr,
+            [$($narrow_variant:ident),+],
+            $as_narrow:expr
+        )?
+    ) => {
+        impl ScalarDivisor for $t {
+            fn div_rem_scaled<T: ArrowPrimitiveType<Native = Self>>(
+                op: Op,
+                l: &PrimitiveArray<T>,
+                mul: Self,
+                divisor: Self,
+            ) -> Option<PrimitiveArray<T>> {
+                let $len = l.len();
+                // ORs `v ^ (v >> sign)` over every slot, null or not, because `unary` divides
+                // null slots as well. Every `v` is then between `-magnitude - 1` and `magnitude`,
+                // so `magnitude < bound` puts every `v` between `-bound` and `bound`, and
+                // `bound * mul` doesn't overflow for `bound = MAX / mul`. An OR needs no
+                // comparison per value, but can exceed the largest value by up to 2x, so an
+                // array close to the bound takes the slower route. The pass runs only when a check
+                // reads it, so a multiplier of 1 without a narrower type skips it
+                let sign = (size_of::<$t>() * 8 - 1) as u8;
+                let mut cached = None;
+                let mut magnitude = || {
+                    *cached.get_or_insert_with(|| {
+                        l.values()
+                            .iter()
+                            .fold(Self::ZERO, |acc, &v| acc | (v ^ (v >> sign)))
+                    })
+                };
+                $(
+                    // When `divisor`, `mul` and every scaled value fit in `$narrow`, so do the
+                    // quotient and remainder. They are the same as in `$t`, because `divisor`
+                    // isn't -1
+                    let (min, max) = (<$t>::from(<$narrow>::MIN), <$t>::from(<$narrow>::MAX));
+                    let fits = |v: $t| min <= v && v <= max;
+                    let bound = max.wrapping_div(mul);
+                    if fits(divisor) && fits(mul) && magnitude() < bound {
+                        // The checks above make `$as_narrow` exact
+                        let m = $as_narrow(mul);
+                        let narrow_divisor = $as_narrow(divisor);
+                        let neg_abs_divisor = neg_abs(narrow_divisor);
+                        let $narrow_len = l.len();
+                        return div_rem_unary!(
+                            op,
+                            l,
+                            $narrow_max_nulls,
+                            $narrow_divisor::new(narrow_divisor)?,
+                            $narrow_divisor,
+                            [$($narrow_variant),+],
+                            |n| $as_narrow(n).wrapping_mul(m),
+                            |q, r| round_half_away(q, r, narrow_divisor, neg_abs_divisor),
+                            |v| <$t>::from(v)
+                        );
+                    }
+                )?
+                // A multiplier of 1 can't overflow
+                let bound = <$t>::MAX.wrapping_div(mul);
+                if !mul.is_eq(Self::ONE) && magnitude() >= bound {
+                    return None;
+                }
+                let neg_abs_divisor = neg_abs(divisor);
+                div_rem_unary!(
+                    op,
+                    l,
+                    $max_nulls,
+                    $divisor::new(divisor)?,
+                    $divisor,
+                    [$($variant),+],
+                    |n| n.wrapping_mul(mul),
+                    |q, r| round_half_away(q, r, divisor, neg_abs_divisor),
+                    |v| v
+                )
+            }
+        }
+    };
+}
+
+// `unary` over every slot of a half null array beats `try_unary` over its valid values only where
+// the divisor gains more than about 2x per value. The others switch at a quarter null: `i64`,
+// whose high products x86 computes one lane at a time, and the full-width `i128` and `i256`
+// divisors
+impl_scalar_divisor!(i32, DivisorI32, |len| len / 2, [PowerOfTwo, AddIndicator]);
+impl_scalar_divisor!(i64, DivisorI64, |len| len / 4, [PowerOfTwo, AddIndicator]);
+impl_scalar_divisor!(
+    i128,
+    DivisorI128,
+    |len| len / 4,
+    [PowerOfTwo, AddIndicator],
+    narrow: DivisorI64(i64),
+    |len| len / 2,
+    [PowerOfTwo, AddIndicator],
+    |v: i128| v as i64
+);
+impl_scalar_divisor!(
+    i256,
+    DivisorI256,
+    |len| len / 4,
+    [PowerOfTwo, AddIndicator],
+    narrow: DivisorI128(i128),
+    |len| len / 2,
+    [PowerOfTwo, AddIndicator],
+    i256::as_i128
+);
+
 /// [`ArrowNativeTypeOp::mul_checked`] out of line, for closures that call it only after
 /// `checked_mul` overflows, so that building the error doesn't stop them from being inlined
 #[cold]
@@ -1429,7 +1692,8 @@ fn mul_checked_cold<T: ArrowNativeTypeOp>(l: T, r: T) -> Result<T, ArrowError> {
 /// Used when scaling `l` would overflow `T::Native`, which it does well before the quotient
 /// does.
 ///
-/// Runs on magnitudes and restores the sign last, so it truncates toward zero.
+/// Runs on magnitudes and restores the sign before rounding half away from zero, so that a
+/// quotient that rounds to `T::Native::MIN` doesn't overflow.
 fn scaled_div<T: DecimalType>(
     l: T::Native,
     r: T::Native,
@@ -1461,10 +1725,18 @@ fn scaled_div<T: DecimalType>(
         remainder = carried;
     }
 
-    if negative {
-        quotient.neg_checked()
+    let quotient = if negative {
+        quotient.neg_checked()?
     } else {
+        quotient
+    };
+    // `remainder < divisor`, so the subtraction can't overflow
+    if remainder.is_lt(divisor.sub_wrapping(remainder)) {
         Ok(quotient)
+    } else if negative {
+        quotient.sub_checked(T::Native::ONE)
+    } else {
+        quotient.add_checked(T::Native::ONE)
     }
 }
 
@@ -1485,7 +1757,7 @@ fn decimal_op<T: DecimalType>(
     r_s: bool,
 ) -> Result<ArrayRef, ArrowError>
 where
-    T::Native: CheckedMul + OverflowingOp,
+    T::Native: CheckedMul + OverflowingOp + ScalarDivisor,
 {
     let l = l.as_primitive::<T>();
     let r = r.as_primitive::<T>();
@@ -1622,21 +1894,32 @@ where
             };
 
             match scalar_divisor(l_s, r, r_s, r_mul) {
-                Some(divisor) => {
-                    let r = r.value(0);
-                    l.try_unary(|l| match l.checked_mul(&l_mul) {
-                        // `divisor` is neither 0 nor -1, so the division can't fail
-                        Some(scaled) => Ok(scaled.div_wrapping(divisor)),
-                        None => scaled_div::<T>(l, r, mul_pow),
-                    })?
-                }
+                Some(divisor) => match T::Native::div_rem_scaled(Op::Div, l, l_mul, divisor) {
+                    Some(array) => array,
+                    None => {
+                        let r = r.value(0);
+                        let neg_abs_divisor = neg_abs(divisor);
+                        l.try_unary(|l| match l.checked_mul(&l_mul) {
+                            // `divisor` is neither 0 nor -1, so the division can't fail
+                            Some(scaled) => {
+                                let (q, rem) = scaled.div_rem_wrapping(divisor);
+                                Ok(round_half_away(q, rem, divisor, neg_abs_divisor))
+                            }
+                            None => scaled_div::<T>(l, r, mul_pow),
+                        })?
+                    }
+                },
                 None => try_op!(
                     l,
                     l_s,
                     r,
                     r_s,
                     match l.checked_mul(&l_mul) {
-                        Some(scaled) => scaled.div_checked(r.mul_checked(r_mul)?),
+                        Some(scaled) => {
+                            let divisor = r.mul_checked(r_mul)?;
+                            let (q, rem) = scaled.div_rem_checked(divisor)?;
+                            Ok(round_half_away(q, rem, divisor, neg_abs(divisor)))
+                        }
                         None => scaled_div::<T>(l, r, mul_pow),
                     }
                 ),
@@ -1656,11 +1939,16 @@ where
             let r_mul = T::Native::usize_as(10).pow_checked((result_scale - s2) as _)?;
 
             match scalar_divisor(l_s, r, r_s, r_mul) {
-                // `divisor` is neither 0 nor -1, so the remainder can't fail
-                Some(divisor) => l.try_unary(|l| match l.checked_mul(&l_mul) {
-                    Some(scaled) => Ok(scaled.mod_wrapping(divisor)),
-                    None => mul_checked_cold(l, l_mul).map(|scaled| scaled.mod_wrapping(divisor)),
-                })?,
+                Some(divisor) => match T::Native::div_rem_scaled(Op::Rem, l, l_mul, divisor) {
+                    Some(array) => array,
+                    // `divisor` is neither 0 nor -1, so the remainder can't fail
+                    None => l.try_unary(|l| match l.checked_mul(&l_mul) {
+                        Some(scaled) => Ok(scaled.mod_wrapping(divisor)),
+                        None => {
+                            mul_checked_cold(l, l_mul).map(|scaled| scaled.mod_wrapping(divisor))
+                        }
+                    })?,
+                },
                 None => try_op!(
                     l,
                     l_s,
@@ -1682,6 +1970,8 @@ mod tests {
     use arrow_array::temporal_conversions::{as_date, as_datetime};
     use arrow_buffer::{NullBuffer, ScalarBuffer, i256};
     use chrono::{DateTime, NaiveDate};
+    use num_bigint::BigInt;
+    use std::fmt::Display;
 
     // The valid date range of NaiveDate is from January 1, -262143 to December 31, 262142 (Gregorian calendar).
     const MAX_VALID_DATE: NaiveDate = NaiveDate::from_ymd_opt(262142, 12, 31).unwrap();
@@ -2387,7 +2677,7 @@ mod tests {
         assert_eq!(result.data_type(), &DataType::Decimal128(17, 7));
         assert_eq!(
             result.as_primitive::<Decimal128Type>().values(),
-            &[27777, 0, 162078, 11133333, -1300000, 402]
+            &[27778, 0, 162079, 11133333, -1300000, 403]
         );
 
         let result = rem(&a, &b).unwrap();
@@ -3009,22 +3299,22 @@ mod tests {
         assert_eq!(result.data_type(), &DataType::Decimal256(76, 41));
         assert_eq!(
             result.as_primitive::<Decimal256Type>().value(0),
-            i256::from_string("99999965853869970143724273117679321341339").unwrap()
+            i256::from_string("99999965853869970143724273117679321341340").unwrap()
         );
 
-        // Truncation stays toward zero on either side of the fallback.
+        // Rounding is away from zero for either sign in the fallback.
         let neg_a = neg(&a).unwrap();
         let result = div(neg_a.as_primitive::<Decimal256Type>(), &b).unwrap();
         assert_eq!(
             result.as_primitive::<Decimal256Type>().value(0),
-            i256::from_string("-99999965853869970143724273117679321341339").unwrap()
+            i256::from_string("-99999965853869970143724273117679321341340").unwrap()
         );
 
         let neg_b = neg(&b).unwrap();
         let result = div(&a, neg_b.as_primitive::<Decimal256Type>()).unwrap();
         assert_eq!(
             result.as_primitive::<Decimal256Type>().value(0),
-            i256::from_string("-99999965853869970143724273117679321341339").unwrap()
+            i256::from_string("-99999965853869970143724273117679321341340").unwrap()
         );
 
         let zero = Decimal256Array::from(vec![i256::ZERO])
@@ -3090,14 +3380,160 @@ mod tests {
             (i128::MAX / 10, 7, 1),
             (i128::MAX / 10, -i128::MAX / 11, 1),
             (0, 5, 6),
+            // Remainders of exactly half
+            (5, 2, 0),
+            (-5, 2, 0),
+            (1, -4, 1),
         ] {
             let scaled = l * 10i128.pow(mul_pow as u32);
+            // `2 * |rem|` fits, because every `|r|` here is below `i128::MAX / 2`
+            let (q, rem) = (scaled / r, scaled % r);
+            let negative = (scaled < 0) != (r < 0);
+            let rounded = match 2 * rem.abs() >= r.abs() {
+                true if negative => q - 1,
+                true => q + 1,
+                false => q,
+            };
             assert_eq!(
                 scaled_div::<Decimal128Type>(l, r, mul_pow).unwrap(),
-                scaled / r,
+                rounded,
                 "{l} * 10^{mul_pow} / {r}"
             );
         }
+    }
+
+    #[test]
+    fn test_decimal_div_rounds_half_away_from_zero() {
+        // `div` by a scalar and by an array round the quotient half away from zero at the
+        // result scale, on every path: the narrow and full-width divisors, each with `unary` and
+        // with `try_unary` above the null cutoff, the general kernel, and `scaled_div` where
+        // scaling the dividend overflows
+        fn check<T: DecimalType>()
+        where
+            T::Native: Display,
+        {
+            let n = T::Native::usize_as;
+            let one = T::Native::ONE;
+            let max = T::Native::MAX_TOTAL_ORDER;
+            let half = max.div_wrapping(n(2));
+            let max_scaled = max.div_wrapping(n(1_000_000));
+            // MAX ends in 7 at every width, so with a multiplier of 10, this value times 10 is
+            // 4 * MAX + 2. Divided by 4 it truncates to MAX with a remainder of exactly half
+            let at_max = max
+                .div_wrapping(n(10))
+                .mul_wrapping(n(4))
+                .add_wrapping(n(3));
+            let small: Vec<_> = (0..=40).map(|i| n(i).sub_wrapping(n(20))).collect();
+            let large: Vec<_> = [
+                max,
+                max.sub_wrapping(one),
+                half,
+                half.add_wrapping(one),
+                at_max,
+                max_scaled,
+                max_scaled.add_wrapping(one),
+            ]
+            .iter()
+            .flat_map(|&v| [v, v.neg_wrapping()])
+            .collect();
+            let mut divisors = vec![T::Native::ZERO];
+            for d in [1, 2, 3, 4, 7, 10_000, 20_000].map(n).into_iter().chain([
+                max,
+                max.sub_wrapping(one),
+                max.sub_wrapping(n(2)),
+                half,
+                half.add_wrapping(one),
+            ]) {
+                divisors.extend([d, d.neg_wrapping()]);
+            }
+            let all: Vec<_> = small.iter().chain(&large).copied().collect();
+            // Three nulls after each value put an array above every null cutoff
+            let mostly_null = |v: &[T::Native]| {
+                v.iter()
+                    .flat_map(|&v| [Some(v), None, None, None])
+                    .collect()
+            };
+            let mut arrays: Vec<Vec<_>> = all.iter().map(|&v| vec![Some(v)]).collect();
+            arrays.extend([
+                small.iter().copied().map(Some).collect(),
+                all.iter().copied().map(Some).collect(),
+                mostly_null(&small),
+                mostly_null(&all),
+            ]);
+            // Multipliers of 1, 10^6, a divisor scaled by 100, and 10
+            for (s1, s2) in [(0, -4), (2, 2), (2, -6), (T::MAX_SCALE - 1, 0)] {
+                for values in &arrays {
+                    let a = PrimitiveArray::<T>::from_iter(values.iter().copied())
+                        .with_precision_and_scale(T::MAX_PRECISION, s1)
+                        .unwrap();
+                    for &d in &divisors {
+                        let expected: Result<Vec<_>, ()> = values
+                            .iter()
+                            .map(|v| {
+                                v.map(|v| rounded_div::<T>(v, s1, d, s2).ok_or(()))
+                                    .transpose()
+                            })
+                            .collect();
+                        let repeat = |len| {
+                            PrimitiveArray::<T>::from_iter_values(vec![d; len])
+                                .with_precision_and_scale(T::MAX_PRECISION, s2)
+                                .unwrap()
+                        };
+                        let by_scalar = div(&a, &Scalar::new(repeat(1)));
+                        let by_array = div(&a, &repeat(a.len()));
+                        for (path, actual) in [("scalar", by_scalar), ("array", by_array)] {
+                            let actual = actual
+                                .map(|r| {
+                                    let r = r.as_primitive::<T>();
+                                    r.iter().map(|v| v.map(|v| v.to_string())).collect()
+                                })
+                                .map_err(|_| ());
+                            assert_eq!(
+                                actual, expected,
+                                "{values:?} at scale {s1} by {d} at scale {s2}, by {path}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        check::<Decimal32Type>();
+        check::<Decimal64Type>();
+        check::<Decimal128Type>();
+        check::<Decimal256Type>();
+    }
+
+    /// `l / r` for decimals at scales `s1` and `s2`, at the scale that `div` returns and rounded
+    /// half away from zero. `None` where `div` returns an error: `r` is zero, scaling `r`
+    /// overflows `T::Native`, or the quotient doesn't fit in it
+    fn rounded_div<T: DecimalType>(l: T::Native, s1: i8, r: T::Native, s2: i8) -> Option<String>
+    where
+        T::Native: Display,
+    {
+        let big = |v: T::Native| v.to_string().parse::<BigInt>().unwrap();
+        let result_scale = s1.saturating_add(4).min(T::MAX_SCALE);
+        let mul_pow = i32::from(result_scale) - i32::from(s1) + i32::from(s2);
+        let pow = BigInt::from(10).pow(mul_pow.unsigned_abs());
+        let (n, d) = if mul_pow >= 0 {
+            (big(l) * pow, big(r))
+        } else {
+            (big(l), big(r) * pow)
+        };
+        let (min, max) = (
+            big(T::Native::MIN_TOTAL_ORDER),
+            big(T::Native::MAX_TOTAL_ORDER),
+        );
+        let fits = |v: &BigInt| min <= *v && *v <= max;
+        if d == BigInt::from(0) || !fits(&d) {
+            return None;
+        }
+        let (q, rem) = (&n / &d, &n % &d);
+        let q = if rem.magnitude() * 2u32 >= *d.magnitude() {
+            q + if n.sign() == d.sign() { 1 } else { -1 }
+        } else {
+            q
+        };
+        fits(&q).then(|| q.to_string())
     }
 
     #[test]
@@ -3148,24 +3584,8 @@ mod tests {
                         .unwrap(),
                 ];
                 for divisor in divisors {
-                    let repeat = |len| {
-                        PrimitiveArray::<T>::from_iter_values(vec![divisor; len])
-                            .with_precision_and_scale(T::MAX_PRECISION, s2)
-                            .unwrap()
-                    };
-                    let scalar = Scalar::new(repeat(1));
                     for a in &arrays {
-                        let b = repeat(a.len());
-                        for kernel in [div, rem] {
-                            let msg = format!("{a:?} by {divisor:?} at scales {s1}, {s2}");
-                            match (kernel(a, &scalar), kernel(a, &b)) {
-                                (Ok(s), Ok(b)) => assert_eq!(s.to_data(), b.to_data(), "{msg}"),
-                                (Err(s), Err(b)) => {
-                                    assert_eq!(s.to_string(), b.to_string(), "{msg}")
-                                }
-                                (s, b) => panic!("{msg}: {s:?} != {b:?}"),
-                            }
-                        }
+                        check_div_rem_by_scalar(a, divisor, s2);
                     }
                 }
             }
@@ -3174,6 +3594,104 @@ mod tests {
         check::<Decimal64Type>();
         check::<Decimal128Type>();
         check::<Decimal256Type>();
+    }
+
+    /// Checks that `div` and `rem` of `a` by `divisor` at scale `s2` give the same results and
+    /// errors as by an array that repeats it, which takes `try_binary`
+    fn check_div_rem_by_scalar<T: DecimalType>(a: &PrimitiveArray<T>, divisor: T::Native, s2: i8) {
+        let repeat = |len| {
+            PrimitiveArray::<T>::from_iter_values(vec![divisor; len])
+                .with_precision_and_scale(T::MAX_PRECISION, s2)
+                .unwrap()
+        };
+        let scalar = Scalar::new(repeat(1));
+        let b = repeat(a.len());
+        for kernel in [div, rem] {
+            let msg = format!("{a:?} by {divisor:?} at scale {s2}");
+            match (kernel(a, &scalar), kernel(a, &b)) {
+                (Ok(s), Ok(b)) => assert_eq!(s.to_data(), b.to_data(), "{msg}"),
+                (Err(s), Err(b)) => assert_eq!(s.to_string(), b.to_string(), "{msg}"),
+                (s, b) => panic!("{msg}: {s:?} != {b:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_decimal_div_rem_by_scalar_bounds() {
+        // Values on each side of the bounds where scaling overflows and, given `narrow`, where
+        // the scaled value fits in the next narrower type. Each value follows 64 small ones, in
+        // arrays that are null only at that value, half null, more than half null, and valid.
+        // It is also alone with 0 and -1, which set no bits in the magnitude that `unary`
+        // checks against the bounds, so the check sees the value's own bits. Each array is also
+        // sliced past its first slot, which keeps the value last, so that a magnitude computed
+        // from the wrong window of the buffer misses it
+        fn check<T: DecimalType>(narrow: &[T::Native]) {
+            let one = T::Native::ONE;
+            let (max, min) = (T::Native::MAX_TOTAL_ORDER, T::Native::MIN_TOTAL_ORDER);
+            let bounds: Vec<_> = [max, min].iter().chain(narrow).copied().collect();
+            let mut values = vec![];
+            // The multipliers of `div` and `rem` at the scales below
+            for mul in [1, 100, 1_000_000, 100_000_000] {
+                for bound in &bounds {
+                    let v = bound.div_wrapping(T::Native::usize_as(mul));
+                    values.extend([v, v.add_wrapping(one), v.sub_wrapping(one)]);
+                }
+            }
+            let seven = T::Native::usize_as(7);
+            let mut divisors = vec![
+                one,
+                seven,
+                seven.neg_wrapping(),
+                T::Native::usize_as(64),
+                T::Native::usize_as(10_000).neg_wrapping(),
+                max,
+                min,
+            ];
+            for &n in narrow {
+                divisors.extend([n, n.add_wrapping(one), n.sub_wrapping(one)]);
+            }
+            let small = (0..64).map(|i| T::Native::usize_as(i).sub_wrapping(seven));
+            let value_null = NullBuffer::from_iter((0..65).map(|i| i != 64));
+            let half_null = NullBuffer::from_iter((0..65).map(|i| i % 2 == 0));
+            let mostly_null = NullBuffer::from_iter((0..65).map(|i| i % 4 == 0));
+            for (s1, s2) in [(2, 2), (2, 4), (4, 2), (2, -6)] {
+                for &v in &values {
+                    let a = PrimitiveArray::<T>::from_iter_values(small.clone().chain([v]))
+                        .with_precision_and_scale(T::MAX_PRECISION, s1)
+                        .unwrap();
+                    let with_nulls = |nulls: &NullBuffer| {
+                        PrimitiveArray::<T>::new(a.values().clone(), Some(nulls.clone()))
+                            .with_data_type(a.data_type().clone())
+                    };
+                    let alone = PrimitiveArray::<T>::from_iter_values([
+                        T::Native::ZERO,
+                        one.neg_wrapping(),
+                        v,
+                    ])
+                    .with_precision_and_scale(T::MAX_PRECISION, s1)
+                    .unwrap();
+                    let arrays = [
+                        with_nulls(&value_null),
+                        with_nulls(&half_null),
+                        with_nulls(&mostly_null),
+                        a,
+                        alone,
+                    ];
+                    for a in arrays
+                        .iter()
+                        .flat_map(|a| [a.clone(), a.slice(1, a.len() - 1)])
+                    {
+                        for &divisor in &divisors {
+                            check_div_rem_by_scalar(&a, divisor, s2);
+                        }
+                    }
+                }
+            }
+        }
+        check::<Decimal32Type>(&[]);
+        check::<Decimal64Type>(&[]);
+        check::<Decimal128Type>(&[i64::MIN.into(), i64::MAX.into()]);
+        check::<Decimal256Type>(&[i256::from_i128(i128::MIN), i256::from_i128(i128::MAX)]);
     }
 
     #[test]
@@ -4225,6 +4743,68 @@ mod tests {
             assert_eq!(
                 sub(dates, &month_day_nano).unwrap_err().to_string(),
                 "Compute error: Date arithmetic overflow: 0 - IntervalMonthDayNano { months: -2147483648, days: 0, nanoseconds: 0 }"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round_half_away() {
+        // Against `i64` arithmetic, for divisors at the edges, including `i32::MIN`, which
+        // `neg_abs` must map to itself and for which `2 * |r|` would overflow
+        let divisors = [
+            i32::MIN,
+            i32::MIN + 1,
+            -7,
+            -2,
+            2,
+            3,
+            7,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let edges = [
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MIN / 2,
+            i32::MAX / 2,
+            i32::MAX / 2 + 1,
+        ];
+        let dividends: Vec<i32> = (-1000..=1000)
+            .chain(edges.iter().flat_map(|&v| [v, v.wrapping_neg()]))
+            .chain([i32::MAX])
+            .collect();
+        for d in divisors {
+            for &n in &dividends {
+                let (q, r) = (n / d, n % d);
+                let (n64, d64) = (i64::from(n), i64::from(d));
+                let (q64, r64) = (n64 / d64, n64 % d64);
+                let expected = match 2 * r64.abs() >= d64.abs() {
+                    true if (n < 0) != (d < 0) => q64 - 1,
+                    true => q64 + 1,
+                    false => q64,
+                };
+                assert_eq!(
+                    i64::from(round_half_away(q, r, d, neg_abs(d))),
+                    expected,
+                    "{n} / {d}"
+                );
+            }
+        }
+
+        // `i256` shifts by 255. 2^254 divided by `i256::MIN` is exactly -1/2
+        assert_eq!(neg_abs(i256::MIN), i256::MIN);
+        let half = i256::MIN.wrapping_div(i256::from_i128(-2));
+        let one = i256::ONE;
+        for (n, expected) in [
+            (half, i256::MINUS_ONE),
+            (half.wrapping_neg(), one),
+            (half.wrapping_sub(one), i256::ZERO),
+        ] {
+            let (q, r) = (n.wrapping_div(i256::MIN), n.wrapping_rem(i256::MIN));
+            assert_eq!(
+                round_half_away(q, r, i256::MIN, neg_abs(i256::MIN)),
+                expected,
+                "{n}"
             );
         }
     }

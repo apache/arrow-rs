@@ -28,7 +28,9 @@ pub trait ValuesBuffer {
     /// - `read_offset` - the offset in [`ValuesBuffer`] to start null padding from
     /// - `values_read` - the number of values read
     /// - `levels_read` - the number of levels read
-    /// - `valid_mask` - a packed mask of valid levels
+    /// - `valid_mask` - a packed mask of valid levels, where bit `i` describes slot `i`
+    ///   of the buffer, so the levels of this read are bits
+    ///   `read_offset..read_offset + levels_read`
     ///
     /// Returns an error if the inputs are inconsistent, for example because the
     /// decoded data was corrupt. This must not panic on such input.

@@ -145,18 +145,34 @@ impl UnionArray {
         } else {
             UnionMode::Sparse
         };
-
         let len = type_ids.len();
-        let builder = ArrayData::builder(DataType::Union(fields, mode))
-            .add_buffer(type_ids.into_inner())
-            .child_data(children.into_iter().map(Array::into_data).collect())
-            .len(len);
 
-        let data = match offsets {
-            Some(offsets) => unsafe { builder.add_buffer(offsets.into_inner()).build_unchecked() },
-            None => unsafe { builder.build_unchecked() },
+        let max_id = fields.iter().map(|(i, _)| i).max().unwrap_or_default() as usize;
+        let mut boxed_fields = vec![None; max_id + 1];
+        for (child_array, (field_id, _)) in children.into_iter().zip(fields.iter()) {
+            let child_array = match mode {
+                UnionMode::Sparse => child_array.slice(0, len),
+                UnionMode::Dense => child_array,
+            };
+            boxed_fields[field_id as usize] = Some(child_array);
+        }
+
+        let array = Self {
+            data_type: DataType::Union(fields, mode),
+            type_ids,
+            offsets,
+            fields: boxed_fields,
         };
-        Self::from(data)
+
+        if cfg!(feature = "force_validate") {
+            // Avoid using try_new validation which would cause infinite recursion
+            array
+                .to_data()
+                .validate_data()
+                .expect("UnionArray should be valid");
+        }
+
+        array
     }
 
     /// Attempts to create a new `UnionArray`, validating the inputs provided.
@@ -173,6 +189,18 @@ impl UnionArray {
             return Err(ArrowError::InvalidArgumentError(
                 "Union fields length must match child arrays length".to_string(),
             ));
+        }
+
+        // Each child must have the data type of its field.
+        for ((_, field), child) in fields.iter().zip(&children) {
+            if field.data_type() != child.data_type() {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Incorrect datatype for UnionArray field {:?}, expected {} got {}",
+                    field.name(),
+                    field.data_type(),
+                    child.data_type()
+                )));
+            }
         }
 
         if let Some(offsets) = &offsets {
@@ -1038,6 +1066,7 @@ fn without_nulls_selected(type_ids_chunk: &[i8], without_nulls_ids: &[i8]) -> u6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BinaryArray;
     use std::collections::HashSet;
 
     use crate::array::Int8Type;
@@ -2395,5 +2424,35 @@ mod tests {
         let children = vec![Arc::new(int_array) as Arc<dyn Array>, Arc::new(float_array)];
 
         UnionArray::try_new(union_fields, type_ids, Some(offsets), children).unwrap()
+    }
+
+    #[test]
+    fn test_try_new_rejects_child_type_mismatch() {
+        let fields = UnionFields::try_new([0], [Field::new("a", DataType::Utf8, false)]).unwrap();
+        let child = Arc::new(BinaryArray::from(vec![b"y".as_ref()])) as ArrayRef;
+
+        for offsets in [None, Some(ScalarBuffer::from(vec![0]))] {
+            let err = UnionArray::try_new(
+                fields.clone(),
+                vec![0_i8].into(),
+                offsets,
+                vec![child.clone()],
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                "Invalid argument error: Incorrect datatype for UnionArray field \"a\", expected Utf8 got Binary"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "force_validate")]
+    #[should_panic(expected = "Child type mismatch")]
+    fn test_new_unchecked_force_validate_child_type_mismatch() {
+        let fields = UnionFields::try_new([0], [Field::new("a", DataType::Int32, false)]).unwrap();
+        let children = vec![Arc::new(StringArray::from(vec!["x"])) as ArrayRef];
+        let _ = unsafe { UnionArray::new_unchecked(fields, vec![0i8].into(), None, children) };
     }
 }

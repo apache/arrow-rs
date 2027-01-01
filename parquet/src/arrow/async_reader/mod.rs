@@ -223,7 +223,12 @@ impl<T: AsyncRead + AsyncSeek + Unpin + Send> AsyncFileReader for T {
             self.seek(SeekFrom::Start(range.start)).await?;
 
             let to_read = range.end - range.start;
-            let mut buffer = Vec::with_capacity(to_read.try_into()?);
+            // The length comes from the file and can't be trusted, so a failed
+            // reservation is an error and not an abort
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(to_read.try_into()?)
+                .map_err(|e| general_err!("failed to allocate {} bytes: {}", to_read, e))?;
             let read = self.take(to_read).read_to_end(&mut buffer).await?;
             if read as u64 != to_read {
                 return Err(eof_err!("expected to read {} bytes, got {}", to_read, read));
@@ -661,7 +666,7 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
         let projection_len = projection.mask.as_ref().map_or(usize::MAX, |m| m.len());
         let projected_fields = schema
             .fields
-            .filter_leaves(|idx, _| idx < projection_len && projection.leaf_included(idx));
+            .filter_leaves(|idx, _| idx >= projection_len || projection.leaf_included(idx));
         let projected_schema = Arc::new(Schema::new(projected_fields));
 
         let decoder = ParquetPushDecoderBuilder {
@@ -807,13 +812,88 @@ where
     ///
     /// ## Notes
     ///
-    /// ParquetRecordBatchStream should be used either as a `Stream` or with `next_row_group`; they should not be used simultaneously.
+    /// After reading batches via [`Stream`], [`Self::next_row_group`] returns a
+    /// reader for the remaining batches in the current row group.
     ///
     /// ## Returns
     ///
     /// - `Ok(None)` if the stream has ended.
     /// - `Err(error)` if the stream has errored. All subsequent calls will return `Ok(None)`.
-    /// - `Ok(Some(reader))` which holds all the data for the row group.
+    /// - `Ok(Some(reader))` holding the remaining batches in the row group.
+    ///
+    /// ## Example
+    ///
+    /// Fetch row groups in one task so that I/O can overlap with decoding
+    /// on a blocking thread.
+    ///
+    /// ```
+    /// # use std::io::Cursor;
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+    /// # use bytes::Bytes;
+    /// # use parquet::arrow::{ArrowWriter, ParquetRecordBatchStreamBuilder};
+    /// # use parquet::errors::ParquetError;
+    /// # use parquet::file::properties::WriterProperties;
+    /// # // write 4 row groups of 100 rows each into memory
+    /// # fn write_data() -> parquet::errors::Result<Bytes> {
+    /// #     let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..400));
+    /// #     let batch = RecordBatch::try_from_iter([("id", ids)])?;
+    /// #     let props = WriterProperties::builder()
+    /// #         .set_max_row_group_row_count(Some(100))
+    /// #         .build();
+    /// #     let mut buffer = vec![];
+    /// #     let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props))?;
+    /// #     writer.write(&batch)?;
+    /// #     writer.close()?;
+    /// #     Ok(buffer.into())
+    /// # }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> parquet::errors::Result<()> {
+    /// # let data = write_data()?;
+    /// // In this example we read from a parquet file in memory, but
+    /// // the same thing works for any `AsyncFileReader` (e.g. for an
+    /// // object store).
+    /// let builder = ParquetRecordBatchStreamBuilder::new(Cursor::new(data)).await?;
+    /// let mut stream = builder.build()?;
+    ///
+    /// // Holds up to 2 fetched row groups that wait to be decoded
+    /// let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    ///
+    /// // fetch row groups from the input stream and send them to rx for decoding.
+    /// let fetch_task = tokio::spawn(async move {
+    ///     while let Some(reader) = stream.next_row_group().await? {
+    ///         // Stop fetching if the decoder has dropped the receiver.
+    ///         if tx.send(reader).await.is_err() {
+    ///             break;
+    ///         }
+    ///     }
+    ///     Ok::<_, ParquetError>(())
+    /// });
+    ///
+    /// // Decode each row group sent from the fetch_task. Since decoding is CPU
+    /// // bound, we must be careful to not block a runtime that is also doing I/O.
+    /// // In this example, we use a blocking task for each row group, while a real
+    /// // application would likely use a thread pool (e.g. rayon or a separate tokio
+    /// // runtime) to decode multiple row groups in parallel.
+    /// let mut batches = vec![];
+    /// while let Some(reader) = rx.recv().await {
+    ///     let decoded = tokio::task::spawn_blocking(move || {
+    ///         reader.collect::<Result<Vec<_>, _>>()
+    ///     })
+    ///     .await
+    ///     .map_err(|e| ParquetError::External(Box::new(e)))??;
+    ///     batches.extend(decoded);
+    /// }
+    /// // drive the fetch_task to completion and check for errors
+    /// fetch_task
+    ///     .await
+    ///     .map_err(|e| ParquetError::External(Box::new(e)))??;
+    ///
+    /// assert_eq!(batches.len(), 4);
+    /// assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 400);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn next_row_group(&mut self) -> Result<Option<ParquetRecordBatchReader>> {
         loop {
             // Take ownership of request state to process, leaving self in a
@@ -937,10 +1017,11 @@ mod tests {
     use crate::file::metadata::page_index::PageIndex;
     use crate::file::properties::WriterProperties;
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, ArrayRef, BinaryArray, StringArray};
+    use arrow_array::{Array, ArrayRef, BinaryArray, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
     use std::sync::{Arc, Mutex};
+    use tokio::fs::File;
 
     #[derive(Clone)]
     struct TestReader {
@@ -1164,7 +1245,6 @@ mod tests {
 
     #[tokio::test]
     async fn empty_offset_index_doesnt_panic_in_read_row_group() {
-        use tokio::fs::File;
         let testdata = arrow::util::test_util::parquet_test_data();
         let path = format!("{testdata}/alltypes_plain.parquet");
         let mut file = File::open(&path).await.unwrap();
@@ -1186,6 +1266,77 @@ mod tests {
 
         let result = reader.try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(result.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_projected_stream_schema_includes_virtual_columns() {
+        let col: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_from_iter([("a", col.clone()), ("b", col)]).unwrap();
+        let mut file = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let row_number = Arc::new(
+            Field::new("row_number", DataType::Int64, false).with_extension_type(RowNumber),
+        );
+        let options = ArrowReaderOptions::new()
+            .with_virtual_columns(vec![row_number])
+            .unwrap();
+        let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+            TestReader::new(Bytes::from(file)),
+            options,
+        )
+        .await
+        .unwrap();
+        let mask = ProjectionMask::columns(builder.parquet_schema(), ["a"]);
+        let stream = builder.with_projection(mask).build().unwrap();
+        let schema = stream.schema().clone();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).name(), "a");
+        assert_eq!(schema.field(1).name(), "row_number");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), schema);
+        let row_numbers = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(row_numbers.values(), &[0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_projected_stream_excludes_stored_column_with_virtual_extension_metadata() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("stored_row_number", DataType::Int64, false).with_extension_type(RowNumber),
+        ]));
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_new(schema, vec![values.clone(), values]).unwrap();
+        let mut file = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let builder = ParquetRecordBatchStreamBuilder::new(TestReader::new(Bytes::from(file)))
+            .await
+            .unwrap();
+        let mask = ProjectionMask::columns(builder.parquet_schema(), ["a"]);
+        let stream = builder.with_projection(mask).build().unwrap();
+        let stream_schema = stream.schema().clone();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+
+        assert_eq!(stream_schema.fields().len(), 1);
+        assert_eq!(stream_schema.field(0).name(), "a");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), stream_schema);
+        assert_eq!(batches[0].num_columns(), 1);
     }
 
     #[test]
@@ -1249,5 +1400,28 @@ mod tests {
                 })
             },
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_bytes_length_too_large_to_allocate() {
+        let mut reader = std::io::Cursor::new(vec![7_u8; 100]);
+
+        // more than a vector can hold, so this fails without asking the allocator
+        let range = 0..usize::MAX as u64;
+        let err = reader.get_bytes(range).await.unwrap_err().to_string();
+        assert!(
+            err.starts_with("Parquet error: failed to allocate"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_bytes_past_end_of_file() {
+        let mut reader = std::io::Cursor::new(vec![7_u8; 100]);
+        assert_eq!(reader.get_bytes(3..100).await.unwrap(), vec![7_u8; 97]);
+        for (start, end) in [(0, 101), (99, 65_536), (200, 300)] {
+            let err = reader.get_bytes(start..end).await.unwrap_err().to_string();
+            assert!(err.starts_with("EOF: expected to read"), "{err}");
+        }
     }
 }

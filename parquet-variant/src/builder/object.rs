@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use super::{append_packed_u32, write_offsets};
 use crate::builder::list::ListBuilder;
 use crate::builder::metadata::MetadataBuilder;
 use crate::decoder::VariantBasicType;
@@ -23,7 +24,7 @@ struct ObjectHeaderWriter<const OFFSET_SIZE: u8, const ID_SIZE: u8>();
 
 impl<const OFFSET_SIZE: u8, const ID_SIZE: u8> ObjectHeaderWriter<OFFSET_SIZE, ID_SIZE> {
     fn write(
-        dst: &mut Vec<u8>,
+        mut dst: &mut [u8],
         num_fields: usize,
         field_ids: impl Iterator<Item = u32>,
         offsets: impl Iterator<Item = usize>,
@@ -32,28 +33,21 @@ impl<const OFFSET_SIZE: u8, const ID_SIZE: u8> ObjectHeaderWriter<OFFSET_SIZE, I
         let is_large = num_fields > u8::MAX as usize;
         // num_fields will consume 4 bytes when it is larger than u8::MAX
         if is_large {
-            dst.push(object_header::<1, { ID_SIZE }, { OFFSET_SIZE }>());
-            append_packed_u32::<4>(dst, num_fields);
+            dst[0] = object_header::<1, { ID_SIZE }, { OFFSET_SIZE }>();
+            dst = &mut dst[1..];
+            dst = append_packed_u32::<4>(dst, num_fields);
         } else {
-            dst.push(object_header::<0, { ID_SIZE }, { OFFSET_SIZE }>());
-            append_packed_u32::<1>(dst, num_fields);
+            dst[0] = object_header::<0, { ID_SIZE }, { OFFSET_SIZE }>();
+            dst = &mut dst[1..];
+            dst = append_packed_u32::<1>(dst, num_fields);
         }
 
         for id in field_ids {
-            append_packed_u32::<ID_SIZE>(dst, id as usize);
+            dst = append_packed_u32::<ID_SIZE>(dst, id as usize);
         }
 
-        for off in offsets {
-            append_packed_u32::<OFFSET_SIZE>(dst, off);
-        }
-
-        append_packed_u32::<OFFSET_SIZE>(dst, data_size);
+        write_offsets::<OFFSET_SIZE>(dst, offsets, data_size);
     }
-}
-
-#[inline(always)]
-fn append_packed_u32<const SIZE: u8>(dest: &mut Vec<u8>, value: usize) {
-    dest.extend_from_slice(&value.to_le_bytes()[..SIZE as usize]);
 }
 
 /// A builder for creating [`Variant::Object`] values.
@@ -148,6 +142,32 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
     ) -> Result<(), ArrowError> {
         let (state, _) = self.parent_state(key)?;
         ValueBuilder::append_variant_bytes(state, value.into());
+        Ok(())
+    }
+
+    /// Adds the field named by entry `field_id` of the metadata dictionary, copying the encoded
+    /// `value` as is.
+    ///
+    /// The caller must ensure that `field_id`, and every field id inside `value`, belong to the
+    /// builder's metadata dictionary. For example, during shredding, when copying fields to the
+    /// output (residual) variant that are not shredded.
+    pub fn insert_encoded(&mut self, field_id: u32, value: &[u8]) -> Result<(), ArrowError> {
+        let state = &mut self.parent_state;
+        let field_start = state.value_builder.offset() - state.saved_value_builder_offset;
+        // Check before writing, so that a rejected duplicate leaves the object unchanged
+        match self.fields.entry(field_id) {
+            Entry::Occupied(_) if self.validate_unique_fields => {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Duplicate field name: {}",
+                    state.metadata_builder.field_name(field_id as _)
+                )));
+            }
+            Entry::Occupied(mut entry) => *entry.get_mut() = field_start,
+            Entry::Vacant(entry) => {
+                entry.insert(field_start);
+            }
+        }
+        state.value_builder.append_slice(value);
         Ok(())
     }
 
@@ -257,11 +277,8 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
         let max_id = self.fields.iter().map(|(i, _)| *i).max().unwrap_or(0);
         let id_size = int_size(max_id as usize);
 
-        let starting_offset = self.parent_state.saved_value_builder_offset;
-        let value_builder = self.parent_state.value_builder();
-        let current_offset = value_builder.offset();
-        // Current object starts from `object_start_offset`
-        let data_size = current_offset - starting_offset;
+        let data_size =
+            self.parent_state.value_builder.offset() - self.parent_state.saved_value_builder_offset;
         let offset_size = int_size(data_size);
 
         let num_fields = self.fields.len();
@@ -272,12 +289,12 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
             (num_fields * id_size as usize) + // field IDs
             ((num_fields + 1) * offset_size as usize); // field offsets + data_size
 
-        let mut bytes_to_splice = Vec::with_capacity(header_size);
+        let header = self.parent_state.insert_header(header_size);
 
         macro_rules! write_header {
             ($offset_size:expr, $id_size:expr) => {
                 ObjectHeaderWriter::<{ $offset_size as u8 }, { $id_size as u8 }>::write(
-                    &mut bytes_to_splice,
+                    header,
                     num_fields,
                     self.fields.keys().copied(),
                     self.fields.values().copied(),
@@ -305,11 +322,6 @@ impl<'a, S: BuilderSpecificState> ObjectBuilder<'a, S> {
             (Four, Three) => write_header!(Four, Three),
             (Four, Four) => write_header!(Four, Four),
         }
-
-        // Shift existing data to make room for the header
-        value_builder
-            .inner_mut()
-            .splice(starting_offset..starting_offset, bytes_to_splice);
 
         self.parent_state.finish();
     }
@@ -493,6 +505,46 @@ mod tests {
     }
 
     #[test]
+    fn test_nested_object_header_widths() {
+        for (num_fields, payload_len) in [
+            (0, 0),
+            (1, 250),
+            (1, 251),
+            (255, 0),
+            (256, 0),
+            (256, 256),
+            (1, 65_532),
+        ] {
+            let payload = vec![42; payload_len];
+            let mut builder = VariantBuilder::new();
+            let mut list = builder.new_list();
+            list.append_value(42_i32);
+            let mut object = list.new_object();
+            for field in 0..num_fields {
+                object.insert(&format!("field_{field}"), payload.as_slice());
+            }
+            object.finish();
+            list.append_value(99_i32);
+            list.finish();
+
+            let (metadata, value) = builder.finish();
+            let variant = Variant::try_new(&metadata, &value).unwrap();
+            let list = variant.as_list().unwrap();
+            assert_eq!(list.get(0), Some(Variant::Int32(42)));
+            assert_eq!(list.get(2), Some(Variant::Int32(99)));
+            let object = list.get(1).unwrap();
+            let object = object.as_object().unwrap();
+            assert_eq!(object.len(), num_fields);
+            for field in 0..num_fields {
+                assert_eq!(
+                    object.get(&format!("field_{field}")),
+                    Some(Variant::Binary(&payload)),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_duplicate_fields_in_object() {
         let mut builder = VariantBuilder::new();
         builder
@@ -512,6 +564,41 @@ mod tests {
             vec![("name", Variant::from("Metta World Peace"))],
             obj.iter().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_insert_encoded_duplicate() {
+        // Int8 values 7 and 8, encoded
+        let (seven, eight) = ([3 << 2, 7], [3 << 2, 8]);
+        for validate_unique_fields in [true, false] {
+            let mut builder = VariantBuilder::new().with_field_names(["a"]);
+            let mut object = builder
+                .new_object()
+                .with_validate_unique_fields(validate_unique_fields);
+            object.insert_encoded(0, &seven).unwrap();
+            // A rejected duplicate leaves the first value, and an accepted one replaces it
+            let expected = match object.insert_encoded(0, &eight) {
+                Err(err) => {
+                    assert!(validate_unique_fields);
+                    assert_eq!(
+                        err.to_string(),
+                        "Invalid argument error: Duplicate field name: a"
+                    );
+                    7i8
+                }
+                Ok(()) => {
+                    assert!(!validate_unique_fields);
+                    8i8
+                }
+            };
+            object.finish();
+
+            let (metadata, value) = builder.finish();
+            let variant = Variant::try_new(&metadata, &value).unwrap();
+            let object = variant.as_object().unwrap();
+            assert_eq!(object.len(), 1);
+            assert_eq!(object.get("a"), Some(Variant::from(expected)));
+        }
     }
 
     #[test]

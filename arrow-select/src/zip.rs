@@ -1105,6 +1105,7 @@ mod test {
     use arrow_schema::{IntervalUnit, TimeUnit};
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
+    use rstest::rstest;
 
     #[test]
     fn test_count_true_runs() {
@@ -1257,122 +1258,84 @@ mod test {
         assert_eq!(actual, &expected);
     }
 
-    #[test]
-    fn test_zip_kernel_scalar_falsy_1() {
-        let a = Int32Array::from(vec![Some(5), None, Some(7), None, Some(1)]);
-
-        let fallback = Scalar::new(Int32Array::from_value(42, 1));
-
-        let mask = BooleanArray::from(vec![true, true, false, false, true]);
-        let out = zip(&mask, &a, &fallback).unwrap();
+    #[rstest]
+    #[case::falsy_scalar_mask_ends_with_true(
+        false,
+        vec![true, true, false, false, true],
+        vec![Some(5), None, Some(42), Some(42), Some(1)],
+    )]
+    #[case::falsy_scalar_mask_ends_with_false(
+        false,
+        vec![false, false, true, true, false],
+        vec![Some(42), Some(42), Some(7), None, Some(42)],
+    )]
+    #[case::truthy_scalar_mask_ends_with_true(
+        true,
+        vec![true, true, false, false, true],
+        vec![Some(42), Some(42), Some(7), None, Some(42)],
+    )]
+    #[case::truthy_scalar_mask_ends_with_false(
+        true,
+        vec![false, false, true, true, false],
+        vec![Some(5), None, Some(42), Some(42), Some(1)],
+    )]
+    fn test_zip_kernel_scalar_and_array(
+        #[case] scalar_is_truthy: bool,
+        #[case] mask: Vec<bool>,
+        #[case] expected: Vec<Option<i32>>,
+    ) {
+        let array = Int32Array::from(vec![Some(5), None, Some(7), None, Some(1)]);
+        let scalar = Scalar::new(Int32Array::from_value(42, 1));
+        let (truthy, falsy): (&dyn Datum, &dyn Datum) = if scalar_is_truthy {
+            (&scalar, &array)
+        } else {
+            (&array, &scalar)
+        };
+        let mask = BooleanArray::from(mask);
+        let out = zip(&mask, truthy, falsy).unwrap();
         let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![Some(5), None, Some(42), Some(42), Some(1)]);
+        let expected = Int32Array::from(expected);
         assert_eq!(actual, &expected);
     }
 
-    #[test]
-    fn test_zip_kernel_scalar_falsy_2() {
-        let a = Int32Array::from(vec![Some(5), None, Some(7), None, Some(1)]);
-
-        let fallback = Scalar::new(Int32Array::from_value(42, 1));
-
-        let mask = BooleanArray::from(vec![false, false, true, true, false]);
-        let out = zip(&mask, &a, &fallback).unwrap();
-        let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![Some(42), Some(42), Some(7), None, Some(42)]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_truthy_1() {
-        let a = Int32Array::from(vec![Some(5), None, Some(7), None, Some(1)]);
-
-        let fallback = Scalar::new(Int32Array::from_value(42, 1));
-
-        let mask = BooleanArray::from(vec![true, true, false, false, true]);
-        let out = zip(&mask, &fallback, &a).unwrap();
-        let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![Some(42), Some(42), Some(7), None, Some(42)]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_truthy_2() {
-        let a = Int32Array::from(vec![Some(5), None, Some(7), None, Some(1)]);
-
-        let fallback = Scalar::new(Int32Array::from_value(42, 1));
-
-        let mask = BooleanArray::from(vec![false, false, true, true, false]);
-        let out = zip(&mask, &fallback, &a).unwrap();
-        let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![Some(5), None, Some(42), Some(42), Some(1)]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_both_mask_ends_with_true() {
-        let scalar_truthy = Scalar::new(Int32Array::from_value(42, 1));
-        let scalar_falsy = Scalar::new(Int32Array::from_value(123, 1));
-
-        let mask = BooleanArray::from(vec![true, true, false, false, true]);
+    #[rstest]
+    #[case::valid_scalars_mask_ends_with_true(
+        Some(42), Some(123),
+        vec![true, true, false, false, true],
+        vec![Some(42), Some(42), Some(123), Some(123), Some(42)]
+    )]
+    #[case::valid_scalars_mask_ends_with_false(
+        Some(42), Some(123),
+        vec![true, true, false, true, false, false],
+        vec![Some(42), Some(42), Some(123), Some(42), Some(123), Some(123)]
+    )]
+    #[case::null_falsy_mask_ends_with_true(
+        Some(42), None,
+        vec![true, true, false, false, true],
+        vec![Some(42), Some(42), None, None, Some(42)]
+    )]
+    #[case::null_falsy_mask_ends_with_false(
+        Some(42), None,
+        vec![false, false, true, true, false],
+        vec![None, None, Some(42), Some(42), None]
+    )]
+    #[case::both_scalars_null(
+        None, None,
+        vec![false, false, true, true, false],
+        vec![None, None, None, None, None]
+    )]
+    fn test_zip_kernel_primitive_scalars(
+        #[case] truthy: Option<i32>,
+        #[case] falsy: Option<i32>,
+        #[case] mask: Vec<bool>,
+        #[case] expected: Vec<Option<i32>>,
+    ) {
+        let scalar_truthy = Scalar::new(Int32Array::from(vec![truthy]));
+        let scalar_falsy = Scalar::new(Int32Array::from(vec![falsy]));
+        let mask = BooleanArray::from(mask);
         let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
         let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![Some(42), Some(42), Some(123), Some(123), Some(42)]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_both_mask_ends_with_false() {
-        let scalar_truthy = Scalar::new(Int32Array::from_value(42, 1));
-        let scalar_falsy = Scalar::new(Int32Array::from_value(123, 1));
-
-        let mask = BooleanArray::from(vec![true, true, false, true, false, false]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![
-            Some(42),
-            Some(42),
-            Some(123),
-            Some(42),
-            Some(123),
-            Some(123),
-        ]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_primitive_scalar_none_1() {
-        let scalar_truthy = Scalar::new(Int32Array::from_value(42, 1));
-        let scalar_falsy = Scalar::new(Int32Array::new_null(1));
-
-        let mask = BooleanArray::from(vec![true, true, false, false, true]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![Some(42), Some(42), None, None, Some(42)]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_primitive_scalar_none_2() {
-        let scalar_truthy = Scalar::new(Int32Array::from_value(42, 1));
-        let scalar_falsy = Scalar::new(Int32Array::new_null(1));
-
-        let mask = BooleanArray::from(vec![false, false, true, true, false]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![None, None, Some(42), Some(42), None]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_primitive_scalar_both_null() {
-        let scalar_truthy = Scalar::new(Int32Array::new_null(1));
-        let scalar_falsy = Scalar::new(Int32Array::new_null(1));
-
-        let mask = BooleanArray::from(vec![false, false, true, true, false]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_any().downcast_ref::<Int32Array>().unwrap();
-        let expected = Int32Array::from(vec![None, None, None, None, None]);
+        let expected = Int32Array::from(expected);
         assert_eq!(actual, &expected);
     }
 
@@ -1482,53 +1445,34 @@ mod test {
         assert_eq!(actual, &expected);
     }
 
-    #[test]
-    fn test_zip_kernel_bytes_scalar_none_1() {
-        let scalar_truthy = Scalar::new(StringArray::from_iter_values(["hello"]));
-        let scalar_falsy = Scalar::new(StringArray::new_null(1));
-
-        let mask = BooleanArray::from(vec![true, true, false, false, true]);
+    #[rstest]
+    #[case::null_falsy(
+        Some("hello"), None,
+        vec![true, true, false, false, true],
+        vec![Some("hello"), Some("hello"), None, None, Some("hello")]
+    )]
+    #[case::null_truthy(
+        None, Some("hello"),
+        vec![true, true, false, false, true],
+        vec![None, None, Some("hello"), Some("hello"), None]
+    )]
+    #[case::both_valid(
+        Some("test"), Some("something else"),
+        vec![true, true, false, true, false, false],
+        vec![Some("test"), Some("test"), Some("something else"), Some("test"), Some("something else"), Some("something else")]
+    )]
+    fn test_zip_kernel_string_scalars(
+        #[case] truthy: Option<&str>,
+        #[case] falsy: Option<&str>,
+        #[case] mask: Vec<bool>,
+        #[case] expected: Vec<Option<&str>>,
+    ) {
+        let scalar_truthy = Scalar::new(StringArray::from(vec![truthy]));
+        let scalar_falsy = Scalar::new(StringArray::from(vec![falsy]));
+        let mask = BooleanArray::from(mask);
         let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
         let actual = out.as_any().downcast_ref::<StringArray>().unwrap();
-        let expected = StringArray::from_iter(vec![
-            Some("hello"),
-            Some("hello"),
-            None,
-            None,
-            Some("hello"),
-        ]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_bytes_scalar_none_2() {
-        let scalar_truthy = Scalar::new(StringArray::new_null(1));
-        let scalar_falsy = Scalar::new(StringArray::from_iter_values(["hello"]));
-
-        let mask = BooleanArray::from(vec![true, true, false, false, true]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_any().downcast_ref::<StringArray>().unwrap();
-        let expected = StringArray::from_iter(vec![None, None, Some("hello"), Some("hello"), None]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_bytes_scalar_both() {
-        let scalar_truthy = Scalar::new(StringArray::from_iter_values(["test"]));
-        let scalar_falsy = Scalar::new(StringArray::from_iter_values(["something else"]));
-
-        // mask ends with false
-        let mask = BooleanArray::from(vec![true, true, false, true, false, false]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_any().downcast_ref::<StringArray>().unwrap();
-        let expected = StringArray::from_iter(vec![
-            Some("test"),
-            Some("test"),
-            Some("something else"),
-            Some("test"),
-            Some("something else"),
-            Some("something else"),
-        ]);
+        let expected = StringArray::from_iter(expected);
         assert_eq!(actual, &expected);
     }
 
@@ -1549,80 +1493,50 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_zip_scalar_bytes_only_taking_one_side() {
-        let mask_len = 5;
-        let all_true_mask = BooleanArray::from(vec![true; mask_len]);
-        let all_false_mask = BooleanArray::from(vec![false; mask_len]);
-
-        let null_scalar = Scalar::new(StringArray::new_null(1));
-        let non_null_scalar_1 = Scalar::new(StringArray::from_iter_values(["test"]));
-        let non_null_scalar_2 = Scalar::new(StringArray::from_iter_values(["something else"]));
-
-        {
-            // 1. Test where left is null and right is non-null
-            //    and mask is all true
-            let out = zip(&all_true_mask, &null_scalar, &non_null_scalar_1).unwrap();
-            let actual = out.as_string::<i32>();
-            let expected = StringArray::from_iter(std::iter::repeat_n(None::<&str>, mask_len));
-            assert_eq!(actual, &expected);
-        }
-
-        {
-            // 2. Test where left is null and right is non-null
-            //    and mask is all false
-            let out = zip(&all_false_mask, &null_scalar, &non_null_scalar_1).unwrap();
-            let actual = out.as_string::<i32>();
-            let expected = StringArray::from_iter(std::iter::repeat_n(Some("test"), mask_len));
-            assert_eq!(actual, &expected);
-        }
-
-        {
-            // 3. Test where left is non-null and right is null
-            //    and mask is all true
-            let out = zip(&all_true_mask, &non_null_scalar_1, &null_scalar).unwrap();
-            let actual = out.as_string::<i32>();
-            let expected = StringArray::from_iter(std::iter::repeat_n(Some("test"), mask_len));
-            assert_eq!(actual, &expected);
-        }
-
-        {
-            // 4. Test where left is non-null and right is null
-            //    and mask is all false
-            let out = zip(&all_false_mask, &non_null_scalar_1, &null_scalar).unwrap();
-            let actual = out.as_string::<i32>();
-            let expected = StringArray::from_iter(std::iter::repeat_n(None::<&str>, mask_len));
-            assert_eq!(actual, &expected);
-        }
-
-        {
-            // 5. Test where both left and right are not null
-            //    and mask is all true
-            let out = zip(&all_true_mask, &non_null_scalar_1, &non_null_scalar_2).unwrap();
-            let actual = out.as_string::<i32>();
-            let expected = StringArray::from_iter(std::iter::repeat_n(Some("test"), mask_len));
-            assert_eq!(actual, &expected);
-        }
-
-        {
-            // 6. Test where both left and right are not null
-            //    and mask is all false
-            let out = zip(&all_false_mask, &non_null_scalar_1, &non_null_scalar_2).unwrap();
-            let actual = out.as_string::<i32>();
-            let expected =
-                StringArray::from_iter(std::iter::repeat_n(Some("something else"), mask_len));
-            assert_eq!(actual, &expected);
-        }
-
-        {
-            // 7. Test where both left and right are null
-            //    and mask is random
-            let mask = BooleanArray::from(vec![true, false, true, false, true]);
-            let out = zip(&mask, &null_scalar, &null_scalar).unwrap();
-            let actual = out.as_string::<i32>();
-            let expected = StringArray::from_iter(std::iter::repeat_n(None::<&str>, mask_len));
-            assert_eq!(actual, &expected);
-        }
+    #[rstest]
+    #[case::null_truthy_all_true(
+        StringArray::new_null(1), StringArray::from_iter_values(["test"]),
+        [true; 5], None
+    )]
+    #[case::null_truthy_all_false(
+        StringArray::new_null(1), StringArray::from_iter_values(["test"]),
+        [false; 5], Some("test")
+    )]
+    #[case::null_falsy_all_true(
+        StringArray::from_iter_values(["test"]), StringArray::new_null(1),
+        [true; 5], Some("test")
+    )]
+    #[case::null_falsy_all_false(
+        StringArray::from_iter_values(["test"]), StringArray::new_null(1),
+        [false; 5], None
+    )]
+    #[case::both_valid_all_true(
+        StringArray::from_iter_values(["test"]),
+        StringArray::from_iter_values(["something else"]),
+        [true; 5], Some("test")
+    )]
+    #[case::both_valid_all_false(
+        StringArray::from_iter_values(["test"]),
+        StringArray::from_iter_values(["something else"]),
+        [false; 5], Some("something else")
+    )]
+    #[case::both_null_mixed_mask(
+        StringArray::new_null(1), StringArray::new_null(1),
+        [true, false, true, false, true], None
+    )]
+    fn test_zip_scalar_bytes_only_taking_one_side(
+        #[case] truthy: StringArray,
+        #[case] falsy: StringArray,
+        #[case] mask: [bool; 5],
+        #[case] expected_value: Option<&str>,
+    ) {
+        let scalar_truthy = Scalar::new(truthy);
+        let scalar_falsy = Scalar::new(falsy);
+        let mask = BooleanArray::from(mask.to_vec());
+        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
+        let actual = out.as_string::<i32>();
+        let expected = StringArray::from_iter(std::iter::repeat_n(expected_value, 5));
+        assert_eq!(actual, &expected);
     }
 
     #[test]
@@ -1664,40 +1578,26 @@ mod test {
         assert_eq!(actual, &expected);
     }
 
-    #[test]
-    fn test_zip_kernel_scalar_binary() {
-        let truthy_bytes: &[u8] = b"\xFF\xFE\xFD";
+    #[rstest]
+    // Binary preserves bytes that are not valid UTF-8.
+    #[case::binary(0_i32, b"\xFF\xFE\xFD")]
+    #[case::large_binary(0_i64, b"hey")]
+    fn test_zip_kernel_scalar_binary<O: OffsetSizeTrait>(
+        #[case] offset_type: O,
+        #[case] truthy_bytes: &[u8],
+    ) {
+        let _ = offset_type;
         let falsy_bytes: &[u8] = b"world";
-        let scalar_truthy = Scalar::new(BinaryArray::from_iter_values(
-            // Non valid UTF8 bytes
-            vec![truthy_bytes],
-        ));
-        let scalar_falsy = Scalar::new(BinaryArray::from_iter_values(vec![falsy_bytes]));
+        let scalar_truthy = Scalar::new(GenericBinaryArray::<O>::from_iter_values(vec![
+            truthy_bytes,
+        ]));
+        let scalar_falsy =
+            Scalar::new(GenericBinaryArray::<O>::from_iter_values(vec![falsy_bytes]));
 
         let mask = BooleanArray::from(vec![true, false, true, false, true]);
         let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_binary::<i32>();
-        let expected = BinaryArray::from(vec![
-            Some(truthy_bytes),
-            Some(falsy_bytes),
-            Some(truthy_bytes),
-            Some(falsy_bytes),
-            Some(truthy_bytes),
-        ]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_large_binary() {
-        let truthy_bytes: &[u8] = b"hey";
-        let falsy_bytes: &[u8] = b"world";
-        let scalar_truthy = Scalar::new(LargeBinaryArray::from_iter_values(vec![truthy_bytes]));
-        let scalar_falsy = Scalar::new(LargeBinaryArray::from_iter_values(vec![falsy_bytes]));
-
-        let mask = BooleanArray::from(vec![true, false, true, false, true]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_binary::<i64>();
-        let expected = LargeBinaryArray::from(vec![
+        let actual = out.as_binary::<O>();
+        let expected = GenericBinaryArray::<O>::from(vec![
             Some(truthy_bytes),
             Some(falsy_bytes),
             Some(truthy_bytes),
@@ -1813,20 +1713,47 @@ mod test {
         assert_eq!(actual, &expected);
     }
 
-    #[test]
-    fn test_zip_kernel_scalar_strings_array_view() {
-        let scalar_truthy = Scalar::new(StringViewArray::from(vec!["hello"]));
-        let scalar_falsy = Scalar::new(StringViewArray::from(vec!["world"]));
-
-        let mask = BooleanArray::from(vec![true, false, true, false]);
+    #[rstest]
+    #[case::short_short(
+        "hello", "world",
+        vec![true, false, true, false],
+        vec![
+            Some("hello"),
+            Some("world"),
+            Some("hello"),
+            Some("world"),
+        ]
+    )]
+    #[case::long_long(
+        "longer than 12 bytes", "another longer than 12 bytes",
+        vec![true, false],
+        vec![
+            Some("longer than 12 bytes"),
+            Some("another longer than 12 bytes"),
+        ]
+    )]
+    #[case::short_long(
+        "hello", "longer than 12 bytes",
+        vec![true, false, true, false],
+        vec![
+            Some("hello"),
+            Some("longer than 12 bytes"),
+            Some("hello"),
+            Some("longer than 12 bytes"),
+        ]
+    )]
+    fn test_zip_kernel_scalar_strings_array_view(
+        #[case] truthy: &str,
+        #[case] falsy: &str,
+        #[case] mask: Vec<bool>,
+        #[case] expected: Vec<Option<&str>>,
+    ) {
+        let scalar_truthy = Scalar::new(StringViewArray::from(vec![truthy]));
+        let scalar_falsy = Scalar::new(StringViewArray::from(vec![falsy]));
+        let mask = BooleanArray::from(mask);
         let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
         let actual = out.as_string_view();
-        let expected = StringViewArray::from(vec![
-            Some("hello"),
-            Some("world"),
-            Some("hello"),
-            Some("world"),
-        ]);
+        let expected = StringViewArray::from(expected);
         assert_eq!(actual, &expected);
     }
 
@@ -1860,110 +1787,46 @@ mod test {
         assert_eq!(actual, &expected);
     }
 
-    #[test]
-    fn test_zip_kernel_scalar_strings_array_view_all_true_null() {
+    #[rstest]
+    #[case::all_true([true, true])]
+    #[case::all_false([false, false])]
+    fn test_zip_kernel_scalar_strings_array_view_both_null(#[case] mask: [bool; 2]) {
         let scalar_truthy = Scalar::new(StringViewArray::new_null(1));
         let scalar_falsy = Scalar::new(StringViewArray::new_null(1));
-        let mask = BooleanArray::from(vec![true, true]);
+        let mask = BooleanArray::from(mask.to_vec());
         let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
         let actual = out.as_any().downcast_ref::<StringViewArray>().unwrap();
         let expected = StringViewArray::from_iter(vec![None::<String>, None]);
         assert_eq!(actual, &expected);
     }
 
-    #[test]
-    fn test_zip_kernel_scalar_strings_array_view_all_false_null() {
-        let scalar_truthy = Scalar::new(StringViewArray::new_null(1));
-        let scalar_falsy = Scalar::new(StringViewArray::new_null(1));
-        let mask = BooleanArray::from(vec![false, false]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_any().downcast_ref::<StringViewArray>().unwrap();
-        let expected = StringViewArray::from_iter(vec![None::<String>, None]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_string_array_view_all_true() {
-        let scalar_truthy = Scalar::new(StringViewArray::from(vec!["hello"]));
-        let scalar_falsy = Scalar::new(StringViewArray::from(vec!["world"]));
-
-        let mask = BooleanArray::from(vec![true, true]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_string_view();
-        let expected = StringViewArray::from(vec![Some("hello"), Some("hello")]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_string_array_view_all_false() {
-        let scalar_truthy = Scalar::new(StringViewArray::from(vec!["hello"]));
-        let scalar_falsy = Scalar::new(StringViewArray::from(vec!["world"]));
-
-        let mask = BooleanArray::from(vec![false, false]);
+    #[rstest]
+    #[case::short_all_true(
+        "hello", "world", [true, true], [Some("hello"), Some("hello")]
+    )]
+    #[case::short_all_false(
+        "hello", "world", [false, false], [Some("world"), Some("world")]
+    )]
+    #[case::long_all_true(
+        "longer than 12 bytes", "another longer than 12 bytes", [true, true],
+        [Some("longer than 12 bytes"), Some("longer than 12 bytes")]
+    )]
+    #[case::long_all_false(
+        "longer than 12 bytes", "another longer than 12 bytes", [false, false],
+        [Some("another longer than 12 bytes"), Some("another longer than 12 bytes")]
+    )]
+    fn test_zip_kernel_scalar_strings_array_view_uniform_mask(
+        #[case] truthy: &str,
+        #[case] falsy: &str,
+        #[case] mask: [bool; 2],
+        #[case] expected: [Option<&str>; 2],
+    ) {
+        let scalar_truthy = Scalar::new(StringViewArray::from(vec![truthy]));
+        let scalar_falsy = Scalar::new(StringViewArray::from(vec![falsy]));
+        let mask = BooleanArray::from(mask.to_vec());
         let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
         let actual = out.as_string_view();
-        let expected = StringViewArray::from(vec![Some("world"), Some("world")]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_strings_large_strings() {
-        let scalar_truthy = Scalar::new(StringViewArray::from(vec!["longer than 12 bytes"]));
-        let scalar_falsy = Scalar::new(StringViewArray::from(vec!["another longer than 12 bytes"]));
-
-        let mask = BooleanArray::from(vec![true, false]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_string_view();
-        let expected = StringViewArray::from(vec![
-            Some("longer than 12 bytes"),
-            Some("another longer than 12 bytes"),
-        ]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_strings_array_view_large_short_strings() {
-        let scalar_truthy = Scalar::new(StringViewArray::from(vec!["hello"]));
-        let scalar_falsy = Scalar::new(StringViewArray::from(vec!["longer than 12 bytes"]));
-
-        let mask = BooleanArray::from(vec![true, false, true, false]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_string_view();
-        let expected = StringViewArray::from(vec![
-            Some("hello"),
-            Some("longer than 12 bytes"),
-            Some("hello"),
-            Some("longer than 12 bytes"),
-        ]);
-        assert_eq!(actual, &expected);
-    }
-    #[test]
-    fn test_zip_kernel_scalar_strings_array_view_large_all_true() {
-        let scalar_truthy = Scalar::new(StringViewArray::from(vec!["longer than 12 bytes"]));
-        let scalar_falsy = Scalar::new(StringViewArray::from(vec!["another longer than 12 bytes"]));
-
-        let mask = BooleanArray::from(vec![true, true]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_string_view();
-        let expected = StringViewArray::from(vec![
-            Some("longer than 12 bytes"),
-            Some("longer than 12 bytes"),
-        ]);
-        assert_eq!(actual, &expected);
-    }
-
-    #[test]
-    fn test_zip_kernel_scalar_strings_array_view_large_all_false() {
-        let scalar_truthy = Scalar::new(StringViewArray::from(vec!["longer than 12 bytes"]));
-        let scalar_falsy = Scalar::new(StringViewArray::from(vec!["another longer than 12 bytes"]));
-
-        let mask = BooleanArray::from(vec![false, false]);
-        let out = zip(&mask, &scalar_truthy, &scalar_falsy).unwrap();
-        let actual = out.as_string_view();
-        let expected = StringViewArray::from(vec![
-            Some("another longer than 12 bytes"),
-            Some("another longer than 12 bytes"),
-        ]);
+        let expected = StringViewArray::from(expected.to_vec());
         assert_eq!(actual, &expected);
     }
 
@@ -2044,10 +1907,59 @@ mod test {
         make_array(data).slice(offset, len)
     }
 
-    #[test]
-    fn test_zip_primitive_with_scalar_matches_general_path() {
-        let mut rng = StdRng::seed_from_u64(0x5ca1_ab1e_0dd5_f00d);
-        let data_types = [
+    #[derive(Debug, Clone, Copy)]
+    enum MaskShape {
+        Random,
+        AllTrue,
+        AllFalse,
+        // Alternate true/false runs of 100 positions, without nulls.
+        Runs,
+        // Random true/false values with a 20% chance of null at each position.
+        Nullable,
+    }
+
+    fn random_mask(rng: &mut StdRng, shape: MaskShape, len: usize) -> BooleanArray {
+        let offset = rng.random_range(0..9);
+        let mask_bits: Vec<Option<bool>> = (0..len + offset)
+            .map(|i| match shape {
+                MaskShape::Random => Some(rng.random_bool(0.5)),
+                MaskShape::AllTrue => Some(true),
+                MaskShape::AllFalse => Some(false),
+                MaskShape::Runs => Some(i / 100 % 2 == 0),
+                MaskShape::Nullable => rng.random_bool(0.8).then(|| rng.random_bool(0.5)),
+            })
+            .collect();
+        BooleanArray::from(mask_bits).slice(offset, len)
+    }
+
+    fn assert_zip_primitive_scalar_matches_general_path(
+        mask: &BooleanArray,
+        array: &ArrayRef,
+        scalar: &ArrayRef,
+        scalar_is_truthy: bool,
+        context: &str,
+    ) {
+        let scalar_datum = Scalar::new(Arc::clone(scalar));
+        let (truthy, falsy): (&dyn Datum, &dyn Datum) = if scalar_is_truthy {
+            (&scalar_datum, array)
+        } else {
+            (array, &scalar_datum)
+        };
+        let actual = zip(mask, truthy, falsy).unwrap();
+        let expected = zip_impl(
+            mask,
+            &truthy.get().0.to_data(),
+            scalar_is_truthy,
+            &falsy.get().0.to_data(),
+            !scalar_is_truthy,
+        )
+        .unwrap();
+        assert_eq!(&actual, &expected, "{context}");
+    }
+
+    #[rstest]
+    fn test_zip_primitive_with_scalar_matches_general_path(
+        #[values(
             DataType::Int8,
             DataType::Int16,
             DataType::Float32,
@@ -2055,61 +1967,59 @@ mod test {
             DataType::Timestamp(TimeUnit::Millisecond, Some("+01:00".into())),
             DataType::Decimal128(38, 2),
             DataType::Interval(IntervalUnit::MonthDayNano),
-            DataType::Decimal256(76, 3),
-        ];
-        for data_type in &data_types {
-            for len in [0, 1, 63, 64, 65, 130, 1000] {
-                for mask_shape in 0..5 {
-                    let mask_offset = rng.random_range(0..9);
-                    let mask_bits: Vec<Option<bool>> = (0..len + mask_offset)
-                        .map(|i| match mask_shape {
-                            0 => Some(rng.random_bool(0.5)),
-                            1 => Some(true),
-                            2 => Some(false),
-                            3 => Some(i / 100 % 2 == 0),
-                            _ => rng.random_bool(0.8).then(|| rng.random_bool(0.5)),
-                        })
-                        .collect();
-                    let mask = BooleanArray::from(mask_bits).slice(mask_offset, len);
+            DataType::Decimal256(76, 3)
+        )]
+        data_type: DataType,
+        #[values(0, 1, 63, 64, 65, 130, 1000)] len: usize,
+        #[values(
+            MaskShape::Random,
+            MaskShape::AllTrue,
+            MaskShape::AllFalse,
+            MaskShape::Runs,
+            MaskShape::Nullable
+        )]
+        mask_shape: MaskShape,
+    ) {
+        let type_id: u64 = match &data_type {
+            DataType::Int8 => 0,
+            DataType::Int16 => 1,
+            DataType::Float32 => 2,
+            DataType::Int64 => 3,
+            DataType::Timestamp(_, _) => 4,
+            DataType::Decimal128(_, _) => 5,
+            DataType::Interval(_) => 6,
+            DataType::Decimal256(_, _) => 7,
+            _ => unreachable!(),
+        };
+        // Each parameter combination has its own reproducible random sequence.
+        let seed =
+            0x5ca1_ab1e_0dd5_f00d ^ (type_id << 32) ^ ((len as u64) << 8) ^ mask_shape as u64;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mask = random_mask(&mut rng, mask_shape, len);
 
-                    for array_nulls in [0.0, 0.3] {
-                        let array_offset = rng.random_range(0..5);
-                        let array =
-                            random_primitive(&mut rng, data_type, len, array_offset, array_nulls);
-                        for scalar_null in [false, true] {
-                            let scalar = random_primitive(
-                                &mut rng,
-                                data_type,
-                                1,
-                                1,
-                                if scalar_null { 1.0 } else { 0.0 },
-                            );
-                            for scalar_is_truthy in [false, true] {
-                                let scalar_datum = Scalar::new(Arc::clone(&scalar));
-                                let (truthy, falsy): (&dyn Datum, &dyn Datum) = if scalar_is_truthy
-                                {
-                                    (&scalar_datum, &array)
-                                } else {
-                                    (&array, &scalar_datum)
-                                };
-                                let actual = zip(&mask, truthy, falsy).unwrap();
-                                let expected = zip_impl(
-                                    &mask,
-                                    &truthy.get().0.to_data(),
-                                    scalar_is_truthy,
-                                    &falsy.get().0.to_data(),
-                                    !scalar_is_truthy,
-                                )
-                                .unwrap();
-                                assert_eq!(
-                                    &actual, &expected,
-                                    "{data_type} len {len} mask shape {mask_shape} array nulls \
-                                     {array_nulls} scalar null {scalar_null} scalar truthy \
-                                     {scalar_is_truthy}"
-                                );
-                            }
-                        }
-                    }
+        for array_nulls in [0.0, 0.3] {
+            let array_offset = rng.random_range(0..5);
+            let array = random_primitive(&mut rng, &data_type, len, array_offset, array_nulls);
+            for scalar_null in [false, true] {
+                let scalar = random_primitive(
+                    &mut rng,
+                    &data_type,
+                    1,
+                    1,
+                    if scalar_null { 1.0 } else { 0.0 },
+                );
+                for scalar_is_truthy in [false, true] {
+                    assert_zip_primitive_scalar_matches_general_path(
+                        &mask,
+                        &array,
+                        &scalar,
+                        scalar_is_truthy,
+                        &format!(
+                            "{data_type} len {len} mask shape {mask_shape:?} array nulls \
+                             {array_nulls} scalar null {scalar_null} scalar truthy \
+                             {scalar_is_truthy}"
+                        ),
+                    );
                 }
             }
         }

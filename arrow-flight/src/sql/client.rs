@@ -39,8 +39,9 @@ use crate::sql::{
 use crate::streams::FallibleRequestStream;
 use crate::trailers::extract_lazy_trailers;
 use crate::{
-    Action, FlightData, FlightDescriptor, FlightInfo, HandshakeRequest, HandshakeResponse,
-    IpcMessage, PutResult, Ticket,
+    Action, CancelFlightInfoRequest, CancelFlightInfoResult, FlightData, FlightDescriptor,
+    FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, IpcMessage, PutResult,
+    RenewFlightEndpointRequest, Ticket,
 };
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, Schema};
@@ -298,6 +299,24 @@ where
     ) -> Result<Streaming<crate::Result>> {
         let req = self.set_request_headers(request.into_request())?;
         Ok(self.flight_client.do_action(req).await?.into_inner())
+    }
+
+    /// Cancel a running flight and return its cancellation status.
+    pub async fn cancel_flight_info(
+        &mut self,
+        request: CancelFlightInfoRequest,
+    ) -> Result<CancelFlightInfoResult> {
+        let request = self.set_request_headers(request.into_request())?;
+        self.flight_client.cancel_flight_info(request).await
+    }
+
+    /// Renew a flight endpoint and return the updated endpoint.
+    pub async fn renew_flight_endpoint(
+        &mut self,
+        request: RenewFlightEndpointRequest,
+    ) -> Result<FlightEndpoint> {
+        let request = self.set_request_headers(request.into_request())?;
+        self.flight_client.renew_flight_endpoint(request).await
     }
 
     /// Request a list of tables.

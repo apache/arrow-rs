@@ -464,17 +464,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(
-        expected = "BinaryArray can only be created from List<u8> arrays, mismatched data types."
-    )]
+    #[should_panic(expected = "BinaryArray can only be created from list array of u8 values")]
     fn test_string_array_from_list_array_wrong_type() {
         _test_generic_string_array_from_list_array_wrong_type::<i32>();
     }
 
     #[test]
-    #[should_panic(
-        expected = "BinaryArray can only be created from List<u8> arrays, mismatched data types."
-    )]
+    #[should_panic(expected = "BinaryArray can only be created from list array of u8 values")]
     fn test_large_string_array_from_list_array_wrong_type() {
         _test_generic_string_array_from_list_array_wrong_type::<i64>();
     }

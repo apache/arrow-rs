@@ -623,6 +623,7 @@ mod tests {
     use crate::encodings::alp::{
         ALP_NEG_POW10_F32, ALP_NEG_POW10_F64, ALP_POW10_F32, ALP_POW10_F64,
     };
+    use crate::util::bit_util::BitWriter;
 
     fn make_alp_page_bytes(
         compression_mode: u8,
@@ -1432,8 +1433,6 @@ mod tests {
     /// out of the packed deltas.
     #[test]
     fn test_alp_decoder_skip_matches_sequential_decode() {
-        use crate::util::bit_util::BitWriter;
-
         fn pack(deltas: &[u64], bit_width: usize) -> Vec<u8> {
             let mut w = BitWriter::new(deltas.len() * 2 + 16);
             for &d in deltas {
