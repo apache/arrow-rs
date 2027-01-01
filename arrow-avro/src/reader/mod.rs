@@ -9982,7 +9982,7 @@ mod test {
     // Skipper must consume all writer fields, including writer-only ones.
     //
     // The writer schema uses a TypeName::Ref ("Timestamp" referenced in `extra.time`).
-    // The reader requests only `ts.seconds` (no `nanos`, no `extra`).
+    // The reader requests `ts.seconds` and an empty `extra` (no `nanos`, no `extra.time`).
     // The Skipper for `extra.time` resolves "Timestamp" and must skip both `seconds`
     // and `nanos` bytes.  Without the fix it skips only `seconds`, leaving the `nanos`
     // bytes in the buffer and corrupting row 2's `ts.seconds` read.
@@ -9993,11 +9993,14 @@ mod test {
             r#"{"type":"record","name":"Root","fields":[
                 {"name":"ts","type":{"type":"record","name":"Timestamp","fields":[
                     {"name":"seconds","type":"long"}
-                ]}}
+                ]}},
+                {"name":"extra","type":{"type":"record","name":"Event","fields":[]}}
             ]}"#
             .to_string(),
         );
         let mut reader = ReaderBuilder::new()
+            // If a skip leaves bytes unread, a larger batch can stall after the last row.
+            .with_batch_size(2)
             .with_reader_schema(reader_schema)
             .build(Cursor::new(bytes))
             .expect("reader should build");
