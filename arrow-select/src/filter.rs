@@ -4,6 +4,7 @@
 
 //! Defines filter kernels
 
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use arrow_array::builder::BooleanBufferBuilder;
@@ -1187,7 +1188,11 @@ impl MaskWordsConsumer for CompressBits<'_> {
         for (index, mask) in words {
             writer.push(padded_chunk(values, index), mask);
         }
-        writer.finish(out, self.count)
+        let len = writer.finish();
+        debug_assert_eq!(len, self.count.div_ceil(64));
+        // SAFETY: `writer` initialized the first `len` words of `out`
+        unsafe { out.set_len(len) };
+        packed_buffer(out, self.count)
     }
 
     #[inline(always)]
@@ -1209,23 +1214,33 @@ impl MaskWordsConsumer for CompressBits<'_> {
             writer.push(values.chunk(index), mask);
         }
         writer.push(values.remainder_bits(), mask_chunks.remainder_bits());
-        writer.finish(out, self.count)
+        let len = writer.finish();
+        debug_assert_eq!(len, self.count.div_ceil(64));
+        // SAFETY: `writer` initialized the first `len` words of `out`
+        unsafe { out.set_len(len) };
+        packed_buffer(out, self.count)
     }
 }
 
-/// Writes the words completed by a [`Packer`] to an output buffer
-///
-/// The output buffer is held outside, so that the packing state stays in
-/// registers
-struct PackedWriter {
-    ptr: *mut u64,
+/// The buffer of `count` bits packed in `words`
+#[inline(always)]
+fn packed_buffer(words: Vec<u64>, count: usize) -> Buffer {
+    let mut out = MutableBuffer::from(words);
+    out.truncate(bit_util::ceil(count, 8));
+    out.into()
+}
+
+/// Writes the words completed by a [`Packer`] to the spare capacity of an
+/// output buffer.
+struct PackedWriter<'a> {
+    out: &'a mut [MaybeUninit<u64>],
+    /// The number of words written, all of them at the start of `out`
     idx: usize,
     packer: Packer,
 }
 
-impl PackedWriter {
-    /// The output buffer for a filter mask with `count` set bits, which its
-    /// size and the raw writes rely on
+impl<'a> PackedWriter<'a> {
+    /// The output buffer for `count` bits
     #[inline(always)]
     fn alloc(count: usize) -> Vec<u64> {
         // One word beyond the complete ones for the trailing partial word
@@ -1233,9 +1248,9 @@ impl PackedWriter {
     }
 
     #[inline(always)]
-    fn new(out: &mut Vec<u64>) -> Self {
+    fn new(out: &'a mut Vec<u64>) -> Self {
         Self {
-            ptr: out.as_mut_ptr(),
+            out: out.spare_capacity_mut(),
             idx: 0,
             packer: Packer::default(),
         }
@@ -1244,30 +1259,19 @@ impl PackedWriter {
     #[inline(always)]
     fn push(&mut self, values: u64, mask: u64) {
         if let Some(complete) = self.packer.push(values, mask) {
-            // SAFETY: `count` is the number of set bits in the filter, so
-            // at most `count / 64` words are ever completed and the
-            // buffer holds `count / 64 + 1`
-            unsafe { self.ptr.add(self.idx).write(complete) };
+            self.out[self.idx].write(complete);
             self.idx += 1;
         }
     }
 
-    /// Write the trailing partial word to `out`, the buffer this was
-    /// created with, holding `count` bits
+    /// Write the trailing partial word, and return the number of words written
     #[inline(always)]
-    fn finish(mut self, mut out: Vec<u64>, count: usize) -> Buffer {
-        debug_assert_eq!(self.idx, count / 64);
+    fn finish(mut self) -> usize {
         if let Some((pending, _)) = self.packer.finish() {
-            debug_assert!(self.idx < out.capacity());
-            // SAFETY: `idx <= count / 64`, so this is within the buffer
-            unsafe { self.ptr.add(self.idx).write(pending) };
+            self.out[self.idx].write(pending);
             self.idx += 1;
         }
-        // SAFETY: every word below `idx` was written
-        unsafe { out.set_len(self.idx) };
-        let mut out = MutableBuffer::from(out);
-        out.truncate(bit_util::ceil(count, 8));
-        out.into()
+        self.idx
     }
 }
 
