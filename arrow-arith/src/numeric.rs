@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::fmt::Formatter;
-use std::ops::{BitAnd, BitOr, BitXor, Not, Shr};
+use std::ops::{BitOr, BitXor, Shr};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -332,37 +332,66 @@ macro_rules! try_op_ref {
     }};
 }
 
+/// A per-row overflow flag that can be combined across rows with `|`.
+///
+/// The default value means no overflow. Signed integers through `i64` use
+/// their own sign bit so LLVM needn't narrow a vector of flags to one byte
+/// per row on every iteration.
+trait OverflowFlag: Copy + Default + BitOr<Output = Self> {
+    fn is_set(self) -> bool;
+}
+
+impl OverflowFlag for bool {
+    #[inline]
+    fn is_set(self) -> bool {
+        self
+    }
+}
+
 /// Wrapping `+`, `-` and `*` that also report whether they overflowed, written
 /// so that LLVM vectorizes a loop over them.
 ///
-/// Older LLVM versions cannot vectorize signed overflow intrinsics, so most
-/// signed implementations test the sign bits instead.
+/// LLVM versions before 23 don't vectorize these loops with signed
+/// `overflowing_add` or `overflowing_sub`, so the `i8` through `i64` impls
+/// compare the wrapping result with the left operand.
 trait OverflowingOp: Sized {
+    type Flag: OverflowFlag;
+
     /// Whether the checked kernels use the one-pass path for this type. When
     /// it's false, [`overflowing_op`] returns `None` without doing any work.
     const ONE_PASS: bool = true;
 
-    fn add_overflowing(self, rhs: Self) -> (Self, bool);
-    fn sub_overflowing(self, rhs: Self) -> (Self, bool);
+    fn add_overflowing(self, rhs: Self) -> (Self, Self::Flag);
+    fn sub_overflowing(self, rhs: Self) -> (Self, Self::Flag);
     fn mul_overflowing(self, rhs: Self) -> (Self, bool);
 }
 
 macro_rules! signed_overflowing_op {
     ($($t:ty $(=> $wide:ty)?),*) => {$(
-        impl OverflowingOp for $t {
+        impl OverflowFlag for $t {
             #[inline]
-            fn add_overflowing(self, rhs: Self) -> (Self, bool) {
+            fn is_set(self) -> bool {
+                self < 0
+            }
+        }
+
+        impl OverflowingOp for $t {
+            type Flag = Self;
+
+            #[inline]
+            fn add_overflowing(self, rhs: Self) -> (Self, Self::Flag) {
                 let sum = self.wrapping_add(rhs);
-                // Overflow iff both operands have the same sign and `sum` has the other.
-                (sum, (self ^ sum) & (rhs ^ sum) < 0)
+                // Without overflow, `sum < self` iff `rhs` is negative. Inverting
+                // `rhs` when `sum < self` sets the sign bit iff the two disagree.
+                (sum, if sum < self { !rhs } else { rhs })
             }
 
             #[inline]
-            fn sub_overflowing(self, rhs: Self) -> (Self, bool) {
+            fn sub_overflowing(self, rhs: Self) -> (Self, Self::Flag) {
                 let difference = self.wrapping_sub(rhs);
-                // Overflow iff the operands have different signs and `difference`
-                // doesn't have the sign of `self`.
-                (difference, (self ^ rhs) & (self ^ difference) < 0)
+                // As in `add_overflowing`, but without overflow `difference > self`
+                // iff `rhs` is negative.
+                (difference, if difference > self { !rhs } else { rhs })
             }
 
             #[inline]
@@ -398,6 +427,8 @@ macro_rules! unsigned_overflowing_op {
         // It folds a widening unsigned multiply back into `llvm.umul.with.overflow`,
         // which it doesn't vectorize, so `mul` stays scalar either way.
         impl OverflowingOp for $t {
+            type Flag = bool;
+
             #[inline]
             fn add_overflowing(self, rhs: Self) -> (Self, bool) {
                 self.overflowing_add(rhs)
@@ -423,7 +454,7 @@ unsigned_overflowing_op!(u8, u16, u32, u64);
 ///
 /// Returns `Ok(None)` if a valid row overflowed or the array lengths differ,
 /// so the caller can fall back to the checked kernel to report the error.
-fn overflowing_op<T, F>(
+fn overflowing_op<T, F, Flag>(
     l: &PrimitiveArray<T>,
     l_s: bool,
     r: &PrimitiveArray<T>,
@@ -433,57 +464,43 @@ fn overflowing_op<T, F>(
 where
     T: ArrowPrimitiveType,
     T::Native: OverflowingOp,
-    F: Fn(T::Native, T::Native) -> (T::Native, bool),
-{
-    overflowing_op_with_recheck(l, l_s, r, r_s, op, |x| x, |_| None)
-}
-
-fn overflowing_op_with_recheck<T: ArrowPrimitiveType, M>(
-    l: &PrimitiveArray<T>,
-    l_scalar: bool,
-    r: &PrimitiveArray<T>,
-    r_scalar: bool,
-    op: impl Fn(T::Native, T::Native) -> (T::Native, M),
-    overflow_detector: impl Fn(M) -> bool,
-    recheck: impl FnOnce(&NullBuffer) -> Option<bool>,
-) -> Result<Option<PrimitiveArray<T>>, ArrowError>
-where
-    T::Native: OverflowingOp,
-    M: Default + BitOr<Output = M>,
+    F: Fn(T::Native, T::Native) -> (T::Native, Flag),
+    Flag: OverflowFlag,
 {
     if !T::Native::ONE_PASS {
         return Ok(None);
     }
-    match (l_scalar, r_scalar) {
+    match (l_s, r_s) {
         (true, true) | (false, false) => {
             if l.len() != r.len() {
                 return Ok(None);
             }
             let pairs = l.values().iter().zip(r.values());
-            let values = collect_overflowing(pairs.map(|(&l, &r)| op(l, r)), &overflow_detector)?;
+            let values = collect_overflowing(pairs.map(|(&l, &r)| op(l, r)))?;
             let nulls = NullBuffer::union(l.nulls(), r.nulls());
             let (l, r) = (l.values(), r.values());
-            let overflowed = |i| overflow_detector(op(l[i], r[i]).1);
-            Ok(unless_valid_overflow(values, nulls, overflowed, recheck))
+            Ok(unless_valid_overflow(values, nulls, |i| {
+                op(l[i], r[i]).1.is_set()
+            }))
         }
         (true, false) => match (l.null_count() == 0).then(|| l.value(0)) {
             None => Ok(Some(PrimitiveArray::new_null(r.len()))),
             Some(l) => {
-                let values =
-                    collect_overflowing(r.values().iter().map(|&r| op(l, r)), &overflow_detector)?;
+                let values = collect_overflowing(r.values().iter().map(|&r| op(l, r)))?;
                 let (nulls, r) = (r.nulls().cloned(), r.values());
-                let overflowed = |i| overflow_detector(op(l, r[i]).1);
-                Ok(unless_valid_overflow(values, nulls, overflowed, recheck))
+                Ok(unless_valid_overflow(values, nulls, |i| {
+                    op(l, r[i]).1.is_set()
+                }))
             }
         },
         (false, true) => match (r.null_count() == 0).then(|| r.value(0)) {
             None => Ok(Some(PrimitiveArray::new_null(l.len()))),
             Some(r) => {
-                let values =
-                    collect_overflowing(l.values().iter().map(|&l| op(l, r)), &overflow_detector)?;
+                let values = collect_overflowing(l.values().iter().map(|&l| op(l, r)))?;
                 let (nulls, l) = (l.nulls().cloned(), l.values());
-                let overflowed = |i| overflow_detector(op(l[i], r).1);
-                Ok(unless_valid_overflow(values, nulls, overflowed, recheck))
+                Ok(unless_valid_overflow(values, nulls, |i| {
+                    op(l[i], r).1.is_set()
+                }))
             }
         },
     }
@@ -493,87 +510,19 @@ where
 /// `None` if a valid row overflowed.
 ///
 /// A null slot can hold any value, such as the 0 that builders write, which
-/// overflows unsigned `0 - 1`. A specialized recheck can combine overflow
-/// and validity directly. Otherwise build a bitmap from the per-row predicate.
+/// overflows unsigned `0 - 1`. So when a slot overflowed, this recomputes the
+/// overflow of every row with `overflowed` and masks it with the validity
+/// bits, instead of making the caller rerun the whole batch.
 fn unless_valid_overflow<T: ArrowPrimitiveType>(
     (values, overflow): (Vec<T::Native>, bool),
     nulls: Option<NullBuffer>,
     overflowed: impl Fn(usize) -> bool,
-    recheck: impl FnOnce(&NullBuffer) -> Option<bool>,
 ) -> Option<PrimitiveArray<T>> {
     let valid_overflow = overflow
-        && nulls.as_ref().is_none_or(|n| {
-            recheck(n)
-                .unwrap_or_else(|| any_valid(n, &BooleanBuffer::collect_bool(n.len(), overflowed)))
-        });
+        && nulls
+            .as_ref()
+            .is_none_or(|n| any_valid(n, &BooleanBuffer::collect_bool(n.len(), overflowed)));
     (!valid_overflow).then(|| PrimitiveArray::new(values.into(), nulls))
-}
-
-// On x86_64 targets without SSE4.2, LLVM implements the packed i64 comparison
-// `a > sum` by comparing 32-bit halves and combining the results. Checking
-// overflow with XOR and AND avoids those extra instructions.
-// Callers only pass signed integers, so the size check selects i64.
-const fn use_bitwise_add<N>() -> bool {
-    cfg!(all(target_arch = "x86_64", not(target_feature = "sse4.2"))) && size_of::<N>() == 8
-}
-
-/// Returns `true` if signed addition overflows on any valid row.
-///
-/// The first pass includes null slots, so an overflow alone doesn't imply an
-/// error. Recheck 64 rows per validity word, stopping at the first group with
-/// a valid overflow without building a separate overflow bitmap.
-///
-/// Each of the eight lanes tracks one bit position within a validity byte.
-/// For example, rows 2, 10, 18, ... all use bit 2 of their respective bytes.
-/// For each of these rows that overflows, OR its entire byte into lane 2.
-/// Bit 2 of that lane is then set exactly when one or more of those rows
-/// overflowed and were valid. The final mask keeps only bit `k` of lane `k`.
-fn any_valid_add<N: ArrowNativeTypeOp + OverflowingOp>(
-    l: &[N],
-    r: &[N],
-    r_scalar: bool,
-    valid: &NullBuffer,
-) -> bool {
-    #[inline]
-    fn group<N: ArrowNativeTypeOp + OverflowingOp>(x: &[N; 64], y: &[N; 64], word: u64) -> bool {
-        // In little-endian order the mask bytes are 0x01, 0x02, 0x04, ..., 0x80.
-        const LANE_VALIDITY_MASK: u64 = 0x8040_2010_0804_0201;
-
-        let v = word.to_le_bytes();
-        let mut lanes = [0u8; 8];
-        for (bit, lane) in lanes.iter_mut().enumerate() {
-            for (j, &valid_byte) in v.iter().enumerate() {
-                let i = j * 8 + bit;
-                let (a, b) = (x[i], y[i]);
-                let overflow = if use_bitwise_add::<N>() {
-                    a.add_overflowing(b).1
-                } else {
-                    let s = a.add_wrapping(b);
-                    (a > s) ^ (b < N::ZERO)
-                };
-                *lane |= if overflow { valid_byte } else { 0 };
-            }
-        }
-        u64::from_le_bytes(lanes) & LANE_VALIDITY_MASK != 0
-    }
-    let (chunks, tail) = l.as_chunks::<64>();
-    let words = valid.inner().bit_chunks().iter();
-    let found = if r_scalar {
-        let rhs = [r[0]; 64];
-        chunks.iter().zip(words).any(|(x, v)| group(x, &rhs, v))
-    } else {
-        let (rhs, _) = r.as_chunks::<64>();
-        chunks
-            .iter()
-            .zip(rhs)
-            .zip(words)
-            .any(|((x, y), v)| group(x, y, v))
-    };
-    found
-        || tail.iter().enumerate().any(|(i, x)| {
-            let j = chunks.len() * 64 + i;
-            valid.is_valid(j) && x.add_overflowing(r[if r_scalar { 0 } else { j }]).1
-        })
 }
 
 /// Whether any valid row of `nulls` is set in `overflowed`
@@ -596,7 +545,6 @@ fn memory_error(e: TryReserveError) -> ArrowError {
 }
 
 /// Collects the values of `iter`, and whether any was flagged as overflowed.
-/// The OR accumulator starts at `false` for flags or zero for integer masks.
 ///
 /// This intentional `inline(never)` keeps `overflow` in a register. Inlined
 /// into its caller under thin LTO, LLVM keeps the flag in memory and loads
@@ -607,13 +555,12 @@ fn memory_error(e: TryReserveError) -> ArrowError {
 /// through a pointer. The checked `add` cases of the `arithmetic_kernels`
 /// benchmark measure this.
 #[inline(never)]
-fn collect_overflowing<N, M: Default + BitOr<Output = M>>(
-    iter: impl ExactSizeIterator<Item = (N, M)>,
-    overflow_detector: impl FnOnce(M) -> bool,
+fn collect_overflowing<N, Flag: OverflowFlag>(
+    iter: impl ExactSizeIterator<Item = (N, Flag)>,
 ) -> Result<(Vec<N>, bool), ArrowError> {
     let mut values = Vec::new();
     values.try_reserve_exact(iter.len()).map_err(memory_error)?;
-    let mut overflow = M::default();
+    let mut overflow = Flag::default();
     let mut written = 0;
     for (slot, (value, overflowed)) in values.spare_capacity_mut().iter_mut().zip(iter) {
         slot.write(value);
@@ -625,13 +572,15 @@ fn collect_overflowing<N, M: Default + BitOr<Output = M>>(
     // capacity, and `written` counts those writes, so it doesn't rely on
     // `iter.len()`.
     unsafe { values.set_len(written) };
-    Ok((values, overflow_detector(overflow)))
+    Ok((values, overflow.is_set()))
 }
 
 // No vector lanes are 128 or 256 bits wide, so loops over these types stay
 // scalar. Their `overflowing_*` methods don't branch on overflow, which still
 // removes the early return of the checked kernel.
 impl OverflowingOp for i128 {
+    type Flag = bool;
+
     #[inline]
     fn add_overflowing(self, rhs: Self) -> (Self, bool) {
         self.overflowing_add(rhs)
@@ -656,6 +605,8 @@ impl OverflowingOp for i128 {
 // On `x86-64-v3`, LLVM vectorizes the one-pass `i256` add loop by packing the
 // carries into vector registers, which is slower than the checked kernel.
 impl OverflowingOp for i256 {
+    type Flag = bool;
+
     const ONE_PASS: bool = false;
 
     #[inline]
@@ -682,10 +633,15 @@ impl OverflowingOp for i256 {
 /// overflowed. With unequal scales only the operand with the smaller scale is
 /// multiplied, because the other multiplier is one.
 #[inline]
-fn rescale_left<N: OverflowingOp>(l: N, mul: N, r: N, op: impl Fn(N, N) -> (N, bool)) -> (N, bool) {
+fn rescale_left<N: OverflowingOp>(
+    l: N,
+    mul: N,
+    r: N,
+    op: impl Fn(N, N) -> (N, N::Flag),
+) -> (N, bool) {
     let (l, l_overflow) = l.mul_overflowing(mul);
     let (value, overflow) = op(l, r);
-    (value, l_overflow | overflow)
+    (value, l_overflow | overflow.is_set())
 }
 
 /// Like [`rescale_left`], but multiplies `r` by `mul`.
@@ -694,11 +650,11 @@ fn rescale_right<N: OverflowingOp>(
     l: N,
     r: N,
     mul: N,
-    op: impl Fn(N, N) -> (N, bool),
+    op: impl Fn(N, N) -> (N, N::Flag),
 ) -> (N, bool) {
     let (r, r_overflow) = r.mul_overflowing(mul);
     let (value, overflow) = op(l, r);
-    (value, r_overflow | overflow)
+    (value, r_overflow | overflow.is_set())
 }
 
 /// Multiplies the value of the decimal scalar `array` by `mul`, so that the
@@ -838,40 +794,12 @@ fn integer_op<T>(
 ) -> Result<ArrayRef, ArrowError>
 where
     T: ArrowPrimitiveType,
-    T::Native: OverflowingOp
-        + Not<Output = T::Native>
-        + BitOr<Output = T::Native>
-        + BitXor<Output = T::Native>
-        + BitAnd<Output = T::Native>,
+    T::Native: OverflowingOp,
 {
     let l = l.as_primitive::<T>();
     let r = r.as_primitive::<T>();
     let array: PrimitiveArray<T> = match op {
         Op::AddWrapping => op!(l, l_s, r, r_s, l.add_wrapping(r)),
-        Op::Add if T::DATA_TYPE.is_signed_integer() => {
-            let add = |a: T::Native, b| {
-                let s = a.add_wrapping(b);
-                if use_bitwise_add::<T::Native>() {
-                    return (s, (a ^ s) & (b ^ s));
-                }
-                // Without overflow, s < a iff b is negative. When s < a,
-                // invert b to put the mismatch in the sign bit. Only that bit
-                // matters after OR-reducing the entire batch.
-                (s, if a > s { !b } else { b })
-            };
-            let overflow_detector = |mask: T::Native| mask < T::Native::ZERO;
-            let recheck = |valid: &NullBuffer| {
-                Some(if l_s && !r_s {
-                    any_valid_add(r.values(), l.values(), true, valid)
-                } else {
-                    any_valid_add(l.values(), r.values(), r_s, valid)
-                })
-            };
-            match overflowing_op_with_recheck(l, l_s, r, r_s, add, overflow_detector, recheck)? {
-                Some(array) => array,
-                None => try_op!(l, l_s, r, r_s, l.add_checked(r)),
-            }
-        }
         Op::Add => match overflowing_op(l, l_s, r, r_s, T::Native::add_overflowing)? {
             Some(array) => array,
             None => try_op!(l, l_s, r, r_s, l.add_checked(r)),
@@ -2453,10 +2381,32 @@ mod tests {
     /// Checks `add`, `sub` and `mul` against the scalar checked operations for
     /// every pair of `edges`, with arrays on both sides and with a scalar on
     /// either side.
-    fn test_checked_integer_ops<T: ArrowPrimitiveType>(edges: &[T::Native]) {
+    fn test_checked_integer_ops<T: ArrowPrimitiveType>(edges: &[T::Native])
+    where
+        T::Native: OverflowingOp,
+    {
         test_checked_integer_op::<T>(edges, add, |l, r| l.add_checked(r));
         test_checked_integer_op::<T>(edges, sub, |l, r| l.sub_checked(r));
         test_checked_integer_op::<T>(edges, mul, |l, r| l.mul_checked(r));
+
+        // A false positive just sends the batch to the checked kernel, which
+        // returns the right result, so check the one-pass path directly.
+        for &x in edges {
+            let l = PrimitiveArray::<T>::from_iter_values([x]);
+            for &y in edges {
+                let r = PrimitiveArray::<T>::from_iter_values([y]);
+                let added =
+                    overflowing_op(&l, false, &r, false, T::Native::add_overflowing).unwrap();
+                assert_eq!(added.is_some(), x.add_checked(y).is_ok(), "{x:?} + {y:?}");
+                let subtracted =
+                    overflowing_op(&l, false, &r, false, T::Native::sub_overflowing).unwrap();
+                assert_eq!(
+                    subtracted.is_some(),
+                    x.sub_checked(y).is_ok(),
+                    "{x:?} - {y:?}"
+                );
+            }
+        }
     }
 
     fn test_checked_integer_op<T: ArrowPrimitiveType>(
@@ -2641,15 +2591,21 @@ mod tests {
 
     #[test]
     fn test_add_valid_and_overflow_positions() {
+        let one = Int8Array::new_scalar(1);
         for overflow in 0..64 {
-            let mut values = [0i8; 64];
+            let mut values = vec![0i8; 64];
             values[overflow] = i8::MAX;
             for valid in 0..64 {
                 let mask = NullBuffer::from_iter((0..64).map(|i| i == valid));
-                assert_eq!(
-                    any_valid_add(&values, &[1], true, &mask),
-                    overflow == valid,
-                    "overflow={overflow}, valid={valid}"
+                let array = Int8Array::new(values.clone().into(), Some(mask));
+                let expected = array
+                    .iter()
+                    .map(|v| v.map(|a| a.add_checked(1)).transpose())
+                    .collect();
+                assert_kernel_result::<Int8Type>(
+                    add(&array, &one),
+                    expected,
+                    &format!("overflow={overflow}, valid={valid}"),
                 );
             }
         }
