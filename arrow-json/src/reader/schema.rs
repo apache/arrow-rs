@@ -4,6 +4,7 @@
 
 use std::borrow::Borrow;
 use std::io::{BufRead, Seek};
+use std::sync::Arc;
 
 use arrow_schema::{ArrowError, Schema};
 use serde_json::Value;
@@ -16,6 +17,79 @@ use super::tape::TapeDecoder;
 
 mod infer;
 mod json_type;
+
+/// Configures how to infer the [`Schema`] of a JSON file.
+///
+/// Pass this to [`infer_json_schema_with_options`].
+///
+/// # Examples
+/// ```
+/// use arrow_json::reader::InferJsonSchemaOptions;
+///
+/// let options = InferJsonSchemaOptions::new()
+///     .with_max_read_records(512)
+///     .with_flatten(true);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct InferJsonSchemaOptions {
+    max_read_records: Option<usize>,
+    num_fields: Option<usize>,
+    flatten_top_level_arrays: bool,
+    single_field: Option<String>,
+}
+
+impl InferJsonSchemaOptions {
+    /// Create a new [`InferJsonSchemaOptions`] with the default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum number of records to read to infer the schema.
+    ///
+    /// By default, the whole file is read.
+    pub fn with_max_read_records(mut self, max_read_records: usize) -> Self {
+        self.max_read_records = Some(max_read_records);
+        self
+    }
+
+    /// Sets the estimated number of fields per row.
+    ///
+    /// This is purely an optimization hint, with no effect on the output schema.
+    /// It is used to size the buffers allocated before any input is read, so a
+    /// value far above the real field count wastes memory, and one too large to
+    /// allocate for is an error.
+    pub fn with_num_fields(mut self, num_fields: usize) -> Self {
+        self.num_fields = Some(num_fields);
+        self
+    }
+
+    /// Sets whether to flatten top-level arrays such that their elements
+    /// are treated as individual rows.
+    ///
+    /// See [`ReaderBuilder::with_flatten`] for more detail. Defaults to `false`.
+    ///
+    /// [`ReaderBuilder::with_flatten`]: super::ReaderBuilder::with_flatten
+    pub fn with_flatten(mut self, flatten_top_level_arrays: bool) -> Self {
+        self.flatten_top_level_arrays = flatten_top_level_arrays;
+        self
+    }
+
+    /// Treats each row as the value for a single field called `name` in the
+    /// resulting schema, whose type is the type of each row in the JSON file.
+    /// This allows each row of the file to contain any JSON value rather than
+    /// requiring an object.
+    ///
+    /// By default, each row of the JSON file is expected to be an object, whose
+    /// keys become the fields in the resulting schema.
+    ///
+    /// See [`ReaderBuilder::new_with_field`] for more detail.
+    ///
+    /// [`ReaderBuilder::new_with_field`]: super::ReaderBuilder::new_with_field
+    pub fn with_single_field(mut self, name: impl Into<String>) -> Self {
+        self.single_field = Some(name.into());
+        self
+    }
+}
 
 /// Infer the fields of a JSON file by reading the first n records of the file, with
 /// `max_read_records` controlling the maximum number of records to read.
@@ -56,30 +130,11 @@ pub fn infer_json_schema_from_seekable<R: BufRead + Seek>(
     schema
 }
 
-/// Infer the fields of a JSON file by reading the first n records of the buffer, with
-/// `max_read_records` controlling the maximum number of records to read.
+/// Infer the fields of a JSON file, reading at most `max_read_records` records, or the whole
+/// file if it is `None`.
 ///
-/// If `max_read_records` is not set, the whole file is read to infer its field types.
-///
-/// Returns the inferred schema and the number of records used to infer it.
-///
-/// Records are parsed in batches of up to 1024, so if `max_read_records` is above 1024 and
-/// not a multiple of it, up to 1023 records past the limit are parsed too. They don't affect
-/// the schema or the returned count, but invalid JSON among them is still an error,
-/// and `reader` is left positioned after them.
-///
-/// This function will not seek back to the start of the `reader`. The user has to manage the
-/// original file's cursor. This function is useful when the `reader`'s cursor is not available
-/// (does not implement [`Seek`]), such is the case for compressed streams decoders.
-///
-///
-/// Note that JSON is not able to represent all Arrow data types exactly. So the inferred schema
-/// might be different from the schema of the original data that was encoded as JSON. For example,
-/// JSON does not have different integer types, so all integers are inferred as `Int64`. Another
-/// example is binary data, which is encoded as a [Base16] string in JSON and therefore inferred
-/// as String type by this function.
-///
-/// [Base16]: https://en.wikipedia.org/wiki/Base16#Base16
+/// This is shorthand for [`infer_json_schema_with_options`] with only
+/// [`InferJsonSchemaOptions::with_max_read_records`] set. See that function for details.
 ///
 /// # Examples
 /// ```
@@ -99,10 +154,59 @@ pub fn infer_json_schema_from_seekable<R: BufRead + Seek>(
 /// file.seek(SeekFrom::Start(0)).unwrap();
 /// ```
 pub fn infer_json_schema<R: BufRead>(
-    mut reader: R,
+    reader: R,
     max_read_records: Option<usize>,
 ) -> Result<(Schema, usize), ArrowError> {
-    let mut decoder = SchemaDecoder::new(max_read_records)?;
+    infer_json_schema_with_options(
+        reader,
+        InferJsonSchemaOptions {
+            max_read_records,
+            ..Default::default()
+        },
+    )
+}
+
+/// Infer the fields of a JSON file, as configured by `options`.
+///
+/// Returns the inferred schema and the number of records used to infer it.
+///
+/// By default, the whole file is read to infer its field types. Use
+/// [`InferJsonSchemaOptions::with_max_read_records`] to limit the number of records read.
+///
+/// Records are parsed in batches of up to 1024, so if the limit is above 1024 and
+/// not a multiple of it, up to 1023 records past the limit are parsed too. They don't affect
+/// the schema or the returned count, but invalid JSON among them is still an error,
+/// and `reader` is left positioned after them.
+///
+/// This function will not seek back to the start of the `reader`. The user has to manage the
+/// original file's cursor. This function is useful when the `reader`'s cursor is not available
+/// (does not implement [`Seek`]), such is the case for compressed streams decoders.
+///
+/// Note that JSON is not able to represent all Arrow data types exactly. So the inferred schema
+/// might be different from the schema of the original data that was encoded as JSON. For example,
+/// JSON does not have different integer types, so all integers are inferred as `Int64`. Another
+/// example is binary data, which is encoded as a [Base16] string in JSON and therefore inferred
+/// as String type by this function.
+///
+/// [Base16]: https://en.wikipedia.org/wiki/Base16#Base16
+///
+/// # Examples
+/// ```
+/// use arrow_json::reader::{infer_json_schema_with_options, InferJsonSchemaOptions};
+///
+/// let mut file = std::fs::File::open("test/data/arrays.json").unwrap();
+/// let mut reader = std::io::BufReader::new(file);
+///
+/// let options = InferJsonSchemaOptions::new()
+///     .with_max_read_records(512)
+///     .with_single_field("data");
+/// let inferred_schema = infer_json_schema_with_options(&mut reader, options).unwrap();
+/// ```
+pub fn infer_json_schema_with_options<R: BufRead>(
+    mut reader: R,
+    options: InferJsonSchemaOptions,
+) -> Result<(Schema, usize), ArrowError> {
+    let mut decoder = SchemaDecoder::new(options)?;
 
     loop {
         let buf = reader.fill_buf()?;
@@ -157,28 +261,37 @@ where
 
 struct SchemaDecoder {
     decoder: TapeDecoder,
-    max_read_records: Option<usize>,
+    single_field: Option<String>,
+    max_read_records: usize,
     record_count: usize,
     schema: InferTy,
 }
 
 impl SchemaDecoder {
-    pub fn new(max_read_records: Option<usize>) -> Result<Self, ArrowError> {
+    pub fn new(options: InferJsonSchemaOptions) -> Result<Self, ArrowError> {
+        let max_read_records = options.max_read_records.unwrap_or(usize::MAX);
+
         let decoder = TapeDecoder::new(TapeDecoderOptions {
             // Capped to `max_read_records` so that small limits are exact. The batch size
             // isn't reduced for the final batch, so larger limits can parse extra records,
             // which `infer_batch` then ignores.
-            batch_size: 1024.min(max_read_records.unwrap_or(usize::MAX)),
-            num_fields: 8,
-            flatten_top_level_arrays: false,
+            batch_size: max_read_records.min(1024),
+            num_fields: options.num_fields.unwrap_or(8),
+            flatten_top_level_arrays: options.flatten_top_level_arrays,
             allow_non_finite_floats: false,
         })?;
 
+        let schema = match &options.single_field {
+            Some(_) => InferTy::Any,
+            None => InferTy::empty_object(),
+        };
+
         Ok(Self {
             decoder,
+            single_field: options.single_field,
             max_read_records,
             record_count: 0,
-            schema: InferTy::empty_object(),
+            schema,
         })
     }
 
@@ -191,29 +304,31 @@ impl SchemaDecoder {
     }
 
     pub fn has_read_max_records(&self) -> bool {
-        self.max_read_records
-            .is_some_and(|max| self.record_count >= max)
+        self.record_count >= self.max_read_records
     }
 
     pub fn finish(mut self) -> Result<(Schema, usize), ArrowError> {
         self.infer_batch()?;
-        Ok((self.schema.into_schema()?, self.record_count))
+        match self.single_field {
+            Some(name) => {
+                let field = Arc::new(self.schema.to_field(name));
+                Ok((Schema::new([field]), self.record_count))
+            }
+            None => Ok((self.schema.into_schema()?, self.record_count)),
+        }
     }
 
     fn infer_batch(&mut self) -> Result<(), ArrowError> {
         let tape = self.decoder.finish()?;
 
-        let remaining_records = self
-            .max_read_records
-            .map_or(usize::MAX, |max| max - self.record_count);
-
         let records = tape
             .iter_rows()
             .map(|idx| TapeValue::new(&tape, idx))
-            .take(remaining_records);
+            .take(self.max_read_records - self.record_count);
 
         for record in records {
-            if record.get() == JsonType::Null {
+            // A null row is a valid value for a single field, but not for a record
+            if self.single_field.is_none() && record.get() == JsonType::Null {
                 Err(ArrowError::JsonError(
                     "expected an object, found null".into(),
                 ))?
@@ -514,6 +629,60 @@ mod tests {
         let (schema, record_count) = infer_json_schema(Cursor::new(data), Some(1)).unwrap();
         assert_eq!(record_count, 1);
         assert_eq!(schema.field(0), &Field::new("a", DataType::Int64, true));
+    }
+
+    #[test]
+    fn test_infer_empty_array() {
+        let (inferred_schema, _) = infer_json_schema_with_options(
+            b"[]" as &[u8],
+            InferJsonSchemaOptions::new().with_flatten(true),
+        )
+        .unwrap();
+        let schema = Schema::new([]);
+        assert_eq!(inferred_schema, schema);
+    }
+
+    #[test]
+    fn test_infer_single_field_null_rows() {
+        let infer = |input: &str, flatten_top_level_arrays| {
+            infer_json_schema_with_options(
+                input.as_bytes(),
+                InferJsonSchemaOptions::new()
+                    .with_single_field("x")
+                    .with_flatten(flatten_top_level_arrays),
+            )
+            .unwrap()
+        };
+
+        let expected = Schema::new([Arc::new(Field::new("x", DataType::Int64, true))]);
+        assert_eq!(infer("1\nnull\n2\n", false), (expected.clone(), 3));
+        assert_eq!(infer("[1, null, 2]", true), (expected, 3));
+    }
+
+    #[test]
+    fn test_infer_num_fields_hint() {
+        let infer = |options| {
+            infer_json_schema_with_options(
+                BufReader::new(File::open("test/data/basic.json").unwrap()),
+                options,
+            )
+        };
+        let options = InferJsonSchemaOptions::new();
+
+        // The hint has no effect on the result, whether it is too low or too high
+        let expected = infer(options.clone()).unwrap();
+        for num_fields in [0, 1, 1000] {
+            assert_eq!(
+                infer(options.clone().with_num_fields(num_fields)).unwrap(),
+                expected
+            );
+        }
+
+        // A hint too large to allocate for is an error, not a panic
+        let err = infer(options.with_num_fields(usize::MAX))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("capacity overflow"), "{err}");
     }
 
     /// Shorthand for building list data type of `ty`
