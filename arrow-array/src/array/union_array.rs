@@ -30,6 +30,12 @@ use std::sync::Arc;
 /// types are also supported but not via `UnionBuilder`, see the tests
 /// for examples.
 ///
+/// # Equality
+///
+/// Dense and sparse unions compare type IDs as well as selected child values.
+/// Two slots with different type IDs compare unequal even when both selected
+/// values are null and [`Array::logical_nulls`] reports both slots as null.
+///
 /// # Examples
 /// ## Create a dense UnionArray `[1, 3.2, 34]`
 /// ```
@@ -1078,6 +1084,32 @@ mod tests {
     use arrow_buffer::Buffer;
     use arrow_schema::{Field, Schema};
     use rstest::rstest;
+
+    #[test]
+    fn test_union_null_equality_requires_matching_type_ids() {
+        for offsets in [Some(vec![0].into()), None] {
+            let make_union = |id: i8| {
+                let fields = UnionFields::from_fields([
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("b", DataType::Int32, true),
+                ]);
+                let null: ArrayRef = Arc::new(Int32Array::new_null(1));
+                UnionArray::try_new(
+                    fields,
+                    vec![id].into(),
+                    offsets.clone(),
+                    vec![Arc::clone(&null), null],
+                )
+                .unwrap()
+            };
+            let a = make_union(0);
+            let b = make_union(1);
+            assert_eq!(a.logical_null_count(), 1);
+            assert_eq!(b.logical_null_count(), 1);
+            assert_eq!(a.to_data(), make_union(0).to_data());
+            assert_ne!(a.to_data(), b.to_data());
+        }
+    }
 
     #[test]
     fn test_dense_i32() {
