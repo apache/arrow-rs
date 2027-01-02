@@ -1235,6 +1235,8 @@ mod tests {
     use arrow_schema::{Field, Fields};
     use half::f16;
     use rstest::rstest;
+    use serde_core::Serializer;
+    use serde_core::ser::SerializeStruct;
     use serde_json::json;
     use std::fmt::Write;
     use std::fs::File;
@@ -3459,6 +3461,45 @@ mod tests {
         assert_eq!(batch.num_columns(), 1);
         let values = batch.column(0).as_primitive::<Decimal128Type>();
         assert_eq!(values.values(), &[1234, 1234, 1234000, 1234000]);
+    }
+
+    #[test]
+    fn test_serialize_arbitrary_precision_number() {
+        /// Serializes like a `serde_json::Number` with the `arbitrary_precision` feature enabled
+        struct ArbitraryPrecision(&'static str);
+
+        impl Serialize for ArbitraryPrecision {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                const TOKEN: &str = "$serde_json::private::Number";
+                let mut s = serializer.serialize_struct(TOKEN, 1)?;
+                s.serialize_field(TOKEN, self.0)?;
+                s.end()
+            }
+        }
+
+        let decode = |data_type, number| {
+            let mut decoder = ReaderBuilder::new_with_field(Field::new("a", data_type, true))
+                .build_decoder()
+                .unwrap();
+            decoder.serialize(&[ArbitraryPrecision(number)]).unwrap();
+            decoder.flush().unwrap().unwrap().column(0).clone()
+        };
+
+        let int = decode(DataType::Int64, "-42");
+        assert_eq!(int.as_primitive::<Int64Type>().value(0), -42);
+
+        let float = decode(DataType::Float64, "1.5");
+        assert_eq!(float.as_primitive::<Float64Type>().value(0), 1.5);
+
+        // More digits than an `f64` can hold
+        let decimal = decode(
+            DataType::Decimal128(38, 10),
+            "1234567890123456789012345678.0123456789",
+        );
+        assert_eq!(
+            decimal.as_primitive::<Decimal128Type>().value(0),
+            12345678901234567890123456780123456789
+        );
     }
 
     #[test]

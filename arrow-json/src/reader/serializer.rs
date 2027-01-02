@@ -9,6 +9,10 @@ use serde_core::ser::{
 };
 use serde_core::{Serialize, Serializer};
 
+/// The name of the struct that a `serde_json::Number` serializes as when the
+/// `arbitrary_precision` feature of `serde_json` is enabled. Its only field is the text.
+const SERDE_JSON_NUMBER: &str = "$serde_json::private::Number";
+
 #[derive(Debug)]
 pub struct SerializerError(String);
 
@@ -73,7 +77,7 @@ impl<'a, 'b> Serializer for &'a mut TapeSerializer<'b> {
     type SerializeTupleStruct = ListSerializer<'a, 'b>;
     type SerializeTupleVariant = Impossible<(), SerializerError>;
     type SerializeMap = ObjectSerializer<'a, 'b>;
-    type SerializeStruct = ObjectSerializer<'a, 'b>;
+    type SerializeStruct = StructSerializer<'a, 'b>;
     type SerializeStructVariant = Impossible<(), SerializerError>;
 
     fn serialize_bool(self, v: bool) -> Result<(), SerializerError> {
@@ -249,12 +253,16 @@ impl<'a, 'b> Serializer for &'a mut TapeSerializer<'b> {
         Ok(ObjectSerializer::new(self))
     }
 
+    #[inline]
     fn serialize_struct(
         self,
-        _name: &'static str,
-        len: usize,
+        name: &'static str,
+        _len: usize,
     ) -> Result<Self::SerializeStruct, SerializerError> {
-        self.serialize_map(Some(len))
+        Ok(StructSerializer {
+            object: ObjectSerializer::new(self),
+            is_number: name == SERDE_JSON_NUMBER,
+        })
     }
 
     fn serialize_struct_variant(
@@ -315,7 +323,26 @@ impl SerializeMap for ObjectSerializer<'_, '_> {
     }
 }
 
-impl SerializeStruct for ObjectSerializer<'_, '_> {
+pub struct StructSerializer<'a, 'b> {
+    object: ObjectSerializer<'a, 'b>,
+    is_number: bool,
+}
+
+impl StructSerializer<'_, '_> {
+    /// Replaces the object with the number that is the value of its only field
+    fn finish_number(self) {
+        let ObjectSerializer { serializer, start } = self.object;
+        match serializer.elements[start..] {
+            [_, TapeElement::String(_), TapeElement::String(number)] => {
+                serializer.elements.truncate(start);
+                serializer.elements.push(TapeElement::Number(number));
+            }
+            _ => ObjectSerializer { serializer, start }.finish(),
+        }
+    }
+}
+
+impl SerializeStruct for StructSerializer<'_, '_> {
     type Ok = ();
     type Error = SerializerError;
 
@@ -323,12 +350,16 @@ impl SerializeStruct for ObjectSerializer<'_, '_> {
     where
         T: Serialize + ?Sized,
     {
-        key.serialize(&mut *self.serializer)?;
-        value.serialize(&mut *self.serializer)
+        self.object.serialize_entry(key, value)
     }
 
+    #[inline]
     fn end(self) -> Result<(), Self::Error> {
-        self.finish();
+        if self.is_number {
+            self.finish_number();
+        } else {
+            self.object.finish();
+        }
         Ok(())
     }
 }
