@@ -77,6 +77,17 @@ impl<I: OffsetSizeTrait> OffsetBuffer<I> {
         dict_offsets: &[V],
         dict_values: &[u8],
     ) -> Result<()> {
+        self.extend_from_dictionary_with_prefix(keys, dict_offsets, dict_values, 0)
+    }
+
+    /// Gather values, skipping a fixed-size prefix at each dictionary offset.
+    pub fn extend_from_dictionary_with_prefix<K: ArrowNativeType, V: ArrowNativeType>(
+        &mut self,
+        keys: &[K],
+        dict_offsets: &[V],
+        dict_values: &[u8],
+        prefix_len: usize,
+    ) -> Result<()> {
         self.offsets.reserve(keys.len());
 
         for key in keys {
@@ -87,7 +98,7 @@ impl<I: OffsetSizeTrait> OffsetBuffer<I> {
                     dict_offsets.len().saturating_sub(1)
                 ));
             }
-            let start_offset = dict_offsets[index].as_usize();
+            let start_offset = dict_offsets[index].as_usize() + prefix_len;
             let end_offset = dict_offsets[index + 1].as_usize();
 
             // Dictionary values are verified when decoding dictionary page

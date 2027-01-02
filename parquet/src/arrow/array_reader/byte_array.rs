@@ -171,9 +171,15 @@ impl<I: OffsetSizeTrait> ArrayReader for ByteArrayReader<I> {
     }
 }
 
+pub(super) struct ByteArrayDictionary<I> {
+    offsets: Vec<I>,
+    values: Bytes,
+    prefix_len: usize,
+}
+
 /// A [`ColumnValueDecoder`] for variable length byte arrays
 struct ByteArrayColumnValueDecoder<I: OffsetSizeTrait> {
-    dict: Option<OffsetBuffer<I>>,
+    dict: Option<ByteArrayDictionary<I>>,
     decoder: Option<ByteArrayDecoder>,
     validate_utf8: bool,
 }
@@ -211,15 +217,33 @@ impl<I: OffsetSizeTrait> ColumnValueDecoder for ByteArrayColumnValueDecoder<I> {
             ));
         }
 
-        let mut buffer = OffsetBuffer::with_capacity(0);
-        let mut decoder = ByteArrayDecoderPlain::new(
-            buf,
-            num_values as usize,
-            Some(num_values as usize),
-            self.validate_utf8,
-        );
-        decoder.read(&mut buffer, usize::MAX)?;
-        self.dict = Some(buffer);
+        let len = num_values as usize;
+        let mut decoder = ByteArrayDecoderPlain::new(buf, len, Some(len), self.validate_utf8);
+        self.dict = Some(if self.validate_utf8 {
+            // Keep strings contiguous for bulk UTF-8 validation.
+            let mut buffer = OffsetBuffer::with_capacity(0);
+            decoder.read(&mut buffer, usize::MAX)?;
+            ByteArrayDictionary {
+                offsets: buffer.offsets,
+                values: buffer.values.into(),
+                prefix_len: 0,
+            }
+        } else {
+            // Index the PLAIN page directly. Each offset points at a four-byte length.
+            let mut offsets = Vec::with_capacity(len.min(decoder.buf.len() / 4) + 1);
+            offsets.push(I::default());
+            while decoder.skip(1)? != 0 {
+                offsets.push(
+                    I::from_usize(decoder.offset)
+                        .ok_or_else(|| general_err!("index overflow decoding byte array"))?,
+                );
+            }
+            ByteArrayDictionary {
+                offsets,
+                values: decoder.buf,
+                prefix_len: 4,
+            }
+        });
         Ok(())
     }
 
@@ -307,7 +331,7 @@ impl ByteArrayDecoder {
         &mut self,
         out: &mut OffsetBuffer<I>,
         len: usize,
-        dict: Option<&OffsetBuffer<I>>,
+        dict: Option<&ByteArrayDictionary<I>>,
     ) -> Result<usize> {
         match self {
             ByteArrayDecoder::Plain(d) => d.read(out, len),
@@ -326,7 +350,7 @@ impl ByteArrayDecoder {
     pub fn skip<I: OffsetSizeTrait>(
         &mut self,
         len: usize,
-        dict: Option<&OffsetBuffer<I>>,
+        dict: Option<&ByteArrayDictionary<I>>,
     ) -> Result<usize> {
         match self {
             ByteArrayDecoder::Plain(d) => d.skip(len),
@@ -605,11 +629,11 @@ impl ByteArrayDecoderDictionary {
     fn read<I: OffsetSizeTrait>(
         &mut self,
         output: &mut OffsetBuffer<I>,
-        dict: &OffsetBuffer<I>,
+        dict: &ByteArrayDictionary<I>,
         len: usize,
     ) -> Result<usize> {
         // All data must be NULL
-        if dict.is_empty() {
+        if dict.offsets.len() == 1 {
             return Ok(0);
         }
 
@@ -617,17 +641,22 @@ impl ByteArrayDecoderDictionary {
         output.offsets.reserve(len);
 
         self.decoder.read(len, |keys| {
-            output.extend_from_dictionary(keys, dict.offsets.as_slice(), dict.values.as_slice())
+            output.extend_from_dictionary_with_prefix(
+                keys,
+                &dict.offsets,
+                &dict.values,
+                dict.prefix_len,
+            )
         })
     }
 
     fn skip<I: OffsetSizeTrait>(
         &mut self,
-        dict: &OffsetBuffer<I>,
+        dict: &ByteArrayDictionary<I>,
         to_skip: usize,
     ) -> Result<usize> {
         // All data must be NULL
-        if dict.is_empty() {
+        if dict.offsets.len() == 1 {
             return Ok(0);
         }
 
@@ -638,10 +667,34 @@ impl ByteArrayDecoderDictionary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arrow::array_reader::test_util::{byte_array_all_encodings, utf8_column};
+    use crate::arrow::array_reader::test_util::{
+        byte_array_all_encodings, encode_dictionary, utf8_column,
+    };
     use crate::arrow::record_reader::buffer::ValuesBuffer;
     use arrow_array::{Array, StringArray};
     use arrow_buffer::Buffer;
+
+    #[test]
+    fn test_dictionary_uses_plain_page() {
+        let (dict, keys) = encode_dictionary(&["abc", "", "é", "abc"].map(Into::into));
+        let mut decoder = ByteArrayColumnValueDecoder::<i32>::new(&utf8_column());
+        decoder.set_validate_utf8(false);
+        decoder
+            .set_dict(dict.clone(), 3, Encoding::PLAIN, false)
+            .unwrap();
+        assert_eq!(
+            decoder.dict.as_ref().unwrap().values.as_ptr(),
+            dict.as_ptr()
+        );
+
+        decoder
+            .set_data(Encoding::RLE_DICTIONARY, keys, 4, Some(4))
+            .unwrap();
+        let mut output = OffsetBuffer::with_capacity(4);
+        assert_eq!(decoder.read(&mut output, 4).unwrap(), 4);
+        assert_eq!(output.values, "abcéabc".as_bytes());
+        assert_eq!(output.offsets, [0, 3, 3, 5, 8]);
+    }
 
     #[test]
     fn test_byte_array_decoder() {
