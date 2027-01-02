@@ -20,7 +20,7 @@ use arrow_array::{
 };
 use arrow_buffer::NullBuffer;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
-use arrow_cast::{can_cast_types, cast};
+use arrow_cast::{CastOptions, can_cast_types, cast, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Field, TimeUnit};
 use rstest::rstest;
 #[test]
@@ -639,6 +639,45 @@ fn test_cast_string_array_to_dict() {
     let cast_array = cast(&array, &cast_type).expect("cast failed");
     assert_eq!(cast_array.data_type(), &cast_type);
     assert_eq!(array_to_strings(&cast_array), expected);
+}
+
+#[test]
+fn test_strict_cast_ignores_unused_dictionary_values() {
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let values = Arc::new(StringArray::from(vec!["1", "bad", "3"]));
+    let dictionary = |keys: Vec<Option<i32>>| {
+        DictionaryArray::<Int32Type>::new(Int32Array::from(keys), values.clone())
+    };
+    let to_dictionary = Dictionary(Box::new(Int8), Box::new(Int32));
+
+    for (keys, expected) in [
+        (vec![Some(2), None, Some(0)], vec![Some(3), None, Some(1)]),
+        (vec![None, None], vec![None, None]),
+        (vec![], vec![]),
+    ] {
+        let array = dictionary(keys);
+        let expected = Int32Array::from(expected);
+
+        let result = cast_with_options(&array, &Int32, &options).unwrap();
+        assert_eq!(result.as_primitive::<Int32Type>(), &expected);
+
+        let result = cast_with_options(&array, &to_dictionary, &options).unwrap();
+        assert_eq!(result.data_type(), &to_dictionary);
+        let result = cast(&result, &Int32).unwrap();
+        assert_eq!(result.as_primitive::<Int32Type>(), &expected);
+    }
+
+    let used = dictionary(vec![Some(0), Some(1)]);
+    for to_type in [&Int32, &to_dictionary] {
+        let error = cast_with_options(&used, to_type, &options).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Cast error: Cannot cast string 'bad' to value of Int32 type"
+        );
+    }
 }
 
 /// Print the `DictionaryArray` `array` as a vector of strings
