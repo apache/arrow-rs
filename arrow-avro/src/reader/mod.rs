@@ -10248,4 +10248,526 @@ mod test {
         assert_eq!(heartbeat.num_columns(), 0);
         assert_eq!(heartbeat.len(), 2);
     }
+
+    fn apache_avro_ocf(schema_json: &str, rows: &[apache_avro::types::Value]) -> Vec<u8> {
+        use apache_avro::{Schema as ApacheSchema, Writer as ApacheWriter};
+        let schema = ApacheSchema::parse_str(schema_json).expect("valid writer schema");
+        let mut out = Vec::new();
+        {
+            let mut writer = ApacheWriter::new(&schema, &mut out).expect("writer");
+            for row in rows {
+                writer.append_value_ref(row).expect("append row");
+            }
+            writer.flush().expect("flush");
+        }
+        out
+    }
+
+    #[test]
+    fn test_reader_schema_union_prefers_declared_name_over_alias()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer_json = r#"{
+            "type": "record", "name": "B", "namespace": "ns",
+            "fields": [{
+                "name": "nested",
+                "type": {"type": "record", "name": "Bw", "aliases": ["Old"],
+                         "fields": [{"name": "x", "type": "int"}]}
+            }]
+        }"#;
+        let row = apache_avro::types::Value::Record(vec![(
+            "nested".into(),
+            apache_avro::types::Value::Record(vec![(
+                "x".into(),
+                apache_avro::types::Value::Int(42),
+            )]),
+        )]);
+        let bytes = apache_avro_ocf(writer_json, &[row]);
+        let reader_json = r#"{
+            "type": "record", "name": "B", "namespace": "ns",
+            "fields": [{
+                "name": "nested",
+                "type": [
+                    {"type": "record", "name": "Bar", "namespace": "ns",
+                     "aliases": ["Old"],
+                     "fields": [{"name": "y", "type": "int", "default": 0}]},
+                    {"type": "record", "name": "Bw",
+                     "fields": [{"name": "x", "type": "int"}]}
+                ]
+            }]
+        }"#;
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader_json.to_string()))
+            .build(Cursor::new(bytes))?;
+        let batch = reader.next().expect("batch")?;
+        let union = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .expect("nested should decode to a union");
+        assert_eq!(
+            union.type_id(0),
+            1,
+            "the declared-name branch (Bw, index 1) must be selected"
+        );
+        let branch = union
+            .child(1)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("selected branch should be a struct");
+        let x = branch
+            .column_by_name("x")
+            .expect("x column")
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("x should be Int32");
+        assert_eq!(x.value(0), 42);
+        Ok(())
+    }
+
+    #[test]
+    fn test_reader_schema_keeps_defaults_for_repeated_named_type()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer_json = r#"{
+            "type": "record", "name": "B", "namespace": "w",
+            "fields": [
+                {
+                    "name": "nested",
+                    "type": {"type": "record", "name": "C",
+                             "fields": [{
+                                 "name": "inner",
+                                 "type": {"type": "record", "name": "X",
+                                          "fields": [{"name": "x", "type": "int"}]}
+                             }]}
+                },
+                {"name": "again", "type": "X"}
+            ]
+        }"#;
+        let x_value = || {
+            apache_avro::types::Value::Record(vec![(
+                "x".into(),
+                apache_avro::types::Value::Int(43),
+            )])
+        };
+        let row = apache_avro::types::Value::Record(vec![
+            (
+                "nested".into(),
+                apache_avro::types::Value::Record(vec![("inner".into(), x_value())]),
+            ),
+            ("again".into(), x_value()),
+        ]);
+        let bytes = apache_avro_ocf(writer_json, &[row]);
+        let reader_json = r#"{
+            "type": "record", "name": "B", "namespace": "r",
+            "aliases": ["w.B"],
+            "fields": [
+                {
+                    "name": "nested",
+                    "type": {"type": "record", "name": "D", "namespace": "w",
+                             "aliases": ["w.C"],
+                             "fields": [{
+                                 "name": "inner",
+                                 "type": {"type": "record", "name": "X",
+                                          "namespace": "w",
+                                          "fields": [
+                                              {"name": "x", "type": "int"},
+                                              {"name": "y", "type": "int", "default": 1}
+                                          ]}
+                             }]}
+                },
+                {"name": "again", "type": "w.X"}
+            ]
+        }"#;
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader_json.to_string()))
+            .build(Cursor::new(bytes))?;
+        let batch = reader.next().expect("batch")?;
+        let check = |struct_array: &StructArray, label: &str| {
+            let x = struct_array
+                .column_by_name("x")
+                .unwrap_or_else(|| panic!("{label}: missing x"))
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("x should be Int32");
+            let y = struct_array
+                .column_by_name("y")
+                .unwrap_or_else(|| panic!("{label}: missing y"))
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("y should be Int32");
+            assert_eq!(x.value(0), 43, "{label}: x");
+            assert_eq!(y.value(0), 1, "{label}: defaulted y");
+        };
+        let nested = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("nested struct");
+        let inner = nested
+            .column_by_name("inner")
+            .expect("inner column")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("inner struct");
+        check(inner, "first occurrence");
+        let again = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("again struct");
+        check(again, "subsequent reference");
+        Ok(())
+    }
+
+    #[test]
+    fn test_reader_schema_aliases_do_not_hide_writer_definition_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer_json = r#"{
+            "type": "record", "name": "B", "namespace": "w",
+            "fields": [
+                {"name": "a", "type": {"type": "record", "name": "X",
+                                       "fields": [{"name": "x", "type": "int"}]}},
+                {"name": "b", "type": {"type": "record", "name": "C",
+                                       "fields": [{"name": "inner", "type": "X"}]}}
+            ]
+        }"#;
+        let row = apache_avro::types::Value::Record(vec![
+            (
+                "a".into(),
+                apache_avro::types::Value::Record(vec![(
+                    "x".into(),
+                    apache_avro::types::Value::Int(43),
+                )]),
+            ),
+            (
+                "b".into(),
+                apache_avro::types::Value::Record(vec![(
+                    "inner".into(),
+                    apache_avro::types::Value::Record(vec![(
+                        "x".into(),
+                        apache_avro::types::Value::Int(43),
+                    )]),
+                )]),
+            ),
+        ]);
+        let bytes = apache_avro_ocf(writer_json, &[row]);
+        let reader_json = r#"{
+            "type": "record", "name": "B", "namespace": "r",
+            "aliases": ["w.B"],
+            "fields": [
+                {"name": "a", "type": {"type": "record", "name": "X",
+                                       "aliases": ["w.X"],
+                                       "fields": [{"name": "x", "type": "int"}]}},
+                {"name": "b", "type": {"type": "record", "name": "C",
+                                       "aliases": ["w.C"],
+                                       "fields": [{"name": "inner", "type": "X"}]}}
+            ]
+        }"#;
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader_json.to_string()))
+            .build(Cursor::new(bytes))?;
+        let batch = reader.next().expect("batch")?;
+        let a = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("a struct");
+        let a_x = a
+            .column_by_name("x")
+            .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+            .expect("a.x");
+        assert_eq!(a_x.value(0), 43);
+        let b = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("b struct");
+        let inner = b
+            .column_by_name("inner")
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+            .expect("b.inner");
+        let inner_x = inner
+            .column_by_name("x")
+            .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+            .expect("b.inner.x");
+        assert_eq!(inner_x.value(0), 43);
+        Ok(())
+    }
+
+    #[test]
+    fn test_reader_schema_union_prefers_full_name_over_unqualified_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Two reader union branches share the short name `Bw` but have different
+        // full names. Writing branch 1 must still select branch 1.
+        let schema_json = r#"{
+            "type": "record", "name": "Root", "namespace": "ns",
+            "fields": [{
+                "name": "v",
+                "type": [
+                    {"type": "record", "name": "a.Bw",
+                     "fields": [{"name": "y", "type": "int", "default": 0}]},
+                    {"type": "record", "name": "b.Bw",
+                     "fields": [{"name": "x", "type": "int"}]}
+                ]
+            }]
+        }"#;
+        let row = apache_avro::types::Value::Record(vec![(
+            "v".into(),
+            apache_avro::types::Value::Union(
+                1,
+                Box::new(apache_avro::types::Value::Record(vec![(
+                    "x".into(),
+                    apache_avro::types::Value::Int(42),
+                )])),
+            ),
+        )]);
+        let bytes = apache_avro_ocf(schema_json, &[row]);
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(schema_json.to_string()))
+            .build(Cursor::new(bytes))?;
+        let batch = reader.next().expect("batch")?;
+        let union = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .expect("v should decode to a union");
+        assert_eq!(
+            union.type_id(0),
+            1,
+            "the full-name branch (b.Bw) must be selected"
+        );
+        let branch = union
+            .child(1)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("selected branch should be a struct");
+        let x = branch
+            .column_by_name("x")
+            .expect("x column")
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("x should be Int32");
+        assert_eq!(x.value(0), 42);
+        Ok(())
+    }
+
+    #[test]
+    fn test_reader_schema_union_nested_enum_uses_full_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The union branches hold nested enums that also share a short name.
+        // Selecting the exact branch keeps the writer's enum and reader's enum
+        // in the same namespace.
+        let schema_json = r#"{
+            "type": "record", "name": "Root", "namespace": "ns",
+            "fields": [{
+                "name": "v",
+                "type": [
+                    {"type": "record", "name": "a.Bw",
+                     "fields": [{"name": "e", "type": {"type": "enum", "name": "a.E",
+                                "symbols": ["A", "B"]}}]},
+                    {"type": "record", "name": "b.Bw",
+                     "fields": [{"name": "e", "type": {"type": "enum", "name": "b.E",
+                                "symbols": ["X", "Y"]}}]}
+                ]
+            }]
+        }"#;
+        let row = apache_avro::types::Value::Record(vec![(
+            "v".into(),
+            apache_avro::types::Value::Union(
+                1,
+                Box::new(apache_avro::types::Value::Record(vec![(
+                    "e".into(),
+                    apache_avro::types::Value::Enum(1, "Y".into()),
+                )])),
+            ),
+        )]);
+        let bytes = apache_avro_ocf(schema_json, &[row]);
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(schema_json.to_string()))
+            .build(Cursor::new(bytes))?;
+        let batch = reader.next().expect("batch")?;
+        let union = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .expect("v should decode to a union");
+        assert_eq!(union.type_id(0), 1);
+        let branch = union
+            .child(1)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("selected branch should be a struct");
+        let dict = branch
+            .column_by_name("e")
+            .expect("e column")
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .expect("enum should decode to a dictionary");
+        let values = dict
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("enum values should be strings");
+        assert_eq!(values.value(dict.keys().value(0) as usize), "Y");
+        Ok(())
+    }
+
+    #[test]
+    fn test_reader_schema_rejected_union_candidate_does_not_leak_enum_mapping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Resolving writer union branch `b.Bw` evaluates the `a.Bw` reader
+        // candidate too. That candidate must not overwrite the mapping of the
+        // following named reference to `a.E`.
+        let writer_json = r#"{
+            "type": "record", "name": "Root", "namespace": "w",
+            "fields": [
+                {"name": "v", "type": [
+                    {"type": "record", "name": "a.Bw",
+                     "fields": [{"name": "e", "type": {"type": "enum", "name": "a.E",
+                                "symbols": ["A", "B"]}}]},
+                    {"type": "record", "name": "b.Bw",
+                     "fields": [{"name": "e", "type": {"type": "enum", "name": "b.E",
+                                "symbols": ["X", "Y"]}}]}
+                ]},
+                {"name": "later", "type": "a.E"}
+            ]
+        }"#;
+        let reader_json = r#"{
+            "type": "record", "name": "Root", "namespace": "w",
+            "fields": [
+                {"name": "v", "type": [
+                    {"type": "record", "name": "a.Bw",
+                     "fields": [{"name": "e", "type": {"type": "enum", "name": "a.E",
+                                "symbols": ["B", "A"]}}]},
+                    {"type": "record", "name": "b.Bw",
+                     "fields": [{"name": "e", "type": {"type": "enum", "name": "b.E",
+                                "symbols": ["Y", "X"]}}]}
+                ]},
+                {"name": "later", "type": "a.E"}
+            ]
+        }"#;
+        let row = apache_avro::types::Value::Record(vec![
+            (
+                "v".into(),
+                apache_avro::types::Value::Union(
+                    1,
+                    Box::new(apache_avro::types::Value::Record(vec![(
+                        "e".into(),
+                        apache_avro::types::Value::Enum(1, "Y".into()),
+                    )])),
+                ),
+            ),
+            (
+                "later".into(),
+                apache_avro::types::Value::Enum(0, "A".into()),
+            ),
+        ]);
+        let bytes = apache_avro_ocf(writer_json, &[row]);
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader_json.to_string()))
+            .build(Cursor::new(bytes))?;
+        let batch = reader.next().expect("batch")?;
+        let later = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .expect("later should decode to an enum dictionary");
+        let values = later
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("enum values should be strings");
+        assert_eq!(values.value(later.keys().value(0) as usize), "A");
+        Ok(())
+    }
+
+    #[test]
+    fn test_reader_schema_union_prefers_alias_over_unrelated_reference()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apache_avro::types::Value as AvroValue;
+        let root = |color: &str| {
+            format!(
+                r#"{{"type": "record", "name": "Root", "fields": [
+                    {{"name": "other",
+                      "type": {{"type": "enum", "name": "Other", "symbols": ["P", "Q"]}}}},
+                    {{"name": "color", "type": {color}}}]}}"#
+            )
+        };
+        let row = AvroValue::Record(vec![
+            ("other".into(), AvroValue::Enum(0, "P".into())),
+            ("color".into(), AvroValue::Enum(1, "GREEN".into())),
+        ]);
+        let bytes = apache_avro_ocf(
+            &root(r#"{"type": "enum", "name": "Color", "symbols": ["RED", "GREEN"]}"#),
+            &[row],
+        );
+
+        let reader_json = root(
+            r#"["null", {"type": "enum", "name": "Colour", "aliases": ["Color"],
+                         "symbols": ["RED", "GREEN"]}, "Other"]"#,
+        );
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader_json))
+            .build(Cursor::new(bytes))?;
+        let batch = reader.next().expect("batch")?;
+        let union = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .unwrap();
+        assert_eq!(union.type_id(0), 1);
+        let colors = union.child(1).as_dictionary::<Int32Type>();
+        let symbols = colors.values().as_string::<i32>();
+        assert_eq!(symbols.value(colors.key(0).unwrap()), "GREEN");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::selected_branch_first(["a", "b"])]
+    #[case::selected_branch_last(["b", "a"])]
+    fn test_reader_schema_union_branches_with_shared_short_name_keep_own_layout(
+        #[case] namespaces: [&str; 2],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use apache_avro::types::Value as AvroValue;
+        // `a.Item` and `b.Item` nest the same two fields in opposite orders. The reader keeps
+        // only `a.Item`, which `b.Item` also matches by unqualified name.
+        let item = |ns: &str| {
+            let fields = match ns {
+                "a" => r#"{"name": "x", "type": "int"}, {"name": "y", "type": "int"}"#,
+                _ => r#"{"name": "y", "type": "int"}, {"name": "x", "type": "int"}"#,
+            };
+            format!(
+                r#"{{"type": "record", "name": "{ns}.Item", "fields": [{{"name": "point",
+                    "type": {{"type": "record", "name": "Point", "fields": [{fields}]}}}}]}}"#
+            )
+        };
+        let root = |first: &str, second: &str| {
+            format!(
+                r#"{{"type": "record", "name": "Root", "fields": [
+                    {{"name": "v", "type": [{first}, {second}]}}]}}"#
+            )
+        };
+        let point = AvroValue::Record(vec![
+            ("x".into(), AvroValue::Int(1)),
+            ("y".into(), AvroValue::Int(10)),
+        ]);
+        let tag = namespaces.iter().position(|ns| *ns == "a").unwrap() as u32;
+        let value = AvroValue::Record(vec![("point".into(), point)]);
+        let row = AvroValue::Record(vec![("v".into(), AvroValue::Union(tag, Box::new(value)))]);
+        let bytes = apache_avro_ocf(&root(&item(namespaces[0]), &item(namespaces[1])), &[row]);
+
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(root(r#""null""#, &item("a"))))
+            .build(Cursor::new(bytes))?;
+        let batch = reader.next().expect("batch")?;
+        let union = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .unwrap();
+        assert_eq!(union.type_id(0), 1);
+        let point = union.child(1).as_struct().column(0).as_struct();
+        assert_eq!(point["x"].as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(point["y"].as_primitive::<Int32Type>().value(0), 10);
+        Ok(())
+    }
 }
