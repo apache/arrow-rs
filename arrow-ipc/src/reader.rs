@@ -1931,7 +1931,16 @@ pub(crate) const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
 
 /// Reads exactly `len` bytes of message body, without reserving `len` before reading it.
 fn read_body_bounded<R: Read>(reader: &mut R, len: usize) -> Result<MutableBuffer, ArrowError> {
-    let mut buf = MutableBuffer::try_from_len_zeroed(len.min(MAX_PREALLOC_BYTES))
+    read_body_bounded_with_limit(reader, len, MAX_PREALLOC_BYTES)
+}
+
+fn read_body_bounded_with_limit<R: Read>(
+    reader: &mut R,
+    len: usize,
+    max_prealloc: usize,
+) -> Result<MutableBuffer, ArrowError> {
+    debug_assert!(max_prealloc > 0);
+    let mut buf = MutableBuffer::try_from_len_zeroed(len.min(max_prealloc))
         .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
     let mut filled = 0;
     while filled < len {
@@ -1939,7 +1948,10 @@ fn read_body_bounded<R: Read>(reader: &mut R, len: usize) -> Result<MutableBuffe
         reader.read_exact(&mut buf.as_slice_mut()[filled..target])?;
         filled = target;
         if filled < len {
-            buf.try_resize(len.min(target.saturating_mul(2)), 0)
+            let next_target = len.min(target.saturating_mul(2));
+            buf.try_reserve_exact(next_target - filled)
+                .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+            buf.try_resize(next_target, 0)
                 .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
         }
     }
@@ -2082,7 +2094,8 @@ mod tests {
     };
     use arrow_array::types::*;
     use arrow_array::{
-        ArrayRef, BooleanArray, GenericListViewArray, Int32Array, RecordBatch, make_array,
+        ArrayRef, BooleanArray, GenericListViewArray, Int32Array, RecordBatch, UInt8Array,
+        make_array,
     };
     use arrow_buffer::{Buffer, MutableBuffer, NullBuffer, OffsetBuffer};
     use arrow_data::{ArrayData, ArrayDataBuilder};
@@ -4582,5 +4595,81 @@ mod tests {
             err.to_string().contains("Unexpected end of stream"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_read_body_bounded_does_not_overallocate() {
+        let limit = 256;
+        let cases = [
+            (0, 0),
+            (100, 100),
+            (limit, limit),
+            (limit + 1, limit + 64),
+            (limit + 64, limit + 64),
+            (limit * 2, limit * 2),
+            (limit * 2 + 64, limit * 2 + 64),
+            (limit * 2 + 65, limit * 2 + 128),
+        ];
+
+        for (len, expected_cap) in cases {
+            let mut reader = std::io::repeat(0xAB);
+            let buf = read_body_bounded_with_limit(&mut reader, len, limit).unwrap();
+            assert_eq!(buf.len(), len, "unexpected len for {len}");
+            assert_eq!(
+                buf.capacity(),
+                expected_cap,
+                "unexpected capacity for len={len}"
+            );
+            assert_eq!(buf.as_slice(), vec![0xAB; len].as_slice());
+        }
+    }
+
+    #[test]
+    fn test_read_body_bounded_truncated_large_len() {
+        let limit = 256;
+        for (declared_len, available) in [
+            (1024 * 1024 * 1024, 10u64),
+            (usize::MAX, 10u64),
+            (limit + 64, limit as u64),
+            // Post-limit OOM guard: must grow boundedly (to 2 * target) rather than reserving
+            // `usize::MAX` after the first or second chunk has been read.
+            (usize::MAX, limit as u64),
+            (usize::MAX, (limit * 2) as u64),
+        ] {
+            let mut reader = std::io::repeat(0xAB).take(available);
+            let err = read_body_bounded_with_limit(&mut reader, declared_len, limit)
+                .expect_err("truncated body must fail");
+            assert!(
+                err.to_string().contains("failed to fill whole buffer"),
+                "unexpected error for declared_len={declared_len}, available={available}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
+    fn test_stream_reader_large_batch_no_capacity_doubling() {
+        let payload_len = 65 * 1024 * 1024;
+        let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::UInt8, false)]));
+        let mut bytes = Vec::with_capacity(payload_len + 4096);
+        {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(UInt8Array::from(vec![0x5Au8; payload_len]))],
+            )
+            .unwrap();
+            let mut writer = StreamWriter::try_new(&mut bytes, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut reader = StreamReader::try_new(Cursor::new(&bytes), None).unwrap();
+        let decoded = reader.next().unwrap().unwrap();
+        let data = decoded.column(0).to_data();
+        let buf = &data.buffers()[0];
+        assert_eq!(buf.len(), payload_len);
+        assert_eq!(buf.capacity(), payload_len);
+        assert_eq!(buf.as_slice()[0], 0x5A);
+        assert_eq!(buf.as_slice()[payload_len - 1], 0x5A);
     }
 }

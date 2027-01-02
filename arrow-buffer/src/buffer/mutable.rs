@@ -336,6 +336,47 @@ impl MutableBuffer {
             .unwrap_or_else(|e| panic!("{e}"))
     }
 
+    /// Fallible version of [`MutableBuffer::reserve_exact`].
+    #[inline]
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), MutableBufferError> {
+        let required_cap = self
+            .len
+            .checked_add(additional)
+            .ok_or(MutableBufferError::LengthOverflow)?;
+        if required_cap > self.layout.size() {
+            let new_capacity = required_cap
+                .checked_next_multiple_of(64)
+                .ok_or(MutableBufferError::LayoutError)?;
+            self.try_reallocate(new_capacity)?;
+        }
+        Ok(())
+    }
+
+    /// Ensures that this buffer has capacity for at least `self.len + additional` bytes.
+    /// When reallocating, the new capacity is rounded up to a multiple of 64 bytes without
+    /// the exponential over-allocation performed by [`MutableBuffer::reserve`].
+    ///
+    /// Does nothing if the capacity is already sufficient.
+    ///
+    /// # Example
+    /// ```
+    /// # use arrow_buffer::buffer::MutableBuffer;
+    /// let mut buffer = MutableBuffer::new(128);
+    /// buffer.resize(128, 0);
+    /// buffer.reserve_exact(1);
+    /// assert_eq!(buffer.capacity(), 192);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.len + additional` overflows `usize`, or if the required capacity is too
+    /// large to round up to the next 64-byte boundary and construct a valid allocation layout.
+    #[inline(always)]
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.try_reserve_exact(additional)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
     /// Fallible version of [`MutableBuffer::repeat_slice_n_times`].
     pub fn try_repeat_slice_n_times<T: ArrowNativeType>(
         &mut self,
@@ -1462,6 +1503,81 @@ mod tests {
     }
 
     #[test]
+    fn test_mutable_reserve_exact() {
+        let mut empty = MutableBuffer::new(0);
+        empty.reserve_exact(0);
+        assert_eq!(0, empty.capacity());
+        empty.reserve_exact(1);
+        assert_eq!(64, empty.capacity());
+
+        let mut buf = MutableBuffer::new(128);
+        assert_eq!(128, buf.capacity());
+
+        // Reserving within existing capacity should have no effect.
+        buf.reserve_exact(10);
+        assert_eq!(128, buf.capacity());
+
+        buf.resize(128, 0xAB);
+        buf.reserve_exact(0);
+        assert_eq!(128, buf.capacity());
+
+        // Growing past capacity rounds up to 64-byte multiple without doubling.
+        buf.reserve_exact(1);
+        assert_eq!(192, buf.capacity());
+        assert_eq!(buf.as_slice(), &[0xAB; 128]);
+
+        // Exact boundary within current capacity does not reallocate.
+        buf.reserve_exact(64);
+        assert_eq!(192, buf.capacity());
+
+        buf.reserve_exact(65);
+        assert_eq!(256, buf.capacity());
+        assert_eq!(buf.as_slice(), &[0xAB; 128]);
+
+        // Non-64-aligned initial allocation from try_from_len_zeroed.
+        let mut unaligned_cap = MutableBuffer::try_from_len_zeroed(10).unwrap();
+        assert_eq!(10, unaligned_cap.capacity());
+        unaligned_cap.try_reserve_exact(0).unwrap();
+        assert_eq!(10, unaligned_cap.capacity());
+        unaligned_cap.try_reserve_exact(1).unwrap();
+        assert_eq!(64, unaligned_cap.capacity());
+        assert_eq!(unaligned_cap.as_slice(), &[0u8; 10]);
+    }
+
+    #[test]
+    fn test_mutable_try_reserve_exact_errors() {
+        let mut buf = MutableBuffer::new(64);
+        buf.push(1u8);
+        assert_eq!(
+            buf.try_reserve_exact(usize::MAX),
+            Err(MutableBufferError::LengthOverflow)
+        );
+        assert_eq!(buf.capacity(), 64);
+
+        let mut empty = MutableBuffer::new(0);
+        assert_eq!(
+            empty.try_reserve_exact(usize::MAX - 10),
+            Err(MutableBufferError::LayoutError)
+        );
+        assert_eq!(empty.capacity(), 0);
+
+        let max_capacity = isize::MAX as usize - (isize::MAX as usize % ALIGNMENT);
+        assert_eq!(
+            empty.try_reserve_exact(max_capacity + 1),
+            Err(MutableBufferError::LayoutError)
+        );
+        assert_eq!(empty.capacity(), 0);
+
+        // Non-empty buffer layout error leaves existing allocation and data intact.
+        assert_eq!(
+            buf.try_reserve_exact(max_capacity),
+            Err(MutableBufferError::LayoutError)
+        );
+        assert_eq!(buf.capacity(), 64);
+        assert_eq!(buf.as_slice(), &[1u8]);
+    }
+
+    #[test]
     fn test_mutable_resize() {
         let mut buf = MutableBuffer::new(1);
         assert_eq!(64, buf.capacity());
@@ -1687,6 +1803,22 @@ mod tests {
         }
 
         #[test]
+        fn test_reserve_exact_with_pool() {
+            let pool = TrackingMemoryPool::default();
+            let mut buffer = MutableBuffer::with_capacity(128);
+            buffer.resize(128, 1);
+            buffer.claim(&pool);
+            assert_eq!(pool.used(), 128);
+
+            buffer.reserve_exact(1);
+            assert_eq!(buffer.capacity(), 192);
+            assert_eq!(pool.used(), 192);
+
+            drop(buffer);
+            assert_eq!(pool.used(), 0);
+        }
+
+        #[test]
         fn test_buffer_lifecycle_with_pool() {
             let pool = TrackingMemoryPool::default();
 
@@ -1834,5 +1966,13 @@ mod tests {
         let mut buf = MutableBuffer::new(1);
         buf.push(1u8);
         buf.reserve(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "buffer length overflow")]
+    fn test_mutable_reserve_exact_overflow() {
+        let mut buf = MutableBuffer::new(1);
+        buf.push(1u8);
+        buf.reserve_exact(usize::MAX);
     }
 }
