@@ -282,7 +282,6 @@ fn aggregate_nullable_lanes<T: ArrowNativeTypeOp, A: NumericAccumulator<T>, cons
 }
 
 /// The preferred vector size in bytes for the target platform.
-/// Note that the avx512 target feature is still unstable and this also means it is not detected on stable rust.
 const PREFERRED_VECTOR_SIZE: usize =
     if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         64

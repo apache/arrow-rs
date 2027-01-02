@@ -723,8 +723,8 @@ impl<'a> MutableArrayData<'a> {
             DataType::Dictionary(_, _) => {
                 // If more than one dictionary, concatenate dictionaries together
                 let dict_concat = !arrays
-                    .windows(2)
-                    .all(|a| a[0].child_data()[0].ptr_eq(&a[1].child_data()[0]));
+                    .array_windows()
+                    .all(|[a, b]| a.child_data()[0].ptr_eq(&b.child_data()[0]));
 
                 match dict_concat {
                     false => (Some(arrays[0].child_data()[0].clone()), false),

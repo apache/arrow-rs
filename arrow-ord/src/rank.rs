@@ -231,8 +231,8 @@ fn has_high_byte_view_key_collision_rate<T: ByteViewType>(array: &GenericByteVie
         // window in the common all-collision case.
         if window_samples == BYTE_VIEW_KEY_SAMPLES_PER_WINDOW
             && keys[window_start..sample_len]
-                .windows(2)
-                .all(|w| w[0] == w[1])
+                .array_windows()
+                .all(|[a, b]| a == b)
         {
             return true;
         }
@@ -244,7 +244,7 @@ fn has_high_byte_view_key_collision_rate<T: ByteViewType>(array: &GenericByteVie
 
     let keys = &mut keys[..sample_len];
     keys.sort_unstable();
-    let unique_keys = 1 + keys.windows(2).filter(|w| w[0] != w[1]).count();
+    let unique_keys = 1 + keys.array_windows().filter(|[a, b]| a != b).count();
 
     // If at least roughly one third of sampled keys collide, comparing the
     // wider key before every full-value comparison is likely more expensive
@@ -329,16 +329,16 @@ where
     }
 
     let mut count = 1; // Number of values in rank
-    for w in valid.windows(2).rev() {
-        match eq(&w[0], &w[1]) {
+    for [prev, curr] in valid.array_windows().rev() {
+        match eq(prev, curr) {
             true => {
                 count += 1;
-                out[w[0].1 as usize] = valid_rank;
+                out[prev.1 as usize] = valid_rank;
             }
             false => {
                 valid_rank -= count;
                 count = 1;
-                out[w[0].1 as usize] = valid_rank
+                out[prev.1 as usize] = valid_rank
             }
         }
     }
@@ -375,16 +375,16 @@ where
     }
 
     let mut count = 1; // Number of values in rank
-    for w in valid.windows(2).rev() {
-        match eq(w[0].0, w[1].0) {
+    for [prev, curr] in valid.array_windows().rev() {
+        match eq(prev.0, curr.0) {
             true => {
                 count += 1;
-                out[w[0].1 as usize] = valid_rank;
+                out[prev.1 as usize] = valid_rank;
             }
             false => {
                 valid_rank -= count;
                 count = 1;
-                out[w[0].1 as usize] = valid_rank
+                out[prev.1 as usize] = valid_rank
             }
         }
     }

@@ -217,8 +217,8 @@ fn test_list_selection() {
     assert_eq!(batch.num_rows(), 924 * 2);
     let list = batch.column(0).as_list::<i32>();
 
-    for w in list.value_offsets().windows(2) {
-        assert_eq!(w[0] + 1, w[1])
+    for [a, b] in list.value_offsets().array_windows() {
+        assert_eq!(a + 1, *b)
     }
     let mut values = list.values().as_string::<i32>().iter();
 

@@ -212,9 +212,9 @@ where
     // or None if no padding has been needed (including for empty slices).
     let mut last_pos = None;
 
-    for (idx, w) in array.offsets().windows(2).enumerate() {
-        let start_pos = w[0].as_usize();
-        let end_pos = w[1].as_usize();
+    for (idx, [start, end]) in array.offsets().array_windows().enumerate() {
+        let start_pos = start.as_usize();
+        let end_pos = end.as_usize();
         let len = end_pos - start_pos;
 
         if len != size_usize {

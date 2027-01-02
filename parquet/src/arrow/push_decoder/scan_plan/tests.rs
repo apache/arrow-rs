@@ -162,9 +162,8 @@ fn collect_with_stages(mut plan: ScanPlan) -> (Vec<PlannedRange>, Vec<ScanStage>
 /// in each stage of a row group, first rows do not decrease, and the ranges
 /// of each column chunk are in file order.
 fn check_order(name: &str, plan: &[PlannedRange], stages: &[ScanStage]) {
-    for (pair, stage) in plan.windows(2).zip(stages.windows(2)) {
-        let (a, b) = (&pair[0], &pair[1]);
-        if (a.row_group, stage[0]) == (b.row_group, stage[1]) {
+    for ([a, b], [s0, s1]) in plan.array_windows().zip(stages.array_windows()) {
+        if (a.row_group, s0) == (b.row_group, s1) {
             assert!(a.first_row <= b.first_row, "{name}: {a:?} before {b:?}");
         }
     }
@@ -388,7 +387,10 @@ fn plan_has_pages_with_offset_index() {
     assert!(plan[..dictionary].iter().all(|p| p.first_row < 200));
 
     // Plan order is decode order.
-    assert!(plan.windows(2).all(|w| w[0].first_row <= w[1].first_row));
+    assert!(
+        plan.array_windows()
+            .all(|[a, b]| a.first_row <= b.first_row)
+    );
 }
 
 #[test]

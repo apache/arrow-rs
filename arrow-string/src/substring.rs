@@ -366,25 +366,25 @@ where
     new_offsets.push(zero);
 
     offsets
-        .windows(2)
-        .try_for_each(|pair| -> Result<(), ArrowError> {
+        .array_windows()
+        .try_for_each(|&[pair_start, pair_end]| -> Result<(), ArrowError> {
             let new_start = match start.cmp(&zero) {
                 Ordering::Greater => {
-                    // a saturated start can carry pair[0] + start past the offset
+                    // a saturated start can carry pair_start + start past the offset
                     // type. that means past the end of this value, so clamp to the
                     // end rather than let the add wrap.
-                    let shifted = pair[0].checked_add(&start).unwrap_or(pair[1]);
-                    check_char_boundary(shifted.min(pair[1]))?
+                    let shifted = pair_start.checked_add(&start).unwrap_or(pair_end);
+                    check_char_boundary(shifted.min(pair_end))?
                 }
-                Ordering::Equal => pair[0],
-                Ordering::Less => check_char_boundary((pair[1] + start).max(pair[0]))?,
+                Ordering::Equal => pair_start,
+                Ordering::Less => check_char_boundary((pair_end + start).max(pair_start))?,
             };
             let new_end = match length {
                 Some(length) => {
-                    let end = length.checked_add(&new_start).unwrap_or(pair[1]);
-                    check_char_boundary(end.min(pair[1]))?
+                    let end = length.checked_add(&new_start).unwrap_or(pair_end);
+                    check_char_boundary(end.min(pair_end))?
                 }
-                None => pair[1],
+                None => pair_end,
             };
             len_so_far += new_end - new_start;
             new_starts_ends.push((new_start, new_end));

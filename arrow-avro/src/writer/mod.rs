@@ -297,7 +297,9 @@ impl EncodedRows {
     /// ```
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Bytes> + '_ {
-        self.offsets.windows(2).map(|w| self.data.slice(w[0]..w[1]))
+        self.offsets
+            .array_windows()
+            .map(|&[start, end]| self.data.slice(start..end))
     }
 }
 

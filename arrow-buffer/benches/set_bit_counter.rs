@@ -39,8 +39,8 @@ fn criterion_benchmark(c: &mut Criterion) {
                         .collect::<BooleanBuffer>()
                         .slice(offset, len);
                     let mut ranges: Vec<_> = offsets
-                        .windows(2)
-                        .map(|w| w[0] as usize..w[1] as usize)
+                        .array_windows()
+                        .map(|&[start, end]| start as usize..end as usize)
                         .collect();
                     match order {
                         "reverse" => ranges.reverse(),

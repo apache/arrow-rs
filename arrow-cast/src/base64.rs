@@ -25,8 +25,8 @@ pub fn b64_encode<E: Engine, O: OffsetSizeTrait>(
     engine: &E,
     array: &GenericBinaryArray<O>,
 ) -> GenericStringArray<O> {
-    let lengths = array.offsets().windows(2).map(|w| {
-        let len = w[1].as_usize() - w[0].as_usize();
+    let lengths = array.offsets().array_windows().map(|[start, end]| {
+        let len = end.as_usize() - start.as_usize();
         encoded_len(len, engine.config().encode_padding()).unwrap()
     });
     let offsets = OffsetBuffer::<O>::from_lengths(lengths);

@@ -1877,62 +1877,62 @@ impl<'a> Maker<'a> {
                 }));
                 Ok(dt)
             }
-            (writer_non_union, Schema::Union(reader_variants)) => {
+            (writer_non_union, Schema::Union(reader_variants))
                 if let Some((nullability, non_null_branch)) =
-                    nullable_union_variants(reader_variants)
-                {
-                    let mut dt = self.resolve_type(writer_non_union, non_null_branch, namespace)?;
-                    #[cfg(feature = "avro_custom_types")]
-                    Self::propagate_nullability_into_ree(&mut dt, nullability);
-                    dt.nullability = Some(nullability);
-                    // Ensure resolution is set to a non-Union variant to suppress
-                    // reading the union tag which is the default behavior.
-                    if dt.resolution.is_none() {
-                        dt.resolution = Some(ResolutionInfo::Promotion(Promotion::Direct));
-                    }
-                    Ok(dt)
-                } else {
-                    let Some((match_idx, mut match_dt)) =
-                        self.find_best_union_match(writer_non_union, reader_variants, namespace)
-                    else {
-                        return Err(ArrowError::SchemaError(
-                            "Writer schema does not match any reader union branch".to_string(),
-                        ));
-                    };
-                    // Steal the resolution info from the matching reader branch
-                    // for the Union resolution, but preserve possible resolution
-                    // information on its inner types.
-                    // For other branches, resolution is irrelevant,
-                    // so just parse them.
-                    let resolution = match_dt
-                        .resolution
-                        .take()
-                        .unwrap_or(ResolutionInfo::Promotion(Promotion::Direct));
-                    let mut match_dt = Some(match_dt);
-                    let children = reader_variants
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, variant)| {
-                            if idx == match_idx {
-                                Ok(match_dt.take().unwrap())
-                            } else {
-                                self.parse_type(variant, namespace)
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let union_fields = build_union_fields(&children)?;
-                    let mut dt = AvroDataType::new(
-                        Codec::Union(children.into(), union_fields, UnionMode::Dense),
-                        Default::default(),
-                        None,
-                    );
-                    dt.resolution = Some(ResolutionInfo::Union(ResolvedUnion {
-                        writer_to_reader: Arc::from(vec![Some((match_idx, resolution))]),
-                        writer_is_union: false,
-                        reader_is_union: true,
-                    }));
-                    Ok(dt)
+                    nullable_union_variants(reader_variants) =>
+            {
+                let mut dt = self.resolve_type(writer_non_union, non_null_branch, namespace)?;
+                #[cfg(feature = "avro_custom_types")]
+                Self::propagate_nullability_into_ree(&mut dt, nullability);
+                dt.nullability = Some(nullability);
+                // Ensure resolution is set to a non-Union variant to suppress
+                // reading the union tag which is the default behavior.
+                if dt.resolution.is_none() {
+                    dt.resolution = Some(ResolutionInfo::Promotion(Promotion::Direct));
                 }
+                Ok(dt)
+            }
+            (writer_non_union, Schema::Union(reader_variants)) => {
+                let Some((match_idx, mut match_dt)) =
+                    self.find_best_union_match(writer_non_union, reader_variants, namespace)
+                else {
+                    return Err(ArrowError::SchemaError(
+                        "Writer schema does not match any reader union branch".to_string(),
+                    ));
+                };
+                // Steal the resolution info from the matching reader branch
+                // for the Union resolution, but preserve possible resolution
+                // information on its inner types.
+                // For other branches, resolution is irrelevant,
+                // so just parse them.
+                let resolution = match_dt
+                    .resolution
+                    .take()
+                    .unwrap_or(ResolutionInfo::Promotion(Promotion::Direct));
+                let mut match_dt = Some(match_dt);
+                let children = reader_variants
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, variant)| {
+                        if idx == match_idx {
+                            Ok(match_dt.take().unwrap())
+                        } else {
+                            self.parse_type(variant, namespace)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let union_fields = build_union_fields(&children)?;
+                let mut dt = AvroDataType::new(
+                    Codec::Union(children.into(), union_fields, UnionMode::Dense),
+                    Default::default(),
+                    None,
+                );
+                dt.resolution = Some(ResolutionInfo::Union(ResolvedUnion {
+                    writer_to_reader: Arc::from(vec![Some((match_idx, resolution))]),
+                    writer_is_union: false,
+                    reader_is_union: true,
+                }));
+                Ok(dt)
             }
             (
                 Schema::Complex(ComplexType::Array(writer_array)),

@@ -2236,8 +2236,8 @@ mod tests {
         // of 0x0C (size 0, struct). Patch the footer to match: num_rows = 0
         // (field 3, i64) followed by the row_groups field header and list header.
         let pos = out
-            .windows(4)
-            .position(|w| w == [0x16, 0x00, 0x19, 0x0C])
+            .array_windows()
+            .position(|w| w == &[0x16, 0x00, 0x19, 0x0C])
             .expect("empty row_groups list header not found in footer");
         out[pos + 3] = 0x00;
 

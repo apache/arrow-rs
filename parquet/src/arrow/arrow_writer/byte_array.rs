@@ -1327,7 +1327,7 @@ fn count_within_budget_offsets<T: ByteArrayType>(
     // increasing. A `ListView` gather can repeat an index or jump backwards,
     // so the span can miss values between the jumps. The order check is one
     // sequential compare per index. Stage 2 reads two offsets per index.
-    if indices.windows(2).all(|w| w[0] < w[1]) {
+    if indices.array_windows().all(|[a, b]| a < b) {
         let payload = (offsets[last + 1] - offsets[first]).as_usize();
         if payload + n * prefix_overhead <= byte_budget {
             return n;

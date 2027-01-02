@@ -114,11 +114,11 @@ pub(crate) fn compute_lengths<L: GenericListArrayOrMap>(
 
     lengths
         .iter_mut()
-        .zip(array.offsets().windows(2))
+        .zip(array.offsets().array_windows())
         .enumerate()
-        .for_each(|(idx, (length, offsets))| {
-            let start = offsets[0].as_usize() - shift;
-            let end = offsets[1].as_usize() - shift;
+        .for_each(|(idx, (length, [start, end]))| {
+            let start = start.as_usize() - shift;
+            let end = end.as_usize() - shift;
             let range = array.is_valid(idx).then_some(start..end);
             *length += list_like_element_encoded_len(rows, range);
         });
@@ -139,11 +139,11 @@ pub(crate) fn encode<L: GenericListArrayOrMap>(
     offsets
         .iter_mut()
         .skip(1)
-        .zip(array.offsets().windows(2))
+        .zip(array.offsets().array_windows())
         .enumerate()
-        .for_each(|(idx, (offset, offsets))| {
-            let start = offsets[0].as_usize() - shift;
-            let end = offsets[1].as_usize() - shift;
+        .for_each(|(idx, (offset, [start, end]))| {
+            let start = start.as_usize() - shift;
+            let end = end.as_usize() - shift;
             let range = array.is_valid(idx).then_some(start..end);
             let out = &mut data[*offset..];
             *offset += encode_one(out, rows, range, opts)

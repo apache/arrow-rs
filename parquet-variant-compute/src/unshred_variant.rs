@@ -608,13 +608,10 @@ impl<'a> StructUnshredVariantBuilder<'a> {
         }
 
         field_unshredders.sort_unstable_by_key(|(name, _)| *name);
-        if let Some(pair) = field_unshredders
-            .windows(2)
-            .find(|pair| pair[0].0 == pair[1].0)
-        {
+        if let Some([a, _]) = field_unshredders.array_windows().find(|[a, b]| a.0 == b.0) {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "Duplicate field name: {}",
-                pair[0].0
+                a.0
             )));
         }
         Ok(Self {
