@@ -245,10 +245,16 @@ pub(crate) struct Field<'a> {
     /// Optional default value for this field
     #[serde(deserialize_with = "deserialize_default", default)]
     pub(crate) default: Option<Value>,
+    /// Optional sort order for this field
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    pub(crate) order: Option<Cow<'a, str>>,
     /// Alternative names (aliases) for this field (Avro spec: field-level aliases).
     /// Borrowed from input JSON where possible.
     #[serde(borrow, default)]
     pub(crate) aliases: Vec<&'a str>,
+    /// Additional JSON attributes
+    #[serde(borrow, flatten)]
+    pub(crate) additional: HashMap<Cow<'a, str>, Value>,
 }
 
 /// An enumeration
@@ -1985,14 +1991,18 @@ mod tests {
                     doc: Some(Cow::from("An integer field")),
                     r#type: int_schema(),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
                 Field {
                     name: "field2",
                     doc: None,
                     r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::String)),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },
             ],
             attributes: Attributes::default(),
@@ -2115,7 +2125,9 @@ mod tests {
                         Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)),
                     ]),
                     default: None,
+                    order: None,
                     aliases: vec![],
+                    additional: Default::default(),
                 },],
                 attributes: Default::default(),
             }))
@@ -2147,7 +2159,9 @@ mod tests {
                         doc: None,
                         r#type: Schema::TypeName(TypeName::Primitive(PrimitiveType::Long)),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                     Field {
                         name: "next",
@@ -2157,7 +2171,9 @@ mod tests {
                             Schema::TypeName(TypeName::Ref("LongList")),
                         ]),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     }
                 ],
                 attributes: Attributes::default(),
@@ -2211,7 +2227,9 @@ mod tests {
                             Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)),
                         ]),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                     Field {
                         name: "timestamp_col",
@@ -2221,7 +2239,9 @@ mod tests {
                             Schema::TypeName(TypeName::Primitive(PrimitiveType::Null)),
                         ]),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     }
                 ],
                 attributes: Default::default(),
@@ -2280,7 +2300,9 @@ mod tests {
                             attributes: Default::default(),
                         })),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                     Field {
                         name: "clientProtocol",
@@ -2290,14 +2312,18 @@ mod tests {
                             Schema::TypeName(TypeName::Primitive(PrimitiveType::String)),
                         ]),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                     Field {
                         name: "serverHash",
                         doc: None,
                         r#type: Schema::TypeName(TypeName::Ref("MD5")),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     },
                     Field {
                         name: "meta",
@@ -2312,7 +2338,9 @@ mod tests {
                             })),
                         ]),
                         default: None,
+                        order: None,
                         aliases: vec![],
+                        additional: Default::default(),
                     }
                 ],
                 attributes: Default::default(),
@@ -2673,7 +2701,9 @@ mod tests {
                     },
                 }),
                 default: None,
+                order: Some(Cow::from("descending")),
                 aliases: vec![],
+                additional: HashMap::from([(Cow::from("field-id"), json!(500))]),
             }],
             attributes: Attributes {
                 logical_type: None,
@@ -4090,5 +4120,83 @@ mod tests {
         let fields = v.get("fields").and_then(|f| f.as_array()).unwrap();
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].get("name").and_then(|n| n.as_str()), Some("f9"));
+    }
+
+    #[test]
+    fn test_deserialize_field_extra_attributes_and_reserved_fields() {
+        let schema: Schema = serde_json::from_str(
+            r#"{
+                "type": "record",
+                "name": "R",
+                "fields": [
+                    {
+                        "name": "a",
+                        "type": ["null", "string"],
+                        "doc": "Line 1\n\"quoted\"",
+                        "default": null,
+                        "order": "descending",
+                        "aliases": ["old_a"],
+                        "field-id": 500,
+                        "tag": "primary",
+                        "active": true,
+                        "meta": {"k": "v"},
+                        "nums": [1, 2]
+                    },
+                    {
+                        "name": "b",
+                        "type": "int"
+                    },
+                    {
+                        "name": "c",
+                        "type": "long",
+                        "order": "ascend\u0069ng",
+                        "field\u002did": 501,
+                        "ns\\field-id": 502,
+                        "my\"key": "val"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let Schema::Complex(ComplexType::Record(record)) = schema else {
+            panic!("expected record schema");
+        };
+        assert_eq!(record.fields.len(), 3);
+
+        let f0 = &record.fields[0];
+        assert_eq!(f0.name, "a");
+        assert_eq!(f0.doc.as_deref(), Some("Line 1\n\"quoted\""));
+        assert_eq!(f0.default, Some(Value::Null));
+        assert_eq!(f0.order.as_deref(), Some("descending"));
+        assert_eq!(f0.aliases, vec!["old_a"]);
+        assert_eq!(
+            f0.additional,
+            HashMap::from([
+                (Cow::from("field-id"), json!(500)),
+                (Cow::from("tag"), json!("primary")),
+                (Cow::from("active"), json!(true)),
+                (Cow::from("meta"), json!({"k": "v"})),
+                (Cow::from("nums"), json!([1, 2])),
+            ])
+        );
+
+        let f1 = &record.fields[1];
+        assert_eq!(f1.name, "b");
+        assert_eq!(f1.default, None);
+        assert_eq!(f1.order, None);
+        assert!(f1.additional.is_empty());
+
+        let f2 = &record.fields[2];
+        assert_eq!(f2.name, "c");
+        assert_eq!(f2.order.as_deref(), Some("ascending"));
+        assert_eq!(
+            f2.additional,
+            HashMap::from([
+                (Cow::from("field-id"), json!(501)),
+                (Cow::from("ns\\field-id"), json!(502)),
+                (Cow::from("my\"key"), json!("val")),
+            ])
+        );
     }
 }
