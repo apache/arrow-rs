@@ -11,6 +11,7 @@ use crate::writer::encoder::write_long;
 use crate::writer::writer_avro_schema;
 use arrow_schema::Schema;
 use rand::Rng;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io::Write;
 
@@ -31,6 +32,26 @@ pub trait AvroFormat: Debug + Default {
         compression: Option<CompressionCodec>,
     ) -> Result<(), AvroError>;
 
+    /// Starts the stream with additional file metadata from [`super::WriterBuilder`].
+    ///
+    /// The default implementation rejects non-empty metadata and otherwise calls
+    /// [`Self::start_stream`]. Formats supporting metadata should override this method
+    /// and reject keys starting with `avro.` before writing any bytes.
+    fn start_stream_with_metadata<W: Write>(
+        &mut self,
+        writer: &mut W,
+        schema: &Schema,
+        compression: Option<CompressionCodec>,
+        metadata: &HashMap<String, Vec<u8>>,
+    ) -> Result<(), AvroError> {
+        if !metadata.is_empty() {
+            return Err(AvroError::InvalidArgument(
+                "File metadata is not supported by this Avro format".to_string(),
+            ));
+        }
+        self.start_stream(writer, schema, compression)
+    }
+
     /// Return the 16‑byte sync marker (OCF) or `None` (binary stream).
     fn sync_marker(&self) -> Option<&[u8; 16]>;
 }
@@ -49,13 +70,27 @@ impl AvroFormat for AvroOcfFormat {
         schema: &Schema,
         compression: Option<CompressionCodec>,
     ) -> Result<(), AvroError> {
+        self.start_stream_with_metadata(writer, schema, compression, &HashMap::new())
+    }
+
+    fn start_stream_with_metadata<W: Write>(
+        &mut self,
+        writer: &mut W,
+        schema: &Schema,
+        compression: Option<CompressionCodec>,
+        metadata: &HashMap<String, Vec<u8>>,
+    ) -> Result<(), AvroError> {
+        if let Some(key) = metadata.keys().find(|key| key.starts_with("avro.")) {
+            return Err(AvroError::InvalidArgument(format!(
+                "File metadata key '{key}' is reserved by Avro"
+            )));
+        }
         let mut rng = rand::rng();
         rng.fill_bytes(&mut self.sync_marker);
         let avro_schema =
             writer_avro_schema(schema).map_err(|e| AvroError::SchemaError(format!("{e:?}")))?;
         // Magic
         writer.write_all(b"Obj\x01")?;
-        // File metadata map: { "avro.schema": <json>, "avro.codec": <codec> }
         let codec_str = match compression {
             Some(CompressionCodec::Deflate) => "deflate",
             Some(CompressionCodec::Snappy) => "snappy",
@@ -64,12 +99,15 @@ impl AvroFormat for AvroOcfFormat {
             Some(CompressionCodec::Xz) => "xz",
             None => "null",
         };
-        // Map block: count=2, then key/value pairs, then terminating count=0
-        write_long(writer, 2)?;
+        write_long(writer, 2 + metadata.len() as i64)?;
         write_string(writer, SCHEMA_METADATA_KEY)?;
         write_bytes(writer, avro_schema.json_string.as_bytes())?;
         write_string(writer, CODEC_METADATA_KEY)?;
         write_bytes(writer, codec_str.as_bytes())?;
+        for (key, value) in metadata {
+            write_string(writer, key)?;
+            write_bytes(writer, value)?;
+        }
         write_long(writer, 0)?;
         // Sync marker (16 bytes)
         writer.write_all(&self.sync_marker)?;
@@ -170,6 +208,20 @@ mod tests {
 
     fn test_schema() -> Schema {
         Schema::new(vec![Field::new("x", DataType::Int32, false)])
+    }
+
+    #[test]
+    fn avro_ocf_format_rejects_reserved_file_metadata() {
+        let mut format = AvroOcfFormat::default();
+        let metadata = HashMap::from([("avro.schema".to_string(), b"invalid".to_vec())]);
+        let mut output = Vec::new();
+        let error = format
+            .start_stream_with_metadata(&mut output, &test_schema(), None, &metadata)
+            .unwrap_err();
+        assert!(
+            matches!(error, AvroError::InvalidArgument(message) if message.contains("avro.schema"))
+        );
+        assert!(output.is_empty());
     }
 
     #[test]
