@@ -502,12 +502,12 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
     /// This method will compact the data buffers by recreating the view array and only include the data
     /// that is pointed to by the views.
     ///
-    /// Note that it will copy the array regardless of whether the original array is compact.
-    /// Use with caution as this can be an expensive operation, only use it when you are sure that the view
-    /// array is significantly smaller than when it is originally created, e.g., after filtering or slicing.
+    /// This can copy the array even when it is already compact. If copying each view
+    /// would increase the retained memory of the data buffers, this instead reuses the referenced
+    /// buffers and drops unreferenced buffers, preserving any sharing between views.
     ///
-    /// Note: this function does not attempt to canonicalize / deduplicate values. For this
-    /// feature see  [`GenericByteViewBuilder::with_deduplicate_strings`].
+    /// This function does not deduplicate equal values in distinct buffer ranges. For this
+    /// feature see [`GenericByteViewBuilder::with_deduplicate_strings`].
     pub fn gc(&self) -> Self {
         // A single Arrow data buffer is addressed by a `u32` offset, so no
         // output buffer may exceed `i32::MAX` bytes. Above that the data is
@@ -550,6 +550,31 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
                     nulls,
                 )
             };
+        }
+
+        if let [buffer] = self.buffers.as_ref() {
+            if total_large > buffer.capacity() {
+                return self.clone();
+            }
+        } else {
+            // An unreferenced buffer must not hide the cost of copying shared views.
+            let mut buffer_indices = vec![None; self.buffers.len()];
+            let mut uncovered = total_large;
+            for &view in self.views() {
+                if view as u32 > MAX_INLINE_VIEW_LEN {
+                    let index = ByteView::from(view).buffer_index as usize;
+                    if buffer_indices[index].is_none() {
+                        buffer_indices[index] = Some(0);
+                        uncovered = uncovered.saturating_sub(self.buffers[index].capacity());
+                        if uncovered == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if uncovered != 0 {
+                return self.retain_referenced_buffers(buffer_indices);
+            }
         }
 
         let (views_buf, data_blocks) = if total_large <= max_buffer_size {
@@ -646,6 +671,37 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
 
         // SAFETY: views_scalar, data_blocks, and nulls are correctly aligned and sized
         unsafe { GenericByteViewArray::new_unchecked(views_scalar, data_blocks.into(), nulls) }
+    }
+
+    fn retain_referenced_buffers(&self, mut buffer_indices: Vec<Option<u32>>) -> Self {
+        let mut compacted = self.clone();
+        if buffer_indices.iter().all(Option::is_some) {
+            return compacted;
+        }
+
+        let mut buffers = Vec::new();
+        for (index, buffer) in buffer_indices.iter_mut().zip(self.buffers.iter()) {
+            if index.is_some() {
+                *index = Some(buffers.len() as u32);
+                buffers.push(buffer.clone());
+            }
+        }
+        compacted.views = self
+            .views()
+            .iter()
+            .map(|&view| {
+                if view as u32 <= MAX_INLINE_VIEW_LEN {
+                    view
+                } else {
+                    let mut view = ByteView::from(view);
+                    view.buffer_index = buffer_indices[view.buffer_index as usize].unwrap();
+                    view.into()
+                }
+            })
+            .collect::<Vec<_>>()
+            .into();
+        compacted.buffers = buffers.into();
+        compacted
     }
 
     /// Copy the i‑th view into `data_buf` if it refers to an out‑of‑line buffer.
@@ -1406,6 +1462,83 @@ mod tests {
         check_gc(&array.slice(2, 1));
         check_gc(&array.slice(2, 2));
         check_gc(&array.slice(3, 1));
+    }
+
+    #[test]
+    fn test_gc_retains_shared_views() {
+        let live = Buffer::from(b"aa0123456789abcdefghijzz".to_vec());
+        let mut builder = BinaryViewBuilder::new();
+        let dead = builder.append_block(Buffer::from(b"unused data bytes".to_vec()));
+        let live_index = builder.append_block(live.clone());
+        builder.try_append_view(dead, 0, 17).unwrap();
+        for _ in 0..3 {
+            builder.try_append_view(live_index, 2, 20).unwrap();
+        }
+        builder.append_null();
+        builder.append_value(b"short");
+        let array = builder.finish().slice(1, 5);
+
+        let collected = array.gc();
+
+        assert!(collected.iter().eq(array.iter()));
+        assert_eq!(collected.data_buffers().len(), 1);
+        assert!(collected.data_buffers()[0].ptr_eq(&live));
+        let view = ByteView::from(collected.views()[0]);
+        assert_eq!(view.buffer_index, 0);
+        assert_eq!(view.offset, 2);
+        assert_eq!(collected.views()[..3], [u128::from(view); 3]);
+    }
+
+    #[test]
+    fn test_gc_ignores_unreferenced_buffers_when_comparing_copy_size() {
+        let live = Buffer::from(vec![1u8; 13]);
+        let mut builder = BinaryViewBuilder::new();
+        let dead_index = builder.append_block(Buffer::from(vec![0u8; 26]));
+        let live_index = builder.append_block(live.clone());
+        builder.try_append_view(dead_index, 0, 13).unwrap();
+        for _ in 0..2 {
+            builder.try_append_view(live_index, 0, 13).unwrap();
+        }
+        let array = builder.finish().slice(1, 2);
+
+        let collected = array.gc();
+
+        assert!(collected.iter().eq(array.iter()));
+        assert_eq!(collected.data_buffers().len(), 1);
+        assert_eq!(collected.data_buffers()[0].len(), 13);
+        assert!(collected.data_buffers()[0].ptr_eq(&live));
+    }
+
+    #[test]
+    fn test_gc_copies_shared_views_from_sliced_oversized_buffer() {
+        for with_unreferenced_buffer in [false, true] {
+            let backing = Buffer::from(vec![7u8; 4096]);
+            let sliced = backing.slice_with_length(64, 20);
+            assert_eq!(sliced.capacity(), backing.capacity());
+
+            let mut builder = BinaryViewBuilder::new();
+            if with_unreferenced_buffer {
+                let dead = builder.append_block(Buffer::from(vec![0u8; 20]));
+                builder.try_append_view(dead, 0, 20).unwrap();
+            }
+            let index = builder.append_block(sliced);
+            for _ in 0..3 {
+                builder.try_append_view(index, 0, 20).unwrap();
+            }
+            let array = builder.finish();
+            let array = if with_unreferenced_buffer {
+                array.slice(1, 3)
+            } else {
+                array
+            };
+
+            let collected = array.gc();
+            assert!(collected.iter().eq(array.iter()));
+            assert_eq!(collected.data_buffers().len(), 1);
+            assert_eq!(collected.data_buffers()[0].len(), 60);
+            assert!(!collected.data_buffers()[0].ptr_eq(&backing));
+            assert!(collected.data_buffers()[0].capacity() < backing.capacity());
+        }
     }
 
     /// 1) Empty array: no elements, expect gc to return empty with no data buffers
