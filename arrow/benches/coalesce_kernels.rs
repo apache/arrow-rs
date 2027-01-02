@@ -748,11 +748,127 @@ fn add_all_gather_benchmarks(c: &mut Criterion, operation: GatherOperation) {
     }
 }
 
+fn add_all_bypass_benchmarks(c: &mut Criterion) {
+    const TARGET_BATCH_SIZE: usize = 8192;
+    const BIGGEST_COALESCE_BATCH_SIZE: usize = 4096;
+    const RESIDUAL_ROWS: usize = 576;
+    const NUM_FULL_BATCHES: usize = 64;
+
+    let primitive_schema = SchemaRef::new(Schema::new(vec![
+        Field::new("int32_val", DataType::Int32, false),
+        Field::new("float_val", DataType::Float64, false),
+        Field::new(
+            "timestamp_val",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            false,
+        ),
+    ]));
+    let utf8view_schema = SchemaRef::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Utf8View,
+        true,
+    )]));
+
+    let primitive_full = RecordBatch::try_new(
+        Arc::clone(&primitive_schema),
+        vec![
+            Arc::new(create_primitive_array::<Int32Type>(TARGET_BATCH_SIZE, 0.0)),
+            Arc::new(create_primitive_array::<Float64Type>(
+                TARGET_BATCH_SIZE,
+                0.0,
+            )),
+            Arc::new(create_primitive_array::<TimestampNanosecondType>(
+                TARGET_BATCH_SIZE,
+                0.0,
+            )),
+        ],
+    )
+    .unwrap();
+    let primitive_residual = primitive_full.slice(0, RESIDUAL_ROWS);
+
+    // Slice from a 4x larger StringViewArray to model a Parquet page buffer
+    // shared across multiple record batches (capacity > 2x used bytes).
+    let const_utf8view_page =
+        create_string_view_array_with_len_range_and_seed(TARGET_BATCH_SIZE * 4, 0.0, 32..33, 42);
+    let const_utf8view_full = RecordBatch::try_new(
+        Arc::clone(&utf8view_schema),
+        vec![Arc::new(const_utf8view_page.slice(0, TARGET_BATCH_SIZE))],
+    )
+    .unwrap();
+    let const_utf8view_residual = const_utf8view_full.slice(0, RESIDUAL_ROWS);
+
+    let random_utf8view_page =
+        create_string_view_array_with_len_range_and_seed(TARGET_BATCH_SIZE * 4, 0.1, 0..64, 43);
+    let random_utf8view_full = RecordBatch::try_new(
+        Arc::clone(&utf8view_schema),
+        vec![Arc::new(random_utf8view_page.slice(0, TARGET_BATCH_SIZE))],
+    )
+    .unwrap();
+    let random_utf8view_residual = random_utf8view_full.slice(0, RESIDUAL_ROWS);
+
+    for (name, residual, full) in [
+        (
+            "bypass: primitive, residual_then_full",
+            &primitive_residual,
+            &primitive_full,
+        ),
+        (
+            "bypass: utf8view_const_shared, residual_then_full",
+            &const_utf8view_residual,
+            &const_utf8view_full,
+        ),
+        (
+            "bypass: utf8view_random_shared, residual_then_full",
+            &random_utf8view_residual,
+            &random_utf8view_full,
+        ),
+    ] {
+        let schema = residual.schema();
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), TARGET_BATCH_SIZE)
+                    .with_biggest_coalesce_batch_size(Some(BIGGEST_COALESCE_BATCH_SIZE));
+                coalescer.push_batch(residual.clone()).unwrap();
+                for _ in 0..NUM_FULL_BATCHES {
+                    coalescer.push_batch(full.clone()).unwrap();
+                    while let Some(batch) = coalescer.next_completed_batch() {
+                        std::hint::black_box(batch);
+                    }
+                }
+                coalescer.finish_buffered_batch().unwrap();
+                while let Some(batch) = coalescer.next_completed_batch() {
+                    std::hint::black_box(batch);
+                }
+            });
+        });
+    }
+
+    c.bench_function("bypass: primitive, alternating_tail_and_full", |b| {
+        b.iter(|| {
+            let mut coalescer =
+                BatchCoalescer::new(Arc::clone(&primitive_schema), TARGET_BATCH_SIZE)
+                    .with_biggest_coalesce_batch_size(Some(BIGGEST_COALESCE_BATCH_SIZE));
+            for _ in 0..(NUM_FULL_BATCHES / 2) {
+                coalescer.push_batch(primitive_residual.clone()).unwrap();
+                coalescer.push_batch(primitive_full.clone()).unwrap();
+                while let Some(batch) = coalescer.next_completed_batch() {
+                    std::hint::black_box(batch);
+                }
+            }
+            coalescer.finish_buffered_batch().unwrap();
+            while let Some(batch) = coalescer.next_completed_batch() {
+                std::hint::black_box(batch);
+            }
+        });
+    });
+}
+
 criterion_group!(
     benches,
     add_all_filter_benchmarks,
     add_all_take_benchmarks,
-    add_all_interleave_benchmarks
+    add_all_interleave_benchmarks,
+    add_all_bypass_benchmarks
 );
 criterion_main!(benches);
 
