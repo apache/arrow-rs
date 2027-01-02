@@ -260,6 +260,7 @@ fn cmp_native_decimal_to_f16_midpoint<D: DecimalType>(
 fn cast_decimal_to_f64<D>(array: &dyn Array, scale: i8) -> Result<ArrayRef, ArrowError>
 where
     D: DecimalType + ArrowPrimitiveType,
+    D::Native: ToPrimitive,
 {
     let array = array.as_primitive::<D>();
     // No power of ten outside this range is exactly representable.
@@ -271,6 +272,7 @@ where
     let values = if scale >= 0 {
         array.unary::<_, Float64Type>(|x| match exact_unscaled(x, F64_EXACT_INT_LIMIT) {
             Some(unscaled) => unscaled / pow,
+            None if scale == 0 => x.to_f64().expect("integer converts to a float"),
             None => parse_exact_decimal::<D, f64>(x, scale),
         })
     } else {
@@ -288,6 +290,7 @@ where
 fn cast_decimal_to_f32<D>(array: &dyn Array, scale: i8) -> Result<ArrayRef, ArrowError>
 where
     D: DecimalType + ArrowPrimitiveType,
+    D::Native: ToPrimitive,
 {
     let array = array.as_primitive::<D>();
     // No power of ten outside this range is exactly representable.
@@ -299,6 +302,8 @@ where
     let values = if scale >= 0 {
         array.unary::<_, Float32Type>(|x| match exact_unscaled(x, F32_EXACT_INT_LIMIT) {
             Some(unscaled) => unscaled as f32 / pow,
+            // Narrowing an `f64` instead would round twice.
+            None if scale == 0 => x.to_f32().expect("integer converts to a float"),
             None => parse_exact_decimal::<D, f32>(x, scale),
         })
     } else {
