@@ -60,7 +60,9 @@ pub fn garbage_collect_dictionary<K: ArrowDictionaryKeyType>(
 
 /// Returns the smallest valid key, and a mask over the keys from the
 /// smallest to the largest valid key with a bit for each used key.
-fn used_values<K: ArrowDictionaryKeyType>(keys: &PrimitiveArray<K>) -> (usize, BooleanBuffer) {
+pub(crate) fn used_values<K: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<K>,
+) -> (usize, BooleanBuffer) {
     let valid = || {
         keys.values()
             .iter()
