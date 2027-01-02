@@ -74,6 +74,18 @@ fn inputs<T: DecimalType>(digits: u32, precision: u8, scale: i8) -> Vec<(&'stati
     ]
 }
 
+/// Returns [`ARRAY_LEN`] integers of 7 or 38 digits in random order, which makes it hard to
+/// predict whether the next one converts to a float exactly
+fn decimal128_7_or_38_digits() -> ArrayRef {
+    let small = decimal_array::<Decimal128Type>(ARRAY_LEN, 7, 38, 0);
+    let large = decimal_array::<Decimal128Type>(ARRAY_LEN, 38, 38, 0);
+    let mut rng = StdRng::seed_from_u64(7);
+    let values = small.values().iter().zip(large.values());
+    let values = values.map(|(small, large)| if rng.random() { *small } else { *large });
+    let array = PrimitiveArray::<Decimal128Type>::from_iter_values(values);
+    Arc::new(array.with_precision_and_scale(38, 0).unwrap())
+}
+
 /// Benchmarks casting each of `inputs` to `to_type`, once for each value of
 /// `CastOptions::safe` in `modes`
 fn bench_cast(
@@ -369,6 +381,30 @@ fn to_float(c: &mut Criterion) {
         DataType::Float32,
         &[true],
     );
+    for (name, inputs) in [
+        (
+            "decimal128 (38, 0) 7 digits",
+            inputs::<Decimal128Type>(7, 38, 0),
+        ),
+        (
+            "decimal128 (38, 0) 38 digits",
+            inputs::<Decimal128Type>(38, 38, 0),
+        ),
+        (
+            "decimal128 (38, 0) 7 or 38 digits",
+            vec![("no_nulls", decimal128_7_or_38_digits())],
+        ),
+        // 38 digits still fit in a finite `Float32`
+        (
+            "decimal256 (76, 0) 38 digits",
+            inputs::<Decimal256Type>(38, 76, 0),
+        ),
+    ] {
+        for to_type in [DataType::Float64, DataType::Float32] {
+            let name = format!("{name} -> {to_type}");
+            bench_cast(&mut group, &name, inputs.clone(), to_type, &[true]);
+        }
+    }
     group.finish();
 }
 
