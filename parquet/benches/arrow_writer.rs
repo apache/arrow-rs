@@ -81,6 +81,43 @@ fn create_primitive_bench_batch_non_null(
     )?)
 }
 
+/// Columns of types that the writer converts to the type it stores, such as `Int8` to
+/// `INT32` and `Decimal128` to `INT32` or `INT64`
+fn create_converted_primitive_bench_batch(size: usize, null_density: f32) -> Result<RecordBatch> {
+    let fields = vec![
+        Field::new("_1", DataType::Int8, true),
+        Field::new("_2", DataType::Int16, true),
+        Field::new("_3", DataType::UInt8, true),
+        Field::new("_4", DataType::UInt16, true),
+        Field::new("_5", DataType::Decimal128(9, 2), true),
+        Field::new("_6", DataType::Decimal128(18, 2), true),
+    ];
+    let schema = Arc::new(Schema::new(fields));
+    let mut rng = seedable_rng();
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| match field.data_type() {
+            DataType::Decimal128(precision, scale) => {
+                let limit = 10_i128.pow(u32::from(*precision)) - 1;
+                let values = (0..size).map(|_| {
+                    if rng.random::<f32>() < null_density {
+                        None
+                    } else {
+                        Some(rng.random_range(-limit..=limit))
+                    }
+                });
+                let array = Decimal128Array::from_iter(values)
+                    .with_precision_and_scale(*precision, *scale)?;
+                array.validate_decimal_precision(*precision)?;
+                Ok(Arc::new(array) as ArrayRef)
+            }
+            _ => create_random_array(field, size, null_density, 0.75),
+        })
+        .collect::<arrow::error::Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
 fn create_primitive_dictionary_bench_batch(
     size: usize,
     null_density: f32,
@@ -1236,6 +1273,21 @@ fn create_batches() -> Vec<BatchBenchmark> {
     push_batch!(
         "primitive_non_null",
         create_primitive_bench_batch_non_null(BATCH_SIZE, 0.25, 0.75).unwrap()
+    );
+
+    push_batch!(
+        "converted_primitive",
+        create_converted_primitive_bench_batch(BATCH_SIZE, 0.25).unwrap()
+    );
+
+    push_batch!(
+        "converted_primitive_non_null",
+        create_converted_primitive_bench_batch(BATCH_SIZE, 0.0).unwrap()
+    );
+
+    push_batch!(
+        "converted_primitive_sparse_99pct_null",
+        create_converted_primitive_bench_batch(BATCH_SIZE, 0.99).unwrap()
     );
 
     push_batch!(
