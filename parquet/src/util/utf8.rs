@@ -17,6 +17,7 @@ use crate::errors::{ParquetError, Result};
 ///
 /// # Example
 /// ```
+/// # #[expect(deprecated)]
 /// use parquet::utf8::check_valid_utf8;
 /// assert!(check_valid_utf8(b"hello").is_ok());
 /// assert!(check_valid_utf8(b"hello \xF0\x9F\x98\x8E").is_ok());

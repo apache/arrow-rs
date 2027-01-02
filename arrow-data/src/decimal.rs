@@ -1086,6 +1086,7 @@ pub fn is_validate_decimal256_precision(value: i256, precision: u8) -> bool {
 ///
 /// The value is always formatted in full: `_precision` is unused and retained
 /// only for API compatibility.
+#[deprecated(since = "61.0.0", note = "Unused API")]
 pub fn format_decimal_str(value_str: &str, _precision: usize, scale: i8) -> String {
     format_decimal_str_internal(value_str, scale)
 }
@@ -1236,6 +1237,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_format_decimal_str() {
         assert_eq!(format_decimal_str("12345", 7, 0), "12345");
         assert_eq!(format_decimal_str("12345", 7, 2), "123.45");

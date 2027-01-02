@@ -166,6 +166,7 @@ where
     if array.len() == limit {
         array.sort_unstable_by(cmp);
     } else {
+        #[expect(deprecated)]
         partial_sort(array, limit, cmp);
     }
 }
@@ -1133,6 +1134,7 @@ fn sift_down_worst_heap(
 }
 
 /// It's unstable_sort, may not preserve the order of equal elements
+#[deprecated(since = "61.0.0", note = "Not meant to be public")]
 pub fn partial_sort<T, F>(v: &mut [T], limit: usize, mut is_less: F)
 where
     F: FnMut(&T, &T) -> Ordering,
@@ -3798,6 +3800,7 @@ mod tests {
         d.sort_unstable();
 
         for last in 0..before.len() {
+            #[expect(deprecated)]
             partial_sort(&mut before, last, |a, b| a.cmp(b));
             assert_eq!(&d[0..last], &before.as_slice()[0..last]);
         }
@@ -3812,6 +3815,7 @@ mod tests {
         let last = (rng.next_u32() % size) as usize;
         d.sort_unstable();
 
+        #[expect(deprecated)]
         partial_sort(&mut before, last, |a, b| a.cmp(b));
         assert_eq!(&d[0..last], &before[0..last]);
     }

@@ -2236,7 +2236,10 @@ fn encode_column(
         }
         Encoder::Dictionary(values, nulls) => {
             downcast_dictionary_array! {
-                column => encode_dictionary_values(data, offsets, column, values, nulls),
+                column => {
+                    #[expect(deprecated)]
+                    encode_dictionary_values(data, offsets, column, values, nulls)
+                }
                 _ => unreachable!()
             }
         }
@@ -2373,6 +2376,7 @@ fn encode_column(
 }
 
 /// Encode dictionary values not preserving the dictionary encoding
+#[deprecated(since = "61.0.0", note = "Not meant to be public")]
 pub fn encode_dictionary_values<K: ArrowDictionaryKeyType>(
     data: &mut [u8],
     offsets: &mut [usize],

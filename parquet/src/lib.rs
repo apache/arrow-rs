@@ -180,6 +180,7 @@ pub mod util;
 #[macro_use]
 mod util;
 
+#[deprecated(since = "61.0.0", note = "Not meant to be public")]
 pub use util::utf8;
 
 #[cfg(feature = "arrow")]
