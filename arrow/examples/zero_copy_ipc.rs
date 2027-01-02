@@ -11,12 +11,10 @@ use arrow::array::{RecordBatch, record_batch};
 use arrow::error::Result;
 use arrow_buffer::Buffer;
 use arrow_cast::pretty::pretty_format_batches;
-use arrow_ipc::convert::try_fb_to_schema;
 use arrow_ipc::reader::{FileDecoder, read_footer_length};
 use arrow_ipc::writer::FileWriter;
-use arrow_ipc::{Block, root_as_footer};
+use arrow_ipc::{Block, IpcSchema, root_as_footer};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 /// This example shows how to read data from an Arrow IPC file without copying
 /// using `mmap` and the [`FileDecoder`] API
@@ -88,9 +86,9 @@ impl IPCBufferDecoder {
         let footer_len = read_footer_length(buffer[trailer_start..].try_into().unwrap()).unwrap();
         let footer = root_as_footer(&buffer[trailer_start - footer_len..trailer_start]).unwrap();
 
-        let schema = try_fb_to_schema(footer.schema().unwrap()).unwrap();
+        let ipc_schema = IpcSchema::try_from_fb(footer.schema().unwrap()).unwrap();
 
-        let mut decoder = FileDecoder::new(Arc::new(schema), footer.version());
+        let mut decoder = FileDecoder::new_with_ipc_schema(ipc_schema, footer.version());
 
         // Read dictionaries
         for block in footer.dictionaries().iter().flatten() {
