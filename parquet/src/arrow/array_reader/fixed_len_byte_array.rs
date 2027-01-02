@@ -441,7 +441,10 @@ impl ValueDecoder {
                 Ok(to_read)
             }
             Decoder::Dict { decoder } => {
-                let dict = self.dict_page.as_ref().unwrap();
+                let dict = self
+                    .dict_page
+                    .as_ref()
+                    .ok_or_else(|| general_err!("missing dictionary page for column"))?;
                 if dict.is_empty() {
                     return Ok(0);
                 }
@@ -824,5 +827,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A dictionary-encoded data page in a column chunk with no dictionary page
+    /// is an error, as in the byte array readers, rather than a panic.
+    #[test]
+    fn test_dictionary_page_missing_is_an_error() {
+        let values = arrow_array::FixedSizeBinaryArray::try_from_iter(
+            [b"aaaa", b"bbbb", b"aaaa"].into_iter(),
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_from_iter([("f", Arc::new(values) as arrow_array::ArrayRef)]).unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        // Turn the dictionary page into an INDEX_PAGE, which readers skip. The
+        // page header starts with field 1 (type) = zigzag(DICTIONARY_PAGE = 2).
+        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file.clone())).unwrap();
+        let column = builder.metadata().row_group(0).column(0);
+        let dict_offset = column.dictionary_page_offset().unwrap() as usize;
+        assert_eq!(file[dict_offset..dict_offset + 2], [0x15, 0x04]);
+        file[dict_offset + 1] = 0x02; // zigzag(INDEX_PAGE = 1)
+
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file))
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing dictionary page for column"),
+            "{err}"
+        );
     }
 }
