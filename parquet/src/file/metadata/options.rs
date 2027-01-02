@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::schema::types::SchemaDescPtr;
+use crate::schema::types::{DEFAULT_MAX_SCHEMA_DEPTH, SchemaDescPtr};
 
 /// Enum to control decoding of some Parquet statistics fields.
 ///
@@ -81,6 +81,7 @@ pub struct ParquetMetaDataOptions {
     encoding_stats_policy: ParquetStatisticsPolicy,
     column_stats_policy: ParquetStatisticsPolicy,
     size_stats_policy: ParquetStatisticsPolicy,
+    max_schema_depth: usize,
 }
 
 impl Default for ParquetMetaDataOptions {
@@ -91,6 +92,7 @@ impl Default for ParquetMetaDataOptions {
             encoding_stats_policy: ParquetStatisticsPolicy::KeepAll,
             column_stats_policy: ParquetStatisticsPolicy::KeepAll,
             size_stats_policy: ParquetStatisticsPolicy::KeepAll,
+            max_schema_depth: DEFAULT_MAX_SCHEMA_DEPTH,
         }
     }
 }
@@ -115,6 +117,28 @@ impl ParquetMetaDataOptions {
     /// Call [`Self::set_schema`] and return `Self` for chaining.
     pub fn with_schema(mut self, val: SchemaDescPtr) -> Self {
         self.set_schema(val);
+        self
+    }
+
+    /// Returns the deepest schema nesting the decoder accepts (defaults to 128).
+    pub fn max_schema_depth(&self) -> usize {
+        self.max_schema_depth
+    }
+
+    /// Sets the deepest schema nesting the decoder accepts. Footers with a more
+    /// deeply nested schema are rejected with an error.
+    ///
+    /// The schema is converted and walked recursively, so raising this limit for
+    /// untrusted files risks overflowing the stack.
+    ///
+    /// Has no effect if a schema is provided with [`Self::set_schema`].
+    pub fn set_max_schema_depth(&mut self, val: usize) {
+        self.max_schema_depth = val;
+    }
+
+    /// Call [`Self::set_max_schema_depth`] and return `Self` for chaining.
+    pub fn with_max_schema_depth(mut self, val: usize) -> Self {
+        self.set_max_schema_depth(val);
         self
     }
 

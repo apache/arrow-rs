@@ -861,6 +861,15 @@ impl ArrowReaderOptions {
         self
     }
 
+    /// Sets the deepest Parquet schema nesting accepted when decoding the
+    /// footer (defaults to 128).
+    ///
+    /// See [`ParquetMetaDataOptions::set_max_schema_depth`] for details.
+    pub fn with_max_schema_depth(mut self, val: usize) -> Self {
+        self.metadata_options.set_max_schema_depth(val);
+        self
+    }
+
     /// Set whether to convert the [`encoding_stats`] in the Parquet `ColumnMetaData` to a bitmask
     /// (defaults to `false`).
     ///
