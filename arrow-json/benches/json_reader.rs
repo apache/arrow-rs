@@ -40,6 +40,11 @@ const LARGE_MAP_ENTRIES: usize = 50;
 const SHORT_REE_RUN_LENGTH: usize = 2;
 const LONG_REE_RUN_LENGTH: usize = 100;
 
+// Dictionary
+const LOW_DICTIONARY_CARDINALITY: usize = 16;
+const HIGH_DICTIONARY_CARDINALITY: usize = 1 << 16;
+const DICTIONARY_NULL_DENSITY: f64 = 0.1;
+
 fn decode_and_flush(decoder: &mut Decoder, data: &[u8]) {
     let mut offset = 0;
     while offset < data.len() {
@@ -53,6 +58,16 @@ fn decode_and_flush(decoder: &mut Decoder, data: &[u8]) {
 }
 
 fn bench_decode_schema(c: &mut Criterion, name: &str, data: &[u8], schema: Arc<Schema>) {
+    bench_decode_schema_with_batch_size(c, name, data, schema, BATCH_SIZE);
+}
+
+fn bench_decode_schema_with_batch_size(
+    c: &mut Criterion,
+    name: &str,
+    data: &[u8],
+    schema: Arc<Schema>,
+    batch_size: usize,
+) {
     let mut group = c.benchmark_group(name);
     group.throughput(Throughput::Bytes(data.len() as u64));
     group.sample_size(50);
@@ -62,7 +77,7 @@ fn bench_decode_schema(c: &mut Criterion, name: &str, data: &[u8], schema: Arc<S
     group.bench_function(BenchmarkId::from_parameter(ROWS), |b| {
         b.iter(|| {
             let mut decoder = ReaderBuilder::new(schema.clone())
-                .with_batch_size(BATCH_SIZE)
+                .with_batch_size(batch_size)
                 .build_decoder()
                 .unwrap();
             decode_and_flush(&mut decoder, data);
@@ -477,6 +492,54 @@ fn bench_serialize_ree(c: &mut Criterion) {
     bench_serialize_values(c, "decode_ree_long_serialize", &long_values, schema);
 }
 
+fn build_dictionary_json(rows: usize, cardinality: usize, value_type: &DataType) -> Vec<u8> {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut out = String::with_capacity(rows * 28);
+    for _ in 0..rows {
+        if rng.random_bool(DICTIONARY_NULL_DENSITY) {
+            writeln!(&mut out, "{{\"a\":null}}").unwrap();
+            continue;
+        }
+        let value = rng.random_range(0..cardinality);
+        match value_type {
+            DataType::Int64 => writeln!(&mut out, "{{\"a\":{value}}}").unwrap(),
+            _ => writeln!(&mut out, "{{\"a\":\"dictionary-{value:05}\"}}").unwrap(),
+        }
+    }
+    out.into_bytes()
+}
+
+fn bench_decode_dictionary(c: &mut Criterion) {
+    for (value_type, type_label) in [
+        (DataType::Int64, "int64"),
+        (DataType::Utf8, "utf8"),
+        (DataType::Utf8View, "utf8_view"),
+    ] {
+        let data_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(value_type.clone()));
+        let schema = Arc::new(Schema::new(vec![Field::new("a", data_type, true)]));
+        for (cardinality, batch_size, label) in [
+            (LOW_DICTIONARY_CARDINALITY, BATCH_SIZE, "low_cardinality"),
+            (HIGH_DICTIONARY_CARDINALITY, BATCH_SIZE, "high_cardinality"),
+            // Each batch has its own dictionary, so only a large batch gives a large dictionary
+            (
+                HIGH_DICTIONARY_CARDINALITY,
+                ROWS,
+                "high_cardinality_large_batch",
+            ),
+        ] {
+            let data = build_dictionary_json(ROWS, cardinality, &value_type);
+            bench_decode_schema_with_batch_size(
+                c,
+                &format!("decode_dictionary_{type_label}_{label}_json"),
+                &data,
+                schema.clone(),
+                batch_size,
+            );
+        }
+    }
+}
+
 fn bench_schema_inference(c: &mut Criterion) {
     const ROWS: usize = 1000;
 
@@ -559,6 +622,7 @@ criterion_group!(
     bench_decode_ree,
     bench_serialize_ree,
     bench_decode_decimal,
+    bench_decode_dictionary,
     bench_schema_inference
 );
 criterion_main!(benches);

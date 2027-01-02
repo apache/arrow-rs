@@ -22,6 +22,7 @@ bench = false
 all-features = true
 
 [dependencies]
+ahash = { version = "0.8", default-features = false }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
