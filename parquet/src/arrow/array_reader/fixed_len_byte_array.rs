@@ -615,15 +615,21 @@ fn read_byte_stream_split(
     num_values: usize,
     data_width: usize,
 ) {
+    if num_values == 0 || data_width == 0 {
+        return;
+    }
     let stride = src.len() / data_width;
-    let idx = dst.len();
-    dst.resize(idx + num_values * data_width, 0u8);
-    let dst_slc = &mut dst[idx..idx + num_values * data_width];
-    for j in 0..data_width {
-        let src_slc = &src[offset + j * stride..offset + j * stride + num_values];
-        for i in 0..num_values {
-            dst_slc[i * data_width + j] = src_slc[i];
-        }
+    let old_len = dst.len();
+    let byte_len = num_values
+        .checked_mul(data_width)
+        .expect("buffer size overflow");
+    dst.reserve(byte_len);
+    let dst_slc = &mut dst.spare_capacity_mut()[..byte_len];
+    crate::encodings::decoding::join_streams_uninit(src, dst_slc, stride, data_width, offset);
+    // SAFETY: `byte_len == num_values * data_width` and `join_streams_uninit`
+    // initializes all `byte_len` bytes of `dst_slc`.
+    unsafe {
+        dst.set_len(old_len + byte_len);
     }
 }
 
@@ -821,6 +827,55 @@ mod tests {
                     read.as_ref(),
                     &expected as &dyn Array,
                     "precision {precision}, {data_type}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_byte_stream_split_all_widths_and_offsets() {
+        let widths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 20, 32, 48];
+        let counts = [
+            0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 255, 256, 257, 513, 1000,
+        ];
+
+        for width in widths {
+            for count in counts {
+                let raw: Vec<u8> = (0..count * width)
+                    .map(|i: usize| {
+                        let mixed = i.wrapping_mul(29)
+                            ^ (i >> 8).wrapping_mul(13)
+                            ^ (i >> 16).wrapping_mul(5);
+                        mixed.wrapping_add(width * 7 + count) as u8
+                    })
+                    .collect();
+                let mut encoded = vec![0u8; raw.len()];
+                for i in 0..count {
+                    for j in 0..width {
+                        encoded[j * count + i] = raw[i * width + j];
+                    }
+                }
+                let src = Bytes::from(encoded);
+
+                // Full decode into empty dst
+                let mut full = Vec::new();
+                read_byte_stream_split(&mut full, &src, 0, count, width);
+                assert_eq!(full, raw, "full width={width}, count={count}");
+
+                // Incremental append onto a non-empty prefix buffer with non-zero offsets
+                let prefix = [0xAAu8, 0xBB, 0xCC];
+                let mut dst = prefix.to_vec();
+                let mut offset = 0;
+                for step in [0, 1, 7, 16, 33, 255, 257, count] {
+                    let take = step.min(count - offset);
+                    read_byte_stream_split(&mut dst, &src, offset, take, width);
+                    offset += take;
+                }
+                assert_eq!(&dst[..prefix.len()], &prefix);
+                assert_eq!(
+                    &dst[prefix.len()..],
+                    raw.as_slice(),
+                    "incremental width={width}, count={count}"
                 );
             }
         }
