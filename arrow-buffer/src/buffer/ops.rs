@@ -32,7 +32,7 @@ where
         .zip(second_chunks.iter())
         .zip(third_chunks.iter())
         .zip(fourth_chunks.iter())
-        .map(|(((first, second), third), fourth)| op(first, second, third, fourth));
+        .map(|(((first, second), third), fourth)| op(first, second, third, fourth).to_le());
     // Soundness: `BitChunks` is a `BitChunks` iterator which
     // correctly reports its upper bound
     let mut buffer = unsafe { MutableBuffer::from_trusted_len_iter(chunks) };
@@ -75,7 +75,7 @@ where
     let chunks = left_chunks
         .iter()
         .zip(right_chunks.iter())
-        .map(|(left, right)| op(left, right));
+        .map(|(left, right)| op(left, right).to_le());
     // Soundness: `BitChunks` is a `BitChunks` iterator which
     // correctly reports its upper bound
     let mut buffer = unsafe { MutableBuffer::from_trusted_len_iter(chunks) };
@@ -116,7 +116,7 @@ where
     result_chunks
         .zip(left_chunks.iter())
         .for_each(|(res, left)| {
-            *res = op(left);
+            *res = op(left).to_le();
         });
 
     let remainder_bytes = ceil(left_chunks.remainder_len(), 8);
@@ -252,6 +252,7 @@ pub fn buffer_unary_not(left: &Buffer, offset_in_bits: usize, len_in_bits: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bit_util::get_bit;
 
     #[test]
     fn test_buffer_bin_ops_return_zero_offset_buffers() {
@@ -288,6 +289,29 @@ mod tests {
 
             assert_eq!(result, unsliced.sliced());
             assert_eq!(result.len(), 1);
+        }
+    }
+
+    #[test]
+    fn test_bitwise_op_helpers_bit_order() {
+        // One full word and a remainder, at an offset that is not a multiple of 8
+        let (offset, len) = (3, 74);
+        let buffers = [0x35_u8, 0x59, 0x6b, 0xa7]
+            .map(|seed| Buffer::from_iter((0..10_u8).map(|i| seed.wrapping_mul(2 * i + 1))));
+        let [a, b, c, d] = &buffers;
+        let bit = |buffer: &Buffer, i| get_bit(buffer, offset + i);
+
+        let unary = bitwise_unary_op_helper(a, offset, len, |a| !a);
+        let binary = bitwise_bin_op_helper(a, offset, b, offset, len, |a, b| a & b);
+        let quaternary =
+            bitwise_quaternary_op_helper([a, b, c, d], [offset; 4], len, |a, b, c, d| {
+                (a & b) | (c ^ d)
+            });
+        for i in 0..len {
+            let [a, b, c, d] = [a, b, c, d].map(|buffer| bit(buffer, i));
+            assert_eq!(get_bit(&unary, i), !a, "unary {i}");
+            assert_eq!(get_bit(&binary, i), a & b, "binary {i}");
+            assert_eq!(get_bit(&quaternary, i), (a & b) | (c ^ d), "quaternary {i}");
         }
     }
 }

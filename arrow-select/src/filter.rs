@@ -910,7 +910,7 @@ fn filter_bits_compress(buffer: &BooleanBuffer, predicate: &FilterPredicate) -> 
             // SAFETY: `complete` contains 64 of the `predicate.count` selected
             // bits. Therefore `idx < predicate.count / 64` before this write,
             // while `out` has capacity at least `predicate.count / 64 + 1`.
-            unsafe { ptr.add(idx).write(complete) };
+            unsafe { ptr.add(idx).write(complete.to_le()) };
             idx += 1;
         }
     }
@@ -920,7 +920,7 @@ fn filter_bits_compress(buffer: &BooleanBuffer, predicate: &FilterPredicate) -> 
         // SAFETY: this completed word also contains 64 of the
         // `predicate.count` selected bits, so the same
         // `idx < predicate.count / 64 < out.capacity()` bound applies.
-        unsafe { ptr.add(idx).write(complete) };
+        unsafe { ptr.add(idx).write(complete.to_le()) };
         idx += 1;
     }
 
@@ -929,7 +929,7 @@ fn filter_bits_compress(buffer: &BooleanBuffer, predicate: &FilterPredicate) -> 
         // SAFETY: `pending` exists only when the selected bit count is not a
         // multiple of 64. All prior writes were complete words, so
         // `idx == predicate.count / 64 < out.capacity()`.
-        unsafe { ptr.add(idx).write(pending) };
+        unsafe { ptr.add(idx).write(pending.to_le()) };
         idx += 1;
     }
     // SAFETY: every word below `idx` was initialized above
