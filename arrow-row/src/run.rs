@@ -4,9 +4,8 @@
 
 use crate::{RowConverter, Rows, SortField, variable};
 use arrow_array::types::RunEndIndexType;
-use arrow_array::{Array, PrimitiveArray, RunArray};
-use arrow_buffer::{ArrowNativeType, ScalarBuffer};
-use arrow_data::ArrayData;
+use arrow_array::{Array, RunArray};
+use arrow_buffer::ArrowNativeType;
 use arrow_schema::{ArrowError, DataType, SortOptions};
 use std::sync::Arc;
 
@@ -126,26 +125,24 @@ pub unsafe fn decode<R: RunEndIndexType>(
     }
 
     let mut unique_rows: Vec<&[u8]> = decoded_values.iter().map(|v| v.as_slice()).collect();
-    let values = unsafe { converter.convert_raw(&mut unique_rows, validate_utf8) }?;
-    let run_ends = PrimitiveArray::<R>::try_new(ScalarBuffer::from(run_ends), None)?;
+    let mut values = unsafe { converter.convert_raw(&mut unique_rows, validate_utf8) }?;
+    let values = values.pop().unwrap();
 
     let DataType::RunEndEncoded(run_ends_field, values_field) = &field.data_type else {
         unreachable!()
     };
-    let data_type = DataType::RunEndEncoded(
+
+    RunArray::try_new_with_fields(
         Arc::clone(run_ends_field),
         Arc::new(
             values_field
                 .as_ref()
                 .clone()
-                .with_data_type(values[0].data_type().clone()),
+                .with_data_type(values.data_type().clone()),
         ),
-    );
-    let data = ArrayData::builder(data_type)
-        .len(len)
-        .child_data(vec![run_ends.into_data(), values[0].to_data()])
-        .build()?;
-    Ok(RunArray::from(data))
+        run_ends.into(),
+        values,
+    )
 }
 
 #[cfg(test)]
