@@ -204,7 +204,8 @@ impl AvroDataType {
 
     /// Returns an arrow [`Field`] with the given name
     pub(crate) fn field_with_name(&self, name: &str) -> Field {
-        let mut nullable = self.nullability.is_some();
+        // An Avro `null` only holds nulls
+        let mut nullable = self.nullability.is_some() || matches!(self.codec(), Codec::Null);
         if !nullable && let Codec::Union(children, _, _) = self.codec() {
             // If any encoded branch is `null`, mark field as nullable
             if children.iter().any(|c| matches!(c.codec(), Codec::Null)) {

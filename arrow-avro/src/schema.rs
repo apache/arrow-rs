@@ -1251,6 +1251,8 @@ fn wrap_nullable(inner: Value, null_order: Nullability) -> Value {
             }
             Value::Array(union)
         }
+        // `null` already admits null, and a union may not repeat it
+        other if is_avro_json_null(&other) => other,
         other => match null_order {
             Nullability::NullFirst => Value::Array(vec![null, other]),
             Nullability::NullSecond => Value::Array(vec![other, null]),

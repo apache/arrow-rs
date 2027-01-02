@@ -212,6 +212,26 @@ pub struct RecordBatch {
     row_count: usize,
 }
 
+/// The nulls of `array` that a non-nullable field rejects
+///
+/// A union has no validity buffer, and Arrow's integration files declare non-nullable
+/// unions whose children hold nulls, so arrays of unions count only their own nulls.
+fn non_nullable_null_count(array: &dyn Array) -> usize {
+    fn has_union_values(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Union(_, _) => true,
+            DataType::Dictionary(_, values) => has_union_values(values),
+            DataType::RunEndEncoded(_, values) => has_union_values(values.data_type()),
+            _ => false,
+        }
+    }
+    if has_union_values(array.data_type()) {
+        array.null_count()
+    } else {
+        array.logical_null_count()
+    }
+}
+
 impl RecordBatch {
     /// Creates a `RecordBatch` from a schema and columns.
     ///
@@ -326,7 +346,7 @@ impl RecordBatch {
             })?;
 
         for (c, f) in columns.iter().zip(&schema.fields) {
-            if !f.is_nullable() && c.null_count() > 0 {
+            if !f.is_nullable() && non_nullable_null_count(c.as_ref()) > 0 {
                 return Err(ArrowError::InvalidArgumentError(format!(
                     "Column '{}' is declared as non-nullable but contains null values",
                     f.name()
@@ -720,7 +740,7 @@ impl RecordBatch {
         // https://github.com/rust-lang/rust/issues/50133 is no longer an
         // issue
         let iter = value.into_iter().map(|(field_name, array)| {
-            let nullable = array.null_count() > 0;
+            let nullable = array.logical_null_count() > 0;
             (field_name, array, nullable)
         });
 
@@ -1727,6 +1747,116 @@ mod tests {
             format!("{}", maybe_batch.err().unwrap())
         );
     }
+
+    #[test]
+    fn test_logical_nulls_in_non_nullable_field() {
+        use crate::types::Int8Type;
+        use crate::{DictionaryArray, NullArray, RunArray};
+
+        let columns: Vec<ArrayRef> = vec![
+            // valid keys pointing to a null dictionary value
+            Arc::new(
+                DictionaryArray::<Int8Type>::try_new(
+                    Int8Array::from(vec![0, 0]),
+                    Arc::new(Int32Array::from(vec![None])),
+                )
+                .unwrap(),
+            ),
+            // a run whose value is null
+            Arc::new(
+                RunArray::<Int32Type>::try_new(
+                    &Int32Array::from(vec![2]),
+                    &Int32Array::from(vec![None]),
+                )
+                .unwrap(),
+            ),
+            Arc::new(NullArray::new(2)),
+        ];
+        for column in columns {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                column.data_type().clone(),
+                false,
+            )]));
+            let err = RecordBatch::try_new(schema, vec![column]).unwrap_err();
+            assert_eq!(
+                "Invalid argument error: Column 'a' is declared as non-nullable but contains null values",
+                err.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_logical_nulls_in_non_nullable_field() {
+        use crate::builder::UnionBuilder;
+        use crate::types::{Float64Type, Int8Type};
+        use crate::{DictionaryArray, RunArray};
+
+        // a row that selects a null child value, in a sparse and in a dense union
+        let mut sparse = UnionBuilder::new_sparse();
+        sparse.append::<Int32Type>("a", 1).unwrap();
+        sparse.append_null::<Float64Type>("b").unwrap();
+        let mut dense = UnionBuilder::new_dense();
+        dense.append::<Int32Type>("a", 1).unwrap();
+        dense.append_null::<Float64Type>("b").unwrap();
+        let sparse: ArrayRef = Arc::new(sparse.build().unwrap());
+        let dense: ArrayRef = Arc::new(dense.build().unwrap());
+        let run = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![2, 4]),
+            &Int32Array::from(vec![None, Some(1)]),
+        )
+        .unwrap();
+        let columns: Vec<ArrayRef> = vec![
+            // the null dictionary value is not referenced by any key
+            Arc::new(
+                DictionaryArray::<Int8Type>::try_new(
+                    Int8Array::from(vec![1, 1]),
+                    Arc::new(Int32Array::from(vec![None, Some(7)])),
+                )
+                .unwrap(),
+            ),
+            // the slice starts after the null run
+            Arc::new(run.slice(2, 2)),
+            // the children of a union hold its nulls, also in a dictionary or a run
+            Arc::new(
+                DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![1, 0]), sparse.clone())
+                    .unwrap(),
+            ),
+            Arc::new(
+                RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2]), &dense).unwrap(),
+            ),
+            sparse,
+            dense,
+        ];
+        for column in columns {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                column.data_type().clone(),
+                false,
+            )]));
+            RecordBatch::try_new(schema, vec![column]).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_try_from_iter_logical_nulls_are_nullable() {
+        use crate::types::Int8Type;
+        use crate::{DictionaryArray, NullArray};
+
+        let dict = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![0, 1]),
+            Arc::new(Int32Array::from(vec![None, Some(7)])),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("n", Arc::new(NullArray::new(2)) as ArrayRef),
+            ("d", Arc::new(dict) as ArrayRef),
+        ])
+        .unwrap();
+        assert!(batch.schema().field(0).is_nullable());
+        assert!(batch.schema().field(1).is_nullable());
+    }
+
     #[test]
     fn test_record_batch_options() {
         let options = RecordBatchOptions::new()
