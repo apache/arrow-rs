@@ -2277,7 +2277,7 @@ mod tests {
 
     use crate::arrow::ArrowSchemaConverter;
     use crate::basic::PageType;
-    use crate::basic::{Encoding, EncodingMask};
+    use crate::basic::{BoundaryOrder, Encoding, EncodingMask};
     use crate::basic::{LogicalType, Repetition, Type as PhysicalType};
     use crate::data_type::AsBytes;
     use crate::data_type::{ByteArray, ByteArrayType};
@@ -4978,6 +4978,48 @@ mod tests {
                 "dictionary of {dict_len} values"
             );
         }
+    }
+
+    #[test]
+    fn test_column_index_boundary_order_of_truncated_values() {
+        // A Parquet column index stores per-page `min_values` and `max_values` along with a
+        // `boundary_order` describing the order of those stored bounds (for binary search).
+        // With `column_index_truncate_length = 2`, each page's stored bounds in the column
+        // index are truncated to at most 2 bytes:
+        //
+        //   page | value | bytes | min_values | max_values
+        //   -----+-------+-------+------------+-----------
+        //   0    | "ab"  | 1 + 1 | "ab"       | "ab"        (fits in 2 bytes)
+        //   1    | "aé"  | 1 + 2 | "a"        | "b"         (byte 2 splits 'é' -> "a", +1 -> "b")
+        //
+        // Actual page values ascend ("ab" < "aé"), but the stored `min_values` descend
+        // ("ab" > "a") while `max_values` ascend ("ab" < "b"), so `boundary_order` must
+        // be `UNORDERED`.
+        let array = Arc::new(StringArray::from_iter_values(["ab", "aé"])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("a", array)]).unwrap();
+
+        let props = WriterProperties::builder()
+            .set_write_batch_size(1)
+            .set_data_page_row_count_limit(1)
+            .set_column_index_truncate_length(Some(2))
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let options = ReadOptionsBuilder::new().with_page_index().build();
+        let reader = SerializedFileReader::new_with_options(Bytes::from(buf), options).unwrap();
+        let index = reader.metadata().page_index().unwrap().column_index(0, 0);
+        let Some(ColumnIndexMetaData::BYTE_ARRAY(index)) = index else {
+            panic!("expected a byte array column index, got {index:?}")
+        };
+
+        let mins: Vec<_> = index.min_values_iter().flatten().collect();
+        let maxes: Vec<_> = index.max_values_iter().flatten().collect();
+        assert_eq!(mins, [b"ab".as_slice(), b"a".as_slice()]);
+        assert_eq!(maxes, [b"ab".as_slice(), b"b".as_slice()]);
+        assert_eq!(index.boundary_order, BoundaryOrder::UNORDERED);
     }
 
     #[test]
