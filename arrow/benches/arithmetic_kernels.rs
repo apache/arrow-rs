@@ -7,7 +7,7 @@ use criterion::*;
 use arrow::compute::kernels::numeric::*;
 use arrow::datatypes::{
     ArrowPrimitiveType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Float32Type,
-    Int32Type, Int64Type, UInt32Type, UInt64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, UInt32Type, UInt64Type,
 };
 use arrow::util::bench_util::*;
 use arrow_array::{Array, ArrowNativeTypeOp, Decimal128Array, PrimitiveArray, Scalar};
@@ -158,6 +158,10 @@ fn integer_benchmark<T>(
     c.bench_function(&format!("{name}_add_checked_null_slot_overflow"), |bench| {
         bench.iter(|| hint::black_box(add(&null_overflow, &b).unwrap()))
     });
+    c.bench_function(
+        &format!("{name}_add_checked_scalar_null_slot_overflow"),
+        |bench| bench.iter(|| hint::black_box(add(&null_overflow, &one).unwrap())),
+    );
 }
 
 /// Decimal arithmetic at DataFusion's default batch size.
@@ -298,6 +302,8 @@ fn decimal_benchmark(c: &mut Criterion) {
 }
 
 fn integer_benchmarks(c: &mut Criterion) {
+    integer_benchmark::<Int8Type>(c, "int8", -10..10, -10..10);
+    integer_benchmark::<Int16Type>(c, "int16", -100..100, -100..100);
     integer_benchmark::<Int32Type>(c, "int32", -1000..1000, -1000..1000);
     integer_benchmark::<Int64Type>(c, "int64", -1000..1000, -1000..1000);
     // The left operands are larger, so that subtraction doesn't overflow.
