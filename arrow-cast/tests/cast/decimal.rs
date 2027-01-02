@@ -3079,6 +3079,15 @@ fn test_cast_decimal_to_float_matches_parsing_its_own_text() {
         (9999999, 8, 3), // one precision past it, for `f32`
         (-99999999999999999999999999999999999999, 38, 20),
         (1, 38, 38),
+        // 2^53 + 2^29 + 1, just above an f32 midpoint that the nearest f64 falls on
+        (9007199791611905, 38, 0),
+        (-9007199791611905, 38, 0),
+        // The same past `i64`: 2^100 + 2^76 + 1
+        ((1 << 100) + (1 << 76) + 1, 38, 0),
+        (-(1 << 100) - (1 << 76) - 1, 38, 0),
+        // 2^100 + 2^47 + 1, just above an f64 midpoint
+        ((1 << 100) + (1 << 47) + 1, 38, 0),
+        (-(1 << 100) - (1 << 47) - 1, 38, 0),
     ] {
         let text = Decimal128Type::format_decimal(unscaled, u8::MAX, scale);
         let array = decimal128(unscaled, precision, scale);
@@ -3116,6 +3125,21 @@ fn test_cast_decimal256_to_float_is_correctly_rounded() {
         ("18446744073709551617", 6), // 2^64 + 1 and 2^128 + 1: a truncating
         ("340282366920938463463374607431768211457", 6), // conversion would see 1
         ("-340282366920938463463374607431768211457", 6),
+        // 2^53 + 2^29 + 1 and 2^100 + 2^76 + 1, just above an f32 midpoint that the
+        // nearest f64 falls on
+        ("9007199791611905", 0),
+        ("-9007199791611905", 0),
+        ("1267650675786093127411026624513", 0),
+        ("-1267650675786093127411026624513", 0),
+        // 2^200 + 2^147 + 1, just above an f64 midpoint and past the f32 range
+        (
+            "1606938044258990453947923680586147734807949174969684883144705",
+            0,
+        ),
+        (
+            "-1606938044258990453947923680586147734807949174969684883144705",
+            0,
+        ),
     ] {
         let value = i256::from_string(unscaled).unwrap();
         let array = Decimal256Array::from(vec![value])
