@@ -71,7 +71,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 arrow = { version = "60.3.0", path = "./arrow", default-features = false }
 arrow-arith = { version = "60.3.0", path = "./arrow-arith" }
-arrow-array = { version = "60.3.0", path = "./arrow-array" }
+arrow-array = { version = "60.3.0", path = "./arrow-array", default-features = false }
 arrow-bit-utils = { version = "60.3.0", path = "./arrow-bit-utils" }
 arrow-buffer = { version = "60.3.0", path = "./arrow-buffer" }
 arrow-cast = { version = "60.3.0", path = "./arrow-cast" }

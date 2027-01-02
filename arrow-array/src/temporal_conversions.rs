@@ -4,10 +4,15 @@
 
 //! Conversion methods for dates and times.
 
+#[cfg(feature = "chrono")]
 use crate::ArrowPrimitiveType;
+#[cfg(feature = "chrono")]
 use crate::timezone::Tz;
+#[cfg(feature = "chrono")]
 use arrow_schema::{DataType, TimeUnit};
+#[cfg(feature = "chrono")]
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
+#[cfg(feature = "chrono")]
 use std::mem::ManuallyDrop;
 
 /// Number of seconds in a day
@@ -39,12 +44,14 @@ pub const NANOSECONDS_IN_DAY: i64 = SECONDS_IN_DAY * NANOSECONDS;
 pub const UNIX_EPOCH_DAY: i64 = 719_163;
 
 /// converts a `i32` representing a `date32` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn date32_to_datetime(v: i32) -> Option<NaiveDateTime> {
     Some(DateTime::from_timestamp(v as i64 * SECONDS_IN_DAY, 0)?.naive_utc())
 }
 
 /// converts a `i64` representing a `date64` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn date64_to_datetime(v: i64) -> Option<NaiveDateTime> {
     let (sec, milli_sec) = split_second(v, MILLISECONDS);
@@ -59,12 +66,14 @@ pub fn date64_to_datetime(v: i64) -> Option<NaiveDateTime> {
 }
 
 /// converts a `i32` representing a `time32(s)` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn time32s_to_time(v: i32) -> Option<NaiveTime> {
     NaiveTime::from_num_seconds_from_midnight_opt(u32::try_from(v).ok()?, 0)
 }
 
 /// converts a `i32` representing a `time32(ms)` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn time32ms_to_time(v: i32) -> Option<NaiveTime> {
     let v = v as i64;
@@ -78,6 +87,7 @@ pub fn time32ms_to_time(v: i32) -> Option<NaiveTime> {
 }
 
 /// converts a `i64` representing a `time64(us)` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn time64us_to_time(v: i64) -> Option<NaiveTime> {
     NaiveTime::from_num_seconds_from_midnight_opt(
@@ -90,6 +100,7 @@ pub fn time64us_to_time(v: i64) -> Option<NaiveTime> {
 }
 
 /// converts a `i64` representing a `time64(ns)` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn time64ns_to_time(v: i64) -> Option<NaiveTime> {
     NaiveTime::from_num_seconds_from_midnight_opt(
@@ -101,12 +112,14 @@ pub fn time64ns_to_time(v: i64) -> Option<NaiveTime> {
 }
 
 /// converts [`NaiveTime`] to a `i32` representing a `time32(s)`
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn time_to_time32s(v: NaiveTime) -> i32 {
     v.num_seconds_from_midnight() as i32
 }
 
 /// converts [`NaiveTime`] to a `i32` representing a `time32(ms)`
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn time_to_time32ms(v: NaiveTime) -> i32 {
     (v.num_seconds_from_midnight() as i64 * MILLISECONDS
@@ -114,6 +127,7 @@ pub fn time_to_time32ms(v: NaiveTime) -> i32 {
 }
 
 /// converts [`NaiveTime`] to a `i64` representing a `time64(us)`
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn time_to_time64us(v: NaiveTime) -> i64 {
     v.num_seconds_from_midnight() as i64 * MICROSECONDS
@@ -121,18 +135,21 @@ pub fn time_to_time64us(v: NaiveTime) -> i64 {
 }
 
 /// converts [`NaiveTime`] to a `i64` representing a `time64(ns)`
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn time_to_time64ns(v: NaiveTime) -> i64 {
     v.num_seconds_from_midnight() as i64 * NANOSECONDS + v.nanosecond() as i64
 }
 
 /// converts a `i64` representing a `timestamp(s)` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn timestamp_s_to_datetime(v: i64) -> Option<NaiveDateTime> {
     Some(DateTime::from_timestamp(v, 0)?.naive_utc())
 }
 
 /// Similar to timestamp_s_to_datetime but only compute `date`
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn timestamp_s_to_date(secs: i64) -> Option<NaiveDateTime> {
     let days = secs.div_euclid(86_400) + UNIX_EPOCH_DAY;
@@ -144,6 +161,7 @@ pub fn timestamp_s_to_date(secs: i64) -> Option<NaiveDateTime> {
 }
 
 /// Similar to timestamp_s_to_datetime but only compute `time`
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn timestamp_s_to_time(secs: i64) -> Option<NaiveDateTime> {
     let secs = secs.rem_euclid(86_400);
@@ -158,6 +176,7 @@ pub fn timestamp_s_to_time(secs: i64) -> Option<NaiveDateTime> {
 }
 
 /// converts a `i64` representing a `timestamp(ms)` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn timestamp_ms_to_datetime(v: i64) -> Option<NaiveDateTime> {
     let (sec, milli_sec) = split_second(v, MILLISECONDS);
@@ -172,6 +191,7 @@ pub fn timestamp_ms_to_datetime(v: i64) -> Option<NaiveDateTime> {
 }
 
 /// converts a `i64` representing a `timestamp(us)` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn timestamp_us_to_datetime(v: i64) -> Option<NaiveDateTime> {
     let (sec, micro_sec) = split_second(v, MICROSECONDS);
@@ -186,6 +206,7 @@ pub fn timestamp_us_to_datetime(v: i64) -> Option<NaiveDateTime> {
 }
 
 /// converts a `i64` representing a `timestamp(ns)` to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn timestamp_ns_to_datetime(v: i64) -> Option<NaiveDateTime> {
     let (sec, nano_sec) = split_second(v, NANOSECONDS);
@@ -198,36 +219,42 @@ pub fn timestamp_ns_to_datetime(v: i64) -> Option<NaiveDateTime> {
     Some(datetime.naive_utc())
 }
 
+#[cfg(feature = "chrono")]
 #[inline]
 pub(crate) fn split_second(v: i64, base: i64) -> (i64, u32) {
     (v.div_euclid(base), v.rem_euclid(base) as u32)
 }
 
 /// converts a `i64` representing a `duration(s)` to [`Option<Duration>`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn try_duration_s_to_duration(v: i64) -> Option<Duration> {
     Duration::try_seconds(v)
 }
 
 /// converts a `i64` representing a `duration(ms)` to [`Option<Duration>`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn try_duration_ms_to_duration(v: i64) -> Option<Duration> {
     Duration::try_milliseconds(v)
 }
 
 /// converts a `i64` representing a `duration(us)` to [`Duration`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn duration_us_to_duration(v: i64) -> Duration {
     Duration::microseconds(v)
 }
 
 /// converts a `i64` representing a `duration(ns)` to [`Duration`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub fn duration_ns_to_duration(v: i64) -> Duration {
     Duration::nanoseconds(v)
 }
 
 /// Converts an [`ArrowPrimitiveType`] to [`NaiveDateTime`]
+#[cfg(feature = "chrono")]
 pub fn as_datetime<T: ArrowPrimitiveType>(v: i64) -> Option<NaiveDateTime> {
     // Dropping the `DATA_TYPE` temporary calls `DataType`'s drop glue, which
     // LLVM doesn't inline, on every value. A const owns no heap memory, so
@@ -240,6 +267,7 @@ pub fn as_datetime<T: ArrowPrimitiveType>(v: i64) -> Option<NaiveDateTime> {
 /// Non-generic counterpart of [`as_datetime`], driven by the runtime
 /// [`DataType`] so callers that already dispatch on the data type (e.g. `Debug`
 /// impls) do not monomorphize this logic for every primitive type
+#[cfg(feature = "chrono")]
 #[inline]
 pub(crate) fn as_datetime_with_data_type(data_type: &DataType, v: i64) -> Option<NaiveDateTime> {
     match data_type {
@@ -259,6 +287,7 @@ pub(crate) fn as_datetime_with_data_type(data_type: &DataType, v: i64) -> Option
 }
 
 /// Converts an [`ArrowPrimitiveType`] to [`DateTime<Tz>`]
+#[cfg(feature = "chrono")]
 pub fn as_datetime_with_timezone<T: ArrowPrimitiveType>(v: i64, tz: Tz) -> Option<DateTime<Tz>> {
     // See `as_datetime` for why the temporary is not dropped
     as_datetime_with_timezone_and_data_type(&ManuallyDrop::new(T::DATA_TYPE), v, tz)
@@ -268,6 +297,7 @@ pub fn as_datetime_with_timezone<T: ArrowPrimitiveType>(v: i64, tz: Tz) -> Optio
 ///
 /// Non-generic counterpart of [`as_datetime_with_timezone`], see
 /// [`as_datetime_with_data_type`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub(crate) fn as_datetime_with_timezone_and_data_type(
     data_type: &DataType,
@@ -279,11 +309,13 @@ pub(crate) fn as_datetime_with_timezone_and_data_type(
 }
 
 /// Converts an [`ArrowPrimitiveType`] to [`NaiveDate`]
+#[cfg(feature = "chrono")]
 pub fn as_date<T: ArrowPrimitiveType>(v: i64) -> Option<NaiveDate> {
     as_datetime::<T>(v).map(|datetime| datetime.date())
 }
 
 /// Converts an [`ArrowPrimitiveType`] to [`NaiveTime`]
+#[cfg(feature = "chrono")]
 pub fn as_time<T: ArrowPrimitiveType>(v: i64) -> Option<NaiveTime> {
     // See `as_datetime` for why the temporary is not dropped
     as_time_with_data_type(&ManuallyDrop::new(T::DATA_TYPE), v)
@@ -292,6 +324,7 @@ pub fn as_time<T: ArrowPrimitiveType>(v: i64) -> Option<NaiveTime> {
 /// Converts a value of the given [`DataType`] to [`NaiveTime`]
 ///
 /// Non-generic counterpart of [`as_time`], see [`as_datetime_with_data_type`]
+#[cfg(feature = "chrono")]
 #[inline]
 pub(crate) fn as_time_with_data_type(data_type: &DataType, v: i64) -> Option<NaiveTime> {
     match data_type {
@@ -319,6 +352,7 @@ pub(crate) fn as_time_with_data_type(data_type: &DataType, v: i64) -> Option<Nai
 }
 
 /// Converts an [`ArrowPrimitiveType`] to [`Duration`]
+#[cfg(feature = "chrono")]
 pub fn as_duration<T: ArrowPrimitiveType>(v: i64) -> Option<Duration> {
     // See `as_datetime` for why the temporary is not dropped
     match &*ManuallyDrop::new(T::DATA_TYPE) {
@@ -332,7 +366,7 @@ pub fn as_duration<T: ArrowPrimitiveType>(v: i64) -> Option<Duration> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "chrono"))]
 mod tests {
     use crate::temporal_conversions::{
         NANOSECONDS, date64_to_datetime, split_second, time32ms_to_time, time32s_to_time,

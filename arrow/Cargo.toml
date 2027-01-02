@@ -26,7 +26,7 @@ bench = false
 
 [dependencies]
 arrow-arith = { workspace = true }
-arrow-array = { workspace = true }
+arrow-array = { workspace = true, features = ["chrono"] }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-csv = { workspace = true, optional = true }

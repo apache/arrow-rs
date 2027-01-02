@@ -4,10 +4,13 @@
 
 //! Zero-sized types used to parameterize generic array implementations
 
+#[cfg(feature = "chrono")]
 use crate::delta::{
     add_days_datetime, add_months_date, add_months_datetime, sub_days_datetime, sub_months_datetime,
 };
+#[cfg(feature = "chrono")]
 use crate::temporal_conversions::as_datetime_with_timezone;
+#[cfg(feature = "chrono")]
 use crate::timezone::Tz;
 use crate::{ArrowNativeTypeOp, OffsetSizeTrait};
 use arrow_buffer::{Buffer, OffsetBuffer, i256};
@@ -23,10 +26,12 @@ use arrow_schema::{
     DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DECIMAL256_MAX_PRECISION, DECIMAL256_MAX_SCALE,
     DataType, IntervalUnit, TimeUnit,
 };
+#[cfg(feature = "chrono")]
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone};
 use half::f16;
 use std::fmt::Debug;
 use std::marker::PhantomData;
+#[cfg(feature = "chrono")]
 use std::ops::Sub;
 
 // re-export types so that they can be used without importing arrow_buffer explicitly
@@ -311,6 +316,7 @@ pub trait ArrowTimestampType: ArrowTemporalType<Native = i64> {
     /// Creates a ArrowTimestampType::Native from the provided [`NaiveDateTime`]
     ///
     /// See [`DataType::Timestamp`] for more information on timezone handling
+    #[cfg(feature = "chrono")]
     #[deprecated(since = "58.1.0", note = "Use from_naive_datetime instead")]
     fn make_value(naive: NaiveDateTime) -> Option<i64>;
 
@@ -322,6 +328,7 @@ pub trait ArrowTimestampType: ArrowTemporalType<Native = i64> {
     /// # Arguments
     ///
     /// * `datetime` - The datetime to convert
+    #[cfg(feature = "chrono")]
     fn from_datetime<Tz: TimeZone>(datetime: DateTime<Tz>) -> Option<i64>;
 
     /// Creates a timestamp value from a [`NaiveDateTime`] interpreted in the given timezone.
@@ -331,6 +338,7 @@ pub trait ArrowTimestampType: ArrowTemporalType<Native = i64> {
     /// * `naive` - The local datetime to convert
     /// * `tz` - Optional timezone. If `None`, interprets as UTC
     ///   (equivalent to calling [`Self::make_value`]).
+    #[cfg(feature = "chrono")]
     fn from_naive_datetime(naive: NaiveDateTime, tz: Option<&Tz>) -> Option<i64> {
         match tz {
             Some(tz) => match tz.from_local_datetime(&naive) {
@@ -346,10 +354,12 @@ pub trait ArrowTimestampType: ArrowTemporalType<Native = i64> {
 impl ArrowTimestampType for TimestampSecondType {
     const UNIT: TimeUnit = TimeUnit::Second;
 
+    #[cfg(feature = "chrono")]
     fn make_value(naive: NaiveDateTime) -> Option<i64> {
         Some(naive.and_utc().timestamp())
     }
 
+    #[cfg(feature = "chrono")]
     fn from_datetime<Tz: TimeZone>(datetime: DateTime<Tz>) -> Option<i64> {
         Some(datetime.timestamp())
     }
@@ -357,12 +367,14 @@ impl ArrowTimestampType for TimestampSecondType {
 impl ArrowTimestampType for TimestampMillisecondType {
     const UNIT: TimeUnit = TimeUnit::Millisecond;
 
+    #[cfg(feature = "chrono")]
     fn make_value(naive: NaiveDateTime) -> Option<i64> {
         let utc = naive.and_utc();
         let millis = utc.timestamp().checked_mul(1_000)?;
         millis.checked_add(utc.timestamp_subsec_millis() as i64)
     }
 
+    #[cfg(feature = "chrono")]
     fn from_datetime<Tz: TimeZone>(datetime: DateTime<Tz>) -> Option<i64> {
         let millis = datetime.timestamp().checked_mul(1_000)?;
         millis.checked_add(datetime.timestamp_subsec_millis() as i64)
@@ -371,12 +383,14 @@ impl ArrowTimestampType for TimestampMillisecondType {
 impl ArrowTimestampType for TimestampMicrosecondType {
     const UNIT: TimeUnit = TimeUnit::Microsecond;
 
+    #[cfg(feature = "chrono")]
     fn make_value(naive: NaiveDateTime) -> Option<i64> {
         let utc = naive.and_utc();
         let micros = utc.timestamp().checked_mul(1_000_000)?;
         micros.checked_add(utc.timestamp_subsec_micros() as i64)
     }
 
+    #[cfg(feature = "chrono")]
     fn from_datetime<Tz: TimeZone>(datetime: DateTime<Tz>) -> Option<i64> {
         let micros = datetime.timestamp().checked_mul(1_000_000)?;
         micros.checked_add(datetime.timestamp_subsec_micros() as i64)
@@ -385,17 +399,20 @@ impl ArrowTimestampType for TimestampMicrosecondType {
 impl ArrowTimestampType for TimestampNanosecondType {
     const UNIT: TimeUnit = TimeUnit::Nanosecond;
 
+    #[cfg(feature = "chrono")]
     fn make_value(naive: NaiveDateTime) -> Option<i64> {
         let utc = naive.and_utc();
         let nanos = utc.timestamp().checked_mul(1_000_000_000)?;
         nanos.checked_add(utc.timestamp_subsec_nanos() as i64)
     }
 
+    #[cfg(feature = "chrono")]
     fn from_datetime<Tz: TimeZone>(datetime: DateTime<Tz>) -> Option<i64> {
         datetime.timestamp_nanos_opt()
     }
 }
 
+#[cfg(feature = "chrono")]
 fn add_year_months<T: ArrowTimestampType>(
     timestamp: <T as ArrowPrimitiveType>::Native,
     delta: <IntervalYearMonthType as ArrowPrimitiveType>::Native,
@@ -407,6 +424,7 @@ fn add_year_months<T: ArrowTimestampType>(
     T::from_naive_datetime(res.naive_utc(), None)
 }
 
+#[cfg(feature = "chrono")]
 fn add_day_time<T: ArrowTimestampType>(
     timestamp: <T as ArrowPrimitiveType>::Native,
     delta: <IntervalDayTimeType as ArrowPrimitiveType>::Native,
@@ -419,6 +437,7 @@ fn add_day_time<T: ArrowTimestampType>(
     T::from_naive_datetime(res.naive_utc(), None)
 }
 
+#[cfg(feature = "chrono")]
 fn add_month_day_nano<T: ArrowTimestampType>(
     timestamp: <T as ArrowPrimitiveType>::Native,
     delta: <IntervalMonthDayNanoType as ArrowPrimitiveType>::Native,
@@ -432,6 +451,7 @@ fn add_month_day_nano<T: ArrowTimestampType>(
     T::from_naive_datetime(res.naive_utc(), None)
 }
 
+#[cfg(feature = "chrono")]
 fn subtract_year_months<T: ArrowTimestampType>(
     timestamp: <T as ArrowPrimitiveType>::Native,
     delta: <IntervalYearMonthType as ArrowPrimitiveType>::Native,
@@ -443,6 +463,7 @@ fn subtract_year_months<T: ArrowTimestampType>(
     T::from_naive_datetime(res.naive_utc(), None)
 }
 
+#[cfg(feature = "chrono")]
 fn subtract_day_time<T: ArrowTimestampType>(
     timestamp: <T as ArrowPrimitiveType>::Native,
     delta: <IntervalDayTimeType as ArrowPrimitiveType>::Native,
@@ -455,6 +476,7 @@ fn subtract_day_time<T: ArrowTimestampType>(
     T::from_naive_datetime(res.naive_utc(), None)
 }
 
+#[cfg(feature = "chrono")]
 fn subtract_month_day_nano<T: ArrowTimestampType>(
     timestamp: <T as ArrowPrimitiveType>::Native,
     delta: <IntervalMonthDayNanoType as ArrowPrimitiveType>::Native,
@@ -468,6 +490,7 @@ fn subtract_month_day_nano<T: ArrowTimestampType>(
     T::from_naive_datetime(res.naive_utc(), None)
 }
 
+#[cfg(feature = "chrono")]
 impl TimestampSecondType {
     /// Adds the given IntervalYearMonthType to an arrow TimestampSecondType.
     ///
@@ -571,6 +594,7 @@ impl TimestampSecondType {
     }
 }
 
+#[cfg(feature = "chrono")]
 impl TimestampMicrosecondType {
     /// Adds the given IntervalYearMonthType to an arrow TimestampMicrosecondType
     ///
@@ -663,6 +687,7 @@ impl TimestampMicrosecondType {
     }
 }
 
+#[cfg(feature = "chrono")]
 impl TimestampMillisecondType {
     /// Adds the given IntervalYearMonthType to an arrow TimestampMillisecondType
     ///
@@ -755,6 +780,7 @@ impl TimestampMillisecondType {
     }
 }
 
+#[cfg(feature = "chrono")]
 impl TimestampNanosecondType {
     /// Adds the given IntervalYearMonthType to an arrow TimestampNanosecondType
     ///
@@ -926,6 +952,7 @@ impl IntervalMonthDayNanoType {
     }
 }
 
+#[cfg(feature = "chrono")]
 impl Date32Type {
     /// Converts an arrow Date32Type into a chrono::NaiveDate
     ///
@@ -1224,6 +1251,7 @@ impl Date32Type {
     }
 }
 
+#[cfg(feature = "chrono")]
 impl Date64Type {
     /// Converts an arrow Date64Type into a chrono::NaiveDateTime if it fits in the range that chrono::NaiveDateTime can represent.
     /// Returns `None` if the calculation would overflow or underflow.
@@ -1820,9 +1848,12 @@ impl ByteViewType for BinaryViewType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "chrono")]
     use crate::temporal_conversions::as_datetime_with_timezone;
     use arrow_data::{BufferSpec, layout};
+    #[cfg(feature = "chrono")]
     use chrono::DateTime;
+    #[cfg(feature = "chrono")]
     use chrono::{FixedOffset, NaiveDate, NaiveTime, Utc};
 
     #[test]
@@ -1862,6 +1893,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn date_subtract_i32_min_months_overflows() {
         // Negating i32::MIN months overflows i32: the *_opt helpers must
         // return None instead of panicking in debug builds
@@ -1943,6 +1975,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn timestamp_from_datetime() {
         // Test UTC timezone
         let date = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
@@ -1996,6 +2029,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn timestamp_from_datetime_overflow() {
         // Nanosecond precision has ~584 year range (1677-2262), easily overflows
         let far_past = DateTime::from_timestamp(-10_000_000_000, 0).unwrap();
@@ -2013,6 +2047,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn timestamp_from_naive_datetime() {
         let date = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
         let time = NaiveTime::from_hms_opt(12, 0, 0).unwrap();

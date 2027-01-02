@@ -248,6 +248,7 @@ pub use scalar::*;
 
 pub mod builder;
 pub mod cast;
+#[cfg(feature = "chrono")]
 mod delta;
 #[cfg(feature = "ffi")]
 pub mod ffi;
@@ -258,6 +259,7 @@ pub mod iterator;
 pub mod nonblocking;
 pub mod run_iterator;
 pub mod temporal_conversions;
+#[cfg(feature = "chrono")]
 pub mod timezone;
 mod trusted_len;
 pub mod types;

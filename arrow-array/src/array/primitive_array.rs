@@ -5,10 +5,12 @@
 use crate::array::print_long_array;
 use crate::builder::{BooleanBufferBuilder, PrimitiveBuilder};
 use crate::iterator::PrimitiveIter;
+#[cfg(feature = "chrono")]
 use crate::temporal_conversions::{
     as_datetime, as_datetime_with_data_type, as_datetime_with_timezone,
     as_datetime_with_timezone_and_data_type, as_duration, as_time, as_time_with_data_type,
 };
+#[cfg(feature = "chrono")]
 use crate::timezone::Tz;
 use crate::trusted_len::trusted_len_unzip;
 use crate::types::*;
@@ -19,6 +21,7 @@ use arrow_buffer::{
 use arrow_data::bit_iterator::try_for_each_valid_idx;
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::{ArrowError, DataType};
+#[cfg(feature = "chrono")]
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use half::f16;
 use std::any::Any;
@@ -243,13 +246,14 @@ pub type Float64Array = PrimitiveArray<Float64Type>;
 
 /// A [`PrimitiveArray`] of seconds since UNIX epoch stored as `i64`
 ///
-/// This type is similar to the [`chrono::DateTime`] type and can hold
+/// This type is similar to the [`chrono::DateTime`](https://docs.rs/chrono/latest/chrono/struct.DateTime.html) type and can hold
 /// values such as `1970-05-09 14:25:11 +01:00`
 ///
 /// See also [`Timestamp`](arrow_schema::DataType::Timestamp).
 ///
 /// # Example: UTC timestamps post epoch
 /// ```
+/// # #[cfg(feature = "chrono")] {
 /// # use arrow_array::TimestampSecondArray;
 /// use arrow_array::timezone::Tz;
 /// // Corresponds to single element array with entry 1970-05-09T14:25:11+0:00
@@ -259,10 +263,12 @@ pub type Float64Array = PrimitiveArray<Float64Type>;
 /// let utc_tz: Tz = "+00:00".parse().unwrap();
 ///
 /// assert_eq!(arr.value_as_datetime_with_tz(0, utc_tz).map(|v| v.to_string()).unwrap(), "1970-05-09 14:25:11 +00:00")
+/// # }
 /// ```
 ///
 /// # Example: UTC timestamps pre epoch
 /// ```
+/// # #[cfg(feature = "chrono")] {
 /// # use arrow_array::TimestampSecondArray;
 /// use arrow_array::timezone::Tz;
 /// // Corresponds to single element array with entry 1969-08-25T09:34:49+0:00
@@ -272,10 +278,12 @@ pub type Float64Array = PrimitiveArray<Float64Type>;
 /// let utc_tz: Tz = "+00:00".parse().unwrap();
 ///
 /// assert_eq!(arr.value_as_datetime_with_tz(0, utc_tz).map(|v| v.to_string()).unwrap(), "1969-08-25 09:34:49 +00:00")
+/// # }
 /// ```
 ///
 /// # Example: With timezone specified
 /// ```
+/// # #[cfg(feature = "chrono")] {
 /// # use arrow_array::TimestampSecondArray;
 /// use arrow_array::timezone::Tz;
 /// // Corresponds to single element array with entry 1970-05-10T00:25:11+10:00
@@ -285,6 +293,7 @@ pub type Float64Array = PrimitiveArray<Float64Type>;
 /// let sydney_tz: Tz = "+10:00".parse().unwrap();
 ///
 /// assert_eq!(arr.value_as_datetime_with_tz(0, sydney_tz).map(|v| v.to_string()).unwrap(), "1970-05-10 00:25:11 +10:00")
+/// # }
 /// ```
 ///
 /// See [`PrimitiveArray`] for more information and examples
@@ -307,37 +316,37 @@ pub type TimestampNanosecondArray = PrimitiveArray<TimestampNanosecondType>;
 
 /// A [`PrimitiveArray`] of days since UNIX epoch stored as `i32`
 ///
-/// This type is similar to the [`chrono::NaiveDate`] type and can hold
+/// This type is similar to the [`chrono::NaiveDate`](https://docs.rs/chrono/latest/chrono/naive/struct.NaiveDate.html) type and can hold
 /// values such as `2018-11-13`
 pub type Date32Array = PrimitiveArray<Date32Type>;
 
 /// A [`PrimitiveArray`] of milliseconds since UNIX epoch stored as `i64`
 ///
-/// This type is similar to the [`chrono::NaiveDate`] type and can hold
+/// This type is similar to the [`chrono::NaiveDate`](https://docs.rs/chrono/latest/chrono/naive/struct.NaiveDate.html) type and can hold
 /// values such as `2018-11-13`
 pub type Date64Array = PrimitiveArray<Date64Type>;
 
 /// A [`PrimitiveArray`] of seconds since midnight stored as `i32`
 ///
-/// This type is similar to the [`chrono::NaiveTime`] type and can
+/// This type is similar to the [`chrono::NaiveTime`](https://docs.rs/chrono/latest/chrono/naive/struct.NaiveTime.html) type and can
 /// hold values such as `00:02:00`
 pub type Time32SecondArray = PrimitiveArray<Time32SecondType>;
 
 /// A [`PrimitiveArray`] of milliseconds since midnight stored as `i32`
 ///
-/// This type is similar to the [`chrono::NaiveTime`] type and can
+/// This type is similar to the [`chrono::NaiveTime`](https://docs.rs/chrono/latest/chrono/naive/struct.NaiveTime.html) type and can
 /// hold values such as `00:02:00.123`
 pub type Time32MillisecondArray = PrimitiveArray<Time32MillisecondType>;
 
 /// A [`PrimitiveArray`] of microseconds since midnight stored as `i64`
 ///
-/// This type is similar to the [`chrono::NaiveTime`] type and can
+/// This type is similar to the [`chrono::NaiveTime`](https://docs.rs/chrono/latest/chrono/naive/struct.NaiveTime.html) type and can
 /// hold values such as `00:02:00.123456`
 pub type Time64MicrosecondArray = PrimitiveArray<Time64MicrosecondType>;
 
 /// A [`PrimitiveArray`] of nanoseconds since midnight stored as `i64`
 ///
-/// This type is similar to the [`chrono::NaiveTime`] type and can
+/// This type is similar to the [`chrono::NaiveTime`](https://docs.rs/chrono/latest/chrono/naive/struct.NaiveTime.html) type and can
 /// hold values such as `00:02:00.123456789`
 pub type Time64NanosecondArray = PrimitiveArray<Time64NanosecondType>;
 
@@ -1306,6 +1315,7 @@ impl<T: ArrowPrimitiveType> ArrayAccessor for &PrimitiveArray<T> {
     }
 }
 
+#[cfg(feature = "chrono")]
 impl<T: ArrowTemporalType> PrimitiveArray<T>
 where
     i64: From<T::Native>,
@@ -1380,6 +1390,7 @@ where
 
 /// Writes the `Debug` representation of a single temporal value (converted to
 /// `i64`) of the given [`DataType`] to `f`
+#[cfg(feature = "chrono")]
 fn write_temporal_value(
     f: &mut std::fmt::Formatter,
     data_type: &DataType,
@@ -1443,6 +1454,16 @@ fn write_temporal_value(
         }
         _ => unreachable!("write_temporal_value called with non-temporal type {data_type}"),
     }
+}
+
+/// Without the `chrono` feature, writes the raw value
+#[cfg(not(feature = "chrono"))]
+fn write_temporal_value(
+    f: &mut std::fmt::Formatter,
+    _data_type: &DataType,
+    v: i64,
+) -> std::fmt::Result {
+    write!(f, "{v}")
 }
 
 impl<T: ArrowPrimitiveType> std::fmt::Debug for PrimitiveArray<T> {
@@ -1876,6 +1897,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_date64_array_from_vec_option() {
         // Test building a primitive array with null values
         // we use Int32 and Int64 as a backing array, so all Int32 and Int64 conventions
@@ -1906,6 +1928,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_time32_millisecond_array_from_vec() {
         // 1:        00:00:00.001
         // 37800005: 10:30:00.005
@@ -1925,6 +1948,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_time64_nanosecond_array_from_vec() {
         // Test building a primitive array with null values
         // we use Int32 and Int64 as a backing array, so all Int32 and Int64 conventions
@@ -2203,6 +2227,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_timestamp_fmt_debug() {
         let arr: PrimitiveArray<TimestampMillisecondType> =
             TimestampMillisecondArray::from(vec![1546214400000, 1546214400000, -1546214400000]);
@@ -2213,6 +2238,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_timestamp_fmt_debug_out_of_range() {
         // Include a true null into dataset to ensure we don't write that as an error
         let data = Int64Array::new(
@@ -2267,6 +2293,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_timestamp_utc_fmt_debug() {
         let arr: PrimitiveArray<TimestampMillisecondType> =
             TimestampMillisecondArray::from(vec![1546214400000, 1546214400000, -1546214400000])
@@ -2290,7 +2317,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(any(feature = "chrono-tz", feature = "jiff")))]
+    #[cfg(all(feature = "chrono", not(any(feature = "chrono-tz", feature = "jiff"))))]
     fn test_timestamp_with_named_tz_fmt_debug() {
         let arr: PrimitiveArray<TimestampMillisecondType> =
             TimestampMillisecondArray::from(vec![1546214400000, 1546214400000, -1546214400000])
@@ -2305,6 +2332,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_timestamp_with_fixed_offset_tz_fmt_debug() {
         let arr: PrimitiveArray<TimestampMillisecondType> =
             TimestampMillisecondArray::from(vec![1546214400000, 1546214400000, -1546214400000])
@@ -2316,6 +2344,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_timestamp_with_incorrect_tz_fmt_debug() {
         let arr: PrimitiveArray<TimestampMillisecondType> =
             TimestampMillisecondArray::from(vec![1546214400000, 1546214400000, -1546214400000])
@@ -2343,6 +2372,17 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "chrono"))]
+    fn test_temporal_fmt_debug_without_chrono() {
+        let arr = TimestampSecondArray::from(vec![Some(1_546_214_400), None]);
+        assert_eq!(
+            "PrimitiveArray<Timestamp(s)>\n[\n  1546214400,\n  null,\n]",
+            format!("{arr:?}")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "chrono")]
     fn test_date32_fmt_debug() {
         let arr: PrimitiveArray<Date32Type> = vec![12356, 13548, -365].into();
         assert_eq!(
@@ -2352,6 +2392,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_time32second_fmt_debug() {
         let arr: PrimitiveArray<Time32SecondType> = vec![7201, 60054].into();
         assert_eq!(
@@ -2361,6 +2402,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_time32second_invalid_neg() {
         // chrono::NaiveDatetime::from_timestamp_opt returns None while input is invalid
         let arr: PrimitiveArray<Time32SecondType> = vec![-7201, -60054].into();
@@ -3163,6 +3205,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_time_32second_output() {
         let array: Time32SecondArray = vec![
             Some(-1),
@@ -3181,6 +3224,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_time_32millisecond_debug_output() {
         let array: Time32MillisecondArray = vec![
             Some(-1),
@@ -3199,6 +3243,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_time_64nanosecond_debug_output() {
         let array: Time64NanosecondArray = vec![
             Some(-1),
@@ -3217,6 +3262,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chrono")]
     fn test_time_64microsecond_debug_output() {
         let array: Time64MicrosecondArray = vec![
             Some(-1),
