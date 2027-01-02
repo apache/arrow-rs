@@ -61,6 +61,28 @@ fn create_struct_fixed_size_list_array(size: usize, list_size: i32) -> FixedSize
     FixedSizeListArray::new(field, list_size, Arc::new(values), None)
 }
 
+/// Creates a filter of `size` rows whose selected rows come in runs averaging
+/// `run` rows, with the unselected runs sized to keep `true_density` of the
+/// rows: a clustered or sorted column under a range predicate, rather than
+/// independent rows
+fn create_clustered_boolean_array(size: usize, true_density: f64, run: f64) -> BooleanArray {
+    let mut rng = StdRng::seed_from_u64(42);
+    let leave_set = 1.0 / run;
+    let leave_unset = true_density / (run * (1.0 - true_density));
+    let mut set = rng.random_bool(true_density);
+    (0..size)
+        .map(|_| {
+            let bit = set;
+            set = if set {
+                !rng.random_bool(leave_set)
+            } else {
+                rng.random_bool(leave_unset)
+            };
+            Some(bit)
+        })
+        .collect()
+}
+
 fn add_benchmark(c: &mut Criterion) {
     let size = 65536;
     let filter_array = create_boolean_array(size, 0.0, 0.5);
@@ -406,8 +428,8 @@ fn add_benchmark(c: &mut Criterion) {
     let data_array = create_boolean_array(size, 0.1, 0.5);
     add_benchmark_for_array("boolean w NULLs", &data_array);
 
-    let data_array = create_primitive_list_array::<i32, Int32Type>(size, 0.1, 0.1, 16);
-    add_benchmark_for_array("list<i32> w NULLs", &data_array);
+    let list_array = create_primitive_list_array::<i32, Int32Type>(size, 0.1, 0.1, 16);
+    add_benchmark_for_array("list<i32> w NULLs", &list_array);
 
     let data_array = create_struct_list_array(size, 0.1, 16);
     add_benchmark_for_array("list<struct<i64, utf8>> w NULLs", &data_array);
@@ -420,6 +442,28 @@ fn add_benchmark(c: &mut Criterion) {
 
     let data_array = create_string_map_array::<Int64Type>(size, 0.1, 16, 8);
     add_benchmark_for_array("map<utf8, i64> w NULLs", &data_array);
+
+    // Contiguous selections, which the random filters above do not produce.
+    // Below the slices selectivity threshold, so an optimized predicate uses
+    // indices even though the selected rows form a few long runs
+    let clustered_filter_array = create_clustered_boolean_array(size, 0.5, 64.0);
+    let clustered_filter = FilterBuilder::new(&clustered_filter_array)
+        .optimize()
+        .build();
+    c.bench_function(
+        "filter context list<i32> w NULLs (runs of 64, kept 1/2)",
+        |b| b.iter(|| bench_built_filter(&list_array, &clustered_filter)),
+    );
+
+    // A single run of child values, large enough to be sliced, not copied
+    let one_run_filter_array = BooleanArray::from_iter(
+        (0..size).map(|i| Some((size * 7 / 16..size * 9 / 16).contains(&i))),
+    );
+    let one_run_filter = FilterBuilder::new(&one_run_filter_array).optimize().build();
+    c.bench_function(
+        "filter context list<i32> w NULLs (one run, kept 1/8)",
+        |b| b.iter(|| bench_built_filter(&list_array, &one_run_filter)),
+    );
 }
 
 criterion_group!(benches, add_benchmark);
