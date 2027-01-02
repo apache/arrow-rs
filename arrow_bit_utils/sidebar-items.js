@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["bit_chunk_iterator"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SYNC_MARKER_LEN"],"enum":["FetchNextBehaviour","ReaderState"],"mod":["async_file_reader","builder","spawn","store"],"struct":["AsyncAvroFileReader"]};

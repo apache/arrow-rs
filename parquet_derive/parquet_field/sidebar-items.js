@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PhysicalType","ThirdPartyType","Type"],"fn":["jiff_datetime_to_millis"],"struct":["Field"]};

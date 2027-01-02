@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["InferTy","ScalarTy"],"fn":["infer_array","infer_json_type","infer_object","infer_scalar"],"macro":[["memoize",1]],"type":["InferFields"]};
