@@ -161,6 +161,16 @@ impl HeaderInfo {
         self.0.header.compression()
     }
 
+    /// Returns an iterator over the metadata keys and values in the file header.
+    pub fn metadata(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.0.header.metadata()
+    }
+
+    /// Returns the value for a given metadata key if present.
+    pub fn get(&self, key: impl AsRef<[u8]>) -> Option<&[u8]> {
+        self.0.header.get(key)
+    }
+
     /// Returns the length of the header in bytes.
     pub fn header_len(&self) -> u64 {
         self.0.header_len

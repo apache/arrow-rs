@@ -1364,6 +1364,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_header_info_custom_metadata() {
+        let file = arrow_test_data("avro/fixed_length_decimal.avro");
+        let store = Arc::new(LocalFileSystem::new());
+        let location = Path::from_filesystem_path(&file).unwrap();
+
+        let file_size = store.head(&location).await.unwrap().size;
+
+        let mut file_reader = ObjectStoreReader::new(store, location);
+
+        let header_info = read_header_info(&mut file_reader, file_size, None)
+            .await
+            .unwrap();
+
+        let keys: Vec<_> = header_info
+            .metadata()
+            .map(|(k, _)| std::str::from_utf8(k).unwrap())
+            .collect();
+        assert_eq!(
+            keys,
+            &["avro.schema", "org.apache.spark.version", "avro.codec"]
+        );
+
+        assert_eq!(
+            header_info.get("org.apache.spark.version"),
+            Some(b"3.1.2".as_slice())
+        );
+        assert_eq!(header_info.get("missing"), None);
+    }
+
+    #[tokio::test]
     async fn test_roundtrip_write_then_async_read() {
         // Schema with nullable and non-nullable fields of various types
         let schema = Arc::new(Schema::new(vec![
