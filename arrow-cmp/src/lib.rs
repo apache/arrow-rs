@@ -31,7 +31,7 @@ use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{ArrowNativeType, NullBuffer};
 use arrow_schema::{ArrowError, DataType, SortOptions};
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
 
 fn compare_run_end_encoded<R: RunEndIndexType>(
     left: &dyn Array,
@@ -480,14 +480,17 @@ fn compare_union(
 
     let c_opts = child_opts(opts);
 
-    let mut field_comparators = HashMap::with_capacity(left_fields.len());
+    // Indexed by type id
+    let max_type_id = left_fields.iter().map(|(type_id, _)| type_id).max();
+    let mut field_comparators: Vec<Option<DynComparator>> = Vec::new();
+    field_comparators.resize_with(max_type_id.map_or(0, |id| id as usize + 1), || None);
 
     for (type_id, _field) in left_fields.iter() {
         let left_child = left.child(type_id);
         let right_child = right.child(type_id);
         let cmp = make_comparator(left_child.as_ref(), right_child.as_ref(), c_opts)?;
 
-        field_comparators.insert(type_id, cmp);
+        field_comparators[type_id as usize] = Some(cmp);
     }
 
     let left_type_ids = left.type_ids().clone();
@@ -505,8 +508,8 @@ fn compare_union(
                 let left_offset = left_offsets.as_ref().map(|o| o[i] as usize).unwrap_or(i);
                 let right_offset = right_offsets.as_ref().map(|o| o[j] as usize).unwrap_or(j);
 
-                let cmp = field_comparators
-                    .get(&left_type_id)
+                let cmp = field_comparators[left_type_id as usize]
+                    .as_ref()
                     .expect("type id not found in field_comparators");
 
                 cmp(left_offset, right_offset)
