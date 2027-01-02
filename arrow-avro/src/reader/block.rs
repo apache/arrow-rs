@@ -121,6 +121,11 @@ impl BlockDecoder {
         Ok(max_read)
     }
 
+    pub(super) fn awaiting_sync_marker(&self) -> bool {
+        matches!(self.state, BlockDecoderState::Sync)
+            || (matches!(self.state, BlockDecoderState::Data) && self.bytes_remaining == 0)
+    }
+
     /// Flush this decoder returning the parsed [`Block`] if any
     pub fn flush(&mut self) -> Option<Block> {
         match self.state {
