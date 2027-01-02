@@ -36,6 +36,11 @@
 //! overlap of the target timezone is resolved as described there, rather than
 //! returning an error.
 //!
+//! # Binary
+//!
+//! Binary columns are read as hex, the format the [`Writer`](crate::Writer)
+//! uses for them. For example `6162` is read as `b"ab"`.
+//!
 //! # Example: Numeric calculations on CSV
 //! This code finds the maximum value in column 0 of a CSV file containing
 //! ```csv
@@ -1036,6 +1041,29 @@ fn parse(
                         })
                         .collect::<StringViewArray>(),
                 ) as ArrayRef),
+                data_type @ DataType::Binary => {
+                    build_binary_array::<BinaryArray>(line_number, rows, i, data_type, null_regex)
+                }
+                data_type @ DataType::LargeBinary => build_binary_array::<LargeBinaryArray>(
+                    line_number,
+                    rows,
+                    i,
+                    data_type,
+                    null_regex,
+                ),
+                data_type @ DataType::BinaryView => build_binary_array::<BinaryViewArray>(
+                    line_number,
+                    rows,
+                    i,
+                    data_type,
+                    null_regex,
+                ),
+                data_type @ DataType::FixedSizeBinary(size) => {
+                    let values: Vec<_> =
+                        parse_hex_column(line_number, rows, i, data_type, null_regex)?;
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.into_iter(), *size)
+                        .map(|e| Arc::new(e) as ArrayRef)
+                }
                 DataType::Dictionary(key_type, value_type)
                     if value_type.as_ref() == &DataType::Utf8 =>
                 {
@@ -1236,6 +1264,67 @@ fn build_boolean_array(
             }
         })
         .collect::<Result<BooleanArray, _>>()
+        .map(|e| Arc::new(e) as ArrayRef)
+}
+
+fn parse_hex(string: &str) -> Option<Vec<u8>> {
+    let (pairs, remainder) = string.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for [high, low] in pairs {
+        bytes.push((digit(*high)? * 16 + digit(*low)?) as u8);
+    }
+    Some(bytes)
+}
+
+// parses a specific column (col_idx) of hex strings into their bytes.
+fn parse_hex_column<C: FromIterator<Option<Vec<u8>>>>(
+    line_number: usize,
+    rows: &StringRecords<'_>,
+    col_idx: usize,
+    data_type: &DataType,
+    null_regex: &NullRegex,
+) -> Result<C, ArrowError> {
+    rows.iter()
+        .enumerate()
+        .map(|(row_index, row)| {
+            let s = row.get(col_idx);
+            if null_regex.is_null(s) {
+                return Ok(None);
+            }
+
+            let parsed = parse_hex(s).filter(|bytes| match data_type {
+                DataType::FixedSizeBinary(size) => usize::try_from(*size) == Ok(bytes.len()),
+                _ => true,
+            });
+            match parsed {
+                Some(bytes) => Ok(Some(bytes)),
+                None => Err(ArrowError::ParseError(format!(
+                    "Error while parsing value '{}' as type '{}' for column {} at line {}. Row data: '{}'",
+                    s,
+                    data_type,
+                    col_idx,
+                    line_number + row_index,
+                    row
+                ))),
+            }
+        })
+        .collect()
+}
+
+// parses a specific column (col_idx) of hex strings into an Arrow binary array.
+fn build_binary_array<A: Array + FromIterator<Option<Vec<u8>>> + 'static>(
+    line_number: usize,
+    rows: &StringRecords<'_>,
+    col_idx: usize,
+    data_type: &DataType,
+    null_regex: &NullRegex,
+) -> Result<ArrayRef, ArrowError> {
+    parse_hex_column::<A>(line_number, rows, col_idx, data_type, null_regex)
         .map(|e| Arc::new(e) as ArrayRef)
 }
 
@@ -3564,6 +3653,82 @@ mod tests {
         assert!(!c2.is_null(2));
         assert_eq!(c2.value(1), "something_cannot_be_inlined");
         assert_eq!(c2.value(2), "bar");
+    }
+
+    #[rstest]
+    #[case::binary(DataType::Binary)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[case::binary_view(DataType::BinaryView)]
+    #[case::fixed_size_binary(DataType::FixedSizeBinary(2))]
+    fn test_parse_binary(#[case] data_type: DataType) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("data", data_type.clone(), true),
+        ]));
+        let expected =
+            BinaryArray::from_opt_vec(vec![Some(b"\xab\xcd"), None, Some(b"\xab\xcd"), None]);
+        let expected = arrow_cast::cast(&expected, &data_type).unwrap();
+
+        let batch = ReaderBuilder::new(schema.clone())
+            .build(Cursor::new("1,abcd\n2,\n3,ABcD\n4,\n"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.column(1), &expected);
+
+        let batch = ReaderBuilder::new(schema)
+            .with_null_regex(Regex::new("^NULL$").unwrap())
+            .build(Cursor::new("1,abcd\n2,NULL\n3,ABcD\n4,NULL\n"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.column(1), &expected);
+    }
+
+    #[test]
+    fn test_parse_empty_binary_with_null_regex() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("data", DataType::Binary, true),
+        ]));
+        let batch = ReaderBuilder::new(schema)
+            .with_null_regex(Regex::new("^NULL$").unwrap())
+            .build(Cursor::new("1,\n2,NULL\n"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let expected = BinaryArray::from_opt_vec(vec![Some(b""), None]);
+        assert_eq!(batch.column(1).as_binary::<i32>(), &expected);
+    }
+
+    #[rstest]
+    #[case::invalid_digit(DataType::Binary, "0g")]
+    #[case::sign(DataType::Binary, "+1")]
+    #[case::odd_length(DataType::LargeBinary, "abc")]
+    #[case::non_ascii(DataType::BinaryView, "é")]
+    #[case::too_short(DataType::FixedSizeBinary(2), "ab")]
+    #[case::too_long(DataType::FixedSizeBinary(2), "abcdef")]
+    fn test_parse_invalid_binary(#[case] data_type: DataType, #[case] value: &str) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("data", data_type.clone(), true),
+        ]));
+        let err = ReaderBuilder::new(schema)
+            .with_header(true)
+            .build(Cursor::new(format!("id,data\n1,abcd\n2,{value}\n")))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Parser error: Error while parsing value '{value}' as type '{data_type}' for column 1 at line 2. Row data: '[2,{value}]'"
+            )
+        );
     }
 
     #[test]
