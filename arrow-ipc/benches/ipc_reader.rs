@@ -6,7 +6,9 @@ use arrow_array::builder::{
     Date32Builder, Decimal128Builder, Int32Builder, ListBuilder, StringDictionaryBuilder,
 };
 use arrow_array::types::Int32Type;
-use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, builder::StringBuilder};
+use arrow_array::{
+    ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatch, builder::StringBuilder,
+};
 use arrow_buffer::Buffer;
 use arrow_ipc::convert::try_fb_to_schema;
 use arrow_ipc::reader::{
@@ -77,6 +79,43 @@ fn criterion_benchmark(c: &mut Criterion) {
             decoder.finish().unwrap();
         })
     });
+
+    // The decoders' default zero-copy reads against `with_copy_buffers`, which copies
+    // every buffer stored uncompressed, under each codec. Incompressible data is stored
+    // uncompressed under the codecs too.
+    for (data, batch) in [
+        ("", create_batch(8192, true)),
+        ("/incompressible", create_incompressible_batch(8192)),
+    ] {
+        for (codec, compression) in [
+            ("", None),
+            ("/lz4", Some(CompressionType::LZ4_FRAME)),
+            ("/zstd", Some(CompressionType::ZSTD)),
+        ] {
+            for copy_buffers in [false, true] {
+                if data.is_empty() && compression.is_none() && !copy_buffers {
+                    // StreamDecoder/read_10 above
+                    continue;
+                }
+                let options = IpcWriteOptions::default()
+                    .try_with_compression(compression)
+                    .unwrap();
+                let copy = if copy_buffers { "/copy_buffers" } else { "" };
+                group.bench_function(format!("StreamDecoder{copy}/read_10{codec}{data}"), |b| {
+                    let buffer = Buffer::from_vec(ipc_stream_of(&batch, options.clone()));
+                    b.iter(move || {
+                        let mut decoder = StreamDecoder::new().with_copy_buffers(copy_buffers);
+                        let mut buffer = buffer.clone();
+                        for _ in 0..10 {
+                            decoder.decode(&mut buffer).unwrap().unwrap();
+                        }
+                        assert!(decoder.decode(&mut buffer).unwrap().is_none());
+                        decoder.finish().unwrap();
+                    })
+                });
+            }
+        }
+    }
 
     group.bench_function("BufferStreamReader/read_10", |b| {
         let buffer = Buffer::from_vec(ipc_stream(IpcWriteOptions::default()));
@@ -485,6 +524,25 @@ impl IPCBufferDecoder {
             .unwrap()
             .unwrap()
     }
+}
+
+/// A batch of pseudo-random values, which no codec makes smaller
+fn create_incompressible_batch(num_rows: usize) -> RecordBatch {
+    // xorshift64, seeded so that every run writes the same bytes
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let c0 = Int64Array::from_iter_values((0..num_rows).map(|_| next() as i64));
+    let c1 = FixedSizeBinaryArray::try_from_iter(
+        (0..num_rows).map(|_| [next().to_le_bytes(), next().to_le_bytes()].concat()),
+    )
+    .unwrap();
+    RecordBatch::try_from_iter([("c0", Arc::new(c0) as ArrayRef), ("c1", Arc::new(c1) as _)])
+        .unwrap()
 }
 
 fn create_batch(num_rows: usize, allow_nulls: bool) -> RecordBatch {
