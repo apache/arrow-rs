@@ -53,7 +53,24 @@ pub fn make_fixed_len_byte_array_reader(
             ));
         }
     };
-    match &data_type {
+    validate_fixed_len_data_type(&data_type, byte_length)?;
+
+    Ok(Box::new(FixedLenByteArrayReader::new(
+        pages,
+        column_desc,
+        data_type,
+        byte_length,
+        batch_size,
+        padding_threshold,
+    )))
+}
+
+/// Returns an error if values of `byte_length` bytes cannot be read as `data_type`
+pub(super) fn validate_fixed_len_data_type(
+    data_type: &ArrowType,
+    byte_length: usize,
+) -> Result<()> {
+    match data_type {
         ArrowType::FixedSizeBinary(_) => {}
         ArrowType::Decimal32(_, _) => {
             if byte_length > 4 {
@@ -112,14 +129,7 @@ pub fn make_fixed_len_byte_array_reader(
         }
     }
 
-    Ok(Box::new(FixedLenByteArrayReader::new(
-        pages,
-        column_desc,
-        data_type,
-        byte_length,
-        batch_size,
-        padding_threshold,
-    )))
+    Ok(())
 }
 
 struct FixedLenByteArrayReader {
@@ -159,6 +169,65 @@ macro_rules! decimal_array {
             }
         })
     }};
+}
+
+/// Converts the raw values of a `FIXED_LEN_BYTE_ARRAY` column to `data_type`
+#[inline]
+pub(super) fn convert_fixed_len_binary(
+    binary: FixedSizeBinaryArray,
+    data_type: &ArrowType,
+) -> Result<ArrayRef> {
+    // TODO: An improvement might be to do this conversion on read
+    // Note the conversions below apply to all elements regardless of null slots as the
+    // conversion lambdas are all infallible. This improves performance by avoiding a branch in
+    // the inner loop (see docs for `PrimitiveArray::from_unary`).
+    let array: ArrayRef = match data_type {
+        ArrowType::Decimal32(p, s) => {
+            let array = decimal_array!(binary, Decimal32Type, i32, 4);
+            Arc::new(array.with_precision_and_scale(*p, *s)?) as ArrayRef
+        }
+        ArrowType::Decimal64(p, s) => {
+            let array = decimal_array!(binary, Decimal64Type, i64, 8);
+            Arc::new(array.with_precision_and_scale(*p, *s)?) as ArrayRef
+        }
+        ArrowType::Decimal128(p, s) => {
+            let array = decimal_array!(binary, Decimal128Type, i128, 16);
+            Arc::new(array.with_precision_and_scale(*p, *s)?) as ArrayRef
+        }
+        ArrowType::Decimal256(p, s) => {
+            let array = decimal_array!(binary, Decimal256Type, i256, 32);
+            Arc::new(array.with_precision_and_scale(*p, *s)?) as ArrayRef
+        }
+        ArrowType::Interval(unit) => {
+            // An interval is stored as 3x 32-bit unsigned integers storing months, days,
+            // and milliseconds
+            match unit {
+                IntervalUnit::YearMonth => {
+                    let f = |b: &[u8]| i32::from_le_bytes(b[0..4].try_into().unwrap());
+                    Arc::new(IntervalYearMonthArray::from_unary(&binary, f)) as ArrayRef
+                }
+                IntervalUnit::DayTime => {
+                    let f = |b: &[u8]| {
+                        IntervalDayTime::new(
+                            i32::from_le_bytes(b[4..8].try_into().unwrap()),
+                            i32::from_le_bytes(b[8..12].try_into().unwrap()),
+                        )
+                    };
+                    Arc::new(IntervalDayTimeArray::from_unary(&binary, f)) as ArrayRef
+                }
+                IntervalUnit::MonthDayNano => {
+                    return Err(nyi_err!("MonthDayNano intervals not supported"));
+                }
+            }
+        }
+        ArrowType::Float16 => {
+            let f = |b: &[u8]| f16::from_le_bytes(b[..2].try_into().unwrap());
+            Arc::new(Float16Array::from_unary(&binary, f)) as ArrayRef
+        }
+        _ => Arc::new(binary) as ArrayRef,
+    };
+
+    Ok(array)
 }
 
 impl FixedLenByteArrayReader {
@@ -227,55 +296,7 @@ impl ArrayReader for FixedLenByteArrayReader {
         // SAFETY: the buffer is exactly `len * byte_length` bytes and the null bitmap has `len` bits
         let binary = FixedSizeBinaryArray::from(unsafe { array_data.build_unchecked() });
 
-        // TODO: An improvement might be to do this conversion on read
-        // Note the conversions below apply to all elements regardless of null slots as the
-        // conversion lambdas are all infallible. This improves performance by avoiding a branch in
-        // the inner loop (see docs for `PrimitiveArray::from_unary`).
-        let array: ArrayRef = match &self.data_type {
-            ArrowType::Decimal32(p, s) => {
-                let array = decimal_array!(binary, Decimal32Type, i32, 4);
-                Arc::new(array.with_precision_and_scale(*p, *s)?) as ArrayRef
-            }
-            ArrowType::Decimal64(p, s) => {
-                let array = decimal_array!(binary, Decimal64Type, i64, 8);
-                Arc::new(array.with_precision_and_scale(*p, *s)?) as ArrayRef
-            }
-            ArrowType::Decimal128(p, s) => {
-                let array = decimal_array!(binary, Decimal128Type, i128, 16);
-                Arc::new(array.with_precision_and_scale(*p, *s)?) as ArrayRef
-            }
-            ArrowType::Decimal256(p, s) => {
-                let array = decimal_array!(binary, Decimal256Type, i256, 32);
-                Arc::new(array.with_precision_and_scale(*p, *s)?) as ArrayRef
-            }
-            ArrowType::Interval(unit) => {
-                // An interval is stored as 3x 32-bit unsigned integers storing months, days,
-                // and milliseconds
-                match unit {
-                    IntervalUnit::YearMonth => {
-                        let f = |b: &[u8]| i32::from_le_bytes(b[0..4].try_into().unwrap());
-                        Arc::new(IntervalYearMonthArray::from_unary(&binary, f)) as ArrayRef
-                    }
-                    IntervalUnit::DayTime => {
-                        let f = |b: &[u8]| {
-                            IntervalDayTime::new(
-                                i32::from_le_bytes(b[4..8].try_into().unwrap()),
-                                i32::from_le_bytes(b[8..12].try_into().unwrap()),
-                            )
-                        };
-                        Arc::new(IntervalDayTimeArray::from_unary(&binary, f)) as ArrayRef
-                    }
-                    IntervalUnit::MonthDayNano => {
-                        return Err(nyi_err!("MonthDayNano intervals not supported"));
-                    }
-                }
-            }
-            ArrowType::Float16 => {
-                let f = |b: &[u8]| f16::from_le_bytes(b[..2].try_into().unwrap());
-                Arc::new(Float16Array::from_unary(&binary, f)) as ArrayRef
-            }
-            _ => Arc::new(binary) as ArrayRef,
-        };
+        let array = convert_fixed_len_binary(binary, &self.data_type)?;
 
         self.def_levels_buffer = self.record_reader.consume_def_levels();
         self.rep_levels_buffer = self.record_reader.consume_rep_levels();

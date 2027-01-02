@@ -1073,6 +1073,42 @@ fn test_fixed_size_binary_in_dict_dictionary_disabled() {
 }
 
 #[test]
+fn test_fixed_len_values_in_dict() {
+    let decimal128 = Decimal128Array::from(vec![-1, i128::from(i64::MAX) + 1, 0])
+        .with_precision_and_scale(38, 2)
+        .unwrap();
+    let decimal256 = Decimal256Array::from(vec![
+        i256::MINUS_ONE,
+        i256::from_i128(i128::MAX),
+        i256::ZERO,
+    ])
+    .with_precision_and_scale(76, 2)
+    .unwrap();
+    let float16 = Float16Array::from(vec![f16::from_f32(-1.5), f16::INFINITY, f16::ZERO]);
+    let year_month = IntervalYearMonthArray::from(vec![-1, 14, 0]);
+    let day_time = IntervalDayTimeArray::from(vec![
+        IntervalDayTime::new(-1, 2),
+        IntervalDayTime::new(3, -4),
+        IntervalDayTime::ZERO,
+    ]);
+
+    let values: [ArrayRef; 5] = [
+        Arc::new(decimal128),
+        Arc::new(decimal256),
+        Arc::new(float16),
+        Arc::new(year_month),
+        Arc::new(day_time),
+    ];
+    for values in values {
+        let keys = Int8Array::from(vec![Some(1), None, Some(0), Some(2), Some(1)]);
+        RoundTripTest::new(Arc::new(DictionaryArray::new(keys, Arc::clone(&values)))).run();
+
+        let all_null = Int8Array::new_null(3);
+        RoundTripTest::new(Arc::new(DictionaryArray::new(all_null, values))).run();
+    }
+}
+
+#[test]
 fn test_empty_dict() {
     let struct_fields = Fields::from(vec![Field::new(
         "dict",

@@ -16,7 +16,9 @@ use arrow_schema::DataType as ArrowType;
 use bytes::Bytes;
 
 use crate::arrow::array_reader::byte_array::{ByteArrayDecoder, ByteArrayDecoderPlain};
-use crate::arrow::array_reader::fixed_len_byte_array::ValueDecoder as FixedByteArrayDecoder;
+use crate::arrow::array_reader::fixed_len_byte_array::{
+    ValueDecoder as FixedByteArrayDecoder, convert_fixed_len_binary, validate_fixed_len_data_type,
+};
 use crate::arrow::array_reader::{ArrayReader, read_records, skip_records};
 use crate::arrow::buffer::{dictionary_buffer::DictionaryBuffer, offset_buffer::OffsetBuffer};
 use crate::arrow::record_reader::GenericRecordReader;
@@ -39,7 +41,10 @@ macro_rules! make_reader {
         match ($k, $v) {
             $(
                 ($key_arrow, $value_arrow) => {
-                    let buffer_value_type = byte_array_value_type::<$value_type>(&$column_desc);
+                    let buffer_value_type = match $v {
+                        ArrowType::FixedSizeBinary(_) => $v.clone(),
+                        _ => byte_array_value_type::<$value_type>(&$column_desc),
+                    };
                     let mut reader = GenericRecordReader::new($column_desc, $batch_size);
                     if let Some(threshold) = $padding_threshold {
                         reader.set_padding_threshold(threshold);
@@ -85,8 +90,24 @@ pub fn make_byte_array_dictionary_reader(
 
     match &data_type {
         ArrowType::Dictionary(key_type, value_type) => {
+            let decoded_type = match value_type.as_ref() {
+                ArrowType::Decimal32(_, _)
+                | ArrowType::Decimal64(_, _)
+                | ArrowType::Decimal128(_, _)
+                | ArrowType::Decimal256(_, _)
+                | ArrowType::Float16
+                | ArrowType::Interval(_)
+                    if column_desc.physical_type() == Type::FIXED_LEN_BYTE_ARRAY =>
+                {
+                    let byte_length = column_desc.type_length();
+                    validate_fixed_len_data_type(value_type, byte_length as usize)?;
+                    // Converted to `value_type` by `convert_dictionary_values`
+                    ArrowType::FixedSizeBinary(byte_length)
+                }
+                value_type => value_type.clone(),
+            };
             make_reader! {
-                (pages, column_desc, data_type, batch_size, padding_threshold) => match (key_type.as_ref(), value_type.as_ref()) {
+                (pages, column_desc, data_type, batch_size, padding_threshold) => match (key_type.as_ref(), &decoded_type) {
                     (ArrowType::UInt8, ArrowType::Binary | ArrowType::Utf8 | ArrowType::Utf8View | ArrowType::BinaryView | ArrowType::FixedSizeBinary(_)) => (u8, i32),
                     (ArrowType::UInt8, ArrowType::LargeBinary | ArrowType::LargeUtf8) => (u8, i64),
                     (ArrowType::Int8, ArrowType::Binary | ArrowType::Utf8 | ArrowType::Utf8View | ArrowType::BinaryView | ArrowType::FixedSizeBinary(_)) => (i8, i32),
@@ -145,6 +166,9 @@ fn convert_dictionary_values(values: &ArrayRef, to_type: &ArrowType) -> Result<A
         (ArrowType::Binary, ArrowType::BinaryView) => {
             Arc::new(BinaryViewArray::from(values.as_binary::<i32>()))
         }
+        (ArrowType::FixedSizeBinary(_), to_type) => {
+            convert_fixed_len_binary(values.as_fixed_size_binary().clone(), to_type)?
+        }
         (from, to) => {
             return Err(general_err!(
                 "Cannot convert dictionary values from {from} to {to}"
@@ -193,14 +217,8 @@ where
             ));
         };
 
-        let buffer_type = match value_type.as_ref() {
-            ArrowType::FixedSizeBinary(_) => None,
-            _ if value_type.as_ref() != &buffer_value_type => Some(ArrowType::Dictionary(
-                key_type.clone(),
-                Box::new(buffer_value_type),
-            )),
-            _ => None,
-        };
+        let buffer_type = (value_type.as_ref() != &buffer_value_type)
+            .then(|| ArrowType::Dictionary(key_type.clone(), Box::new(buffer_value_type)));
 
         Ok(Self {
             data_type,
@@ -262,7 +280,11 @@ where
                 let values = array.values();
                 let converted = match (cache_converted_values, &self.converted_values_cache) {
                     // Reuse the conversion for another batch from the same dictionary page.
-                    (true, Some((source, converted))) if Arc::ptr_eq(source, values) => {
+                    // FixedSizeBinary values are a new array over the same buffer in each batch.
+                    (true, Some((source, converted)))
+                        if Arc::ptr_eq(source, values)
+                            || source.to_data().ptr_eq(&values.to_data()) =>
+                    {
                         Arc::clone(converted)
                     }
                     // Convert and cache values from the first batch of a dictionary page.
