@@ -292,7 +292,7 @@ impl DefinitionLevelDecoder for DefinitionLevelBufferDecoder {
     fn skip_def_levels(&mut self, num_levels: usize) -> Result<(usize, usize)> {
         match &mut self.decoder {
             MaybePacked::Fallback(decoder) => decoder.skip_def_levels(num_levels),
-            MaybePacked::Packed(decoder) => decoder.skip(num_levels),
+            MaybePacked::Packed(decoder) => decoder.skip::<true>(num_levels),
         }
     }
 }
