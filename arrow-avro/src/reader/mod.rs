@@ -9979,6 +9979,104 @@ mod test {
         assert_eq!(seconds.value(1), 2000);
     }
 
+    /// The writer defines `Item` on `a` and refers to that name from `b`.
+    /// The reader drops `a` and defines `Item` inline on `b`, with fields in
+    /// the other order. Values must follow the reader's names, not the order
+    /// of the writer's reference.
+    #[test]
+    fn test_reader_redefines_named_type_with_different_field_order() {
+        let writer_schema = r#"{"type":"record","name":"R","fields":[
+            {"name":"a","type":{"type":"record","name":"Item","fields":[
+                {"name":"x","type":"int"},{"name":"y","type":"int"}]}},
+            {"name":"b","type":"Item"}]}"#;
+        let schema = ApacheSchema::parse_str(writer_schema).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ApacheWriter::new(&schema, &mut bytes).unwrap();
+            for (x, y) in [(1, 10), (2, 20)] {
+                let item = AvroValue::Record(vec![
+                    ("x".into(), AvroValue::Int(x)),
+                    ("y".into(), AvroValue::Int(y)),
+                ]);
+                let row = AvroValue::Record(vec![("a".into(), item.clone()), ("b".into(), item)]);
+                writer.append_value_ref(&row).unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        let reader_schema = AvroSchema::new(
+            r#"{"type":"record","name":"R","fields":[
+                {"name":"b","type":{"type":"record","name":"Item","fields":[
+                    {"name":"y","type":"int"},{"name":"x","type":"int"}]}}]}"#
+                .to_string(),
+        );
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(reader_schema)
+            .build(Cursor::new(bytes))
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let b = batch.column(0).as_struct();
+        assert_eq!(
+            b.column_by_name("x")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[1, 2]
+        );
+        assert_eq!(
+            b.column_by_name("y")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[10, 20]
+        );
+    }
+
+    /// A reader `Item` that keeps only `y` must consume the writer's `x` as well.
+    #[test]
+    fn test_reader_redefines_named_type_and_drops_a_field() {
+        let writer_schema = r#"{"type":"record","name":"R","fields":[
+            {"name":"a","type":{"type":"record","name":"Item","fields":[
+                {"name":"x","type":"int"},{"name":"y","type":"int"}]}},
+            {"name":"b","type":"Item"}]}"#;
+        let schema = ApacheSchema::parse_str(writer_schema).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ApacheWriter::new(&schema, &mut bytes).unwrap();
+            let item = AvroValue::Record(vec![
+                ("x".into(), AvroValue::Int(1)),
+                ("y".into(), AvroValue::Int(10)),
+            ]);
+            writer
+                .append_value_ref(&AvroValue::Record(vec![
+                    ("a".into(), item.clone()),
+                    ("b".into(), item),
+                ]))
+                .unwrap();
+            writer.flush().unwrap();
+        }
+
+        let reader_schema = AvroSchema::new(
+            r#"{"type":"record","name":"R","fields":[
+                {"name":"b","type":{"type":"record","name":"Item","fields":[
+                    {"name":"y","type":"int"}]}}]}"#
+                .to_string(),
+        );
+        let mut reader = ReaderBuilder::new()
+            .with_reader_schema(reader_schema)
+            .build(Cursor::new(bytes))
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let b = batch.column(0).as_struct();
+        assert_eq!(
+            b.column_by_name("y")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[10]
+        );
+    }
+
     // Skipper must consume all writer fields, including writer-only ones.
     //
     // The writer schema uses a TypeName::Ref ("Timestamp" referenced in `extra.time`).
