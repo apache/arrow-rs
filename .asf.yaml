@@ -145,6 +145,7 @@ project:
       The vote is open for {{DURATION}} hours.
 
       {{RELEASE_CHECKLIST}}
+
       Thanks,
       {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
     finish_vote_subject: '[RESULT][VOTE][RUST] Release {{PROJECT_NAME}} {{VERSION}}
@@ -156,6 +157,7 @@ project:
 
         https://github.com/apache/arrow-rs/blob/main/dev/release/verify-release-candidate.sh
     auto_archive_prior_release: true
+    license_check_mode: RAT
     vote_recipients:
       to: dev@arrow.apache.org
     announce_recipients:

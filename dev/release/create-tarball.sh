@@ -33,16 +33,6 @@ rc=$2
 tag="${version}-rc${rc}"
 
 
-# mac tar doesn't have --delete, so use gnutar
-# e.g. brew install gtar
-if command -v gtar &> /dev/null
-then
-    echo "using gtar (gnu)tar"
-    tar=gtar
-else
-    tar=tar
-fi
-
 if ! commit_sha=$(git -C "${SOURCE_TOP_DIR}" rev-list --max-count=1 "${tag}"); then
     echo "Cannot continue: unknown git tag: $tag"
     exit 1
@@ -56,21 +46,11 @@ tarball=${distdir}/${tarname}
 
 echo "Attempting to create ${tarball} from tag ${tag}"
 
-# Write out the submodule commits referenced so that release verification
-# can later ensure it uses the same versions of test data.
-tmpdir=$(mktemp -d)
-trap 'rm -r "${tmpdir}"' EXIT
-git -C "${SOURCE_TOP_DIR}" ls-tree -r ${tag} \
-    | awk '$2 == "commit" { print $4, $3 }' > ${tmpdir}/.gitmodules-commits
-
 # create <tarball> containing the files in git at $tag
 # the files in the tarball are prefixed with {release}
 # (e.g. apache-arrow-rs-4.0.1)
 mkdir -p ${distdir}
-(cd "${SOURCE_TOP_DIR}" && \
-     git archive --prefix ${release}/ \
-         --add-file ${tmpdir}/.gitmodules-commits ${tag} \
-         | gzip > ${tarball})
+git -C "${SOURCE_TOP_DIR}" archive --prefix "${release}/" "${tag}" | gzip > "${tarball}"
 
 echo "Signing tarball and creating checksums"
 gpg --armor --output ${tarball}.asc --detach-sig ${tarball}

@@ -30,7 +30,6 @@ Otherwise the new minor version incremented (e.g. `9.0.2` to `9.1.0`).
 The following tools need to be installed locally for these instructions:
 
 - [`git-cliff`](https://git-cliff.org/docs/installation/)
-- If on MacOS, [`gnu-tar`](https://formulae.brew.sh/formula/gnu-tar)
 
 Make sure `gpg` is installed and you have setup your key. See reference documentation
 on this process:
@@ -73,6 +72,11 @@ cargo check # update Cargo.lock with new versions
 # OPTIONAL: for non-major version updates, sanity check there are no semver violations
 # https://github.com/obi1kenobi/cargo-semver-checks
 cargo semver-checks --baseline-version <PREVIOUS_VERSION>
+
+# Write out the submodule commits referenced so that release verification can
+# later ensure it uses the same versions of test data.
+# (Adding to source tree because of ATR check)
+git ls-tree -r HEAD | awk '$2 == "commit" { print $4, $3 }' > .gitmodules-commits
 
 # Assuming remote name is apache; if named differently ensure this is changed,
 # since we need the tags from the GitHub repository
