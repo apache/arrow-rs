@@ -926,6 +926,8 @@ impl WriterPropertiesBuilder {
     ///
     /// # Notes
     ///
+    /// Only `BYTE_ARRAY` columns that are not decimals are truncated.
+    ///
     /// The column [`Index`] is written when [`Self::set_statistics_enabled`] is
     /// set to [`EnabledStatistics::Page`].
     ///
@@ -953,6 +955,8 @@ impl WriterPropertiesBuilder {
     /// [`Statistics`] (defaults to `Some(64)` via [`DEFAULT_STATISTICS_TRUNCATE_LENGTH`]).
     ///
     /// # Notes
+    /// Only `BYTE_ARRAY` columns that are not decimals are truncated.
+    ///
     /// Row group [`Statistics`] are written when [`Self::set_statistics_enabled`] is
     /// set to [`EnabledStatistics::Chunk`] or [`EnabledStatistics::Page`]. Data page header
     /// [`Statistics`] are written when [`Self::set_statistics_enabled`] is set to
