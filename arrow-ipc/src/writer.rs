@@ -23,7 +23,7 @@ use arrow_array::cast::*;
 use arrow_array::types::{Int16Type, Int32Type, Int64Type, RunEndIndexType};
 use arrow_array::*;
 use arrow_buffer::{ArrowNativeType, Buffer, MutableBuffer, ToByteSlice};
-use arrow_data::{ArrayData, ArrayDataBuilder, BufferSpec, layout};
+use arrow_data::{ArrayData, ArrayDataBuilder, BufferSpec, ByteView, MAX_INLINE_VIEW_LEN, layout};
 use arrow_schema::*;
 
 use crate::CONTINUATION_MARKER;
@@ -58,6 +58,8 @@ pub struct IpcWriteOptions {
     batch_lz4_block_size: Option<Lz4BlockSize>,
     /// How to handle updating dictionaries in IPC messages
     dictionary_handling: DictionaryHandling,
+    /// Whether to write only the bytes of view data buffers that the views use
+    compact_view_buffers: bool,
 }
 
 /// A single buffer segment ready to be written to the output stream.
@@ -70,6 +72,9 @@ enum EncodedBuffer {
     Raw(Buffer),
     /// Compressed: owned scratch bytes produced by the codec.
     Compressed(Vec<u8>),
+    /// Uncompressed: one piece of a buffer written as several pieces, followed by
+    /// exactly `pad` bytes of padding.
+    Segment(Buffer, usize),
 }
 
 impl EncodedBuffer {
@@ -77,6 +82,15 @@ impl EncodedBuffer {
         match self {
             EncodedBuffer::Raw(b) => b.as_slice(),
             EncodedBuffer::Compressed(v) => v.as_slice(),
+            EncodedBuffer::Segment(b, _) => b.as_slice(),
+        }
+    }
+
+    /// The padding to write after this buffer.
+    fn pad(&self, alignment: u8) -> usize {
+        match self {
+            EncodedBuffer::Segment(_, pad) => *pad,
+            _ => pad_to_alignment(alignment, self.len()),
         }
     }
 
@@ -84,6 +98,7 @@ impl EncodedBuffer {
         match self {
             EncodedBuffer::Raw(b) => b.len(),
             EncodedBuffer::Compressed(v) => v.len(),
+            EncodedBuffer::Segment(b, _) => b.len(),
         }
     }
 }
@@ -291,9 +306,9 @@ trait IpcRecordBatchSink: IpcMessageSinkExt {
         self.write_slice(metadata)?;
         self.write_padding(layout.metadata_padding)?;
         for enc in encoded_buffers.drain(..) {
-            let len = enc.len();
+            let pad = enc.pad(alignment);
             self.write_encoded_buffer(enc)?;
-            self.write_padding(pad_to_alignment(alignment, len))?;
+            self.write_padding(pad)?;
         }
 
         Ok((layout.padded_header_len, body_len))
@@ -331,7 +346,7 @@ where
         self.write_all(&PADDING[..layout.metadata_padding])?;
         for enc in encoded_buffers.iter_mut() {
             self.write_all(enc.as_slice())?;
-            self.write_all(&PADDING[..pad_to_alignment(alignment, enc.len())])?;
+            self.write_all(&PADDING[..enc.pad(alignment)])?;
         }
         // Clearing the buffers after the loop instead of draining the vec is
         // a deliberate choice. It seems to perform much better on certain
@@ -368,6 +383,7 @@ impl IpcMessageSink for Buffers<'_> {
         match buffer {
             EncodedBuffer::Raw(buffer) => self.out.push(buffer),
             EncodedBuffer::Compressed(bytes) => self.out.push(Buffer::from(bytes)),
+            EncodedBuffer::Segment(buffer, _) => self.out.push(buffer),
         }
         Ok(())
     }
@@ -552,6 +568,7 @@ impl IpcWriteOptions {
                 batch_compression_level: None,
                 batch_lz4_block_size: None,
                 dictionary_handling: DictionaryHandling::default(),
+                compact_view_buffers: false,
             }),
             crate::MetadataVersion::V5 => {
                 if write_legacy_ipc_format {
@@ -567,6 +584,7 @@ impl IpcWriteOptions {
                         batch_compression_level: None,
                         batch_lz4_block_size: None,
                         dictionary_handling: DictionaryHandling::default(),
+                        compact_view_buffers: false,
                     })
                 }
             }
@@ -574,6 +592,22 @@ impl IpcWriteOptions {
                 "Unsupported crate::MetadataVersion {z:?}"
             ))),
         }
+    }
+
+    /// Write only the bytes of `Utf8View` / `BinaryView` data buffers that the views use.
+    ///
+    /// By default the data buffers of a view array are written in full, so writing a
+    /// slice of a large array writes the data of every row. With this option, the used
+    /// byte ranges are written as one data buffer and the views are rewritten to point
+    /// into it. A data buffer holds at most `i32::MAX` bytes, because view offsets are signed
+    /// 32-bit integers in the Arrow format, so more used bytes are written as several buffers. Without compression the ranges are written as zero-copy slices of the
+    /// source buffers; with compression they are streamed into the codec. This avoids
+    /// calling `gc()` before writing, which copies the bytes into new buffers first.
+    ///
+    /// Defaults to `false`.
+    pub fn with_compact_view_buffers(mut self, compact: bool) -> Self {
+        self.compact_view_buffers = compact;
+        self
     }
 
     /// Configure how dictionaries are handled in IPC messages
@@ -593,6 +627,7 @@ impl Default for IpcWriteOptions {
             batch_compression_level: None,
             batch_lz4_block_size: None,
             dictionary_handling: DictionaryHandling::default(),
+            compact_view_buffers: false,
         }
     }
 }
@@ -2455,30 +2490,12 @@ fn write_array_data(
             )?;
         }
     } else if matches!(data_type, DataType::BinaryView | DataType::Utf8View) {
-        // Slicing the views buffer is safe and easy,
-        // but pruning unneeded data buffers is much more nuanced since it's complicated to prove that no views reference the pruned buffers
-        //
-        // Current implementation just serialize the raw arrays as given and not try to optimize anything.
-        // If users wants to "compact" the arrays prior to sending them over IPC,
-        // they should consider the gc API suggested in #5513
-        let views = get_or_truncate_buffer(array_data);
-        offset = encode_sink_buffer(
-            views,
-            meta,
-            sink,
-            offset,
-            compression_codec,
-            ipc_write_context,
-            write_options.alignment,
-        )?;
-
-        // The spec documents the counts only includes the variadic buffers, not the view/null buffers.
-        // https://arrow.apache.org/docs/format/Columnar.html#variadic-buffers
-        meta.variadic_buffer_counts
-            .push(array_data.buffers().len() as i64 - 1);
-        for buffer in array_data.buffers().iter().skip(1) {
+        if write_options.compact_view_buffers {
+            // Write the used bytes of the data buffers as new data buffers, made of
+            // zero-copy slices of the source buffers (see `IpcWriteOptions::with_compact_view_buffers`).
+            let (views, data_buffers) = compact_view_segments(array_data, i32::MAX as usize);
             offset = encode_sink_buffer(
-                buffer.clone(),
+                views,
                 meta,
                 sink,
                 offset,
@@ -2486,6 +2503,71 @@ fn write_array_data(
                 ipc_write_context,
                 write_options.alignment,
             )?;
+
+            // The spec documents the counts only includes the variadic buffers, not the view/null buffers.
+            // https://arrow.apache.org/docs/format/Columnar.html#variadic-buffers
+            meta.variadic_buffer_counts.push(data_buffers.len() as i64);
+            for SegmentedBuffer {
+                segments,
+                len: total,
+            } in data_buffers
+            {
+                let len = match compression_codec {
+                    Some(codec) => {
+                        let mut scratch = Vec::new();
+                        let len = codec.compress_segments_to_vec(&segments, total, &mut scratch)?;
+                        sink.write(
+                            pad_to_alignment(write_options.alignment, len),
+                            EncodedBuffer::Compressed(scratch),
+                        );
+                        len
+                    }
+                    None => {
+                        let pad = pad_to_alignment(write_options.alignment, total);
+                        let last = segments.len().saturating_sub(1);
+                        for (i, segment) in segments.into_iter().enumerate() {
+                            let pad = if i == last { pad } else { 0 };
+                            sink.write(pad, EncodedBuffer::Segment(segment, pad));
+                        }
+                        total
+                    }
+                };
+                meta.buffers.push(crate::Buffer::new(offset, len as i64));
+                offset += (len + pad_to_alignment(write_options.alignment, len)) as i64;
+            }
+        } else {
+            // Slicing the views buffer is safe and easy,
+            // but pruning unneeded data buffers is much more nuanced since it's complicated to prove that no views reference the pruned buffers
+            //
+            // Without `IpcWriteOptions::with_compact_view_buffers`, serialize the raw arrays as given.
+            // If users wants to "compact" the arrays prior to sending them over IPC,
+            // they should consider the gc API suggested in #5513
+            let views = get_or_truncate_buffer(array_data);
+            offset = encode_sink_buffer(
+                views,
+                meta,
+                sink,
+                offset,
+                compression_codec,
+                ipc_write_context,
+                write_options.alignment,
+            )?;
+
+            // The spec documents the counts only includes the variadic buffers, not the view/null buffers.
+            // https://arrow.apache.org/docs/format/Columnar.html#variadic-buffers
+            meta.variadic_buffer_counts
+                .push(array_data.buffers().len() as i64 - 1);
+            for buffer in array_data.buffers().iter().skip(1) {
+                offset = encode_sink_buffer(
+                    buffer.clone(),
+                    meta,
+                    sink,
+                    offset,
+                    compression_codec,
+                    ipc_write_context,
+                    write_options.alignment,
+                )?;
+            }
         }
     } else if matches!(data_type, DataType::LargeBinary | DataType::LargeUtf8) {
         for buffer in get_byte_array_buffers::<i64>(array_data) {
@@ -2818,6 +2900,138 @@ fn estimate_encoded_buffer_count(dt: &DataType) -> usize {
 fn pad_to_alignment(alignment: u8, len: usize) -> usize {
     let a = usize::from(alignment - 1);
     ((len + a) & !a) - len
+}
+
+/// Map repeated entries of the same byte region to their first buffer index.
+fn canonical_view_buffer_indices(buffers: &[Buffer]) -> Vec<u32> {
+    let mut first = HashMap::with_capacity(buffers.len());
+    buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| *first.entry((b.as_ptr(), b.len())).or_insert(i as u32))
+        .collect()
+}
+
+/// A data buffer that is written as several pieces.
+#[derive(Default)]
+struct SegmentedBuffer {
+    /// The pieces, in order
+    segments: Vec<Buffer>,
+    /// The sum of the lengths of `segments`
+    len: usize,
+}
+
+/// Returns the views of the view array `array_data` rewritten to point into new data
+/// buffers, and those buffers as zero-copy slices of the source data buffers. Overlapping
+/// and adjacent ranges of a source buffer are written once, so views that share bytes still
+/// share them.
+///
+/// A new data buffer holds at most `max_buffer_size` bytes, unless a single value is longer.
+/// If a range of overlapping views does not fit, it continues in the next buffer, which
+/// repeats the bytes that the views on both sides share.
+///
+/// Null rows get an empty view. Their views can point to bytes that no valid row uses, and
+/// readers validate the views of null rows too.
+fn compact_view_segments(
+    array_data: &ArrayData,
+    max_buffer_size: usize,
+) -> (Buffer, Vec<SegmentedBuffer>) {
+    /// The source range being merged, and its position in the last output buffer
+    struct Range {
+        buffer_index: u32,
+        start: usize,
+        end: usize,
+        output_offset: usize,
+    }
+
+    let data_buffers = &array_data.buffers()[1..];
+    let canonical = canonical_view_buffer_indices(data_buffers);
+    let views: &[u128] = &array_data.buffers()[0].typed_data::<u128>()
+        [array_data.offset()..array_data.offset() + array_data.len()];
+    let nulls = array_data.nulls();
+    // (buffer index, offset, length, row) of each view that points into a data buffer
+    let mut refs: Vec<(u32, u32, u32, usize)> = views
+        .iter()
+        .enumerate()
+        .filter(|&(row, &raw)| {
+            (raw as u32) > MAX_INLINE_VIEW_LEN && nulls.is_none_or(|n| n.is_valid(row))
+        })
+        .map(|(row, &raw)| {
+            let view = ByteView::from(raw);
+            (
+                canonical[view.buffer_index as usize],
+                view.offset,
+                view.length,
+                row,
+            )
+        })
+        .collect();
+    refs.sort_unstable();
+
+    let mut new_views = views.to_vec();
+    if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+        for (row, view) in new_views.iter_mut().enumerate() {
+            if nulls.is_null(row) {
+                *view = 0;
+            }
+        }
+    }
+
+    let mut output: Vec<SegmentedBuffer> = Vec::new();
+    let push_range = |output: &mut Vec<SegmentedBuffer>, range: Range| {
+        let len = range.end - range.start;
+        let buffer = output.last_mut().expect("a range has an output buffer");
+        buffer
+            .segments
+            .push(data_buffers[range.buffer_index as usize].slice_with_length(range.start, len));
+        buffer.len += len;
+    };
+    let mut current: Option<Range> = None;
+    for &(buffer_index, start, length, row) in &refs {
+        let start = start as usize;
+        let end = start + length as usize;
+        let range = match current.take() {
+            Some(range)
+                if range.buffer_index == buffer_index
+                    && start <= range.end
+                    && range.output_offset + range.end.max(end) - range.start
+                        <= max_buffer_size =>
+            {
+                Range {
+                    end: range.end.max(end),
+                    ..range
+                }
+            }
+            previous => {
+                if let Some(previous) = previous {
+                    push_range(&mut output, previous);
+                }
+                if output
+                    .last()
+                    .is_none_or(|b| b.len + (end - start) > max_buffer_size)
+                {
+                    output.push(SegmentedBuffer::default());
+                }
+                Range {
+                    buffer_index,
+                    start,
+                    end,
+                    output_offset: output.last().map_or(0, |b| b.len),
+                }
+            }
+        };
+        new_views[row] = ByteView {
+            buffer_index: (output.len() - 1) as u32,
+            offset: (range.output_offset + start - range.start) as u32,
+            ..ByteView::from(views[row])
+        }
+        .as_u128();
+        current = Some(range);
+    }
+    if let Some(range) = current {
+        push_range(&mut output, range);
+    }
+    (Buffer::from_vec(new_views), output)
 }
 
 #[cfg(test)]
@@ -4311,6 +4525,334 @@ mod tests {
 
     /// Ensure when serde full & sliced versions they are equal to original input.
     /// Also ensure serialized sliced version is significantly smaller than serialized full.
+    /// A view array with several data buffers, inline values, nulls, and views that
+    /// share bytes (from `take`), for the `compact_view_buffers` tests.
+    fn compact_view_test_batch() -> RecordBatch {
+        let long = StringViewArray::from_iter((0..2_000).map(|i| match i % 7 {
+            0 => None,
+            1 => Some(format!("short{i}")),
+            _ => Some(format!("value-{i:06}-").repeat(1 + i % 50)),
+        }));
+        // `take` copies views, not bytes, so repeated indices share bytes
+        let indices = UInt32Array::from_iter_values((0..2_000).map(|i| (i * 7 % 2_000) as u32));
+        let shared = arrow_select::take::take(&long, &indices, None).unwrap();
+        let binary: ArrayRef = Arc::new(BinaryViewArray::from_iter(
+            long.iter().map(|v| v.map(|v| v.as_bytes().to_vec())),
+        ));
+        let structs: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("inner", DataType::Utf8View, true)),
+            Arc::new(long.clone()) as ArrayRef,
+        )]));
+        RecordBatch::try_from_iter(vec![
+            ("long", Arc::new(long) as ArrayRef),
+            ("shared", shared),
+            ("binary", binary),
+            ("struct", structs),
+        ])
+        .unwrap()
+    }
+
+    fn compact_view_test_options() -> Vec<Option<crate::CompressionType>> {
+        vec![
+            None,
+            #[cfg(feature = "lz4")]
+            Some(crate::CompressionType::LZ4_FRAME),
+            #[cfg(feature = "zstd")]
+            Some(crate::CompressionType::ZSTD),
+        ]
+    }
+
+    fn read_stream(bytes: Vec<u8>) -> Vec<RecordBatch> {
+        StreamReader::try_new(Cursor::new(bytes), None)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn compact_view_buffers_roundtrip_slices() {
+        let batch = compact_view_test_batch();
+        let slices: Vec<_> = [(0, 2_000), (0, 100), (777, 333), (1_999, 1), (5, 0)]
+            .iter()
+            .map(|&(offset, len)| batch.slice(offset, len))
+            .collect();
+        for codec in compact_view_test_options() {
+            let plain = IpcWriteOptions::default()
+                .try_with_compression(codec)
+                .unwrap();
+            let compact = plain.clone().with_compact_view_buffers(true);
+
+            let plain_bytes = write_stream(&batch.schema(), &slices, plain);
+            let compact_bytes = write_stream(&batch.schema(), &slices, compact.clone());
+            assert_eq!(read_stream(compact_bytes.clone()), slices, "{codec:?}");
+            assert!(
+                compact_bytes.len() < plain_bytes.len(),
+                "{codec:?}: {} >= {}",
+                compact_bytes.len(),
+                plain_bytes.len()
+            );
+
+            // The sans-IO encoder writes the same bytes as the stream writer
+            assert_eq!(
+                encode_stream(&batch.schema(), &slices, compact.clone()),
+                compact_bytes,
+                "{codec:?}"
+            );
+
+            // File format
+            let mut file = Vec::new();
+            let mut writer =
+                FileWriter::try_new_with_options(&mut file, &batch.schema(), compact).unwrap();
+            for slice in &slices {
+                writer.write(slice).unwrap();
+            }
+            writer.finish().unwrap();
+            drop(writer);
+            let read: Vec<_> = FileReader::try_new(Cursor::new(file), None)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(read, slices, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn compact_view_buffers_one_data_buffer_per_array() {
+        let batch = compact_view_test_batch().slice(100, 50);
+        let options = IpcWriteOptions::default().with_compact_view_buffers(true);
+        let read = read_stream(write_stream(
+            &batch.schema(),
+            std::slice::from_ref(&batch),
+            options,
+        ));
+        let column = read[0].column(0).as_string_view();
+        assert_eq!(column.data_buffers().len(), 1);
+        // Only the bytes the 50 rows use are written
+        assert_eq!(
+            column.data_buffers()[0].len(),
+            batch.column(0).as_string_view().total_buffer_bytes_used()
+        );
+    }
+
+    // Same take/concat shape as DataFusion's shared_dictionary_views regression
+    // for apache/datafusion#23564: every input lists the same dictionary buffer.
+    fn shared_dictionary_views(dictionary_len: u32, inputs: usize, rows: u32) -> StringViewArray {
+        let values = StringArray::from_iter_values(
+            (0..dictionary_len).map(|i| format!("container-id-{i:0>50}")),
+        );
+        let dictionary = StringViewArray::from(&values);
+        assert_eq!(dictionary.data_buffers().len(), 1);
+        let indices = UInt32Array::from_iter_values((0..rows).map(|i| i % dictionary_len));
+        let selected = arrow_select::take::take(&dictionary, &indices, None).unwrap();
+        let arrays = vec![selected.as_ref(); inputs];
+        let merged = arrow_select::concat::concat(&arrays).unwrap();
+        merged.as_string_view().clone()
+    }
+
+    #[test]
+    fn compact_view_buffers_shared_dictionary() {
+        let merged = shared_dictionary_views(1000, 8, 1024);
+        assert_eq!(merged.data_buffers().len(), 8);
+        let dictionary_bytes = merged.data_buffers()[0].len();
+        let rows = merged.len();
+        let binary: ArrayRef = Arc::new(merged.clone().to_binary_view());
+        let values: ArrayRef = Arc::new(merged);
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", DataType::Utf8View, false)),
+                Arc::new(StringViewArray::from_iter_values(std::iter::repeat_n(
+                    "key", rows,
+                ))) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Utf8View, false)),
+                Arc::clone(&values),
+            ),
+        ]);
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            arrow_buffer::OffsetBuffer::from_lengths(std::iter::repeat_n(1, rows)),
+            entries,
+            None,
+            false,
+        );
+        for array in [values, binary, Arc::new(map) as ArrayRef] {
+            let batch = RecordBatch::try_from_iter([("v", array)]).unwrap();
+            for codec in compact_view_test_options() {
+                let options = IpcWriteOptions::default()
+                    .try_with_compression(codec)
+                    .unwrap()
+                    .with_compact_view_buffers(true);
+                let bytes = write_stream(&batch.schema(), std::slice::from_ref(&batch), options);
+                let read = read_stream(bytes);
+                assert_eq!(read, vec![batch.clone()], "{codec:?}");
+                let column = match read[0].column(0).data_type() {
+                    DataType::Map(_, _) => read[0].column(0).as_map().values(),
+                    _ => read[0].column(0),
+                };
+                let data = column.to_data();
+                assert_eq!(data.buffers().len(), 2); // views plus one data buffer
+                assert_eq!(
+                    data.buffers()[1].len(),
+                    dictionary_bytes,
+                    "write the dictionary once, not once per input batch: {codec:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_view_buffers_shared_dictionary_over_u32() {
+        // About 1 MiB of actual string storage, but more than 4 GiB when
+        // counting each of the 5000 references. Never serialize the raw form.
+        let merged = shared_dictionary_views(16_384, 5000, 1);
+        let data = merged.to_data();
+        assert!(
+            data.buffers()
+                .iter()
+                .skip(1)
+                .map(|b| b.len() as u64)
+                .sum::<u64>()
+                > u64::from(u32::MAX)
+        );
+        let options = IpcWriteOptions::default().with_compact_view_buffers(true);
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(merged) as ArrayRef)]).unwrap();
+        let bytes = write_stream(&batch.schema(), std::slice::from_ref(&batch), options);
+        // Views plus one 63-byte value and less than 1 KiB of IPC framing.
+        assert!(bytes.len() < batch.num_rows() * size_of::<u128>() + 1024);
+        let read = read_stream(bytes);
+        assert_eq!(read, vec![batch]);
+        assert_eq!(
+            read[0].column(0).as_string_view().data_buffers()[0].len(),
+            63
+        );
+    }
+
+    #[test]
+    fn compact_view_buffers_sparse_views_over_u32() {
+        // 5000 different ranges of one 1 MiB allocation: more than 4 GiB of distinct
+        // buffers, of which the 100 rows use 10 kB. Never serialize the raw form.
+        let source = Buffer::from_iter((0..1 << 20).map(|i| (i % 251) as u8));
+        let buffers: Vec<_> = (0..5000).map(|i| source.slice(i)).collect();
+        assert!(buffers.iter().map(|b| b.len() as u64).sum::<u64>() > u64::from(u32::MAX));
+        let views: Vec<u128> = (0..100_u32)
+            .map(|i| {
+                let (buffer_index, offset) = (i * 50, i * 1000);
+                let value = &buffers[buffer_index as usize][offset as usize..][..100];
+                arrow_data::ByteView::new(100, &value[..4])
+                    .with_buffer_index(buffer_index)
+                    .with_offset(offset)
+                    .as_u128()
+            })
+            .collect();
+        let array = BinaryViewArray::new(views.into(), buffers, None);
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(array) as ArrayRef)]).unwrap();
+        let options = IpcWriteOptions::default().with_compact_view_buffers(true);
+        let read = read_stream(write_stream(
+            &batch.schema(),
+            std::slice::from_ref(&batch),
+            options,
+        ));
+        assert_eq!(read, [batch]);
+        let data_buffers = read[0].column(0).as_binary_view().data_buffers();
+        assert_eq!(data_buffers.len(), 1);
+        assert_eq!(data_buffers[0].len(), 100 * 100);
+    }
+
+    /// Compacts `array` with a small buffer limit. Returns the validated result.
+    fn compact_views(array: &BinaryViewArray, max_buffer_size: usize) -> BinaryViewArray {
+        let (views, buffers) = compact_view_segments(&array.to_data(), max_buffer_size);
+        let buffers: Vec<_> = buffers
+            .into_iter()
+            .map(|b| {
+                let bytes: Vec<u8> = b.segments.iter().flat_map(|s| s.iter().copied()).collect();
+                assert_eq!(bytes.len(), b.len);
+                Buffer::from_vec(bytes)
+            })
+            .collect();
+        let views = arrow_buffer::ScalarBuffer::from(views);
+        BinaryViewArray::try_new(views, buffers, array.nulls().cloned()).unwrap()
+    }
+
+    fn data_buffer_lens(array: &BinaryViewArray) -> Vec<usize> {
+        array.data_buffers().iter().map(|b| b.len()).collect()
+    }
+
+    #[test]
+    fn compact_view_segments_splits_buffers() {
+        let source = Buffer::from_iter(0..200_u8);
+        let array = |ranges: &[(u32, u32)]| {
+            let views: Vec<u128> = ranges
+                .iter()
+                .map(|&(offset, len)| {
+                    arrow_data::ByteView::new(len, &source[offset as usize..][..4])
+                        .with_offset(offset)
+                        .as_u128()
+                })
+                .collect();
+            BinaryViewArray::new(views.into(), vec![source.clone()], None)
+        };
+        // The (offset, length) of each view, and the expected lengths of the data buffers
+        let check = |ranges: &[(u32, u32)], expected: &[usize]| {
+            let array = array(ranges);
+            let compacted = compact_views(&array, 50);
+            assert_eq!(compacted, array, "{ranges:?}");
+            assert_eq!(data_buffer_lens(&compacted), expected, "{ranges:?}");
+        };
+        // Ranges with gaps: two fit exactly in one buffer
+        check(&[(0, 20), (30, 30), (70, 20)], &[50, 20]);
+        // Adjacent ranges
+        check(&[(0, 20), (20, 20), (40, 20)], &[40, 20]);
+        // Overlapping ranges: the bytes 20..40 are in both buffers
+        check(&[(0, 40), (20, 40)], &[40, 40]);
+        // Out of order, and a repeated view
+        check(&[(100, 40), (0, 40), (100, 40)], &[40, 40]);
+        // A value longer than the limit gets its own buffer
+        check(&[(0, 20), (30, 80), (120, 20)], &[20, 80, 20]);
+        // No view points into a data buffer
+        check(&[], &[]);
+    }
+
+    #[test]
+    fn compact_view_buffers_null_rows_with_long_views() {
+        // `nullif` replaces only the null buffer, so the null rows keep their long views
+        let array =
+            StringViewArray::from_iter_values((0..20).map(|i| format!("a long string {i:04}")));
+        let is_null = BooleanArray::from_iter((0..20).map(|i| Some(i % 4 == 3)));
+        let array = arrow_select::nullif::nullif(&array, &is_null).unwrap();
+        assert!(array.as_string_view().views()[3] as u32 > MAX_INLINE_VIEW_LEN);
+
+        let batch = RecordBatch::try_from_iter([("v", array)]).unwrap();
+        // The last slice has only null rows
+        let slices = [batch.clone(), batch.slice(2, 7), batch.slice(3, 1)];
+        for codec in compact_view_test_options() {
+            let options = IpcWriteOptions::default()
+                .try_with_compression(codec)
+                .unwrap()
+                .with_compact_view_buffers(true);
+            let read = read_stream(write_stream(&batch.schema(), &slices, options));
+            assert_eq!(read, slices, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn compact_view_buffers_inline_and_null_only() {
+        let array = StringViewArray::from_iter([Some("a"), None, Some("bcd")]);
+        let batch = RecordBatch::try_from_iter(vec![("v", Arc::new(array) as ArrayRef)]).unwrap();
+        for codec in compact_view_test_options() {
+            let options = IpcWriteOptions::default()
+                .try_with_compression(codec)
+                .unwrap()
+                .with_compact_view_buffers(true);
+            let read = read_stream(write_stream(
+                &batch.schema(),
+                std::slice::from_ref(&batch),
+                options,
+            ));
+            assert_eq!(read, vec![batch.clone()], "{codec:?}");
+        }
+    }
+
     fn roundtrip_ensure_sliced_smaller(in_batch: RecordBatch, expected_size_factor: usize) {
         // test both full and sliced versions
         let in_sliced = in_batch.slice(999, 1);
