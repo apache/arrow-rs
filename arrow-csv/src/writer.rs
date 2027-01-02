@@ -243,6 +243,7 @@ impl<W: Write> Writer<W> {
         }
 
         let options = FormatOptions::default()
+            .with_display_error(false)
             .with_null(self.null_value.as_deref().unwrap_or(DEFAULT_NULL_VALUE))
             .with_date_format(self.date_format.as_deref())
             .with_datetime_format(self.datetime_format.as_deref())
@@ -1351,6 +1352,18 @@ sed do eiusmod tempor,-556132.25,1,,2019-04-18T02:45:55.555,23:46:03,foo
         assert_eq!(
             "\"text\",\"number\"\n\"hello\",\"1\"\n\"NULL\",\"2\"\n\"world\",\"NULL\"\n",
             write_quote_style_with_null(&batch, QuoteStyle::Always, "NULL")
+        );
+    }
+    #[test]
+    fn test_write_csv_run_end_encoded_error() {
+        let dates = Date32Array::from(vec![0, i32::MAX]);
+        let array = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2]), &dates).unwrap();
+        let batch = RecordBatch::try_from_iter([("d", Arc::new(array) as ArrayRef)]).unwrap();
+
+        let err = Writer::new(Vec::new()).write(&batch).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Csv error: Error processing row 2, col 1: Cast error: Failed to convert 2147483647 to temporal for Date32"
         );
     }
 }

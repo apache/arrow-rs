@@ -423,7 +423,8 @@ impl ValueFormatter<'_> {
     /// Writes this value to the provided [`Write`]
     ///
     /// Note: this ignores [`FormatOptions::with_display_error`] and
-    /// will return an error on formatting issue
+    /// will return an error on formatting issue, except for values nested in this
+    /// one, e.g. list elements, which follow that option
     pub fn write(&self, s: &mut dyn Write) -> Result<(), ArrowError> {
         self.try_write(s, false).map(|_| ())
     }
@@ -439,6 +440,17 @@ impl ValueFormatter<'_> {
         }
     }
 
+    /// Writes this value as part of a parent value, e.g. a list element
+    ///
+    /// An [`ArrowError`] is written to the output if this value's [`ArrayFormatter`] displays
+    /// errors, and otherwise returned so that the parent can report it.
+    fn write_child(&self, f: &mut dyn Write) -> FormatResult {
+        match self.formatter.format.write(self.idx, f) {
+            Err(FormatError::Arrow(e)) if self.formatter.safe => Ok(write!(f, "ERROR: {e}")?),
+            r => r,
+        }
+    }
+
     /// Fallibly converts this to a string
     pub fn try_to_string(&self) -> Result<String, ArrowError> {
         let mut s = String::new();
@@ -449,13 +461,7 @@ impl ValueFormatter<'_> {
 
 impl Display for ValueFormatter<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self.formatter.format.write(self.idx, f) {
-            Ok(()) => Ok(()),
-            Err(FormatError::Arrow(e)) if self.formatter.safe => {
-                write!(f, "ERROR: {e}")
-            }
-            Err(_) => Err(std::fmt::Error),
-        }
+        self.write_child(f).map_err(|_| std::fmt::Error)
     }
 }
 
@@ -1220,8 +1226,7 @@ impl<'a, K: RunEndIndexType> DisplayIndexState<'a> for &'a RunArray<K> {
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
         let value_idx = self.get_physical_index(idx);
-        write!(f, "{}", s.value(value_idx))?;
-        Ok(())
+        s.value(value_idx).write_child(f)
     }
 }
 
@@ -1232,10 +1237,11 @@ fn write_list(
 ) -> FormatResult {
     f.write_char('[')?;
     if let Some(idx) = range.next() {
-        write!(f, "{}", values.value(idx))?;
+        values.value(idx).write_child(f)?;
     }
     for idx in range {
-        write!(f, ", {}", values.value(idx))?;
+        f.write_str(", ")?;
+        values.value(idx).write_child(f)?;
     }
     f.write_char(']')?;
     Ok(())
@@ -1327,10 +1333,12 @@ impl<'a> DisplayIndexState<'a> for &'a StructArray {
         let mut iter = s.iter();
         f.write_char('{')?;
         if let Some((name, display)) = iter.next() {
-            write!(f, "{name}: {}", display.value(idx))?;
+            write!(f, "{name}: ")?;
+            display.value(idx).write_child(f)?;
         }
         for (name, display) in iter {
-            write!(f, ", {name}: {}", display.value(idx))?;
+            write!(f, ", {name}: ")?;
+            display.value(idx).write_child(f)?;
         }
         f.write_char('}')?;
         Ok(())
@@ -1356,12 +1364,16 @@ impl<'a> DisplayIndexState<'a> for &'a MapArray {
 
         f.write_char('{')?;
         if let Some(idx) = iter.next() {
-            write!(f, "{}: {}", s.0.value(idx), s.1.value(idx))?;
+            s.0.value(idx).write_child(f)?;
+            f.write_str(": ")?;
+            s.1.value(idx).write_child(f)?;
         }
 
         for idx in iter {
-            write!(f, ", {}", s.0.value(idx))?;
-            write!(f, ": {}", s.1.value(idx))?;
+            f.write_str(", ")?;
+            s.0.value(idx).write_child(f)?;
+            f.write_str(": ")?;
+            s.1.value(idx).write_child(f)?;
         }
 
         f.write_char('}')?;
@@ -1394,7 +1406,9 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
         };
         let (name, field) = s.0[id as usize].as_ref().unwrap();
 
-        write!(f, "{{{name}={}}}", field.value(idx))?;
+        write!(f, "{{{name}=")?;
+        field.value(idx).write_child(f)?;
+        f.write_char('}')?;
         Ok(())
     }
 }
@@ -1433,6 +1447,7 @@ mod tests {
     use super::*;
     use arrow_array::builder::StringRunBuilder;
     use rstest::rstest;
+    use std::sync::Arc;
     /// Test to verify options can be constant. See #4580
     const TEST_CONST_OPTIONS: FormatOptions<'static> = FormatOptions::new()
         .with_date_format(Some("foo"))
@@ -1533,6 +1548,25 @@ mod tests {
         let invalid_options = FormatOptions::new().with_datetime_format(Some("%"));
         let formatter = ArrayFormatter::try_new(&date64, &invalid_options).unwrap();
         assert!(formatter.value(0).try_to_string().is_err());
+    }
+
+    #[test]
+    fn test_nested_display_error() {
+        let dates: ArrayRef = Arc::new(Date32Array::from(vec![i32::MAX, 0]));
+        let field = Field::new("a", DataType::Date32, true);
+        let array = StructArray::from(vec![(Arc::new(field), dates)]);
+        let error = "Cast error: Failed to convert 2147483647 to temporal for Date32";
+
+        let options = FormatOptions::new().with_display_error(true);
+        assert_eq!(
+            format_array(&array, &options),
+            [format!("{{a: ERROR: {error}}}"), "{a: 1970-01-01}".into()]
+        );
+
+        let options = FormatOptions::new().with_display_error(false);
+        let formatter = ArrayFormatter::try_new(&array, &options).unwrap();
+        let err = formatter.value(0).try_to_string().unwrap_err();
+        assert_eq!(err.to_string(), error);
     }
 
     #[rstest]

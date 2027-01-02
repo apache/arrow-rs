@@ -26,7 +26,9 @@ pub(crate) fn value_to_string<O: OffsetSizeTrait>(
     options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError> {
     let mut builder = GenericStringBuilder::<O>::new();
-    let formatter = ArrayFormatter::try_new(array, &options.format_options)?;
+    // Report errors in nested values instead of writing them to the output
+    let format_options = options.format_options.clone().with_display_error(false);
+    let formatter = ArrayFormatter::try_new(array, &format_options)?;
     let nulls = array.nulls();
     for i in 0..array.len() {
         if nulls.is_none_or(|x| x.is_valid(i))
@@ -46,7 +48,9 @@ pub(crate) fn value_to_string_view(
     options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError> {
     let mut builder = StringViewBuilder::with_capacity(array.len());
-    let formatter = ArrayFormatter::try_new(array, &options.format_options)?;
+    // Report errors in nested values instead of writing them to the output
+    let format_options = options.format_options.clone().with_display_error(false);
+    let formatter = ArrayFormatter::try_new(array, &format_options)?;
     let nulls = array.nulls();
     // buffer to avoid reallocating on each value
     // TODO: replace with write to builder after https://github.com/apache/arrow-rs/issues/6373
