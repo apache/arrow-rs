@@ -46,45 +46,26 @@ pub struct ParquetField {
 }
 
 impl ParquetField {
-    /// Converts `self` into an arrow list, with its current type as the field type
+    /// Converts `self` into an Arrow list, with its current type as the element type.
     ///
-    /// This is used to convert repeated columns, into their arrow representation
-    fn into_list(self, name: &str, list_type_override: Option<&ArrowListType>) -> Self {
-        let item_field = Arc::new(Field::new(name, self.arrow_type.clone(), false));
-        let arrow_type = if let Some(list_type_override) = list_type_override {
-            list_type_override.apply_override(item_field)
-        } else {
-            DataType::List(item_field)
-        };
-
-        ParquetField {
-            rep_level: self.rep_level,
-            def_level: self.def_level,
-            nullable: false,
-            arrow_type,
-            field_type: ParquetFieldType::Group {
-                children: vec![self],
-            },
-        }
-    }
-
-    /// Converts `self` into an arrow list, with its current type as the field type
-    /// accept an optional `list_data_type` to specify the type of list to create
+    /// Handles both [unannotated repeated fields] and the repeated field of a [2-level `LIST`].
     ///
-    /// This is used to convert [deprecated repeated columns] (not in a list), into their arrow representation
-    ///
-    /// [deprecated repeated columns]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L649-L650
+    /// [unannotated repeated fields]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L640-L657
+    /// [2-level `LIST`]: https://github.com/apache/parquet-format/blob/9fd57b59e0ce1a82a69237dcf8977d3e72a2965d/LogicalTypes.md?plain=1#L739-L806
     fn into_list_with_arrow_list_hint(
         self,
         parquet_field_type: &Type,
         list_data_type_hint: Option<DataType>,
         list_data_type_override: Option<&ArrowListType>,
+        add_field_id: bool,
     ) -> Result<Self, ParquetError> {
         let arrow_field = match &list_data_type_hint {
             Some(
                 DataType::List(field_hint)
                 | DataType::LargeList(field_hint)
-                | DataType::FixedSizeList(field_hint, _),
+                | DataType::FixedSizeList(field_hint, _)
+                | DataType::ListView(field_hint)
+                | DataType::LargeListView(field_hint),
             ) => Some(field_hint.as_ref()),
             Some(_) => {
                 return Err(general_err!(
@@ -94,14 +75,7 @@ impl ParquetField {
             None => None,
         };
 
-        let arrow_field = convert_field(
-            parquet_field_type,
-            &self,
-            arrow_field,
-            // Only add the field id to the list and not to the element
-            false,
-        )?
-        .with_nullable(false);
+        let arrow_field = convert_field(parquet_field_type, &self, arrow_field, add_field_id)?;
 
         let arrow_type = if let Some(list_type_override) = list_data_type_override {
             list_type_override.apply_override(Arc::new(arrow_field))
@@ -112,6 +86,8 @@ impl ParquetField {
                 Some(DataType::FixedSizeList(_, len)) => {
                     DataType::FixedSizeList(Arc::new(arrow_field), len)
                 }
+                Some(DataType::ListView(_)) => DataType::ListView(Arc::new(arrow_field)),
+                Some(DataType::LargeListView(_)) => DataType::LargeListView(Arc::new(arrow_field)),
                 _ => DataType::List(Arc::new(arrow_field)),
             }
         };
@@ -169,16 +145,9 @@ struct VisitorContext<'a> {
     /// An optional [`DataType`] sourced from the embedded arrow schema
     data_type: Option<DataType>,
 
-    /// Whether to treat repeated types as list from arrow types
-    /// when true, if data_type provided it should be DataType::List() (or other list type)
-    /// and the list field data type would be treated as the hint for the parquet type
-    ///
-    /// when false, if data_type provided it will be treated as the hint without unwrapping
-    ///
-    /// This is for supporting [deprecated parquet list representation][1]
-    ///
-    /// [1]: https://github.com/apache/parquet-format/blob/38818fa0e7efd54b535001a4448030a40619c2a3/LogicalTypes.md?plain=1#L718-L806
-    treat_repeated_as_list_arrow_hint: bool,
+    /// True when a repeated field is the element of a 2-level `LIST`, so its
+    /// field id belongs to the element rather than the outer list.
+    repeated_is_list_element: bool,
 
     arrow_schema_options: &'a ArrowSchemaOptions,
 }
@@ -225,11 +194,13 @@ impl Visitor {
         let (def_level, rep_level, nullable) = context.levels(repetition);
 
         let primitive_arrow_data_type = match repetition {
-            Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => {
+            Repetition::REPEATED => {
                 let arrow_field = match &context.data_type {
                     Some(DataType::List(f)) => Some(f.as_ref()),
                     Some(DataType::LargeList(f)) => Some(f.as_ref()),
                     Some(DataType::FixedSizeList(f, _)) => Some(f.as_ref()),
+                    Some(DataType::ListView(f)) => Some(f.as_ref()),
+                    Some(DataType::LargeListView(f)) => Some(f.as_ref()),
                     Some(d) => {
                         return Err(arrow_err!(
                             "incompatible arrow schema, expected list got {} for repeated primitive field",
@@ -263,15 +234,12 @@ impl Visitor {
 
         let list_type_override = &context.arrow_schema_options.list_override;
         Ok(Some(match repetition {
-            Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => primitive_field
-                .into_list_with_arrow_list_hint(
-                    primitive_type,
-                    context.data_type,
-                    list_type_override.as_ref(),
-                )?,
-            Repetition::REPEATED => {
-                primitive_field.into_list(primitive_type.name(), list_type_override.as_ref())
-            }
+            Repetition::REPEATED => primitive_field.into_list_with_arrow_list_hint(
+                primitive_type,
+                context.data_type,
+                list_type_override.as_ref(),
+                context.repeated_is_list_element,
+            )?,
             _ => primitive_field,
         }))
     }
@@ -289,11 +257,13 @@ impl Visitor {
 
         // Extract any arrow fields from the hints
         let arrow_struct = match repetition {
-            Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => {
+            Repetition::REPEATED => {
                 let arrow_field = match &context.data_type {
                     Some(DataType::List(f)) => Some(f.as_ref()),
                     Some(DataType::LargeList(f)) => Some(f.as_ref()),
                     Some(DataType::FixedSizeList(f, _)) => Some(f.as_ref()),
+                    Some(DataType::ListView(f)) => Some(f.as_ref()),
+                    Some(DataType::LargeListView(f)) => Some(f.as_ref()),
                     Some(d) => {
                         return Err(arrow_err!(
                             "incompatible arrow schema, expected list got {} for repeated struct field",
@@ -353,15 +323,7 @@ impl Visitor {
                 rep_level,
                 def_level,
                 data_type,
-
-                // Always true: each child is independently responsible for its own
-                // repeated-to-list conversion. The parent's flag may be false when
-                // this struct's own repetition is consumed by an outer visit_list
-                // backward-compat path, but that only applies to the struct itself,
-                // not its children. A repeated child's arrow hint will be List<...>
-                // and needs to be unwrapped accordingly.
-                treat_repeated_as_list_arrow_hint: true,
-
+                repeated_is_list_element: false,
                 arrow_schema_options: context.arrow_schema_options,
             };
 
@@ -388,15 +350,12 @@ impl Visitor {
         let list_type_override = &context.arrow_schema_options.list_override;
 
         Ok(Some(match repetition {
-            Repetition::REPEATED if context.treat_repeated_as_list_arrow_hint => struct_field
-                .into_list_with_arrow_list_hint(
-                    struct_type,
-                    context.data_type,
-                    list_type_override.as_ref(),
-                )?,
-            Repetition::REPEATED => {
-                struct_field.into_list(struct_type.name(), list_type_override.as_ref())
-            }
+            Repetition::REPEATED => struct_field.into_list_with_arrow_list_hint(
+                struct_type,
+                context.data_type,
+                list_type_override.as_ref(),
+                context.repeated_is_list_element,
+            )?,
             _ => struct_field,
         }))
     }
@@ -490,9 +449,7 @@ impl Visitor {
                 rep_level,
                 def_level,
                 data_type: arrow_key.map(|x| x.data_type().clone()),
-                // Key is not repeated
-                treat_repeated_as_list_arrow_hint: false,
-
+                repeated_is_list_element: false,
                 arrow_schema_options: context.arrow_schema_options,
             };
 
@@ -504,9 +461,7 @@ impl Visitor {
                 rep_level,
                 def_level,
                 data_type: arrow_value.map(|x| x.data_type().clone()),
-                // Value type can be repeated
-                treat_repeated_as_list_arrow_hint: true,
-
+                repeated_is_list_element: false,
                 arrow_schema_options: context.arrow_schema_options,
             };
 
@@ -604,8 +559,8 @@ impl Visitor {
             let context = VisitorContext {
                 rep_level: context.rep_level,
                 def_level,
-                data_type: arrow_field.map(|f| f.data_type().clone()),
-                treat_repeated_as_list_arrow_hint: false,
+                data_type: context.data_type.clone(),
+                repeated_is_list_element: true,
                 arrow_schema_options: context.arrow_schema_options,
             };
 
@@ -637,8 +592,8 @@ impl Visitor {
             let context = VisitorContext {
                 rep_level: context.rep_level,
                 def_level,
-                data_type: arrow_field.map(|f| f.data_type().clone()),
-                treat_repeated_as_list_arrow_hint: false,
+                data_type: context.data_type.clone(),
+                repeated_is_list_element: true,
                 arrow_schema_options: context.arrow_schema_options,
             };
 
@@ -653,6 +608,20 @@ impl Visitor {
 
         // Regular list handling logic
         let item_type = &items[0];
+        // A repeated group that is itself a 2-level list is the element, so it names the element field:
+        //
+        // optional group my_list (LIST) {
+        //   repeated group array (LIST) {
+        //     repeated int32 array;
+        //   }
+        // }
+        let is_nested_two_level =
+            repeated_field.is_list() && repeated_field.has_single_repeated_child();
+        let element_type = if is_nested_two_level {
+            repeated_field
+        } else {
+            item_type
+        };
         let rep_level = context.rep_level + 1;
         let def_level = def_level + 1;
 
@@ -660,13 +629,13 @@ impl Visitor {
             def_level,
             rep_level,
             data_type: arrow_field.map(|f| f.data_type().clone()),
-            treat_repeated_as_list_arrow_hint: true,
+            repeated_is_list_element: is_nested_two_level,
             arrow_schema_options: context.arrow_schema_options,
         };
 
         match self.dispatch(item_type, new_context) {
             Ok(Some(item)) => {
-                let item_field = Arc::new(convert_field(item_type, &item, arrow_field, true)?);
+                let item_field = Arc::new(convert_field(element_type, &item, arrow_field, true)?);
 
                 // Use arrow type as hint for index size
                 let arrow_type = match context.data_type {
@@ -831,7 +800,7 @@ pub fn convert_schema(
         data_type: parquet_to_arrow_schema_options
             .fields_hint
             .map(|fields| DataType::Struct(fields.clone())),
-        treat_repeated_as_list_arrow_hint: true,
+        repeated_is_list_element: false,
         arrow_schema_options: &parquet_to_arrow_schema_options.arrow_schema_options,
     };
 
@@ -849,8 +818,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
         rep_level: 0,
         def_level: 0,
         data_type: None,
-        // We might be inside list
-        treat_repeated_as_list_arrow_hint: false,
+        repeated_is_list_element: false,
         arrow_schema_options: &ArrowSchemaOptions::default(),
     };
 
@@ -1084,6 +1052,129 @@ mod tests {
                 Field::new(
                     "my_list",
                     DataType::List(Arc::new(Field::new("str", DataType::Utf8, true))),
+                    true,
+                ),
+            ]),
+        )
+    }
+
+    #[test]
+    fn list_elements_keep_field_id() -> crate::errors::Result<()> {
+        test_expected_type(
+            "
+            message schema {
+                optional group three_level (LIST) = 1 {
+                    repeated group list {
+                        optional int32 element = 2;
+                    }
+                }
+                optional group two_level_primitive (LIST) = 3 {
+                    repeated int32 array = 4;
+                }
+                optional group two_level_group (LIST) = 5 {
+                    repeated group array = 6 {
+                        optional int32 a = 7;
+                        repeated int32 b = 8;
+                    }
+                }
+                optional group nested_two_level (LIST) = 9 {
+                    repeated group outer (LIST) = 10 {
+                        repeated int32 inner = 11;
+                    }
+                }
+                optional group three_level_repeated (LIST) = 12 {
+                    repeated group list {
+                        repeated int32 element = 13;
+                    }
+                }
+            }
+        ",
+            Fields::from(vec![
+                Field::new_list(
+                    "three_level",
+                    Field::new("element", DataType::Int32, true).with_field_id(2),
+                    true,
+                )
+                .with_field_id(1),
+                Field::new_list(
+                    "two_level_primitive",
+                    Field::new("array", DataType::Int32, false).with_field_id(4),
+                    true,
+                )
+                .with_field_id(3),
+                Field::new_list(
+                    "two_level_group",
+                    Field::new_struct(
+                        "array",
+                        vec![
+                            Field::new("a", DataType::Int32, true).with_field_id(7),
+                            Field::new_list("b", Field::new("b", DataType::Int32, false), false)
+                                .with_field_id(8),
+                        ],
+                        false,
+                    )
+                    .with_field_id(6),
+                    true,
+                )
+                .with_field_id(5),
+                Field::new_list(
+                    "nested_two_level",
+                    Field::new_list(
+                        "outer",
+                        Field::new("inner", DataType::Int32, false).with_field_id(11),
+                        false,
+                    )
+                    .with_field_id(10),
+                    true,
+                )
+                .with_field_id(9),
+                Field::new_list(
+                    "three_level_repeated",
+                    Field::new_list(
+                        "element",
+                        Field::new("element", DataType::Int32, false),
+                        false,
+                    )
+                    .with_field_id(13),
+                    true,
+                )
+                .with_field_id(12),
+            ]),
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "arrow_canonical_extension_types")]
+    fn list_elements_keep_extension_type() -> crate::errors::Result<()> {
+        use arrow_schema::extension::Uuid;
+
+        let uuid = |name, nullable| {
+            Field::new(name, DataType::FixedSizeBinary(16), nullable).with_extension_type(Uuid)
+        };
+        test_expected_type(
+            "
+            message schema {
+                optional group three_level (LIST) {
+                    repeated group list {
+                        optional fixed_len_byte_array(16) element (UUID) = 1;
+                    }
+                }
+                optional group two_level (LIST) {
+                    repeated fixed_len_byte_array(16) array (UUID) = 2;
+                }
+                optional group nested_two_level (LIST) {
+                    repeated group outer (LIST) {
+                        repeated fixed_len_byte_array(16) inner (UUID) = 3;
+                    }
+                }
+            }
+        ",
+            Fields::from(vec![
+                Field::new_list("three_level", uuid("element", true).with_field_id(1), true),
+                Field::new_list("two_level", uuid("array", false).with_field_id(2), true),
+                Field::new_list(
+                    "nested_two_level",
+                    Field::new_list("outer", uuid("inner", false).with_field_id(3), false),
                     true,
                 ),
             ]),
