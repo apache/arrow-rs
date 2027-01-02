@@ -36,5 +36,9 @@ rand = { version = "0.10", default-features = false, features = ["std", "std_rng
 name = "dict_cmp"
 harness = false
 
+[[bench]]
+name = "union_cmp"
+harness = false
+
 [lints]
 workspace = true
