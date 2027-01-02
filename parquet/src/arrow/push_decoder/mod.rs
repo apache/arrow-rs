@@ -1007,7 +1007,9 @@ impl ParquetDecoderState {
 mod test {
     use super::*;
     use crate::DecodeResult;
-    use crate::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
+    use crate::arrow::arrow_reader::{
+        ArrowPredicate, ArrowPredicateFn, RowFilter, RowSelection, RowSelector,
+    };
     use crate::arrow::push_decoder::reader_builder::column_chunk_range;
     use crate::arrow::push_decoder::{
         ParquetPushDecoder, ParquetPushDecoderBuilder, RowGroupSelection,
@@ -1022,6 +1024,7 @@ mod test {
     use arrow_array::types::Int64Type;
     use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringViewArray};
     use arrow_buffer::BooleanBuffer;
+    use arrow_schema::ArrowError;
     use arrow_select::concat::concat_batches;
     use bytes::Bytes;
     use std::fmt::Debug;
@@ -1437,6 +1440,51 @@ mod test {
         assert_eq!(batch2, expected2);
 
         expect_finished(decoder.try_decode());
+    }
+
+    #[test]
+    fn test_decoder_reuses_predicate_projection_across_row_groups() {
+        struct CountingPredicate {
+            projection: ProjectionMask,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl ArrowPredicate for CountingPredicate {
+            fn projection(&self) -> &ProjectionMask {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                &self.projection
+            }
+
+            fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError> {
+                let b = batch.column(0).as_primitive::<Int64Type>();
+                gt(b, &Int64Array::new_scalar(499))
+            }
+        }
+
+        for cache_size in [1024 * 1024, 0] {
+            let metadata = test_file_parquet_metadata();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let predicate = CountingPredicate {
+                projection: ProjectionMask::columns(metadata.file_metadata().schema_descr(), ["b"]),
+                calls: Arc::clone(&calls),
+            };
+            let mut decoder = ParquetPushDecoderBuilder::try_new_decoder(metadata)
+                .unwrap()
+                .with_max_predicate_cache_size(cache_size)
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
+                .build()
+                .unwrap();
+            let calls_after_build = calls.load(Ordering::Relaxed);
+
+            // b = 400..800, so b > 499 keeps half of the first row group and all of the second.
+            prefetch_test_file(&mut decoder);
+            let first = expect_data(decoder.try_decode());
+            let second = expect_data(decoder.try_decode());
+            assert_eq!(first, TEST_BATCH.slice(100, 100));
+            assert_eq!(second, TEST_BATCH.slice(200, 200));
+            expect_finished(decoder.try_decode());
+            assert_eq!(calls.load(Ordering::Relaxed), calls_after_build);
+        }
     }
 
     /// Decode with a filter that requires multiple requests, but only provide part

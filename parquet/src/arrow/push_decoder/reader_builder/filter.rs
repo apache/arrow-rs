@@ -108,16 +108,6 @@ impl FilterInfo {
         self.next_predicate.get() - 1
     }
 
-    /// Return the current predicate to evaluate
-    pub(super) fn current(&self) -> &dyn ArrowPredicate {
-        self.filter
-            .predicates
-            .get(self.next_predicate.get() - 1)
-            // advance ensures next_predicate is always in bounds
-            .unwrap()
-            .as_ref()
-    }
-
     /// Returns `true` if the current predicate is the last one in the chain
     /// (i.e. the next call to [`Self::advance`] will return
     /// [`AdvanceResult::Done`]).
