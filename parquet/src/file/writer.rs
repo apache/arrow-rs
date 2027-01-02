@@ -178,6 +178,17 @@ impl<W: Write + Send> SerializedFileWriter<W> {
 
         let schema_descriptor = SchemaDescriptor::new(schema.clone());
 
+        #[cfg(not(feature = "crc"))]
+        if schema_descriptor
+            .columns()
+            .iter()
+            .any(|col| properties.write_page_crc(col.path()))
+        {
+            return Err(general_err!(
+                "Cannot write page CRC: `crc` feature is not enabled"
+            ));
+        }
+
         #[cfg(feature = "encryption")]
         let file_encryptor = Self::get_file_encryptor(&properties, &schema_descriptor)?;
 

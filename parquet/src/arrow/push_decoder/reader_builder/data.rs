@@ -69,6 +69,7 @@ impl DataRequest {
         parquet_metadata: &'a ParquetMetaData,
         projection: &ProjectionMask,
         buffers: &mut PushBuffers,
+        require_page_crc: bool,
     ) -> Result<InMemoryRowGroup<'a>, ParquetError> {
         let chunks = self.get_chunks(buffers)?;
 
@@ -96,6 +97,7 @@ impl DataRequest {
             page_index,
             row_group_idx,
             metadata: parquet_metadata,
+            require_page_crc,
         };
 
         in_memory_row_group.fill_column_chunks(projection, page_start_offsets, chunks);
@@ -209,6 +211,10 @@ impl<'a> DataRequestBuilder<'a> {
             page_index,
             row_group_idx,
             metadata: parquet_metadata,
+            // Only used to compute `fetch_ranges()` below; actual page decoding
+            // uses the `InMemoryRowGroup` built in `RowGroupReaderBuilder` with
+            // the configured `require_page_crc`.
+            require_page_crc: false,
         };
 
         let FetchRanges {

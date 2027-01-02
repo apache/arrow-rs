@@ -193,6 +193,9 @@ pub(crate) struct RowGroupReaderBuilder {
     /// What each decoding stage fetches. Kept here because the filter is
     /// moved out of the builder while a row group is decoded.
     stages: Arc<StageSchedule>,
+
+    /// Whether every decoded page must carry a valid `PageHeader.crc` checksum.
+    require_page_crc: bool,
 }
 
 /// The parts of a [`RowGroupReaderBuilder`] needed to rebuild it, recovered by
@@ -212,6 +215,8 @@ pub(crate) struct RowGroupReaderBuilderParts {
     /// Bytes already pushed into the decoder, carried across a rebuild so they
     /// are not re-requested.
     pub buffers: PushBuffers,
+    /// Whether every decoded page must carry a valid `PageHeader.crc` checksum.
+    pub require_page_crc: bool,
 }
 
 impl RowGroupReaderBuilder {
@@ -227,6 +232,7 @@ impl RowGroupReaderBuilder {
         max_predicate_cache_size: usize,
         buffers: PushBuffers,
         row_selection_policy: RowSelectionPolicy,
+        require_page_crc: bool,
     ) -> Self {
         let (predicate_projections, cache_projection) = match &filter {
             Some(filter) => (
@@ -258,6 +264,7 @@ impl RowGroupReaderBuilder {
             state: Some(RowGroupDecoderState::Finished),
             buffers,
             stages: Arc::new(stages),
+            require_page_crc,
         }
     }
 
@@ -280,6 +287,7 @@ impl RowGroupReaderBuilder {
             buffers,
             // Recomputed from `filter` when the builder is rebuilt.
             stages: _,
+            require_page_crc,
         } = self;
         RowGroupReaderBuilderParts {
             batch_size,
@@ -290,6 +298,7 @@ impl RowGroupReaderBuilder {
             metrics,
             row_selection_policy,
             buffers,
+            require_page_crc,
         }
     }
 
@@ -554,6 +563,7 @@ impl RowGroupReaderBuilder {
                     &self.metadata,
                     predicate.projection(),
                     &mut self.buffers,
+                    self.require_page_crc,
                 )?;
 
                 let cache_options = filter_info.cache_builder().producer();
@@ -731,6 +741,7 @@ impl RowGroupReaderBuilder {
                     &self.metadata,
                     &self.projection,
                     &mut self.buffers,
+                    self.require_page_crc,
                 )?;
 
                 let plan = plan_builder.build();

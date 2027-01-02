@@ -24,6 +24,7 @@ pub(crate) struct InMemoryRowGroup<'a> {
     pub(crate) row_count: usize,
     pub(crate) row_group_idx: usize,
     pub(crate) metadata: &'a ParquetMetaData,
+    pub(crate) require_page_crc: bool,
 }
 
 /// What ranges to fetch for the columns in this row group
@@ -305,7 +306,8 @@ impl RowGroups for InMemoryRowGroup<'_> {
                     column_chunk_metadata,
                     self.row_count,
                     page_locations,
-                )?;
+                )?
+                .with_require_page_crc(self.require_page_crc);
                 let page_reader = page_reader.add_crypto_context(
                     self.row_group_idx,
                     i,
