@@ -1221,18 +1221,19 @@ struct Resolver<'a> {
     map: HashMap<(&'a str, &'a str), AvroDataType>,
 }
 
+fn type_key<'a>(name: &'a str, namespace: Option<&'a str>) -> (&'a str, &'a str) {
+    name.rsplit_once('.')
+        .unwrap_or_else(|| (namespace.unwrap_or(""), name))
+}
+
 impl<'a> Resolver<'a> {
     fn register(&mut self, name: &'a str, namespace: Option<&'a str>, schema: AvroDataType) {
-        let (namespace, name) = name
-            .rsplit_once('.')
-            .unwrap_or_else(|| (namespace.unwrap_or(""), name));
+        let (namespace, name) = type_key(name, namespace);
         self.map.insert((namespace, name), schema);
     }
 
     fn resolve(&self, name: &str, namespace: Option<&'a str>) -> Result<AvroDataType, ArrowError> {
-        let (namespace, name) = name
-            .rsplit_once('.')
-            .unwrap_or_else(|| (namespace.unwrap_or(""), name));
+        let (namespace, name) = type_key(name, namespace);
         self.map
             .get(&(namespace, name))
             .ok_or_else(|| ArrowError::ParseError(format!("Failed to resolve {namespace}.{name}")))
@@ -1398,6 +1399,7 @@ fn union_first_duplicate<'a>(
 ///
 /// See <https://avro.apache.org/docs/1.11.1/specification/#names>
 struct Maker<'a> {
+    writer_types: HashMap<(&'a str, &'a str), &'a Schema<'a>>,
     resolver: Resolver<'a>,
     use_utf8view: bool,
     strict_mode: bool,
@@ -1408,6 +1410,7 @@ impl<'a> Maker<'a> {
     fn new(use_utf8view: bool, strict_mode: bool, tz: Tz) -> Self {
         Self {
             resolver: Default::default(),
+            writer_types: Default::default(),
             use_utf8view,
             strict_mode,
             tz,
@@ -1424,14 +1427,47 @@ impl<'a> Maker<'a> {
         }
     }
 
+    // Reader fields can be reordered or omit the field declaring a writer type.
+    // Keep the original schemas separate from the resolved Arrow layouts.
+    fn index_writer_types(&mut self, schema: &'a Schema<'a>, ns: Option<&'a str>) {
+        let (name, namespace) = match schema {
+            Schema::Complex(ComplexType::Record(record)) => {
+                let namespace = named_type_namespace(record.name, record.namespace, ns);
+                for field in &record.fields {
+                    self.index_writer_types(&field.r#type, namespace);
+                }
+                (record.name, namespace)
+            }
+            Schema::Complex(ComplexType::Enum(e)) => {
+                (e.name, named_type_namespace(e.name, e.namespace, ns))
+            }
+            Schema::Complex(ComplexType::Fixed(f)) => {
+                (f.name, named_type_namespace(f.name, f.namespace, ns))
+            }
+            Schema::Complex(ComplexType::Array(a)) => return self.index_writer_types(&a.items, ns),
+            Schema::Complex(ComplexType::Map(m)) => return self.index_writer_types(&m.values, ns),
+            Schema::Union(branches) => {
+                for branch in branches {
+                    self.index_writer_types(branch, ns);
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.writer_types.insert(type_key(name, namespace), schema);
+    }
+
     fn make_data_type<'s>(
         &mut self,
-        writer_schema: &'s Schema<'a>,
+        writer_schema: &'a Schema<'a>,
         reader_schema: Option<&'s Schema<'a>>,
         namespace: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
         match reader_schema {
-            Some(reader_schema) => self.resolve_type(writer_schema, reader_schema, namespace),
+            Some(reader_schema) => {
+                self.index_writer_types(writer_schema, namespace);
+                self.resolve_type(writer_schema, reader_schema, namespace)
+            }
             None => self.parse_type(writer_schema, namespace),
         }
     }
@@ -1954,8 +1990,21 @@ impl<'a> Maker<'a> {
                 Schema::Complex(ComplexType::Enum(writer_enum)),
                 Schema::Complex(ComplexType::Enum(reader_enum)),
             ) => self.resolve_enums(writer_enum, reader_enum, reader_schema, namespace),
-            (Schema::TypeName(TypeName::Ref(_)), _) => self.parse_type(reader_schema, namespace),
             (_, Schema::TypeName(TypeName::Ref(_))) => self.parse_type(reader_schema, namespace),
+            (
+                Schema::TypeName(TypeName::Ref(name))
+                | Schema::Type(Type {
+                    r#type: TypeName::Ref(name),
+                    ..
+                }),
+                _,
+            ) => {
+                let key = type_key(name, namespace);
+                let writer = self.writer_types.get(&key).copied().ok_or_else(|| {
+                    ArrowError::ParseError(format!("Failed to resolve {}.{}", key.0, key.1))
+                })?;
+                self.resolve_type(writer, reader_schema, namespace)
+            }
             _ => Err(ArrowError::NotYetImplemented(
                 "Other resolutions not yet implemented".to_string(),
             )),
@@ -2045,9 +2094,9 @@ impl<'a> Maker<'a> {
         Ok(AvroDataType {
             nullability: None,
             metadata: reader_array.attributes.field_metadata(),
-            codec: Codec::List(Arc::new(self.make_data_type(
+            codec: Codec::List(Arc::new(self.resolve_type(
                 writer_array.items.as_ref(),
-                Some(reader_array.items.as_ref()),
+                reader_array.items.as_ref(),
                 namespace,
             )?)),
             resolution: None,
@@ -2063,9 +2112,9 @@ impl<'a> Maker<'a> {
         Ok(AvroDataType {
             nullability: None,
             metadata: reader_map.attributes.field_metadata(),
-            codec: Codec::Map(Arc::new(self.make_data_type(
+            codec: Codec::Map(Arc::new(self.resolve_type(
                 &writer_map.values,
-                Some(&reader_map.values),
+                &reader_map.values,
                 namespace,
             )?)),
             resolution: None,
@@ -2275,19 +2324,19 @@ impl<'a> Maker<'a> {
         reader_record: &Record<'a>,
         namespace: Option<&'a str>,
     ) -> Result<AvroDataType, ArrowError> {
-        ensure_names_match(
-            "Record",
-            writer_record.name,
-            writer_record.namespace,
-            &writer_record.aliases,
-            reader_record.name,
-            reader_record.namespace,
-            &reader_record.aliases,
-        )?;
         let writer_ns =
             named_type_namespace(writer_record.name, writer_record.namespace, namespace);
         let reader_ns =
             named_type_namespace(reader_record.name, reader_record.namespace, namespace);
+        ensure_names_match(
+            "Record",
+            writer_record.name,
+            writer_ns,
+            &writer_record.aliases,
+            reader_record.name,
+            reader_ns,
+            &reader_record.aliases,
+        )?;
         let mut reader_md = reader_record.attributes.field_metadata();
         reader_md.insert(
             AVRO_NAME_METADATA_KEY.to_string(),
@@ -2324,7 +2373,7 @@ impl<'a> Maker<'a> {
             if let Some(wi) = match_idx {
                 if writer_to_reader[wi].is_none() {
                     let w_schema = &writer_record.fields[wi].r#type;
-                    let dt = self.make_data_type(w_schema, Some(&r_field.r#type), reader_ns)?;
+                    let dt = self.resolve_type(w_schema, &r_field.r#type, reader_ns)?;
                     writer_to_reader[wi] = Some(reader_idx);
                     reader_fields.push(AvroField {
                         name: r_field.name.to_owned(),

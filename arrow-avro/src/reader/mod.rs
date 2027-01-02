@@ -9887,6 +9887,95 @@ mod test {
         );
     }
 
+    #[test]
+    fn resolve_writer_reference_against_inline_reader_record() {
+        let schema = ApacheSchema::parse_str(
+            r#"{"type":"record","name":"Root","namespace":"example","fields":[
+                {"name":"first","type":{"type":"record","name":"Item","fields":[
+                    {"name":"x","type":"int"},{"name":"y","type":"int"}]}},
+                {"name":"second","type":"Item"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ApacheWriter::new(&schema, &mut bytes).unwrap();
+            let item = |x, y| {
+                AvroValue::Record(vec![
+                    ("x".into(), AvroValue::Int(x)),
+                    ("y".into(), AvroValue::Int(y)),
+                ])
+            };
+            for i in [1, 2] {
+                writer
+                    .append_value_ref(&AvroValue::Record(vec![
+                        ("first".into(), item(0, 0)),
+                        ("second".into(), item(i, 10 * i)),
+                    ]))
+                    .unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        // Omitting first moves the reader's definition of Item to second.
+        let reader = r#"{"type":"record","name":"Root","namespace":"example","fields":[
+            {"name":"second","type":{"type":"record","name":"Item","fields":[
+                {"name":"y","type":"int"},{"name":"x","type":"int"}]}}
+        ]}"#;
+        let mut batches = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader.to_owned()))
+            .build(Cursor::new(bytes))
+            .unwrap();
+        let batch = batches.next().unwrap().unwrap();
+        let second = batch.column(0).as_struct();
+        assert_eq!(
+            second
+                .column_by_name("x")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[1, 2]
+        );
+        assert_eq!(
+            second
+                .column_by_name("y")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[10, 20]
+        );
+        assert!(batches.next().is_none());
+    }
+
+    #[test]
+    fn resolve_object_form_writer_reference() {
+        let writer = r#"{"type":"record","name":"Root","namespace":"example","fields":[
+            {"name":"first","type":{"type":"record","name":"Item","fields":[
+                {"name":"x","type":"int"},{"name":"y","type":"int"}]}},
+            {"name":"second","type":{"type":"Item"}}
+        ]}"#;
+        let reader = r#"{"type":"record","name":"Root","namespace":"example","fields":[
+            {"name":"second","type":{"type":"record","name":"Item","fields":[
+                {"name":"y","type":"int"}]}}
+        ]}"#;
+        let mut store = SchemaStore::new();
+        let fp = store.register(AvroSchema::new(writer.to_owned())).unwrap();
+        let mut decoder = make_decoder(&store, fp, &AvroSchema::new(reader.to_owned()));
+        let mut message = make_prefix(fp);
+        // first = (0, 0), second = (1, 10)
+        for value in [0, 0, 1, 10] {
+            message.extend(encode_zigzag(value));
+        }
+        assert_eq!(decoder.decode(&message).unwrap(), message.len());
+        let batch = decoder.flush().unwrap().unwrap();
+        let second = batch.column(0).as_struct();
+        let y = second
+            .column_by_name("y")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        assert_eq!(y.values(), &[10]);
+    }
+
     // Build Avro OCF bytes whose schema contains a TypeName::Ref
     //
     // Schema written to the OCF header verbatim:
@@ -9933,6 +10022,32 @@ mod test {
             writer.flush().expect("flush");
         }
         out
+    }
+
+    #[test]
+    fn project_a_field_from_a_nested_writer_reference() {
+        let reader = r#"{"type":"record","name":"Root","fields":[
+            {"name":"extra","type":{"type":"record","name":"Event","fields":[
+                {"name":"time","type":{"type":"record","name":"Timestamp","fields":[
+                    {"name":"nanos","type":"int"}]}}
+            ]}}
+        ]}"#;
+        let mut batches = ReaderBuilder::new()
+            .with_reader_schema(AvroSchema::new(reader.to_owned()))
+            .with_batch_size(2)
+            .build(Cursor::new(make_type_ref_ocf()))
+            .unwrap();
+        let batch = batches.next().unwrap().unwrap();
+        let time = batch.column(0).as_struct().column(0).as_struct();
+        assert_eq!(time.num_columns(), 1);
+        assert_eq!(
+            time.column_by_name("nanos")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[-1, -2]
+        );
+        assert!(batches.next().is_none());
     }
 
     // writer-plain / reader-nullable mismatch.
