@@ -684,6 +684,7 @@ impl<'a> FieldEncoder<'a> {
                 };
                 build(array)?
             }
+            FieldPlan::Null => Encoder::Null,
             FieldPlan::Dictionary { value_plan } => {
                 let dictionary = array.as_any_dictionary_opt().ok_or_else(|| {
                     AvroError::SchemaError(format!(
@@ -805,6 +806,8 @@ enum FieldPlan {
         values_nullability: Option<Nullability>,
         value_plan: Box<FieldPlan>,
     },
+    /// Arrow Dictionary at an Avro `null` site, where every row is null.
+    Null,
     /// Arrow Dictionary at a site that is not an Avro enum. Each row is encoded
     /// as the value its key points to, with `value_plan`.
     Dictionary { value_plan: Box<FieldPlan> },
@@ -1043,6 +1046,9 @@ impl FieldPlan {
         if let DataType::Dictionary(_, value_type) = arrow_field.data_type()
             && !matches!(avro_dt.codec(), Codec::Enum(_))
         {
+            if matches!(avro_dt.codec(), Codec::Null) {
+                return Ok(FieldPlan::Null);
+            }
             let value_field = arrow_field
                 .clone()
                 .with_data_type(value_type.as_ref().clone());

@@ -782,7 +782,7 @@ mod tests {
     use crate::compression::CompressionCodec;
     use crate::reader::ReaderBuilder;
     use crate::schema::AVRO_NAME_METADATA_KEY;
-    use crate::schema::{AvroSchema, SchemaStore};
+    use crate::schema::{AvroSchema, AvroSchemaOptions, Nullability, SchemaStore};
     use crate::test_util::arrow_test_data;
     use crate::writer::format::AvroBinaryFormat;
     use arrow::datatypes::TimeUnit;
@@ -801,10 +801,11 @@ mod tests {
         Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
         Decimal128Array, DictionaryArray, Float16Array, Int8Array, Int16Array, Int32Array,
         Int64Array, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
-        LargeListArray, ListArray, MapArray, PrimitiveArray, RecordBatch, RunArray, StringArray,
-        StructArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
-        Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
+        LargeListArray, ListArray, MapArray, NullArray, PrimitiveArray, RecordBatch, RunArray,
+        StringArray, StructArray, Time32MillisecondArray, Time32SecondArray,
+        Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+        UInt64Array, UnionArray,
     };
     use arrow_buffer::{Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer, OffsetBuffer};
     #[cfg(not(feature = "avro_custom_types"))]
@@ -2579,6 +2580,45 @@ mod tests {
             Arc::new(StringArray::new_null(0)),
         )?;
         assert_dictionary_roundtrip(vec![("d", Arc::new(dictionary), true)])
+    }
+
+    #[rstest]
+    fn test_null_type_is_not_wrapped_in_union(
+        #[values(true, false)] nullable: bool,
+        #[values(Nullability::NullFirst, Nullability::NullSecond)] null_order: Nullability,
+    ) -> Result<(), AvroError> {
+        let nulls: ArrayRef = Arc::new(NullArray::new(1));
+        let mut columns = vec![("n", Arc::new(NullArray::new(2)) as ArrayRef, nullable)];
+        // `RecordBatch` rejects null keys in a field that isn't nullable
+        let keys = Int32Array::from(vec![Some(0), (!nullable).then_some(0)]);
+        let dictionary = DictionaryArray::<Int32Type>::try_new(keys, nulls.clone())?;
+        columns.push(("d", Arc::new(dictionary), nullable));
+        let run_ends = Int32Array::from(vec![2]);
+        let runs = RunArray::<Int32Type>::try_new(&run_ends, nulls.as_ref())?;
+        columns.push(("r", Arc::new(runs), nullable));
+        // Rows that only hold nulls take no bytes, so add a value to read them back
+        let ids: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        columns.push(("id", ids.clone(), false));
+        let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
+
+        let avro_schema = AvroSchema::from_arrow_with_options(
+            batch.schema().as_ref(),
+            Some(AvroSchemaOptions {
+                null_order: Some(null_order),
+                strip_metadata: true,
+            }),
+        )?;
+        let json: Value = serde_json::from_str(&avro_schema.json_string).unwrap();
+        for field in &json["fields"].as_array().unwrap()[..3] {
+            let ty = &field["type"];
+            assert!(ty == "null" || ty["type"] == "null", "{field}");
+        }
+
+        let out = roundtrip_ocf(&batch)?;
+        assert_eq!(out.column(3), &ids);
+        assert_eq!(out.column(0).data_type(), &DataType::Null);
+        assert_eq!(out.column(1).data_type(), &DataType::Null);
+        Ok(())
     }
 
     #[test]
