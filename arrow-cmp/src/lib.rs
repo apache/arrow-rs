@@ -31,7 +31,7 @@ use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{ArrowNativeType, NullBuffer};
 use arrow_schema::{ArrowError, DataType, SortOptions};
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
 
 fn compare_run_end_encoded<R: RunEndIndexType>(
     left: &dyn Array,
@@ -451,6 +451,13 @@ fn compare_struct(
     Ok(f)
 }
 
+/// Returns a mask with bit `n` set if `type_ids` contains `n`.
+///
+/// Union type ids are in `0..=127`, so a `u128` has a bit for each of them.
+fn type_id_mask(type_ids: &[i8]) -> u128 {
+    type_ids.iter().fold(0, |mask, id| mask | (1 << *id))
+}
+
 fn compare_union(
     left: &dyn Array,
     right: &dyn Array,
@@ -480,14 +487,34 @@ fn compare_union(
 
     let c_opts = child_opts(opts);
 
-    let mut field_comparators = HashMap::with_capacity(left_fields.len());
+    // The closure looks up a child comparator only if both rows have the same
+    // type id, so a field that one side never selects does not need one.
+    //
+    // Building a child comparator costs more than scanning this many type ids
+    // on both sides. The limit keeps the scan cheaper than the work it can save,
+    // and keeps the setup cost independent of the length of long arrays.
+    const MAX_SCANNED_ROWS_PER_FIELD: usize = 32;
+    let max_scanned_rows = left_fields.len() * MAX_SCANNED_ROWS_PER_FIELD;
+    let used_type_ids = if left.len().max(right.len()) <= max_scanned_rows {
+        type_id_mask(left.type_ids()) & type_id_mask(right.type_ids())
+    } else {
+        u128::MAX
+    };
+
+    // Indexed by type id
+    let max_type_id = left_fields.iter().map(|(type_id, _)| type_id).max();
+    let mut field_comparators: Vec<Option<DynComparator>> = Vec::new();
+    field_comparators.resize_with(max_type_id.map_or(0, |id| id as usize + 1), || None);
 
     for (type_id, _field) in left_fields.iter() {
+        if used_type_ids & (1 << type_id) == 0 {
+            continue;
+        }
         let left_child = left.child(type_id);
         let right_child = right.child(type_id);
         let cmp = make_comparator(left_child.as_ref(), right_child.as_ref(), c_opts)?;
 
-        field_comparators.insert(type_id, cmp);
+        field_comparators[type_id as usize] = Some(cmp);
     }
 
     let left_type_ids = left.type_ids().clone();
@@ -505,8 +532,8 @@ fn compare_union(
                 let left_offset = left_offsets.as_ref().map(|o| o[i] as usize).unwrap_or(i);
                 let right_offset = right_offsets.as_ref().map(|o| o[j] as usize).unwrap_or(j);
 
-                let cmp = field_comparators
-                    .get(&left_type_id)
+                let cmp = field_comparators[left_type_id as usize]
+                    .as_ref()
                     .expect("type id not found in field_comparators");
 
                 cmp(left_offset, right_offset)
@@ -1747,6 +1774,44 @@ mod tests {
         assert_eq!(cmp(0, 2), Ordering::Less); // 1 < 3
         // array[0] = (type_id=0, value=1), array[1] = (type_id=1, value="b")
         assert_eq!(cmp(0, 1), Ordering::Less); // type_id 0 < 1
+    }
+
+    /// Type id 5 occurs only on the left, 9 only on the right, 64 on neither side.
+    /// The longer input exceeds the number of rows that `compare_union` scans.
+    #[rstest]
+    fn test_union_unused_fields(#[values(1, 100)] repeat: usize) {
+        let type_ids = [0, 5, 9, 64, 127];
+        let union_fields = UnionFields::try_new(
+            type_ids,
+            type_ids.map(|id| Field::new(format!("f{id}"), DataType::Int32, false)),
+        )
+        .unwrap();
+        // Children that a row does not select hold -1, so reading the wrong child fails the test
+        let build = |rows: &[(i8, i32)]| {
+            let rows = rows.repeat(repeat);
+            let ids = rows.iter().map(|(id, _)| *id).collect::<ScalarBuffer<i8>>();
+            let children = type_ids
+                .iter()
+                .map(|child| {
+                    let values = rows.iter().map(|(id, v)| if id == child { *v } else { -1 });
+                    Arc::new(Int32Array::from_iter_values(values)) as ArrayRef
+                })
+                .collect();
+            UnionArray::try_new(union_fields.clone(), ids, None, children).unwrap()
+        };
+
+        let left_rows = [(127, 1), (5, 7), (0, 3), (127, 8)];
+        let right_rows = [(0, 4), (127, 1), (9, 2), (0, 3)];
+        let left = build(&left_rows);
+        let right = build(&right_rows);
+        let cmp = make_comparator(&left, &right, SortOptions::default()).unwrap();
+
+        for i in 0..left.len() {
+            for j in 0..right.len() {
+                let expected = left_rows[i % 4].cmp(&right_rows[j % 4]);
+                assert_eq!(cmp(i, j), expected, "left {i}, right {j}");
+            }
+        }
     }
 
     #[test]
