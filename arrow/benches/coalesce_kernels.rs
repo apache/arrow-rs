@@ -450,6 +450,63 @@ fn add_all_filter_benchmarks(c: &mut Criterion) {
             .build();
         }
     }
+
+    // Selectivities between 1% and the 1/16 sparse filter copy threshold
+    for null_density in [0.0, 0.1] {
+        for selectivity in [0.03, 0.05] {
+            FilterBenchmarkBuilder {
+                c,
+                name: "single_utf8view",
+                batch_size,
+                num_output_batches: 50,
+                null_density,
+                selectivity,
+                min_string_len: 0,
+                max_string_len: 30,
+                schema: &single_schema,
+            }
+            .build();
+
+            FilterBenchmarkBuilder {
+                c,
+                name: "single_utf8view (string_len=13..40)",
+                batch_size,
+                num_output_batches: 50,
+                null_density,
+                selectivity,
+                min_string_len: 13,
+                max_string_len: 40,
+                schema: &single_schema,
+            }
+            .build();
+
+            FilterBenchmarkBuilder {
+                c,
+                name: "mixed_utf8view (max_string_len=20)",
+                batch_size,
+                num_output_batches: 20,
+                null_density,
+                selectivity,
+                min_string_len: 0,
+                max_string_len: 20,
+                schema: &mixed_utf8view_schema,
+            }
+            .build();
+
+            FilterBenchmarkBuilder {
+                c,
+                name: "mixed_utf8view (max_string_len=128)",
+                batch_size,
+                num_output_batches: 20,
+                null_density,
+                selectivity,
+                min_string_len: 0,
+                max_string_len: 128,
+                schema: &mixed_utf8view_schema,
+            }
+            .build();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
