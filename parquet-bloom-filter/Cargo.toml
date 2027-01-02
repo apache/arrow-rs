@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+[package]
+name = "parquet-bloom-filter"
+version = { workspace = true }
+license = { workspace = true }
+description = "Split block bloom filters, as specified by Apache Parquet"
+repository = { workspace = true }
+authors = { workspace = true }
+keywords = ["arrow", "parquet", "bloom-filter"]
+readme = "README.md"
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+arrow-buffer = { workspace = true, optional = true }
+twox-hash = { version = "2.0", default-features = false, features = ["xxhash64"] }
+
+[dev-dependencies]
+rstest = { workspace = true }
+
+[features]
+default = []
+# Enable `Sbbf::check_hashes`, which returns an Arrow `BooleanBuffer`
+arrow = ["dep:arrow-buffer"]
+
+[lib]
+bench = false
+
+[lints]
+workspace = true

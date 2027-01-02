@@ -234,6 +234,7 @@ Rust Arrow Crates:
 (cd parquet-variant-json && cargo publish)
 (cd parquet-variant-compute && cargo publish)
 (cd parquet-geospatial && cargo publish)
+(cd parquet-bloom-filter && cargo publish)
 (cd parquet && cargo publish)
 (cd parquet_derive && cargo publish)
 (cd arrow-integration-test && cargo publish)
@@ -274,6 +275,7 @@ for crate in \
     parquet-variant-json \
     parquet-variant-compute \
     parquet-geospatial \
+    parquet-bloom-filter \
     parquet \
     parquet_derive \
     arrow-integration-test

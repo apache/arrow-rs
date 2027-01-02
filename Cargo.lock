@@ -2680,6 +2680,7 @@ dependencies = [
  "num-traits",
  "object_store",
  "opendal",
+ "parquet-bloom-filter",
  "parquet-geospatial",
  "parquet-variant",
  "parquet-variant-compute",
@@ -2697,6 +2698,15 @@ dependencies = [
  "tokio",
  "twox-hash",
  "zstd",
+]
+
+[[package]]
+name = "parquet-bloom-filter"
+version = "60.3.0"
+dependencies = [
+ "arrow-buffer",
+ "rstest",
+ "twox-hash",
 ]
 
 [[package]]
