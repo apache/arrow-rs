@@ -888,6 +888,44 @@ fn add_benchmark(c: &mut Criterion) {
         );
     }
 
+    // Float to integer casts.
+    let float64 = |nulls| create_primitive_array_range::<Float64Type>(ROWS, nulls, 0.0..100.0);
+    let float32 = |nulls| create_primitive_array_range::<Float32Type>(ROWS, nulls, 0.0..100.0);
+    let pairs: [(ArrayRef, DataType, &[bool]); 8] = [
+        (Arc::new(float64(0.0)), DataType::Int64, &[true, false]),
+        (Arc::new(float64(0.0)), DataType::Int8, &[false]),
+        (Arc::new(float64(0.0)), DataType::Int16, &[false]),
+        (Arc::new(float64(0.0)), DataType::Int32, &[false]),
+        (Arc::new(float64(0.0)), DataType::UInt64, &[false]),
+        (Arc::new(float32(0.0)), DataType::UInt8, &[false]),
+        (Arc::new(float32(0.0)), DataType::Int32, &[false]),
+        (Arc::new(float32(0.0)), DataType::Int64, &[false]),
+    ];
+    for (input, target, modes) in pairs {
+        let name = format!("cast {} to {target} 8192 fits", input.data_type()).to_lowercase();
+        bench(&name, input, target, modes);
+    }
+    let with_nulls = float64(0.1);
+    let nan_in_null_slots = Float64Array::new(
+        with_nulls.iter().map(|v| v.unwrap_or(f64::NAN)).collect(),
+        with_nulls.nulls().cloned(),
+    );
+    // Values from 2^51 up fit, but run the checked kernel after the vectorized one.
+    let integral = 2f64.powi(52)..2f64.powi(62);
+    let integral = create_primitive_array_range::<Float64Type>(ROWS, 0.0, integral);
+    for (name, input, safe) in [
+        ("fits 10% nulls", with_nulls, false),
+        ("fits 99% nulls", float64(0.99), false),
+        ("all null", float64(1.0), false),
+        ("null slot nan", nan_in_null_slots, false),
+        // A strict cast of a valid NaN fails.
+        ("1% nan", create_f64_array(ROWS, 0.01), true),
+        ("fits from 2^52", integral, false),
+    ] {
+        let name = format!("cast float64 to int64 8192 {name}");
+        bench(&name, Arc::new(input), DataType::Int64, &[safe]);
+    }
+
     // Choose fixtures for distinct conversion paths, rather than every type pair.
     let int32: ArrayRef = Arc::new(create_primitive_array_range::<Int32Type>(
         ROWS,
