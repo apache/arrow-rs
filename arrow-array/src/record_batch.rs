@@ -212,6 +212,26 @@ pub struct RecordBatch {
     row_count: usize,
 }
 
+/// The nulls of `array` that a non-nullable field rejects
+///
+/// A union has no validity buffer, and Arrow's integration files declare non-nullable
+/// unions whose children hold nulls, so arrays of unions count only their own nulls.
+fn non_nullable_null_count(array: &dyn Array) -> usize {
+    fn has_union_values(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Union(_, _) => true,
+            DataType::Dictionary(_, values) => has_union_values(values),
+            DataType::RunEndEncoded(_, values) => has_union_values(values.data_type()),
+            _ => false,
+        }
+    }
+    if has_union_values(array.data_type()) {
+        array.null_count()
+    } else {
+        array.logical_null_count()
+    }
+}
+
 impl RecordBatch {
     /// Creates a `RecordBatch` from a schema and columns.
     ///
@@ -326,7 +346,7 @@ impl RecordBatch {
             })?;
 
         for (c, f) in columns.iter().zip(&schema.fields) {
-            if !f.is_nullable() && c.logical_null_count() > 0 {
+            if !f.is_nullable() && non_nullable_null_count(c.as_ref()) > 0 {
                 return Err(ArrowError::InvalidArgumentError(format!(
                     "Column '{}' is declared as non-nullable but contains null values",
                     f.name()
@@ -1730,17 +1750,8 @@ mod tests {
 
     #[test]
     fn test_logical_nulls_in_non_nullable_field() {
-        use crate::builder::UnionBuilder;
-        use crate::types::{Float64Type, Int8Type};
+        use crate::types::Int8Type;
         use crate::{DictionaryArray, NullArray, RunArray};
-
-        // a row that selects a null child value, in a sparse and in a dense union
-        let mut sparse = UnionBuilder::new_sparse();
-        sparse.append::<Int32Type>("a", 1).unwrap();
-        sparse.append_null::<Float64Type>("b").unwrap();
-        let mut dense = UnionBuilder::new_dense();
-        dense.append::<Int32Type>("a", 1).unwrap();
-        dense.append_null::<Float64Type>("b").unwrap();
 
         let columns: Vec<ArrayRef> = vec![
             // valid keys pointing to a null dictionary value
@@ -1760,8 +1771,6 @@ mod tests {
                 .unwrap(),
             ),
             Arc::new(NullArray::new(2)),
-            Arc::new(sparse.build().unwrap()),
-            Arc::new(dense.build().unwrap()),
         ];
         for column in columns {
             let schema = Arc::new(Schema::new(vec![Field::new(
@@ -1783,10 +1792,15 @@ mod tests {
         use crate::types::{Float64Type, Int8Type};
         use crate::{DictionaryArray, RunArray};
 
-        // a sparse union stores a null in each child that a row does not select
-        let mut union = UnionBuilder::new_sparse();
-        union.append::<Int32Type>("a", 1).unwrap();
-        union.append::<Float64Type>("b", 2.0).unwrap();
+        // a row that selects a null child value, in a sparse and in a dense union
+        let mut sparse = UnionBuilder::new_sparse();
+        sparse.append::<Int32Type>("a", 1).unwrap();
+        sparse.append_null::<Float64Type>("b").unwrap();
+        let mut dense = UnionBuilder::new_dense();
+        dense.append::<Int32Type>("a", 1).unwrap();
+        dense.append_null::<Float64Type>("b").unwrap();
+        let sparse: ArrayRef = Arc::new(sparse.build().unwrap());
+        let dense: ArrayRef = Arc::new(dense.build().unwrap());
         let run = RunArray::<Int32Type>::try_new(
             &Int32Array::from(vec![2, 4]),
             &Int32Array::from(vec![None, Some(1)]),
@@ -1803,7 +1817,16 @@ mod tests {
             ),
             // the slice starts after the null run
             Arc::new(run.slice(2, 2)),
-            Arc::new(union.build().unwrap()),
+            // the children of a union hold its nulls, also in a dictionary or a run
+            Arc::new(
+                DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![1, 0]), sparse.clone())
+                    .unwrap(),
+            ),
+            Arc::new(
+                RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1, 2]), &dense).unwrap(),
+            ),
+            sparse,
+            dense,
         ];
         for column in columns {
             let schema = Arc::new(Schema::new(vec![Field::new(

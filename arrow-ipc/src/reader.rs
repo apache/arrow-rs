@@ -3087,7 +3087,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "union",
             union.data_type().clone(),
-            true,
+            false,
         )]));
 
         let union_array = Arc::new(union) as ArrayRef;
