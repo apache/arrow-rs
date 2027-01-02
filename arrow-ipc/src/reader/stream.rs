@@ -51,12 +51,14 @@ enum DecoderState {
     /// Decoding the message flatbuffer
     Message {
         /// The size of the message flatbuffer
-        size: u32,
+        size: usize,
     },
     /// Decoding the message body
     Body {
         /// The message flatbuffer
         message: MessageBuffer,
+        /// Validated non-negative body length
+        body_length: usize,
     },
     /// Reached the end of the stream
     Finished,
@@ -144,11 +146,7 @@ impl StreamDecoder {
     /// }
     /// ```
     pub fn decode(&mut self, buffer: &mut Buffer) -> Result<Option<RecordBatch>, ArrowError> {
-        while !buffer.is_empty()
-            || matches!(
-                    &self.state,
-                    DecoderState::Body { message } if message.as_ref().bodyLength() == 0
-            )
+        while !buffer.is_empty() || matches!(&self.state, DecoderState::Body { body_length: 0, .. })
         {
             match &mut self.state {
                 DecoderState::Header {
@@ -167,20 +165,27 @@ impl StreamDecoder {
                             *read = 0;
                             continue;
                         }
-                        let size = u32::from_le_bytes(*buf);
+                        let size = i32::from_le_bytes(*buf);
 
                         if size == 0 {
                             self.state = DecoderState::Finished;
                             continue;
                         }
+                        let size = usize::try_from(size).map_err(|_| {
+                            ArrowError::ParseError(format!("Invalid metadata length: {size}"))
+                        })?;
                         self.state = DecoderState::Message { size };
                     }
                 }
                 DecoderState::Message { size } => {
-                    let len = *size as usize;
+                    let len = *size;
                     if self.buf.is_empty() && buffer.len() > len {
                         let message = MessageBuffer::try_new(buffer.slice_with_length(0, len))?;
-                        self.state = DecoderState::Body { message };
+                        let body_length = parse_body_length(&message)?;
+                        self.state = DecoderState::Body {
+                            message,
+                            body_length,
+                        };
                         buffer.advance(len);
                         continue;
                     }
@@ -193,12 +198,19 @@ impl StreamDecoder {
                     buffer.advance(to_read);
                     if self.buf.len() == len {
                         let message = MessageBuffer::try_new(std::mem::take(&mut self.buf).into())?;
-                        self.state = DecoderState::Body { message };
+                        let body_length = parse_body_length(&message)?;
+                        self.state = DecoderState::Body {
+                            message,
+                            body_length,
+                        };
                     }
                 }
-                DecoderState::Body { message } => {
+                DecoderState::Body {
+                    message,
+                    body_length,
+                } => {
                     let message = message.as_ref();
-                    let body_length = message.bodyLength() as usize;
+                    let body_length = *body_length;
 
                     let body = if self.buf.is_empty() && buffer.len() >= body_length {
                         let body = buffer.slice_with_length(0, body_length);
@@ -512,6 +524,14 @@ impl RecordBatchReader for BufferStreamReader {
 
 impl std::iter::FusedIterator for BufferStreamReader {}
 
+fn parse_body_length(message: &MessageBuffer) -> Result<usize, ArrowError> {
+    usize::try_from(message.as_ref().bodyLength()).map_err(|_| {
+        ArrowError::ParseError(format!(
+            "Invalid IPC message body length: {}",
+            message.as_ref().bodyLength()
+        ))
+    })
+}
 /// Reserves a message's declared length before copying its first bytes into an empty `buf`,
 /// bounded as in `read_body_bounded`. Growing with each input buffer instead doubles the
 /// capacity, and the decoded batch, which is zero-copy over `buf`, keeps up to twice its size.
@@ -718,7 +738,14 @@ mod tests {
     /// one must leave the decoder waiting for more bytes rather than abort on allocation.
     #[test]
     fn test_implausible_body_length_reserves_a_bounded_buffer() {
-        for body_length in [i64::MAX, 1 << 50] {
+        let lengths: &[i64] = &[
+            i32::MAX as i64,
+            #[cfg(target_pointer_width = "64")]
+            i64::MAX,
+            #[cfg(target_pointer_width = "64")]
+            (1 << 50),
+        ];
+        for &body_length in lengths {
             let mut fbb = flatbuffers::FlatBufferBuilder::new();
             let mut message = crate::MessageBuilder::new(&mut fbb);
             message.add_version(crate::MetadataVersion::V5);
@@ -981,5 +1008,47 @@ mod tests {
         let bytes = serialize_stream(std::slice::from_ref(&batch), schema.as_ref());
         let mut r = BufferStreamReader::try_new(Buffer::from(bytes::Bytes::from(bytes))).unwrap();
         assert_eq!(r.next().unwrap().unwrap(), batch);
+    }
+
+    #[test]
+    fn test_stream_decoder_rejects_negative_metadata_length() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&CONTINUATION_MARKER);
+        stream.extend_from_slice(&(-1i32).to_le_bytes());
+
+        let mut decoder = StreamDecoder::new();
+        let err = decoder
+            .decode(&mut Buffer::from(stream.as_slice()))
+            .expect_err("negative metadata length must be rejected");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("Invalid metadata length")),
+            "expected ParseError for negative metadata length, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_stream_decoder_rejects_negative_body_length() {
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let mut message = crate::MessageBuilder::new(&mut fbb);
+        message.add_version(crate::MetadataVersion::V5);
+        message.add_header_type(MessageHeader::NONE);
+        message.add_bodyLength(-1);
+        let root = message.finish();
+        fbb.finish(root, None);
+        let metadata = fbb.finished_data();
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&CONTINUATION_MARKER);
+        stream.extend_from_slice(&(metadata.len() as i32).to_le_bytes());
+        stream.extend_from_slice(metadata);
+
+        let mut decoder = StreamDecoder::new();
+        let err = decoder
+            .decode(&mut Buffer::from(stream.as_slice()))
+            .expect_err("negative body length must be rejected immediately");
+        assert!(
+            matches!(err, ArrowError::ParseError(ref msg) if msg.contains("Invalid IPC message body length")),
+            "expected ParseError for negative body length, got {err:?}"
+        );
     }
 }
