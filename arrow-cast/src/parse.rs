@@ -555,10 +555,70 @@ parser_primitive!(Int64Type);
 parser_primitive!(Int32Type);
 parser_primitive!(Int16Type);
 parser_primitive!(Int8Type);
-parser_primitive!(DurationNanosecondType);
-parser_primitive!(DurationMicrosecondType);
-parser_primitive!(DurationMillisecondType);
-parser_primitive!(DurationSecondType);
+
+macro_rules! parser_duration {
+    ($t:ty, $units_per_second:expr) => {
+        impl Parser for $t {
+            fn parse(string: &str) -> Option<i64> {
+                Int64Type::parse(string)
+                    .or_else(|| parse_iso8601_duration(string.trim_ascii(), $units_per_second))
+            }
+        }
+    };
+}
+parser_duration!(DurationNanosecondType, 1_000_000_000);
+parser_duration!(DurationMicrosecondType, 1_000_000);
+parser_duration!(DurationMillisecondType, 1_000);
+parser_duration!(DurationSecondType, 1);
+
+/// Parse an ISO 8601 duration made of days, hours, minutes and seconds, such as `PT90061.5S`
+/// or `P1DT2H`. This is the format durations are displayed in, including the leading `-`.
+///
+/// Digits below the resolution of the unit are truncated.
+fn parse_iso8601_duration(string: &str, units_per_second: i128) -> Option<i64> {
+    let (sign, string) = match string.strip_prefix('-') {
+        Some(string) => (-1, string),
+        None => (1, string),
+    };
+    let string = string.strip_prefix('P')?;
+    let (date, time) = string.split_once('T').unwrap_or((string, "0S"));
+    if string.is_empty() || time.is_empty() {
+        return None;
+    }
+
+    let mut total = 0;
+    let time_units: &[_] = &[('H', 3600), ('M', 60), ('S', 1)];
+    for (mut part, units) in [(date, &[('D', 86400)][..]), (time, time_units)] {
+        for &(unit, seconds) in units {
+            let Some((value, rest)) = part.split_once(unit) else {
+                continue;
+            };
+            let (whole, fraction) = match value.split_once('.') {
+                Some((whole, fraction)) if unit == 'S' && !fraction.is_empty() => (whole, fraction),
+                Some(_) => return None,
+                None => (value, ""),
+            };
+            if !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let mut scale = seconds * units_per_second;
+            total += whole.parse::<u64>().ok()? as i128 * scale;
+            for digit in fraction.bytes() {
+                scale /= 10;
+                total += (digit - b'0') as i128 * scale;
+            }
+            part = rest;
+        }
+        if !part.is_empty() {
+            return None;
+        }
+    }
+    i64::try_from(sign * total).ok()
+}
 
 impl Parser for TimestampNanosecondType {
     fn parse(string: &str) -> Option<i64> {
@@ -1873,6 +1933,54 @@ mod tests {
     /// Parses `s` without a precision check, for probing the native range
     fn parse_native<T: DecimalType>(s: &str, scale: i8) -> Result<T::Native, DecimalParseError> {
         parse_decimal_native::<T>(s, scale).map(|(value, _)| value)
+    }
+
+    #[test]
+    fn test_parse_iso8601_duration() {
+        for (input, nanos) in [
+            ("P0D", 0),
+            ("PT20S", 20_000_000_000),
+            ("-PT20S", -20_000_000_000),
+            ("PT0.000000001S", 1),
+            ("-PT0.5S", -500_000_000),
+            ("P1DT1H1M1.25S", 90_061_250_000_000),
+            ("P2D", 172_800_000_000_000),
+            ("PT1H30M", 5_400_000_000_000),
+            ("-PT9223372036.854775808S", i64::MIN),
+        ] {
+            let ns = DurationNanosecondType::parse(input);
+            assert_eq!(ns, Some(nanos), "{input}");
+        }
+        assert_eq!(DurationSecondType::parse("PT1.9S"), Some(1));
+        assert_eq!(DurationMillisecondType::parse("PT1.9S"), Some(1_900));
+        assert_eq!(DurationMicrosecondType::parse(" PT1S "), Some(1_000_000));
+
+        for input in [
+            "",
+            "-",
+            "P",
+            "PT",
+            "P1",
+            "PT1",
+            "1S",
+            "T1S",
+            "P1S",
+            "PT1D",
+            "PT1M1H",
+            "PT.5S",
+            "PT1.S",
+            "PT1.5M",
+            "PT+1S",
+            "PT-1S",
+            "--PT1S",
+            "P1M",
+            "P1Y",
+            "PT1S2",
+            "PT1S1S",
+            "PT9223372036.854775808S",
+        ] {
+            assert_eq!(DurationNanosecondType::parse(input), None, "{input}");
+        }
     }
 
     #[test]

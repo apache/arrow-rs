@@ -2155,6 +2155,29 @@ mod tests {
     }
 
     #[test]
+    fn test_duration_round_trip() {
+        let values = [Some(0), Some(20), Some(-20), Some(90061), Some(-1500), None];
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            let array: arrow_array::Int64Array = values.iter().copied().collect();
+            let array = arrow_cast::cast(&array, &DataType::Duration(unit)).unwrap();
+            let batch = RecordBatch::try_from_iter_with_nullable([("a", array, true)]).unwrap();
+
+            let mut buf = Vec::new();
+            let mut writer = crate::LineDelimitedWriter::new(&mut buf);
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+
+            let mut reader = ReaderBuilder::new(batch.schema()).build(&buf[..]).unwrap();
+            assert_eq!(reader.next().unwrap().unwrap(), batch);
+        }
+    }
+
+    #[test]
     fn test_durations() {
         test_duration::<DurationNanosecondType>();
         test_duration::<DurationMicrosecondType>();
