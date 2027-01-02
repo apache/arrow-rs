@@ -1484,277 +1484,151 @@ mod tests {
             .collect()
     }
 
-    #[test]
+    #[rstest]
+    #[case::default(
+        None,
+        None,
+        vec![0, 5, 3, 1, 4, 2]
+    )]
+    #[case::descending_nulls_last(
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![2, 1, 4, 3, 0, 5]
+    )]
+    #[case::descending_nulls_first(
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![0, 5, 2, 1, 4, 3]
+    )]
     #[cfg_attr(miri, ignore)] // Unsupported inline assembly
-    fn test_sort_to_indices_primitives() {
-        test_sort_to_indices_primitive_arrays::<Int8Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            None,
-            None,
-            vec![0, 5, 3, 1, 4, 2],
-        );
-        test_sort_to_indices_primitive_arrays::<Int16Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            None,
-            None,
-            vec![0, 5, 3, 1, 4, 2],
-        );
-        test_sort_to_indices_primitive_arrays::<Int32Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            None,
-            None,
-            vec![0, 5, 3, 1, 4, 2],
-        );
-        test_sort_to_indices_primitive_arrays::<Int64Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            None,
-            None,
-            vec![0, 5, 3, 1, 4, 2],
-        );
-        test_sort_to_indices_primitive_arrays::<Float16Type>(
-            vec![
-                None,
-                Some(f16::from_f32(-0.05)),
-                Some(f16::from_f32(2.225)),
-                Some(f16::from_f32(-1.01)),
-                Some(f16::from_f32(-0.05)),
-                None,
-            ],
-            None,
-            None,
-            vec![0, 5, 3, 1, 4, 2],
-        );
-        test_sort_to_indices_primitive_arrays::<Float32Type>(
-            vec![
-                None,
-                Some(-0.05),
-                Some(2.225),
-                Some(-1.01),
-                Some(-0.05),
-                None,
-            ],
-            None,
-            None,
-            vec![0, 5, 3, 1, 4, 2],
-        );
-        test_sort_to_indices_primitive_arrays::<Float64Type>(
-            vec![
-                None,
-                Some(-0.05),
-                Some(2.225),
-                Some(-1.01),
-                Some(-0.05),
-                None,
-            ],
-            None,
-            None,
-            vec![0, 5, 3, 1, 4, 2],
-        );
+    fn test_sort_to_indices_integers<T: ArrowPrimitiveType>(
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected: Vec<u32>,
+        #[values(Int8Type {}, Int16Type {}, Int32Type {}, Int64Type {})] data_type: T,
+    ) where
+        T::Native: From<i8>,
+        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+    {
+        let _ = data_type;
+        let data = [None, Some(0_i8), Some(2), Some(-1), Some(0), None]
+            .into_iter()
+            .map(|value| value.map(T::Native::from))
+            .collect();
+        test_sort_to_indices_primitive_arrays::<T>(data, options, limit, expected);
+    }
 
-        // descending
-        test_sort_to_indices_primitive_arrays::<Int8Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 1, 4, 3, 0, 5],
-        );
+    #[rstest]
+    #[case::float16_default(
+        Float16Type {},
+        vec![None, Some(f16::from_f32(-0.05)), Some(f16::from_f32(2.225)), Some(f16::from_f32(-1.01)), Some(f16::from_f32(-0.05)), None],
+        None,
+        None,
+        vec![0, 5, 3, 1, 4, 2]
+    )]
+    #[case::float32_default(
+        Float32Type {},
+        vec![None, Some(-0.05), Some(2.225), Some(-1.01), Some(-0.05), None],
+        None,
+        None,
+        vec![0, 5, 3, 1, 4, 2]
+    )]
+    #[case::float64_default(
+        Float64Type {},
+        vec![None, Some(-0.05), Some(2.225), Some(-1.01), Some(-0.05), None],
+        None,
+        None,
+        vec![0, 5, 3, 1, 4, 2]
+    )]
+    #[case::float16_descending_nulls_last(
+        Float16Type {},
+        vec![None, Some(f16::from_f32(0.005)), Some(f16::from_f32(20.22)), Some(f16::from_f32(-10.3)), Some(f16::from_f32(0.005)), None],
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![2, 1, 4, 3, 0, 5]
+    )]
+    #[case::float32_descending_nulls_last(
+        Float32Type {},
+        vec![None, Some(0.005), Some(20.22), Some(-10.3), Some(0.005), None],
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![2, 1, 4, 3, 0, 5]
+    )]
+    #[case::float64_descending_nulls_last(
+        Float64Type {},
+        vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(0.0), None],
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![2, 1, 4, 3, 0, 5]
+    )]
+    #[case::float16_descending_nulls_first(
+        Float16Type {},
+        vec![None, Some(f16::from_f32(0.1)), Some(f16::from_f32(0.2)), Some(f16::from_f32(-1.3)), Some(f16::from_f32(0.01)), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![0, 5, 2, 1, 4, 3]
+    )]
+    #[case::float32_descending_nulls_first(
+        Float32Type {},
+        vec![None, Some(0.1), Some(0.2), Some(-1.3), Some(0.01), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![0, 5, 2, 1, 4, 3]
+    )]
+    #[case::float64_descending_nulls_first(
+        Float64Type {},
+        vec![None, Some(10.1), Some(100.2), Some(-1.3), Some(10.01), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![0, 5, 2, 1, 4, 3]
+    )]
+    #[cfg_attr(miri, ignore)] // Unsupported inline assembly
+    fn test_sort_to_indices_floats<T: ArrowPrimitiveType>(
+        #[case] data_type: T,
+        #[case] data: Vec<Option<T::Native>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected: Vec<u32>,
+    ) where
+        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+    {
+        let _ = data_type;
+        test_sort_to_indices_primitive_arrays::<T>(data, options, limit, expected);
+    }
 
-        test_sort_to_indices_primitive_arrays::<Int16Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 1, 4, 3, 0, 5],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Int32Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 1, 4, 3, 0, 5],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Int64Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 1, 4, 3, 0, 5],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Float16Type>(
-            vec![
-                None,
-                Some(f16::from_f32(0.005)),
-                Some(f16::from_f32(20.22)),
-                Some(f16::from_f32(-10.3)),
-                Some(f16::from_f32(0.005)),
-                None,
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 1, 4, 3, 0, 5],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Float32Type>(
-            vec![
-                None,
-                Some(0.005),
-                Some(20.22),
-                Some(-10.3),
-                Some(0.005),
-                None,
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 1, 4, 3, 0, 5],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Float64Type>(
-            vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(0.0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![2, 1, 4, 3, 0, 5],
-        );
-
-        // descending, nulls first
-        test_sort_to_indices_primitive_arrays::<Int8Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 5, 2, 1, 4, 3], // [5, 0, 2, 4, 1, 3]
-        );
-
-        test_sort_to_indices_primitive_arrays::<Int16Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 5, 2, 1, 4, 3], // [5, 0, 2, 4, 1, 3]
-        );
-
-        test_sort_to_indices_primitive_arrays::<Int32Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 5, 2, 1, 4, 3],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Int64Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 5, 2, 1, 4, 3],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Float16Type>(
-            vec![
-                None,
-                Some(f16::from_f32(0.1)),
-                Some(f16::from_f32(0.2)),
-                Some(f16::from_f32(-1.3)),
-                Some(f16::from_f32(0.01)),
-                None,
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 5, 2, 1, 4, 3],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Float32Type>(
-            vec![None, Some(0.1), Some(0.2), Some(-1.3), Some(0.01), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 5, 2, 1, 4, 3],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Float64Type>(
-            vec![None, Some(10.1), Some(100.2), Some(-1.3), Some(10.01), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![0, 5, 2, 1, 4, 3],
-        );
-
-        // valid values less than limit with extra nulls
-        test_sort_to_indices_primitive_arrays::<Float64Type>(
-            vec![Some(2.0), None, None, Some(1.0)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![3, 0, 1],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Float64Type>(
-            vec![Some(2.0), None, None, Some(1.0)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![1, 2, 3],
-        );
-
-        // more nulls than limit
-        test_sort_to_indices_primitive_arrays::<Float64Type>(
-            vec![Some(1.0), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(2),
-            vec![1, 2],
-        );
-
-        test_sort_to_indices_primitive_arrays::<Float64Type>(
-            vec![Some(1.0), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(2),
-            vec![0, 1],
-        );
+    #[rstest]
+    #[case::valid_values_below_limit_nulls_last(
+        vec![Some(2.0), None, None, Some(1.0)],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        Some(3),
+        vec![3, 0, 1]
+    )]
+    #[case::valid_values_below_limit_nulls_first(
+        vec![Some(2.0), None, None, Some(1.0)],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(3),
+        vec![1, 2, 3]
+    )]
+    #[case::nulls_exceed_limit_nulls_first(
+        vec![Some(1.0), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(2),
+        vec![1, 2]
+    )]
+    #[case::nulls_exceed_limit_nulls_last(
+        vec![Some(1.0), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        Some(2),
+        vec![0, 1]
+    )]
+    #[cfg_attr(miri, ignore)] // Unsupported inline assembly
+    fn test_sort_to_indices_float64_limit(
+        #[case] data: Vec<Option<f64>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected: Vec<u32>,
+    ) {
+        test_sort_to_indices_primitive_arrays::<Float64Type>(data, options, limit, expected);
     }
 
     #[test]
@@ -2426,324 +2300,266 @@ mod tests {
         assert_eq!(&output, &expected)
     }
 
-    #[test]
+    #[rstest]
+    #[case::uint8_default(
+        UInt8Type {},
+        vec![None, Some(3), Some(5), Some(2), Some(3), None],
+        None,
+        None,
+        vec![None, None, Some(2), Some(3), Some(3), Some(5)]
+    )]
+    #[case::uint16_default(
+        UInt16Type {},
+        vec![None, Some(3), Some(5), Some(2), Some(3), None],
+        None,
+        None,
+        vec![None, None, Some(2), Some(3), Some(3), Some(5)]
+    )]
+    #[case::uint32_default(
+        UInt32Type {},
+        vec![None, Some(3), Some(5), Some(2), Some(3), None],
+        None,
+        None,
+        vec![None, None, Some(2), Some(3), Some(3), Some(5)]
+    )]
+    #[case::uint64_default(
+        UInt64Type {},
+        vec![None, Some(3), Some(5), Some(2), Some(3), None],
+        None,
+        None,
+        vec![None, None, Some(2), Some(3), Some(3), Some(5)]
+    )]
+    #[case::int8_descending_nulls_last(
+        Int8Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![Some(2), Some(0), Some(0), Some(-1), None, None]
+    )]
+    #[case::int16_descending_nulls_last(
+        Int16Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![Some(2), Some(0), Some(0), Some(-1), None, None]
+    )]
+    #[case::int32_descending_nulls_last(
+        Int32Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![Some(2), Some(0), Some(0), Some(-1), None, None]
+    )]
+    #[case::int16_descending_nulls_last_repeat(
+        Int16Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: false }),
+        None,
+        vec![Some(2), Some(0), Some(0), Some(-1), None, None]
+    )]
+    #[case::int8_descending_nulls_first(
+        Int8Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![None, None, Some(2), Some(0), Some(0), Some(-1)]
+    )]
+    #[case::int16_descending_nulls_first(
+        Int16Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![None, None, Some(2), Some(0), Some(0), Some(-1)]
+    )]
+    #[case::int32_descending_nulls_first(
+        Int32Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![None, None, Some(2), Some(0), Some(0), Some(-1)]
+    )]
+    #[case::int64_descending_nulls_first(
+        Int64Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![None, None, Some(2), Some(0), Some(0), Some(-1)]
+    )]
+    #[case::int8_ascending_nulls_first(
+        Int8Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(-1), Some(0), Some(0), Some(2)]
+    )]
+    #[case::int16_ascending_nulls_first(
+        Int16Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(-1), Some(0), Some(0), Some(2)]
+    )]
+    #[case::int32_ascending_nulls_first(
+        Int32Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(-1), Some(0), Some(0), Some(2)]
+    )]
+    #[case::int64_ascending_nulls_first(
+        Int64Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(-1), Some(0), Some(0), Some(2)]
+    )]
     #[cfg_attr(miri, ignore)] // Unsupported inline assembly
-    fn test_sort_primitives() {
-        // default case
-        test_sort_primitive_arrays::<UInt8Type>(
-            vec![None, Some(3), Some(5), Some(2), Some(3), None],
-            None,
-            None,
-            vec![None, None, Some(2), Some(3), Some(3), Some(5)],
-        );
-        test_sort_primitive_arrays::<UInt16Type>(
-            vec![None, Some(3), Some(5), Some(2), Some(3), None],
-            None,
-            None,
-            vec![None, None, Some(2), Some(3), Some(3), Some(5)],
-        );
-        test_sort_primitive_arrays::<UInt32Type>(
-            vec![None, Some(3), Some(5), Some(2), Some(3), None],
-            None,
-            None,
-            vec![None, None, Some(2), Some(3), Some(3), Some(5)],
-        );
-        test_sort_primitive_arrays::<UInt64Type>(
-            vec![None, Some(3), Some(5), Some(2), Some(3), None],
-            None,
-            None,
-            vec![None, None, Some(2), Some(3), Some(3), Some(5)],
-        );
+    fn test_sort_primitive_integers<T: ArrowPrimitiveType>(
+        #[case] data_type: T,
+        #[case] data: Vec<Option<T::Native>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<T::Native>>,
+    ) where
+        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+    {
+        let _ = data_type;
+        test_sort_primitive_arrays::<T>(data, options, limit, expected_data);
+    }
 
-        // descending
-        test_sort_primitive_arrays::<Int8Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(2), Some(0), Some(0), Some(-1), None, None],
-        );
-        test_sort_primitive_arrays::<Int16Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(2), Some(0), Some(0), Some(-1), None, None],
-        );
-        test_sort_primitive_arrays::<Int32Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(2), Some(0), Some(0), Some(-1), None, None],
-        );
-        test_sort_primitive_arrays::<Int16Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: false,
-            }),
-            None,
-            vec![Some(2), Some(0), Some(0), Some(-1), None, None],
-        );
+    #[rstest]
+    #[case::float16_descending_nulls_first(
+        Float16Type {},
+        vec![None, Some(f16::from_f32(0.0)), Some(f16::from_f32(2.0)), Some(f16::from_f32(-1.0)), Some(f16::from_f32(0.0)), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![None, None, Some(f16::from_f32(2.0)), Some(f16::from_f32(0.0)), Some(f16::from_f32(0.0)), Some(f16::from_f32(-1.0))]
+    )]
+    #[case::float32_descending_nulls_first(
+        Float32Type {},
+        vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(0.0), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![None, None, Some(2.0), Some(0.0), Some(0.0), Some(-1.0)]
+    )]
+    #[case::float64_descending_nulls_first_nan(
+        Float64Type {},
+        vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(f64::NAN), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![None, None, Some(f64::NAN), Some(2.0), Some(0.0), Some(-1.0)]
+    )]
+    #[case::float64_descending_nulls_first_repeated_nan(
+        Float64Type {},
+        vec![Some(f64::NAN), Some(f64::NAN), Some(f64::NAN), Some(1.0)],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        None,
+        vec![Some(f64::NAN), Some(f64::NAN), Some(f64::NAN), Some(1.0)]
+    )]
+    #[case::float16_ascending_nulls_first(
+        Float16Type {},
+        vec![None, Some(f16::from_f32(0.0)), Some(f16::from_f32(2.0)), Some(f16::from_f32(-1.0)), Some(f16::from_f32(0.0)), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(f16::from_f32(-1.0)), Some(f16::from_f32(0.0)), Some(f16::from_f32(0.0)), Some(f16::from_f32(2.0))]
+    )]
+    #[case::float32_ascending_nulls_first(
+        Float32Type {},
+        vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(0.0), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(-1.0), Some(0.0), Some(0.0), Some(2.0)]
+    )]
+    #[case::float64_ascending_nulls_first_nan(
+        Float64Type {},
+        vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(f64::NAN), None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![None, None, Some(-1.0), Some(0.0), Some(2.0), Some(f64::NAN)]
+    )]
+    #[case::float64_ascending_nulls_first_repeated_nan(
+        Float64Type {},
+        vec![Some(f64::NAN), Some(f64::NAN), Some(f64::NAN), Some(1.0)],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        None,
+        vec![Some(1.0), Some(f64::NAN), Some(f64::NAN), Some(f64::NAN)]
+    )]
+    #[cfg_attr(miri, ignore)] // Unsupported inline assembly
+    fn test_sort_primitive_floats<T: ArrowPrimitiveType>(
+        #[case] data_type: T,
+        #[case] data: Vec<Option<T::Native>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<T::Native>>,
+    ) where
+        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+    {
+        let _ = data_type;
+        test_sort_primitive_arrays::<T>(data, options, limit, expected_data);
+    }
 
-        // descending, nulls first
-        test_sort_primitive_arrays::<Int8Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(2), Some(0), Some(0), Some(-1)],
-        );
-        test_sort_primitive_arrays::<Int16Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(2), Some(0), Some(0), Some(-1)],
-        );
-        test_sort_primitive_arrays::<Int32Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(2), Some(0), Some(0), Some(-1)],
-        );
-        test_sort_primitive_arrays::<Int64Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(2), Some(0), Some(0), Some(-1)],
-        );
-
-        test_sort_primitive_arrays::<Int64Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some(2)],
-        );
-
-        test_sort_primitive_arrays::<Float16Type>(
-            vec![
-                None,
-                Some(f16::from_f32(0.0)),
-                Some(f16::from_f32(2.0)),
-                Some(f16::from_f32(-1.0)),
-                Some(f16::from_f32(0.0)),
-                None,
-            ],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![
-                None,
-                None,
-                Some(f16::from_f32(2.0)),
-                Some(f16::from_f32(0.0)),
-                Some(f16::from_f32(0.0)),
-                Some(f16::from_f32(-1.0)),
-            ],
-        );
-
-        test_sort_primitive_arrays::<Float32Type>(
-            vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(0.0), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(2.0), Some(0.0), Some(0.0), Some(-1.0)],
-        );
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(f64::NAN), None],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(f64::NAN), Some(2.0), Some(0.0), Some(-1.0)],
-        );
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![Some(f64::NAN), Some(f64::NAN), Some(f64::NAN), Some(1.0)],
-            Some(SortOptions {
-                descending: true,
-                nulls_first: true,
-            }),
-            None,
-            vec![Some(f64::NAN), Some(f64::NAN), Some(f64::NAN), Some(1.0)],
-        );
-
-        // int8 nulls first
-        test_sort_primitive_arrays::<Int8Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(-1), Some(0), Some(0), Some(2)],
-        );
-        test_sort_primitive_arrays::<Int16Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(-1), Some(0), Some(0), Some(2)],
-        );
-        test_sort_primitive_arrays::<Int32Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(-1), Some(0), Some(0), Some(2)],
-        );
-        test_sort_primitive_arrays::<Int64Type>(
-            vec![None, Some(0), Some(2), Some(-1), Some(0), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(-1), Some(0), Some(0), Some(2)],
-        );
-        test_sort_primitive_arrays::<Float16Type>(
-            vec![
-                None,
-                Some(f16::from_f32(0.0)),
-                Some(f16::from_f32(2.0)),
-                Some(f16::from_f32(-1.0)),
-                Some(f16::from_f32(0.0)),
-                None,
-            ],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![
-                None,
-                None,
-                Some(f16::from_f32(-1.0)),
-                Some(f16::from_f32(0.0)),
-                Some(f16::from_f32(0.0)),
-                Some(f16::from_f32(2.0)),
-            ],
-        );
-        test_sort_primitive_arrays::<Float32Type>(
-            vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(0.0), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(-1.0), Some(0.0), Some(0.0), Some(2.0)],
-        );
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![None, Some(0.0), Some(2.0), Some(-1.0), Some(f64::NAN), None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![None, None, Some(-1.0), Some(0.0), Some(2.0), Some(f64::NAN)],
-        );
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![Some(f64::NAN), Some(f64::NAN), Some(f64::NAN), Some(1.0)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            None,
-            vec![Some(1.0), Some(f64::NAN), Some(f64::NAN), Some(f64::NAN)],
-        );
-
-        // limit
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![Some(f64::NAN), Some(f64::NAN), Some(f64::NAN), Some(1.0)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(2),
-            vec![Some(1.0), Some(f64::NAN)],
-        );
-
-        // limit with actual value
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![Some(2.0), Some(4.0), Some(3.0), Some(1.0)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![Some(1.0), Some(2.0), Some(3.0)],
-        );
-
-        // valid values less than limit with extra nulls
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![Some(2.0), None, None, Some(1.0)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(3),
-            vec![Some(1.0), Some(2.0), None],
-        );
-
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![Some(2.0), None, None, Some(1.0)],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(3),
-            vec![None, None, Some(1.0)],
-        );
-
-        // more nulls than limit
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![Some(2.0), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: true,
-            }),
-            Some(2),
-            vec![None, None],
-        );
-
-        test_sort_primitive_arrays::<Float64Type>(
-            vec![Some(2.0), None, None, None],
-            Some(SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-            Some(2),
-            vec![Some(2.0), None],
-        );
+    #[rstest]
+    #[case::int64_descending_nulls_first_limit(
+        Int64Type {},
+        vec![None, Some(0), Some(2), Some(-1), Some(0), None],
+        Some(SortOptions { descending: true, nulls_first: true }),
+        Some(3),
+        vec![None, None, Some(2)]
+    )]
+    #[case::float64_ascending_nulls_first_repeated_nan_limit(
+        Float64Type {},
+        vec![Some(f64::NAN), Some(f64::NAN), Some(f64::NAN), Some(1.0)],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(2),
+        vec![Some(1.0), Some(f64::NAN)]
+    )]
+    #[case::float64_ascending_nulls_first_limit(
+        Float64Type {},
+        vec![Some(2.0), Some(4.0), Some(3.0), Some(1.0)],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(3),
+        vec![Some(1.0), Some(2.0), Some(3.0)]
+    )]
+    #[case::float64_ascending_nulls_last_valid_values_below_limit(
+        Float64Type {},
+        vec![Some(2.0), None, None, Some(1.0)],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        Some(3),
+        vec![Some(1.0), Some(2.0), None]
+    )]
+    #[case::float64_ascending_nulls_first_valid_values_below_limit(
+        Float64Type {},
+        vec![Some(2.0), None, None, Some(1.0)],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(3),
+        vec![None, None, Some(1.0)]
+    )]
+    #[case::float64_ascending_nulls_first_nulls_exceed_limit(
+        Float64Type {},
+        vec![Some(2.0), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(2),
+        vec![None, None]
+    )]
+    #[case::float64_ascending_nulls_last_nulls_exceed_limit(
+        Float64Type {},
+        vec![Some(2.0), None, None, None],
+        Some(SortOptions { descending: false, nulls_first: false }),
+        Some(2),
+        vec![Some(2.0), None]
+    )]
+    #[cfg_attr(miri, ignore)] // Unsupported inline assembly
+    fn test_sort_primitive_limit<T: ArrowPrimitiveType>(
+        #[case] data_type: T,
+        #[case] data: Vec<Option<T::Native>>,
+        #[case] options: Option<SortOptions>,
+        #[case] limit: Option<usize>,
+        #[case] expected_data: Vec<Option<T::Native>>,
+    ) where
+        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+    {
+        let _ = data_type;
+        test_sort_primitive_arrays::<T>(data, options, limit, expected_data);
     }
 
     #[rstest]
@@ -3764,10 +3580,56 @@ mod tests {
 
         // Limiting by more rows than present is ok
         test_lex_sort_arrays(input, slice_arrays(expected, 0, 5), Some(10));
+    }
 
-        // test with FixedSizeListArray, arrays order: [UInt32, FixedSizeList(UInt32, 1)]
-
-        // case1
+    #[rstest]
+    #[case::default_options(
+        None,
+        None,
+        vec![
+            Some(vec![Some(5)]),
+            Some(vec![Some(1)]),
+            Some(vec![Some(2)]),
+            None,
+            Some(vec![None]),
+            Some(vec![Some(0)]),
+            Some(vec![Some(3)]),
+            Some(vec![Some(4)]),
+        ]
+    )]
+    #[case::list_nulls_last(
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(SortOptions { descending: false, nulls_first: false }),
+        vec![
+            Some(vec![Some(5)]),
+            Some(vec![Some(1)]),
+            Some(vec![Some(2)]),
+            Some(vec![Some(0)]),
+            Some(vec![Some(3)]),
+            Some(vec![None]),
+            None,
+            Some(vec![Some(4)]),
+        ]
+    )]
+    #[case::list_descending(
+        Some(SortOptions { descending: false, nulls_first: true }),
+        Some(SortOptions { descending: true, nulls_first: true }),
+        vec![
+            Some(vec![Some(5)]),
+            Some(vec![Some(1)]),
+            Some(vec![Some(2)]),
+            None,
+            Some(vec![None]),
+            Some(vec![Some(3)]),
+            Some(vec![Some(0)]),
+            Some(vec![Some(4)]),
+        ]
+    )]
+    fn test_lex_sort_mixed_types_with_fixed_size_list(
+        #[case] primitive_array_options: Option<SortOptions>,
+        #[case] list_array_options: Option<SortOptions>,
+        #[case] expected_list_array_data: Vec<Option<Vec<Option<i32>>>>,
+    ) {
         let primitive_array_data = vec![
             Some(2),
             Some(3),
@@ -3788,7 +3650,6 @@ mod tests {
             Some(vec![Some(2)]),
             Some(vec![None]),
         ];
-
         let expected_primitive_array_data = vec![
             None,
             Some(0),
@@ -3799,83 +3660,38 @@ mod tests {
             Some(2),
             Some(3),
         ];
-        let expected_list_array_data = vec![
-            Some(vec![Some(5)]),
-            Some(vec![Some(1)]),
-            Some(vec![Some(2)]),
-            None, // <-
-            Some(vec![None]),
-            Some(vec![Some(0)]),
-            Some(vec![Some(3)]), // <-
-            Some(vec![Some(4)]),
+
+        let input = vec![
+            SortColumn {
+                values: Arc::new(Int32Array::from(primitive_array_data)) as ArrayRef,
+                options: primitive_array_options,
+            },
+            SortColumn {
+                values: Arc::new(FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+                    list_array_data,
+                    1,
+                )) as ArrayRef,
+                options: list_array_options,
+            },
         ];
-        test_lex_sort_mixed_types_with_fixed_size_list::<Int32Type>(
-            primitive_array_data.clone(),
-            list_array_data.clone(),
-            expected_primitive_array_data.clone(),
-            expected_list_array_data,
-            None,
-            None,
-        );
 
-        // case2
-        let primitive_array_options = SortOptions {
-            descending: false,
-            nulls_first: true,
-        };
-        let list_array_options = SortOptions {
-            descending: false,
-            nulls_first: false, // has been modified
-        };
-        let expected_list_array_data = vec![
-            Some(vec![Some(5)]),
-            Some(vec![Some(1)]),
-            Some(vec![Some(2)]),
-            Some(vec![Some(0)]), // <-
-            Some(vec![Some(3)]),
-            Some(vec![None]),
-            None, // <-
-            Some(vec![Some(4)]),
+        let expected = vec![
+            Arc::new(Int32Array::from(expected_primitive_array_data)) as ArrayRef,
+            Arc::new(FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+                expected_list_array_data,
+                1,
+            )) as ArrayRef,
         ];
-        test_lex_sort_mixed_types_with_fixed_size_list::<Int32Type>(
-            primitive_array_data.clone(),
-            list_array_data.clone(),
-            expected_primitive_array_data.clone(),
-            expected_list_array_data,
-            Some(primitive_array_options),
-            Some(list_array_options),
-        );
 
-        // case3
-        let primitive_array_options = SortOptions {
-            descending: false,
-            nulls_first: true,
-        };
-        let list_array_options = SortOptions {
-            descending: true, // has been modified
-            nulls_first: true,
-        };
-        let expected_list_array_data = vec![
-            Some(vec![Some(5)]),
-            Some(vec![Some(1)]),
-            Some(vec![Some(2)]),
-            None, // <-
-            Some(vec![None]),
-            Some(vec![Some(3)]),
-            Some(vec![Some(0)]), // <-
-            Some(vec![Some(4)]),
-        ];
-        test_lex_sort_mixed_types_with_fixed_size_list::<Int32Type>(
-            primitive_array_data.clone(),
-            list_array_data.clone(),
-            expected_primitive_array_data,
-            expected_list_array_data,
-            Some(primitive_array_options),
-            Some(list_array_options),
-        );
+        test_lex_sort_arrays(input.clone(), expected.clone(), None);
+        test_lex_sort_arrays(input, slice_arrays(expected, 0, 5), Some(5));
+    }
 
-        // test with ListArray/LargeListArray, arrays order: [List<UInt32>/LargeList<UInt32>, UInt32]
-
+    #[rstest]
+    #[case::list(0_i32)]
+    #[case::large_list(0_i64)]
+    fn test_lex_sort_mixed_types_with_list<O: OffsetSizeTrait>(#[case] offset_type: O) {
+        let _ = offset_type;
         let list_array_data = vec![
             Some(vec![Some(2), Some(1)]), // 0
             None,                         // 10
@@ -3924,102 +3740,39 @@ mod tests {
             Some(6),
             Some(1),
         ];
-        test_lex_sort_mixed_types_with_list::<Int32Type>(
-            list_array_data.clone(),
-            primitive_array_data.clone(),
-            expected_list_array_data,
-            expected_primitive_array_data,
-            None,
-            None,
-        );
-    }
 
-    fn test_lex_sort_mixed_types_with_fixed_size_list<T>(
-        primitive_array_data: Vec<Option<T::Native>>,
-        list_array_data: Vec<Option<Vec<Option<T::Native>>>>,
-        expected_primitive_array_data: Vec<Option<T::Native>>,
-        expected_list_array_data: Vec<Option<Vec<Option<T::Native>>>>,
-        primitive_array_options: Option<SortOptions>,
-        list_array_options: Option<SortOptions>,
-    ) where
-        T: ArrowPrimitiveType,
-        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
-    {
         let input = vec![
             SortColumn {
-                values: Arc::new(PrimitiveArray::<T>::from(primitive_array_data.clone()))
-                    as ArrayRef,
-                options: primitive_array_options,
+                values: Arc::new(
+                    GenericListArray::<O>::from_iter_primitive::<Int32Type, _, _>(list_array_data),
+                ) as ArrayRef,
+                options: None,
             },
             SortColumn {
-                values: Arc::new(FixedSizeListArray::from_iter_primitive::<T, _, _>(
-                    list_array_data.clone(),
-                    1,
-                )) as ArrayRef,
-                options: list_array_options,
+                values: Arc::new(Int32Array::from(primitive_array_data)) as ArrayRef,
+                options: None,
             },
         ];
-
         let expected = vec![
-            Arc::new(PrimitiveArray::<T>::from(
-                expected_primitive_array_data.clone(),
-            )) as ArrayRef,
-            Arc::new(FixedSizeListArray::from_iter_primitive::<T, _, _>(
-                expected_list_array_data.clone(),
-                1,
-            )) as ArrayRef,
+            Arc::new(
+                GenericListArray::<O>::from_iter_primitive::<Int32Type, _, _>(
+                    expected_list_array_data,
+                ),
+            ) as ArrayRef,
+            Arc::new(Int32Array::from(expected_primitive_array_data)) as ArrayRef,
         ];
 
         test_lex_sort_arrays(input.clone(), expected.clone(), None);
-        test_lex_sort_arrays(input.clone(), slice_arrays(expected.clone(), 0, 5), Some(5));
+        test_lex_sort_arrays(input, slice_arrays(expected, 0, 5), Some(5));
     }
 
-    fn test_lex_sort_mixed_types_with_list<T>(
-        list_array_data: Vec<Option<Vec<Option<T::Native>>>>,
-        primitive_array_data: Vec<Option<T::Native>>,
-        expected_list_array_data: Vec<Option<Vec<Option<T::Native>>>>,
-        expected_primitive_array_data: Vec<Option<T::Native>>,
-        list_array_options: Option<SortOptions>,
-        primitive_array_options: Option<SortOptions>,
-    ) where
-        T: ArrowPrimitiveType,
-        PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
-    {
-        macro_rules! run_test {
-            ($ARRAY_TYPE:ident) => {
-                let input = vec![
-                    SortColumn {
-                        values: Arc::new(<$ARRAY_TYPE>::from_iter_primitive::<T, _, _>(
-                            list_array_data.clone(),
-                        )) as ArrayRef,
-                        options: list_array_options.clone(),
-                    },
-                    SortColumn {
-                        values: Arc::new(PrimitiveArray::<T>::from(primitive_array_data.clone()))
-                            as ArrayRef,
-                        options: primitive_array_options.clone(),
-                    },
-                ];
-
-                let expected = vec![
-                    Arc::new(<$ARRAY_TYPE>::from_iter_primitive::<T, _, _>(
-                        expected_list_array_data.clone(),
-                    )) as ArrayRef,
-                    Arc::new(PrimitiveArray::<T>::from(
-                        expected_primitive_array_data.clone(),
-                    )) as ArrayRef,
-                ];
-
-                test_lex_sort_arrays(input.clone(), expected.clone(), None);
-                test_lex_sort_arrays(input.clone(), slice_arrays(expected.clone(), 0, 5), Some(5));
-            };
-        }
-        run_test!(ListArray);
-        run_test!(LargeListArray);
-    }
-
-    #[test]
-    fn test_lex_sort_limit_paths() {
+    #[rstest]
+    #[case::bounded_heap(10, 90..100)]
+    #[case::partial_sort(11, 89..100)]
+    fn test_lex_sort_limit_paths(
+        #[case] limit: usize,
+        #[case] expected_indices: std::ops::Range<u32>,
+    ) {
         let input = vec![
             SortColumn {
                 values: Arc::new(Int32Array::from_iter_values((0..100).rev())) as ArrayRef,
@@ -4031,14 +3784,8 @@ mod tests {
             },
         ];
 
-        // Exercise the bounded heap path.
-        let indices = lexsort_to_indices(&input, Some(10)).unwrap();
-        let expected = UInt32Array::from_iter_values((90..100).rev());
-        assert_eq!(indices, expected);
-
-        // Exercise the existing partial-sort path.
-        let indices = lexsort_to_indices(&input, Some(11)).unwrap();
-        let expected = UInt32Array::from_iter_values((89..100).rev());
+        let indices = lexsort_to_indices(&input, Some(limit)).unwrap();
+        let expected = UInt32Array::from_iter_values(expected_indices.rev());
         assert_eq!(indices, expected);
     }
 
