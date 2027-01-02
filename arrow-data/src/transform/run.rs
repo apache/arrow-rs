@@ -162,7 +162,7 @@ fn process_extends_batch<T: ArrowNativeType>(
     // Batch extend the values array using the range
     let (start_idx, end_idx) =
         values_range.expect("values_range should be Some if run_ends_bytes is not empty");
-    mutable.child_data[1].try_extend(source_array_idx, start_idx, end_idx)
+    mutable.child_data[1].try_extend_inner(source_array_idx, start_idx, end_idx)
 }
 
 /// Returns a function that extends the run encoded array.

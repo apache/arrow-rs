@@ -22,7 +22,7 @@ pub(super) fn build_extend(array: &ArrayData) -> Extend<'_> {
             })?;
             for (col_idx, child) in mutable.child_data.iter_mut().enumerate() {
                 child
-                    .try_extend(index, start, end)
+                    .try_extend_inner(index, start, end)
                     .map_err(|e| wrap_column_error(e, col_idx, &mutable.data_type))?
             }
             Ok(())

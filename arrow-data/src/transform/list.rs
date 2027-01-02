@@ -26,7 +26,7 @@ pub(super) fn build_extend<T: ArrowNativeType + Integer + CheckedAdd>(
             // offsets
             try_extend_offsets::<T>(offset_buffer, last_offset, &offsets[start..start + len + 1])?;
 
-            mutable.child_data[0].try_extend(
+            mutable.child_data[0].try_extend_inner(
                 index,
                 offsets[start].as_usize(),
                 offsets[start + len].as_usize(),

@@ -33,7 +33,11 @@ pub(super) fn build_extend<T: ArrowNativeType + Integer + CheckedAdd>(
                 let size = sizes[i].as_usize();
                 if size > 0 {
                     let child_start = offsets[i].as_usize();
-                    mutable.child_data[0].try_extend(index, child_start, child_start + size)?;
+                    mutable.child_data[0].try_extend_inner(
+                        index,
+                        child_start,
+                        child_start + size,
+                    )?;
                 }
             }
             Ok(())
