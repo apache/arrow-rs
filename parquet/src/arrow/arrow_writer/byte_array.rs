@@ -134,6 +134,12 @@ enum FallbackEncoderImpl {
     },
 }
 
+/// Maximum capacity retained across page flushes for temporary fallback byte buffers
+const MAX_RETAINED_FALLBACK_BUFFER_CAPACITY: usize = 64 * 1024;
+
+/// Maximum capacity retained across page flushes for `DictEncoder::indices` (8,192 * 8B = 64 KiB)
+const MAX_RETAINED_DICT_INDICES_CAPACITY: usize = 8 * 1024;
+
 impl FallbackEncoder {
     /// Create the fallback encoder for the given [`WriterProperties`] and the
     /// column settings already resolved from them
@@ -224,6 +230,26 @@ impl FallbackEncoder {
         }
     }
 
+    fn estimated_memory_size(&self) -> usize {
+        match &self.encoder {
+            FallbackEncoderImpl::Plain { buffer } => buffer.capacity(),
+            FallbackEncoderImpl::DeltaLength { buffer, lengths } => {
+                buffer.capacity() + lengths.estimated_memory_size()
+            }
+            FallbackEncoderImpl::Delta {
+                buffer,
+                last_value,
+                prefix_lengths,
+                suffix_lengths,
+            } => {
+                buffer.capacity()
+                    + last_value.capacity()
+                    + prefix_lengths.estimated_memory_size()
+                    + suffix_lengths.estimated_memory_size()
+            }
+        }
+    }
+
     /// Returns an estimate of the data page size in bytes
     ///
     /// This includes:
@@ -261,6 +287,7 @@ impl FallbackEncoder {
                 out.extend_from_slice(&lengths);
                 out.extend_from_slice(buffer);
                 buffer.clear();
+                buffer.shrink_to(MAX_RETAINED_FALLBACK_BUFFER_CAPACITY);
                 (out, Encoding::DELTA_LENGTH_BYTE_ARRAY)
             }
             FallbackEncoderImpl::Delta {
@@ -278,7 +305,9 @@ impl FallbackEncoder {
                 out.extend_from_slice(&suffix_lengths);
                 out.extend_from_slice(buffer);
                 buffer.clear();
+                buffer.shrink_to(MAX_RETAINED_FALLBACK_BUFFER_CAPACITY);
                 last_value.clear();
+                last_value.shrink_to(MAX_RETAINED_FALLBACK_BUFFER_CAPACITY);
                 (out, Encoding::DELTA_BYTE_ARRAY)
             }
         };
@@ -756,6 +785,7 @@ impl DictEncoder {
         encoder.put_batch(&self.indices);
 
         self.indices.clear();
+        self.indices.shrink_to(MAX_RETAINED_DICT_INDICES_CAPACITY);
 
         // Capture value of variable_length_bytes and reset for next page
         let variable_length_bytes = Some(self.variable_length_bytes);
@@ -1031,12 +1061,11 @@ impl ColumnValueEncoder for ByteArrayEncoder {
     }
 
     fn estimated_memory_size(&self) -> usize {
-        let encoder_size = match &self.dict_encoder {
-            Some(encoder) => encoder.estimated_memory_size(),
-            // For the FallbackEncoder, these unflushed bytes are already encoded.
-            // Therefore, the size should be the same as estimated_data_page_size.
-            None => self.fallback.estimated_data_page_size(),
-        };
+        let encoder_size = self
+            .dict_encoder
+            .as_ref()
+            .map_or(0, DictEncoder::estimated_memory_size)
+            + self.fallback.estimated_memory_size();
 
         let bloom_filter_size = self
             .bloom_filter
@@ -1511,5 +1540,96 @@ mod tests {
         assert!(!encoder.use_dictionary_cache(&dictionary, 1, 1));
         assert!(encoder.use_dictionary_cache(&dictionary, 1, 3));
         assert_eq!(Arc::weak_count(&dictionary), 0);
+    }
+
+    #[test]
+    fn fallback_encoder_estimated_memory_size_tracks_capacity_and_shrinks() {
+        for encoding in [
+            Encoding::PLAIN,
+            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            Encoding::DELTA_BYTE_ARRAY,
+        ] {
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_encoding(encoding)
+                .build();
+            let col_props =
+                props.resolve_column_properties(&crate::schema::types::ColumnPath::new(vec![
+                    "col".to_string(),
+                ]));
+            let mut encoder = FallbackEncoder::new(&props, &col_props).unwrap();
+
+            // Force geometric Vec growth with a ~200 KiB payload so capacity > len and > 64 KiB cap
+            let big = "x".repeat(1024);
+            let values: Vec<&str> = (0..200).map(|_| big.as_str()).collect();
+            let array = StringArray::from(values);
+            let indices: Vec<usize> = (0..array.len()).collect();
+            encoder.encode(&array, &indices);
+
+            let mem_before_flush = encoder.estimated_memory_size();
+            let page_size = encoder.estimated_data_page_size();
+            assert!(
+                mem_before_flush >= page_size,
+                "expected memory size ({mem_before_flush}) >= page size ({page_size}) for {encoding:?}"
+            );
+            if let FallbackEncoderImpl::Plain { buffer } = &encoder.encoder {
+                assert_eq!(mem_before_flush, buffer.capacity());
+            }
+
+            encoder.flush_data_page(None, None).unwrap();
+            let mem_after_flush = encoder.estimated_memory_size();
+            match &encoder.encoder {
+                FallbackEncoderImpl::Plain { buffer } => {
+                    assert_eq!(buffer.capacity(), 0);
+                    assert_eq!(mem_after_flush, 0);
+                }
+                FallbackEncoderImpl::DeltaLength { buffer, lengths } => {
+                    assert!(buffer.capacity() <= MAX_RETAINED_FALLBACK_BUFFER_CAPACITY);
+                    assert_eq!(
+                        mem_after_flush,
+                        buffer.capacity() + lengths.estimated_memory_size()
+                    );
+                }
+                FallbackEncoderImpl::Delta {
+                    buffer,
+                    last_value,
+                    prefix_lengths,
+                    suffix_lengths,
+                } => {
+                    assert!(buffer.capacity() <= MAX_RETAINED_FALLBACK_BUFFER_CAPACITY);
+                    assert!(last_value.capacity() <= MAX_RETAINED_FALLBACK_BUFFER_CAPACITY);
+                    assert_eq!(
+                        mem_after_flush,
+                        buffer.capacity()
+                            + last_value.capacity()
+                            + prefix_lengths.estimated_memory_size()
+                            + suffix_lengths.estimated_memory_size()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dict_encoder_flush_data_page_shrinks_oversized_indices() {
+        let mut encoder = DictEncoder::default();
+        let array = StringArray::from(vec!["repeat-key"]);
+        // Push 100,000 references to a single dictionary entry (~800 KiB+ Vec<u64> capacity)
+        let batch_indices = vec![0usize; 100_000];
+        encoder.encode(&array, &batch_indices).unwrap();
+
+        assert!(encoder.indices.capacity() >= 100_000);
+        let peak_mem = encoder.estimated_memory_size();
+        assert!(peak_mem >= 100_000 * std::mem::size_of::<u64>());
+
+        let page = encoder.flush_data_page(None, None);
+        assert_eq!(page.num_values, 100_000);
+        assert_eq!(encoder.indices.len(), 0);
+        assert!(encoder.indices.capacity() <= MAX_RETAINED_DICT_INDICES_CAPACITY);
+        assert!(
+            encoder.estimated_memory_size()
+                <= encoder.interner.estimated_memory_size()
+                    + MAX_RETAINED_DICT_INDICES_CAPACITY * std::mem::size_of::<u64>()
+        );
     }
 }
