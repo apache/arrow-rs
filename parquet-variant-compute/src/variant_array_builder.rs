@@ -24,7 +24,12 @@ use std::sync::Arc;
 /// adding metadata
 ///
 /// This builder always creates a `VariantArray` using [`BinaryViewArray`] for both
-/// the metadata and value fields.
+/// the metadata and value fields. Each field keeps the serialized bytes for all
+/// rows in a single data buffer. Short byte sequences are also stored inline in
+/// the views, but the arrays still retain their data buffers. Slicing or selecting
+/// a few rows can therefore keep these buffers alive. See
+/// [`take_record_batch`](arrow::compute::take_record_batch#memory-usage) for
+/// details and compaction options.
 ///
 /// `VariantArrayBuilder` implements [`VariantBuilderExt`], so you append values
 /// and nested objects or lists the same way as when building a single
