@@ -1605,12 +1605,202 @@ fn compare_dictionaries(old: &ArrayData, new: &ArrayData) -> DictionaryCompariso
     DictionaryComparison::NotEqual
 }
 
+/// Encodes [`RecordBatch`]es into an [IPC file] without performing I/O.
+///
+/// Write the buffers returned by [`encode`](Self::encode) and [`finish`](Self::finish)
+/// in order, without adding padding or other bytes between them. Uncompressed
+/// record batch data can share the original Arrow buffers.
+///
+/// # Example
+/// ```
+/// # use arrow_array::record_batch;
+/// # use arrow_ipc::writer::FileEncoder;
+/// # use arrow_schema::ArrowError;
+/// # fn main() -> Result<(), ArrowError> {
+/// let batch = record_batch!(("a", Int32, [1, 2, 3]))?;
+/// let mut encoder = FileEncoder::try_new(batch.schema_ref())?;
+/// let mut file = Vec::new();
+/// for buffer in encoder.encode(&batch)? {
+///     file.extend_from_slice(buffer.as_slice());
+/// }
+/// for buffer in encoder.finish()? {
+///     file.extend_from_slice(buffer.as_slice());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+/// [IPC file]: https://arrow.apache.org/docs/format/Columnar.html#ipc-file-format
+pub struct FileEncoder {
+    /// IPC write options
+    write_options: IpcWriteOptions,
+    schema: SchemaRef,
+    /// Offset of the next block, or zero before the header is written.
+    next_block_offset: i64,
+    /// Dictionary blocks that will be written as part of the IPC footer
+    dictionary_blocks: Vec<crate::Block>,
+    /// Record blocks that will be written as part of the IPC footer
+    record_blocks: Vec<crate::Block>,
+    /// Keeps track of dictionaries that have been written
+    dictionary_tracker: DictionaryTracker,
+    /// User level customized metadata
+    custom_metadata: Metadata,
+
+    data_gen: IpcDataGenerator,
+
+    /// Holds reusable scratch state shared across all messages -- including the
+    /// [`FlatBufferBuilder`] whose internal buffer is reused to avoid reallocating
+    /// on every batch.
+    ipc_write_context: IpcWriteContext,
+}
+
+impl FileEncoder {
+    /// Creates a file encoder with default IPC write options.
+    pub fn try_new(schema: &Schema) -> Result<Self, ArrowError> {
+        Self::try_new_with_options(schema, IpcWriteOptions::default())
+    }
+
+    /// Creates a file encoder with the given [`IpcWriteOptions`].
+    pub fn try_new_with_options(
+        schema: &Schema,
+        write_options: IpcWriteOptions,
+    ) -> Result<Self, ArrowError> {
+        ensure_supported_ipc_schema(schema)?;
+        Ok(Self {
+            write_options,
+            schema: Arc::new(schema.clone()),
+            next_block_offset: 0,
+            dictionary_blocks: vec![],
+            record_blocks: vec![],
+            dictionary_tracker: DictionaryTracker::new(true),
+            custom_metadata: Default::default(),
+            data_gen: IpcDataGenerator::default(),
+            ipc_write_context: IpcWriteContext::default(),
+        })
+    }
+
+    /// Adds a key-value pair to the file's footer metadata.
+    pub fn write_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.custom_metadata.insert(key.into(), value.into());
+    }
+
+    /// Encodes a [`RecordBatch`] and any preceding dictionary messages.
+    ///
+    /// The batch must match the encoder's schema. The first call also emits the
+    /// file header and schema.
+    ///
+    /// # Errors
+    ///
+    /// If encoding fails, discard the encoder as its dictionary state may have changed.
+    pub fn encode(&mut self, batch: &RecordBatch) -> Result<Vec<Buffer>, ArrowError> {
+        let mut out = vec![];
+        let mut sink = Buffers { out: &mut out };
+        self.ensure_header(&mut sink)?;
+        self.write_batch(batch, &mut sink)?;
+        Ok(out)
+    }
+
+    /// Encodes the end-of-stream marker, footer, footer length and trailing magic.
+    ///
+    /// If no batches were encoded, the buffers form a complete empty IPC file.
+    pub fn finish(mut self) -> Result<Vec<Buffer>, ArrowError> {
+        let mut out = vec![];
+        let mut sink = Buffers { out: &mut out };
+        self.ensure_header(&mut sink)?;
+        self.write_footer(&mut sink)?;
+        Ok(out)
+    }
+
+    fn ensure_header(&mut self, sink: &mut impl IpcMessageSink) -> Result<(), ArrowError> {
+        if self.next_block_offset != 0 {
+            return Ok(());
+        }
+
+        // The IPC stream starts right after the magic and its padding to 8 bytes.
+        let pad_len = pad_to_alignment(8, super::ARROW_MAGIC.len());
+        let header_size = super::ARROW_MAGIC.len() + pad_len;
+        sink.write_slice(&super::ARROW_MAGIC)?;
+        sink.write_padding(pad_len)?;
+        let encoded_message = self.data_gen.schema_to_bytes_with_dictionary_tracker(
+            &self.schema,
+            &mut self.dictionary_tracker,
+            &self.write_options,
+        );
+        // Align subsequent messages relative to the start of the file.
+        let (meta, data) =
+            sink.write_encoded_data(encoded_message, &self.write_options, header_size)?;
+        self.next_block_offset = (header_size + meta + data) as i64;
+        Ok(())
+    }
+
+    fn write_batch(
+        &mut self,
+        batch: &RecordBatch,
+        sink: &mut impl IpcRecordBatchSink,
+    ) -> Result<(), ArrowError> {
+        let meta = self.data_gen.write_to_sink(
+            batch,
+            &mut self.dictionary_tracker,
+            &self.write_options,
+            &mut self.ipc_write_context,
+            sink,
+        )?;
+
+        let mut next_block = |header_len: usize, body_len: usize| {
+            let block =
+                crate::Block::new(self.next_block_offset, header_len as i32, body_len as i64);
+            self.next_block_offset += header_len as i64 + body_len as i64;
+            block
+        };
+        for (header_len, body_len) in meta.dictionary_block_sizes {
+            self.dictionary_blocks
+                .push(next_block(header_len, body_len));
+        }
+        self.record_blocks
+            .push(next_block(meta.padded_header_len, meta.body_len));
+        Ok(())
+    }
+
+    fn write_footer(&mut self, sink: &mut impl IpcMessageSink) -> Result<(), ArrowError> {
+        sink.write_eos(&self.write_options)?;
+
+        let mut fbb = FlatBufferBuilder::new();
+        let dictionaries = fbb.create_vector(&self.dictionary_blocks);
+        let record_batches = fbb.create_vector(&self.record_blocks);
+
+        // dictionaries are already written, so we can reset dictionary tracker to reuse for schema
+        self.dictionary_tracker.clear();
+        let schema = IpcSchemaEncoder::new()
+            .with_dictionary_tracker(&mut self.dictionary_tracker)
+            .schema_to_fb_offset(&mut fbb, &self.schema);
+        let fb_custom_metadata = (!self.custom_metadata.is_empty())
+            .then(|| crate::convert::metadata_to_fb(&mut fbb, &self.custom_metadata));
+
+        let root = {
+            let mut footer_builder = crate::FooterBuilder::new(&mut fbb);
+            footer_builder.add_version(self.write_options.metadata_version);
+            footer_builder.add_schema(schema);
+            footer_builder.add_dictionaries(dictionaries);
+            footer_builder.add_recordBatches(record_batches);
+            if let Some(fb_custom_metadata) = fb_custom_metadata {
+                footer_builder.add_custom_metadata(fb_custom_metadata);
+            }
+            footer_builder.finish()
+        };
+        fbb.finish(root, None);
+        let footer_data = fbb.finished_data();
+        sink.write_slice(footer_data)?;
+        sink.write_slice(&(footer_data.len() as i32).to_le_bytes())?;
+        sink.write_slice(&super::ARROW_MAGIC)
+    }
+}
+
 /// Arrow File Writer
 ///
 /// Writes Arrow [`RecordBatch`]es in the [IPC File Format].
 ///
 /// # See Also
 ///
+/// * [`FileEncoder`] for encoding IPC files without performing I/O
 /// * [`StreamWriter`] for writing IPC Streams
 ///
 /// # Example
@@ -1630,29 +1820,9 @@ fn compare_dictionaries(old: &ArrayData, new: &ArrayData) -> DictionaryCompariso
 pub struct FileWriter<W> {
     /// The object to write to
     writer: W,
-    /// IPC write options
-    write_options: IpcWriteOptions,
-    /// A reference to the schema, used in validating record batches
-    schema: SchemaRef,
-    /// The number of bytes between each block of bytes, as an offset for random access
-    block_offsets: usize,
-    /// Dictionary blocks that will be written as part of the IPC footer
-    dictionary_blocks: Vec<crate::Block>,
-    /// Record blocks that will be written as part of the IPC footer
-    record_blocks: Vec<crate::Block>,
+    encoder: FileEncoder,
     /// Whether the writer footer has been written, and the writer is finished
     finished: bool,
-    /// Keeps track of dictionaries that have been written
-    dictionary_tracker: DictionaryTracker,
-    /// User level customized metadata
-    custom_metadata: Metadata,
-
-    data_gen: IpcDataGenerator,
-
-    /// Holds reusable scratch state shared across all messages -- including the
-    /// [`FlatBufferBuilder`] whose internal buffer is reused to avoid reallocating
-    /// on every batch.
-    ipc_write_context: IpcWriteContext,
 }
 
 impl<W: Write> FileWriter<BufWriter<W>> {
@@ -1689,43 +1859,18 @@ impl<W: Write> FileWriter<W> {
         schema: &Schema,
         write_options: IpcWriteOptions,
     ) -> Result<Self, ArrowError> {
-        ensure_supported_ipc_schema(schema)?;
-
-        let data_gen = IpcDataGenerator::default();
-        // The IPC stream starts right after the magic and its padding to 8 bytes
-        let pad_len = pad_to_alignment(8, super::ARROW_MAGIC.len());
-        let header_size = super::ARROW_MAGIC.len() + pad_len;
-        writer.write_all(&super::ARROW_MAGIC)?;
-        writer.write_all(&PADDING[..pad_len])?;
-        // write the schema, set the written bytes to the schema + header
-        let mut dictionary_tracker = DictionaryTracker::new(true);
-        let encoded_message = data_gen.schema_to_bytes_with_dictionary_tracker(
-            schema,
-            &mut dictionary_tracker,
-            &write_options,
-        );
-        // Pad the schema message so that the messages after it start at a multiple of
-        // the alignment in the file
-        let (meta, data) =
-            writer.write_encoded_data(encoded_message, &write_options, header_size)?;
+        let mut encoder = FileEncoder::try_new_with_options(schema, write_options)?;
+        encoder.ensure_header(&mut writer)?;
         Ok(Self {
             writer,
-            write_options,
-            schema: Arc::new(schema.clone()),
-            block_offsets: meta + data + header_size,
-            dictionary_blocks: vec![],
-            record_blocks: vec![],
+            encoder,
             finished: false,
-            dictionary_tracker,
-            custom_metadata: Default::default(),
-            data_gen,
-            ipc_write_context: IpcWriteContext::default(),
         })
     }
 
     /// Adds a key-value pair to the [FileWriter]'s custom metadata
     pub fn write_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.custom_metadata.insert(key.into(), value.into());
+        self.encoder.write_metadata(key, value);
     }
 
     /// Write a record batch to the file
@@ -1736,33 +1881,7 @@ impl<W: Write> FileWriter<W> {
             ));
         }
 
-        let meta = self.data_gen.write(
-            batch,
-            &mut self.dictionary_tracker,
-            &self.write_options,
-            &mut self.ipc_write_context,
-            &mut self.writer,
-        )?;
-
-        for (header_len, body_len) in meta.dictionary_block_sizes {
-            let block = crate::Block::new(
-                self.block_offsets as i64,
-                header_len as i32,
-                body_len as i64,
-            );
-            self.dictionary_blocks.push(block);
-            self.block_offsets += header_len + body_len;
-        }
-
-        // add a record block for the footer
-        let block = crate::Block::new(
-            self.block_offsets as i64,
-            meta.padded_header_len as i32,
-            meta.body_len as i64,
-        );
-        self.record_blocks.push(block);
-        self.block_offsets += meta.padded_header_len + meta.body_len;
-        Ok(())
+        self.encoder.write_batch(batch, &mut self.writer)
     }
 
     /// Write footer and closing tag, then mark the writer as done
@@ -1773,38 +1892,7 @@ impl<W: Write> FileWriter<W> {
             ));
         }
 
-        // write EOS
-        self.writer.write_eos(&self.write_options)?;
-
-        let mut fbb = FlatBufferBuilder::new();
-        let dictionaries = fbb.create_vector(&self.dictionary_blocks);
-        let record_batches = fbb.create_vector(&self.record_blocks);
-
-        // dictionaries are already written, so we can reset dictionary tracker to reuse for schema
-        self.dictionary_tracker.clear();
-        let schema = IpcSchemaEncoder::new()
-            .with_dictionary_tracker(&mut self.dictionary_tracker)
-            .schema_to_fb_offset(&mut fbb, &self.schema);
-        let fb_custom_metadata = (!self.custom_metadata.is_empty())
-            .then(|| crate::convert::metadata_to_fb(&mut fbb, &self.custom_metadata));
-
-        let root = {
-            let mut footer_builder = crate::FooterBuilder::new(&mut fbb);
-            footer_builder.add_version(self.write_options.metadata_version);
-            footer_builder.add_schema(schema);
-            footer_builder.add_dictionaries(dictionaries);
-            footer_builder.add_recordBatches(record_batches);
-            if let Some(fb_custom_metadata) = fb_custom_metadata {
-                footer_builder.add_custom_metadata(fb_custom_metadata);
-            }
-            footer_builder.finish()
-        };
-        fbb.finish(root, None);
-        let footer_data = fbb.finished_data();
-        self.writer.write_all(footer_data)?;
-        self.writer
-            .write_all(&(footer_data.len() as i32).to_le_bytes())?;
-        self.writer.write_all(&super::ARROW_MAGIC)?;
+        self.encoder.write_footer(&mut self.writer)?;
         self.writer.flush()?;
         self.finished = true;
 
@@ -1813,7 +1901,7 @@ impl<W: Write> FileWriter<W> {
 
     /// Returns the arrow [`SchemaRef`] for this arrow file.
     pub fn schema(&self) -> &SchemaRef {
-        &self.schema
+        &self.encoder.schema
     }
 
     /// Gets a reference to the underlying writer.
@@ -2955,6 +3043,86 @@ mod tests {
     fn deserialize_stream(bytes: Vec<u8>) -> RecordBatch {
         let mut stream_reader = StreamReader::try_new(Cursor::new(bytes), None).unwrap();
         stream_reader.next().unwrap().unwrap()
+    }
+
+    fn assert_file_encoder_roundtrip(
+        schema: &Schema,
+        batches: &[RecordBatch],
+        options: IpcWriteOptions,
+    ) -> Result<(), ArrowError> {
+        let mut encoder = FileEncoder::try_new_with_options(schema, options)?;
+        let mut bytes = Vec::new();
+        let mut batch_ends = vec![];
+
+        for batch in batches {
+            for buffer in encoder.encode(batch)? {
+                bytes.extend_from_slice(buffer.as_slice());
+            }
+            batch_ends.push(bytes.len() as i64);
+        }
+        for buffer in encoder.finish()? {
+            bytes.extend_from_slice(buffer.as_slice());
+        }
+
+        assert!(bytes.starts_with(b"ARROW1\0\0"));
+        let stream = StreamReader::try_new(&bytes[8..], None)?;
+        assert_eq!(stream.schema().as_ref(), schema);
+
+        let trailer = bytes.len() - 10;
+        let len = read_footer_length(bytes[trailer..].try_into().unwrap())?;
+        let footer = root_as_footer(&bytes[trailer - len..trailer]).unwrap();
+        for (block, end) in footer.recordBatches().unwrap().iter().zip(batch_ends) {
+            let size = i64::from(block.metaDataLength()) + block.bodyLength();
+            assert_eq!(block.offset() + size, end);
+        }
+
+        let mut reader = FileReader::try_new(Cursor::new(bytes), None)?;
+        assert_eq!(reader.schema().as_ref(), schema);
+        assert_eq!(reader.num_batches(), batches.len());
+        for i in (0..batches.len()).rev() {
+            reader.set_index(i)?;
+            assert_eq!(reader.next().unwrap()?, batches[i]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_encoder_empty_file() -> Result<(), ArrowError> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        assert_file_encoder_roundtrip(&schema, &[], IpcWriteOptions::default())
+    }
+
+    #[test]
+    fn test_file_encoder_roundtrip() -> Result<(), ArrowError> {
+        let dict =
+            DictionaryArray::<Int32Type>::from_iter(["a", "b"].into_iter().cycle().take(128));
+        let batch = RecordBatch::try_from_iter([("dict", Arc::new(dict) as ArrayRef)])?;
+        let batches = [batch.slice(0, 3), batch.slice(3, 125)];
+        for options in [
+            IpcWriteOptions::try_new(8, true, MetadataVersion::V4)?,
+            #[cfg(feature = "lz4")]
+            IpcWriteOptions::default()
+                .try_with_compression(Some(crate::CompressionType::LZ4_FRAME))?,
+            #[cfg(all(feature = "zstd", not(feature = "lz4")))]
+            IpcWriteOptions::default().try_with_compression(Some(crate::CompressionType::ZSTD))?,
+        ] {
+            assert_file_encoder_roundtrip(batch.schema_ref(), &batches, options)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_encoder_rejects_dictionary_replacement() -> Result<(), ArrowError> {
+        let batch = |value| {
+            let dict = DictionaryArray::<Int32Type>::from_iter([value]);
+            RecordBatch::try_from_iter([("dict", Arc::new(dict) as ArrayRef)])
+        };
+        let first = batch("a")?;
+        let mut encoder = FileEncoder::try_new(first.schema_ref())?;
+        encoder.encode(&first)?;
+        let err = encoder.encode(&batch("b")?).unwrap_err();
+        assert!(err.to_string().contains("Dictionary replacement"));
+        Ok(())
     }
 
     /// Encodes record batches with [`StreamEncoder`] into one contiguous byte vector.
