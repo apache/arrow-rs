@@ -1300,9 +1300,11 @@ impl RowConverter {
             "can't construct Rows instance from array with nulls"
         );
         let (offsets, values, _) = array.into_parts();
-        let offsets = offsets.iter().map(|&i| i.as_usize()).collect();
+        let offsets: Vec<usize> = offsets.iter().map(|&i| i.as_usize()).collect();
         // Try zero-copy, if it does not succeed, fall back to copying the values.
-        let buffer = values.into_vec().unwrap_or_else(|values| values.to_vec());
+        let mut buffer: Vec<u8> = values.into_vec().unwrap_or_else(|values| values.to_vec());
+        // The values of a sliced array can extend past its last offset
+        buffer.truncate(offsets[offsets.len() - 1]);
         Rows {
             buffer,
             offsets,
@@ -3861,6 +3863,30 @@ mod tests {
         let parsed = converter.from_binary(binary_rows);
 
         converter.convert_rows(parsed.iter()).unwrap();
+    }
+
+    #[test]
+    fn test_push_after_from_sliced_binary() {
+        let converter = RowConverter::new(vec![SortField::new(DataType::Int32)]).unwrap();
+        let column = Arc::new(Int32Array::from_iter_values(0..30)) as ArrayRef;
+        let rows = converter.convert_columns(&[column]).unwrap();
+        let binary = rows.try_into_binary().unwrap();
+
+        let next = Arc::new(Int32Array::from(vec![7])) as ArrayRef;
+        let next = converter.convert_columns(&[next]).unwrap();
+
+        // The values of a sliced array can extend past its last offset
+        for (offset, len) in [(0, 10), (10, 10), (20, 10), (5, 0)] {
+            let sliced = binary.slice(offset, len);
+            let mut rows = converter.from_binary(sliced.clone());
+            rows.push(next.row(0));
+
+            assert_eq!(rows.num_rows(), len + 1);
+            for (i, expected) in sliced.iter().enumerate() {
+                assert_eq!(rows.row(i).as_ref(), expected.unwrap());
+            }
+            assert_eq!(rows.row(len), next.row(0));
+        }
     }
 
     #[test]
