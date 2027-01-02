@@ -1018,14 +1018,9 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         }
     }
 
-    /// Writes mini batch of values, definition and repetition levels.
-    /// This allows fine-grained processing of values and maintaining a reasonable
-    /// page size.
-    fn write_mini_batch(
+    #[inline(always)]
+    fn process_mini_batch_levels(
         &mut self,
-        values: &E::Values,
-        values_offset: usize,
-        value_indices: Option<&[usize]>,
         num_levels: usize,
         def_levels: LevelDataRef<'_>,
         rep_levels: LevelDataRef<'_>,
@@ -1132,15 +1127,11 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             self.page_metrics.num_buffered_rows += num_levels as u32;
         }
 
-        match value_indices {
-            Some(all_indices) => {
-                let indices = &all_indices[values_offset..values_offset + values_to_write];
-                self.encoder
-                    .write_gather(values, indices, all_indices.len())?;
-            }
-            None => self.encoder.write(values, values_offset, values_to_write)?,
-        }
+        Ok(values_to_write)
+    }
 
+    #[inline(always)]
+    fn finish_mini_batch(&mut self, num_levels: usize, values_to_write: usize) -> Result<()> {
         let page_was_empty = self.page_metrics.num_buffered_values == 0;
         self.page_metrics.num_buffered_values += num_levels as u32;
 
@@ -1155,6 +1146,34 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         if self.should_dict_fallback() {
             self.dict_fallback()?;
         }
+
+        Ok(())
+    }
+
+    /// Writes mini batch of values, definition and repetition levels.
+    /// This allows fine-grained processing of values and maintaining a reasonable
+    /// page size.
+    fn write_mini_batch(
+        &mut self,
+        values: &E::Values,
+        values_offset: usize,
+        value_indices: Option<&[usize]>,
+        num_levels: usize,
+        def_levels: LevelDataRef<'_>,
+        rep_levels: LevelDataRef<'_>,
+    ) -> Result<usize> {
+        let values_to_write = self.process_mini_batch_levels(num_levels, def_levels, rep_levels)?;
+
+        match value_indices {
+            Some(all_indices) => {
+                let indices = &all_indices[values_offset..values_offset + values_to_write];
+                self.encoder
+                    .write_gather(values, indices, all_indices.len())?;
+            }
+            None => self.encoder.write(values, values_offset, values_to_write)?,
+        }
+
+        self.finish_mini_batch(num_levels, values_to_write)?;
 
         Ok(values_to_write)
     }
@@ -1870,6 +1889,150 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         builder: ColumnChunkMetaDataBuilder,
     ) -> ColumnChunkMetaDataBuilder {
         builder
+    }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn write_batch_with_encoder(
+        &mut self,
+        num_values: usize,
+        def_levels: LevelDataRef<'_>,
+        rep_levels: LevelDataRef<'_>,
+        write_values: &mut dyn FnMut(&mut E, usize, usize) -> Result<()>,
+    ) -> Result<usize> {
+        if def_levels.len() != 0 && rep_levels.len() != 0 && def_levels.len() != rep_levels.len() {
+            return Err(general_err!(
+                "Inconsistent length of definition and repetition levels: {} != {}",
+                def_levels.len(),
+                rep_levels.len()
+            ));
+        }
+
+        let num_levels = def_levels.len().max(rep_levels.len());
+        let num_levels = if num_levels > 0 {
+            num_levels
+        } else {
+            num_values
+        };
+
+        self.column_metrics.column_distinct_count = None;
+
+        let mut values_offset = 0;
+        let mut levels_offset = 0;
+        let both_levels_compact = !matches!(def_levels, LevelDataRef::Materialized(_))
+            && !matches!(rep_levels, LevelDataRef::Materialized(_));
+        let has_levels = !matches!(def_levels, LevelDataRef::Absent)
+            || !matches!(rep_levels, LevelDataRef::Absent);
+
+        let base_batch_size = if both_levels_compact && has_levels {
+            self.column_props.data_page_row_count_limit
+        } else {
+            self.props.write_batch_size()
+        };
+        debug_assert!(base_batch_size > 0);
+
+        let chunker =
+            ByteBudgetChunker::new(&self.descr, &self.column_props, base_batch_size, None);
+        while levels_offset < num_levels {
+            let mut end_offset = num_levels.min(levels_offset + base_batch_size);
+
+            if let LevelDataRef::Materialized(levels) = rep_levels {
+                while end_offset < levels.len() && levels[end_offset] != 0 {
+                    end_offset += 1;
+                }
+            }
+
+            let chunk_size = end_offset - levels_offset;
+            let chunk_def = def_levels.slice(levels_offset, chunk_size);
+            let chunk_rep = rep_levels.slice(levels_offset, chunk_size);
+
+            let sub_batch = chunker.pick_fixed_width_sub_batch(
+                &self.encoder,
+                &self.descr,
+                chunk_def,
+                chunk_size,
+            );
+
+            match sub_batch {
+                None => {
+                    let values_to_write =
+                        self.process_mini_batch_levels(chunk_size, chunk_def, chunk_rep)?;
+                    write_values(&mut self.encoder, values_offset, values_to_write)?;
+                    self.finish_mini_batch(chunk_size, values_to_write)?;
+                    values_offset += values_to_write;
+                }
+                Some(sub_batch) => {
+                    values_offset += self.write_granular_chunk_with_encoder(
+                        values_offset,
+                        chunk_size,
+                        chunk_def,
+                        chunk_rep,
+                        sub_batch,
+                        write_values,
+                    )?;
+                }
+            }
+            levels_offset = end_offset;
+        }
+
+        Ok(values_offset)
+    }
+
+    #[cfg(feature = "arrow")]
+    #[inline(never)]
+    fn write_granular_chunk_with_encoder(
+        &mut self,
+        values_offset: usize,
+        chunk_size: usize,
+        chunk_def: LevelDataRef<'_>,
+        chunk_rep: LevelDataRef<'_>,
+        sub_batch: SubBatchStrategy,
+        write_values: &mut dyn FnMut(&mut E, usize, usize) -> Result<()>,
+    ) -> Result<usize> {
+        let max_def_level = self.descr.max_def_level();
+        let mut values_consumed = 0;
+        let mut sub_start = 0;
+        while sub_start < chunk_size {
+            let window_end = match sub_batch {
+                SubBatchStrategy::Values(n) => {
+                    Self::window_end_for_values(chunk_def, chunk_size, max_def_level, sub_start, n)
+                }
+                SubBatchStrategy::Levels { levels, max_values } => {
+                    let level_end = (sub_start + levels).min(chunk_size);
+                    Self::window_end_for_values(
+                        chunk_def,
+                        level_end,
+                        max_def_level,
+                        sub_start,
+                        max_values,
+                    )
+                }
+            };
+            let sub_end = match chunk_rep {
+                LevelDataRef::Materialized(levels) => {
+                    let mut e = window_end;
+                    while e < chunk_size && levels[e] != 0 {
+                        e += 1;
+                    }
+                    e
+                }
+                _ => window_end,
+            };
+            let sub_len = sub_end - sub_start;
+            let values_to_write = self.process_mini_batch_levels(
+                sub_len,
+                chunk_def.slice(sub_start, sub_len),
+                chunk_rep.slice(sub_start, sub_len),
+            )?;
+            write_values(
+                &mut self.encoder,
+                values_offset + values_consumed,
+                values_to_write,
+            )?;
+            self.finish_mini_batch(sub_len, values_to_write)?;
+            values_consumed += values_to_write;
+            sub_start = sub_end;
+        }
+        Ok(values_consumed)
     }
 }
 

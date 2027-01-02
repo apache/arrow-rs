@@ -6,6 +6,8 @@ use bytes::Bytes;
 
 use crate::basic::{ConvertedType, Encoding, LogicalType, Type};
 use crate::bloom_filter::Sbbf;
+#[cfg(feature = "arrow")]
+use crate::column::writer::is_nan;
 use crate::column::writer::{fallback_encoding, has_dictionary_support, update_max, update_min};
 use crate::data_type::DataType;
 use crate::data_type::private::ParquetValueType;
@@ -221,6 +223,8 @@ pub struct ColumnValueEncoderImpl<T: DataType> {
     bloom_filter_target_fpp: f64,
     variable_length_bytes: Option<i64>,
     geo_stats_accumulator: Option<Box<dyn GeoStatsAccumulator>>,
+    #[cfg(feature = "arrow")]
+    dict_state: Option<Box<PrimitiveDictState>>,
 }
 
 impl<T: DataType> ColumnValueEncoderImpl<T> {
@@ -319,6 +323,8 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
             nan_count: None,
             variable_length_bytes: None,
             geo_stats_accumulator,
+            #[cfg(feature = "arrow")]
+            dict_state: None,
         })
     }
 
@@ -409,7 +415,15 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
             .map(|bf| bf.estimated_memory_size())
             .unwrap_or_default();
 
-        encoder_size + dict_encoder_size + bloom_filter_size
+        #[cfg(feature = "arrow")]
+        let dict_state_size = self
+            .dict_state
+            .as_ref()
+            .map_or(0, |s| s.estimated_memory_size());
+        #[cfg(not(feature = "arrow"))]
+        let dict_state_size = 0;
+
+        encoder_size + dict_encoder_size + bloom_filter_size + dict_state_size
     }
 
     fn estimated_dict_page_size(&self) -> Option<usize> {
@@ -440,6 +454,11 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
 
                 let buf = encoder.write_dict()?;
 
+                #[cfg(feature = "arrow")]
+                {
+                    self.dict_state = None;
+                }
+
                 Ok(Some(DictionaryPage {
                     buf,
                     num_values: encoder.num_entries(),
@@ -451,6 +470,11 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
     }
 
     fn flush_data_page(&mut self) -> Result<DataPageValues<T::T>> {
+        #[cfg(feature = "arrow")]
+        if let Some(state) = &mut self.dict_state {
+            state.reset_page();
+        }
+
         let (buf, encoding) = match &mut self.dict_encoder {
             Some(encoder) => (encoder.write_indices()?, Encoding::RLE_DICTIONARY),
             _ => (self.encoder.flush_buffer()?, self.encoder.encoding()),
@@ -568,4 +592,384 @@ where
         }
     }
     Some(n)
+}
+
+#[cfg(feature = "arrow")]
+pub(crate) trait DictionaryValues<T: DataType> {
+    fn value(&self, key: usize) -> T::T;
+
+    fn gather_into<K: arrow_buffer::ArrowNativeType>(
+        &self,
+        keys: &[K],
+        indices: &[usize],
+        out: &mut Vec<T::T>,
+    ) {
+        out.clear();
+        out.extend(indices.iter().map(|&idx| self.value(keys[idx].as_usize())));
+    }
+}
+
+#[cfg(feature = "arrow")]
+fn same_allocation(
+    values: &std::sync::Weak<dyn arrow_array::Array>,
+    dictionary: &arrow_array::ArrayRef,
+) -> bool {
+    std::ptr::addr_eq(values.as_ptr(), std::sync::Arc::as_ptr(dictionary))
+}
+
+#[cfg(feature = "arrow")]
+struct DictionaryCache {
+    values: std::sync::Weak<dyn arrow_array::Array>,
+    interned: Vec<u32>,
+}
+
+#[cfg(feature = "arrow")]
+impl DictionaryCache {
+    const NOT_INTERNED: u32 = u32::MAX;
+
+    fn is_for(&self, dictionary: &arrow_array::ArrayRef) -> bool {
+        same_allocation(&self.values, dictionary)
+    }
+}
+
+#[cfg(feature = "arrow")]
+struct FoldedValues {
+    values: Option<std::sync::Weak<dyn arrow_array::Array>>,
+    folded: arrow_buffer::BooleanBufferBuilder,
+    unfolded: usize,
+    newly_folded: Vec<usize>,
+    /// Populated lazily only when a floating-point dictionary actually encounters a NaN on this page.
+    nan_keys: Option<arrow_buffer::BooleanBufferBuilder>,
+}
+
+#[cfg(feature = "arrow")]
+impl FoldedValues {
+    fn new(len: usize) -> Self {
+        Self {
+            values: None,
+            folded: arrow_buffer::BooleanBufferBuilder::new(len),
+            unfolded: 0,
+            newly_folded: Vec::new(),
+            nan_keys: None,
+        }
+    }
+
+    fn reset(&mut self, dictionary: &arrow_array::ArrayRef) {
+        self.values = Some(std::sync::Arc::downgrade(dictionary));
+        self.folded.truncate(0);
+        self.folded.append_n(dictionary.len(), false);
+        self.unfolded = dictionary.len();
+        self.nan_keys = None;
+    }
+
+    fn reset_page(&mut self) {
+        self.values = None;
+        self.nan_keys = None;
+    }
+
+    fn is_for(&self, dictionary: &arrow_array::ArrayRef) -> bool {
+        self.values
+            .as_ref()
+            .is_some_and(|w| same_allocation(w, dictionary))
+    }
+
+    fn fold(&mut self, keys: impl Iterator<Item = usize>) {
+        self.newly_folded.clear();
+        for key in keys {
+            if !self.folded.get_bit(key) {
+                self.folded.set_bit(key, true);
+                self.newly_folded.push(key);
+            }
+        }
+        self.unfolded -= self.newly_folded.len();
+    }
+
+    fn estimated_memory_size(&self) -> usize {
+        let nan_keys_size = self.nan_keys.as_ref().map_or(0, |b| b.capacity() / 8);
+        self.folded.capacity() / 8
+            + self.newly_folded.capacity() * std::mem::size_of::<usize>()
+            + nan_keys_size
+    }
+}
+
+#[cfg(feature = "arrow")]
+#[derive(Default)]
+struct PrimitiveDictState {
+    dictionary_cache: Option<DictionaryCache>,
+    uncached: Option<(std::sync::Weak<dyn arrow_array::Array>, usize)>,
+    folded_values: Option<FoldedValues>,
+}
+
+#[cfg(feature = "arrow")]
+impl PrimitiveDictState {
+    fn use_dictionary_cache(
+        &mut self,
+        dictionary: &arrow_array::ArrayRef,
+        rows: usize,
+        num_rows: usize,
+    ) -> bool {
+        if self
+            .dictionary_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_for(dictionary))
+        {
+            return true;
+        }
+        self.dictionary_cache
+            .take_if(|cache| cache.values.strong_count() == 0);
+
+        // Require >= 2x average key reuse before allocating a per-dictionary cache;
+        // 1:1 high-cardinality dictionaries get no cache hits and spill to fallback anyway.
+        let min_rows = dictionary.len().saturating_mul(2);
+        if min_rows <= num_rows {
+            self.uncached = None;
+            return true;
+        }
+        let counted = match &mut self.uncached {
+            Some((values, counted)) if same_allocation(values, dictionary) => counted,
+            uncached => {
+                &mut uncached
+                    .insert((std::sync::Arc::downgrade(dictionary), 0))
+                    .1
+            }
+        };
+        *counted += rows;
+        if min_rows <= *counted {
+            self.uncached = None;
+            return true;
+        }
+        false
+    }
+
+    fn get_or_insert_cache(&mut self, dictionary: &arrow_array::ArrayRef) -> &mut DictionaryCache {
+        if !self
+            .dictionary_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_for(dictionary))
+        {
+            self.dictionary_cache = Some(DictionaryCache {
+                values: std::sync::Arc::downgrade(dictionary),
+                interned: vec![DictionaryCache::NOT_INTERNED; dictionary.len()],
+            });
+        }
+        self.dictionary_cache.as_mut().unwrap()
+    }
+
+    fn reset_page(&mut self) {
+        if let Some(folded) = &mut self.folded_values {
+            folded.reset_page();
+        }
+    }
+
+    fn estimated_memory_size(&self) -> usize {
+        let cache_size = self
+            .dictionary_cache
+            .as_ref()
+            .map_or(0, |c| c.interned.capacity() * std::mem::size_of::<u32>());
+        let folded_size = self
+            .folded_values
+            .as_ref()
+            .map_or(0, |f| f.estimated_memory_size());
+        cache_size + folded_size
+    }
+}
+
+#[cfg(feature = "arrow")]
+impl<T: DataType> ColumnValueEncoderImpl<T> {
+    pub(crate) fn write_dictionary_gather<K, V>(
+        &mut self,
+        dictionary: &arrow_array::ArrayRef,
+        keys: &[K],
+        values: &V,
+        indices: &[usize],
+        num_values_in_batch: usize,
+        scratch: &mut Vec<T::T>,
+    ) -> Result<()>
+    where
+        K: arrow_buffer::ArrowNativeType,
+        V: DictionaryValues<T>,
+    {
+        if self.dict_encoder.is_some() {
+            let state = self
+                .dict_state
+                .get_or_insert_with(|| Box::new(PrimitiveDictState::default()));
+            if state.use_dictionary_cache(dictionary, indices.len(), num_values_in_batch) {
+                self.num_values += indices.len();
+                let cache = state.get_or_insert_cache(dictionary);
+                self.dict_encoder.as_mut().unwrap().put_dictionary(
+                    keys,
+                    indices,
+                    &mut cache.interned,
+                    DictionaryCache::NOT_INTERNED,
+                    |key| values.value(key),
+                );
+                self.update_dictionary_statistics(dictionary, keys, values, indices, scratch);
+                return Ok(());
+            }
+        }
+
+        self.num_values += indices.len();
+        values.gather_into(keys, indices, scratch);
+        self.write_slice(scratch)
+    }
+
+    fn update_dictionary_statistics<K, V>(
+        &mut self,
+        dictionary: &arrow_array::ArrayRef,
+        keys: &[K],
+        values: &V,
+        indices: &[usize],
+        scratch: &mut Vec<T::T>,
+    ) where
+        K: arrow_buffer::ArrowNativeType,
+        V: DictionaryValues<T>,
+    {
+        if indices.is_empty()
+            || self.statistics_enabled == EnabledStatistics::None
+            || self.descr.converted_type() == ConvertedType::INTERVAL
+        {
+            return;
+        }
+
+        let is_fp = self.is_floating_point_column();
+        let uniques = self.dict_encoder.as_ref().unwrap().uniques();
+        let state = self.dict_state.as_mut().unwrap();
+        let cache = state.dictionary_cache.as_ref().unwrap();
+        let folded = state
+            .folded_values
+            .get_or_insert_with(|| FoldedValues::new(dictionary.len()));
+        if !folded.is_for(dictionary) {
+            folded.reset(dictionary);
+        }
+
+        let mut newly_folded_nans = 0u64;
+        if folded.unfolded > 0 {
+            folded.fold(indices.iter().map(|&idx| keys[idx].as_usize()));
+            if !folded.newly_folded.is_empty() {
+                let basic_info = self.descr.get_basic_info();
+                // For heap-backed types (FIXED_LEN_BYTE_ARRAY), borrow the already-interned
+                // values directly from `uniques` to avoid re-allocating on every data page.
+                let use_borrowed_uniques = <T::T as ParquetValueType>::PHYSICAL_TYPE
+                    == Type::FIXED_LEN_BYTE_ARRAY
+                    && uniques.len() < DictionaryCache::NOT_INTERNED as usize;
+
+                if use_borrowed_uniques {
+                    let borrowed_iter = || {
+                        folded
+                            .newly_folded
+                            .iter()
+                            .map(|&key| &uniques[cache.interned[key] as usize])
+                    };
+                    if let Some(accumulator) = self.geo_stats_accumulator.as_deref_mut() {
+                        update_geo_stats_accumulator(accumulator, borrowed_iter());
+                    } else if let Some((min, max, nan_count)) =
+                        crate::column::writer::min_max::fallback_min_max(
+                            basic_info,
+                            borrowed_iter(),
+                        )
+                    {
+                        update_min(&self.descr, &min, &mut self.min_value);
+                        update_max(&self.descr, &max, &mut self.max_value);
+                        newly_folded_nans = nan_count;
+                    }
+
+                    if let Some(nan_keys) = &mut folded.nan_keys {
+                        for &key in &folded.newly_folded {
+                            if is_nan(basic_info, &uniques[cache.interned[key] as usize]) {
+                                nan_keys.set_bit(key, true);
+                            }
+                        }
+                    } else if newly_folded_nans > 0 && is_fp {
+                        let mut nan_keys =
+                            arrow_buffer::BooleanBufferBuilder::new(dictionary.len());
+                        nan_keys.append_n(dictionary.len(), false);
+                        for &key in &folded.newly_folded {
+                            if is_nan(basic_info, &uniques[cache.interned[key] as usize]) {
+                                nan_keys.set_bit(key, true);
+                            }
+                        }
+                        folded.nan_keys = Some(nan_keys);
+                    }
+                } else {
+                    scratch.clear();
+                    scratch.reserve(folded.newly_folded.len());
+                    for &key in &folded.newly_folded {
+                        scratch.push(values.value(key));
+                    }
+
+                    if let Some(accumulator) = self.geo_stats_accumulator.as_deref_mut() {
+                        update_geo_stats_accumulator(accumulator, scratch.iter());
+                    } else if let Some((min, max, nan_count)) = T::T::min_max(basic_info, scratch) {
+                        update_min(&self.descr, &min, &mut self.min_value);
+                        update_max(&self.descr, &max, &mut self.max_value);
+                        newly_folded_nans = nan_count;
+                    }
+
+                    if let Some(nan_keys) = &mut folded.nan_keys {
+                        for (&key, val) in folded.newly_folded.iter().zip(scratch.iter()) {
+                            if is_nan(basic_info, val) {
+                                nan_keys.set_bit(key, true);
+                            }
+                        }
+                    } else if newly_folded_nans > 0 && is_fp {
+                        let mut nan_keys =
+                            arrow_buffer::BooleanBufferBuilder::new(dictionary.len());
+                        nan_keys.append_n(dictionary.len(), false);
+                        for (&key, val) in folded.newly_folded.iter().zip(scratch.iter()) {
+                            if is_nan(basic_info, val) {
+                                nan_keys.set_bit(key, true);
+                            }
+                        }
+                        folded.nan_keys = Some(nan_keys);
+                    }
+                }
+            }
+        }
+
+        if is_fp {
+            let batch_nans = match &folded.nan_keys {
+                Some(nan_keys) => indices
+                    .iter()
+                    .filter(|&&idx| nan_keys.get_bit(keys[idx].as_usize()))
+                    .count() as u64,
+                None => 0,
+            };
+            *self.nan_count.get_or_insert(0) += batch_nans;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "arrow"))]
+mod dictionary_cache_tests {
+    use super::*;
+    use arrow_array::Int32Array;
+    use std::sync::Arc;
+
+    fn int32_values(n: usize) -> arrow_array::ArrayRef {
+        Arc::new(Int32Array::from_iter_values(0..n as i32))
+    }
+
+    #[test]
+    fn primitive_use_dictionary_cache_hysteresis_and_weak_ref() {
+        let mut state = PrimitiveDictState::default();
+        let dictionary = int32_values(3);
+
+        // 3 dictionary entries require at least 6 rows (>= 2x reuse) before caching.
+        assert!(!state.use_dictionary_cache(&dictionary, 2, 2));
+        assert!(!state.use_dictionary_cache(&dictionary, 2, 2));
+        assert_eq!(Arc::weak_count(&dictionary), 1);
+        assert!(state.use_dictionary_cache(&dictionary, 2, 2));
+        assert_eq!(Arc::weak_count(&dictionary), 0);
+
+        let _ = state.get_or_insert_cache(&dictionary);
+        assert!(state.use_dictionary_cache(&dictionary, 0, 0));
+
+        let other = int32_values(3);
+        assert!(!state.use_dictionary_cache(&other, 1, 1));
+        assert!(state.dictionary_cache.is_some());
+
+        drop(dictionary);
+        assert!(!state.use_dictionary_cache(&other, 1, 1));
+        assert!(state.dictionary_cache.is_none());
+    }
 }
