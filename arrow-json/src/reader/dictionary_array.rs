@@ -49,11 +49,7 @@ impl<K: ArrowDictionaryKeyType> DictionaryArrayDecoder<K> {
 ///
 /// `cast` also packs `Struct`, but gives every row its own key.
 fn is_supported_value_type(data_type: &DataType) -> bool {
-    data_type.is_numeric()
-        || data_type.is_string()
-        || data_type.is_binary()
-        || (data_type.is_temporal()
-            && !matches!(data_type, DataType::Interval(_) | DataType::Duration(_)))
+    data_type.is_primitive() || data_type.is_string() || data_type.is_binary()
 }
 
 impl<K: ArrowDictionaryKeyType + Send> ArrayDecoder for DictionaryArrayDecoder<K> {
