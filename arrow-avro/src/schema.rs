@@ -1236,6 +1236,9 @@ fn is_avro_json_null(v: &Value) -> bool {
 fn wrap_nullable(inner: Value, null_order: Nullability) -> Value {
     let null = Value::String("null".into());
     match inner {
+        // Avro `null` already holds nulls, and a union can't contain it twice
+        Value::String(ref s) if s == "null" => inner,
+        Value::Object(ref o) if o.get("type").is_some_and(is_avro_json_null) => inner,
         Value::Array(mut union) => {
             // If this site is already a union and already contains "null",
             // preserve the branch order exactly. Reordering "null" breaks
