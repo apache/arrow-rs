@@ -53,6 +53,28 @@ fn bench_values(c: &mut Criterion, name: &str, len: usize, values: &[&dyn Array]
     });
 }
 
+/// Creates a list array of `size` rows of up to `max_list_size` values from `values_of`,
+/// which is given the number of values to create
+fn create_list_array(
+    size: usize,
+    null_density: f32,
+    max_list_size: usize,
+    values_of: impl Fn(usize) -> ArrayRef,
+) -> ListArray {
+    let mut rng = seedable_rng();
+    let lengths: Vec<usize> = (0..size)
+        .map(|_| rng.random_range(0..=max_list_size))
+        .collect();
+    let nulls = NullBuffer::from_iter((0..size).map(|_| rng.random::<f32>() >= null_density));
+    let values = values_of(lengths.iter().sum());
+    ListArray::new(
+        Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+        OffsetBuffer::from_lengths(lengths),
+        values,
+        Some(nulls),
+    )
+}
+
 fn add_benchmark(c: &mut Criterion) {
     let i32 = create_primitive_array::<Int32Type>(1024, 0.);
     let i32_opt = create_primitive_array::<Int32Type>(1024, 0.5);
@@ -137,8 +159,21 @@ fn add_benchmark(c: &mut Criterion) {
         )
     };
 
+    let list_bool = create_list_array(8192, 0.1, 20, |n| {
+        Arc::new(create_boolean_array(n, 0.1, 0.5))
+    });
+    let list_str = create_list_array(8192, 0.1, 20, |n| {
+        Arc::new(create_string_array_with_len::<i32>(n, 0.1, 8))
+    });
+
     let fsl_i64 = create_primitive_fixed_size_list_array::<Int64Type>(8192, 0.0, 0.0, 5);
     let fsl_i64_nulls = create_primitive_fixed_size_list_array::<Int64Type>(8192, 0.1, 0.1, 5);
+    let fsl_bool = FixedSizeListArray::new(
+        Arc::new(Field::new_list_field(DataType::Boolean, true)),
+        64,
+        Arc::new(create_boolean_array(8192 * 64, 0.0, 0.5)),
+        None,
+    );
 
     let map_str_i64 = create_string_map_array::<Int64Type>(8192, 0.0, 5, 8);
     let map_str_i64_nulls = create_string_map_array::<Int64Type>(8192, 0.1, 5, 8);
@@ -175,11 +210,14 @@ fn add_benchmark(c: &mut Criterion) {
         ),
         ("list<i64>(0.1,0.1,20)", &list_i64),
         ("list<i64>(0.0,0.0,20)", &list_i64_no_nulls),
+        ("list<bool>(0.1,0.1,20)", &list_bool),
+        ("list<str(8)>(0.1,0.1,20)", &list_str),
         ("list_view<i64>(0.1,0.1,20)", &list_view_i64),
         ("list_view<i64>(0.0,0.0,20)", &list_view_i64_no_nulls),
         ("list_view_overlapping<i64>(80x,20)", &list_view_overlapping),
         ("fixed_size_list<i64,5>(0.0,0.0)", &fsl_i64),
         ("fixed_size_list<i64,5>(0.1,0.1)", &fsl_i64_nulls),
+        ("fixed_size_list<bool,64>(0.0,0.0)", &fsl_bool),
         ("map<utf8,i64>(0.0,5,8)", &map_str_i64),
         ("map<utf8,i64>(0.1,5,8)", &map_str_i64_nulls),
         ("ree_i32<i64>(64 runs)", &ree_i64),
