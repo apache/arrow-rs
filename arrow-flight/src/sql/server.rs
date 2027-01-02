@@ -41,7 +41,20 @@ pub(crate) static BEGIN_SAVEPOINT: &str = "BeginSavepoint";
 pub(crate) static END_SAVEPOINT: &str = "EndSavepoint";
 pub(crate) static CANCEL_QUERY: &str = "CancelQuery";
 
-/// Implements FlightSqlService to handle the flight sql protocol
+/// Helper trait for implementing a [`FlightService`] that serves the
+/// [Apache Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html) protocol.
+///
+/// Arrow Flight provides transport RPCs (`GetFlightInfo`, `DoGet`, `DoPut`, `DoAction`,
+/// `DoExchange`) that carry opaque payloads such as [`FlightDescriptor::cmd`] and
+/// [`Ticket::ticket`]. Flight SQL builds on top of Flight by defining structured protobuf
+/// messages packed inside [`Any`] for those payloads.
+///
+/// Any type implementing `FlightSqlService` automatically implements [`FlightService`],
+/// which decodes incoming Flight SQL messages and dispatches them to the typed methods on
+/// this trait. Requests that do not match one of the built-in handlers are forwarded to
+/// the corresponding `*_fallback` methods (such as [`Self::do_get_fallback`] and
+/// [`Self::get_flight_info_fallback`]), allowing servers to extend the protocol with
+/// custom message types.
 #[tonic::async_trait]
 pub trait FlightSqlService: Sync + Send + Sized + 'static {
     /// When impl FlightSqlService, you can always set FlightService to Self
@@ -61,7 +74,100 @@ pub trait FlightSqlService: Sync + Send + Sized + 'static {
         ))
     }
 
-    /// Implementors may override to handle additional calls to do_get()
+    /// Handle [`FlightService::do_get`] requests whose [`Ticket`] does not match a
+    /// standard Flight SQL `DoGet` command.
+    ///
+    /// In Arrow Flight, [`FlightService::do_get`] accepts an opaque [`Ticket`]. Flight SQL
+    /// builds on this by encoding standard `DoGet` request messages inside [`Ticket::ticket`]
+    /// as a protobuf [`Any`] message. The blanket [`FlightService`] implementation decodes
+    /// [`Ticket::ticket`] as [`Any`], converts it via [`Command::try_from`], and dispatches
+    /// recognized Flight SQL `DoGet` commands (such as [`TicketStatementQuery`],
+    /// [`CommandPreparedStatementQuery`], and metadata commands like [`CommandGetTables`])
+    /// to their dedicated `do_get_*` methods.
+    ///
+    /// When the decoded [`Any`] message does not match any of those `do_get_*` handlers
+    /// (either a custom non-Flight SQL message in [`Command::Unknown`], or another [`Command`]
+    /// variant without a `do_get_*` handler), [`FlightService::do_get`] invokes this method
+    /// with the original `request` and the decoded `message`.
+    ///
+    /// Override this method to extend a Flight SQL server with custom `DoGet` message types
+    /// or custom tickets beyond those defined by Flight SQL. For example, a server can return
+    /// a custom protobuf ticket implementing [`ProstMessageExt`] from `get_flight_info_*` or
+    /// [`Self::get_flight_info_fallback`] and unpack it here with [`Any::unpack`] (or inspect
+    /// `message.type_url` and `message.value` directly).
+    ///
+    /// Note that [`Ticket::ticket`] must still be a valid protobuf [`Any`] message; tickets
+    /// that fail [`Any`] decoding return [`Status::invalid_argument`] before reaching this
+    /// method.
+    ///
+    /// Returns [`Status::unimplemented`] by default.
+    ///
+    /// # Example
+    ///
+    /// Define a custom protobuf ticket implementing [`ProstMessageExt`] and handle it in
+    /// `do_get_fallback`:
+    ///
+    /// ```
+    /// use arrow_flight::Ticket;
+    /// use arrow_flight::flight_service_server::FlightService;
+    /// use arrow_flight::sql::server::FlightSqlService;
+    /// use arrow_flight::sql::{Any, ProstMessageExt};
+    /// use prost::Message;
+    /// use tonic::{Request, Response, Status};
+    ///
+    /// #[derive(Clone, PartialEq, Message)]
+    /// struct CustomTicket {
+    ///     #[prost(string, tag = "1")]
+    ///     partition_id: String,
+    /// }
+    ///
+    /// impl ProstMessageExt for CustomTicket {
+    ///     fn type_url() -> &'static str {
+    ///         "type.googleapis.com/my_app.CustomTicket"
+    ///     }
+    ///
+    ///     fn as_any(&self) -> Any {
+    ///         Any {
+    ///             type_url: Self::type_url().to_string(),
+    ///             value: self.encode_to_vec().into(),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// struct MyFlightSqlService;
+    ///
+    /// #[tonic::async_trait]
+    /// impl FlightSqlService for MyFlightSqlService {
+    ///     type FlightService = Self;
+    ///
+    ///     async fn do_get_fallback(
+    ///         &self,
+    ///         _request: Request<Ticket>,
+    ///         message: Any,
+    ///     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+    ///         if let Some(ticket) = message
+    ///             .unpack::<CustomTicket>()
+    ///             .map_err(|e| Status::internal(e.to_string()))?
+    ///         {
+    ///             // Return a FlightData stream for `ticket.partition_id`
+    ///             let _ = ticket.partition_id;
+    ///             return Ok(Response::new(Box::pin(futures::stream::empty())));
+    ///         }
+    ///         Err(Status::unimplemented(format!(
+    ///             "Unsupported do_get ticket type: {}",
+    ///             message.type_url
+    ///         )))
+    ///     }
+    /// }
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// #     let ticket = CustomTicket {
+    /// #         partition_id: "part_1".into(),
+    /// #     };
+    /// #     let request = Request::new(Ticket::new(ticket.as_any().encode_to_vec()));
+    /// #     let response = MyFlightSqlService.do_get(request).await;
+    /// #     assert!(response.is_ok());
+    /// # });
+    /// ```
     async fn do_get_fallback(
         &self,
         _request: Request<Ticket>,
@@ -216,7 +322,22 @@ pub trait FlightSqlService: Sync + Send + Sized + 'static {
         ))
     }
 
-    /// Implementors may override to handle additional calls to get_flight_info()
+    /// Handle [`FlightService::get_flight_info`] requests whose command does not match a
+    /// standard Flight SQL `GetFlightInfo` handler.
+    ///
+    /// The blanket [`FlightService`] implementation decodes [`FlightDescriptor::cmd`] as a
+    /// protobuf [`Any`] message, converts it via [`Command::try_from`], and dispatches
+    /// recognized Flight SQL `GetFlightInfo` commands to their `get_flight_info_*` methods.
+    /// Any other [`Command`] (including [`Command::Unknown`] for custom protobuf messages
+    /// packed in [`Any`]) is passed to this method.
+    ///
+    /// Override this method to support custom `GetFlightInfo` commands alongside Flight SQL,
+    /// often paired with [`Self::do_get_fallback`] to serve custom tickets. Note that
+    /// [`FlightDescriptor::cmd`] must still be a valid protobuf [`Any`] message; payloads
+    /// that fail [`Any`] decoding return [`Status::invalid_argument`] before reaching this
+    /// method.
+    ///
+    /// Returns [`Status::unimplemented`] by default.
     async fn get_flight_info_fallback(
         &self,
         cmd: Command,
@@ -364,7 +485,23 @@ pub trait FlightSqlService: Sync + Send + Sized + 'static {
 
     // do_put
 
-    /// Implementors may override to handle additional calls to do_put()
+    /// Handle [`FlightService::do_put`] requests whose command does not match a standard
+    /// Flight SQL `DoPut` handler.
+    ///
+    /// The blanket [`FlightService`] implementation peeks the first [`FlightData`] message,
+    /// decodes its [`FlightDescriptor::cmd`] as a protobuf [`Any`] message, converts it via
+    /// [`Command::try_from`], and dispatches recognized Flight SQL `DoPut` commands to their
+    /// `do_put_*` methods. When the decoded [`Any`] message does not match any of those
+    /// `do_put_*` handlers (either a custom non-Flight SQL message in [`Command::Unknown`],
+    /// or another [`Command`] variant without a `do_put_*` handler), [`FlightService::do_put`]
+    /// invokes this method with the unconsumed [`PeekableFlightDataStream`] and the decoded
+    /// [`Any`] `message`.
+    ///
+    /// Streams with no initial message or no [`FlightDescriptor`] are routed to
+    /// [`Self::do_put_error_callback`] instead, and payloads that fail [`Any`] decoding
+    /// return [`Status::invalid_argument`] before reaching this method.
+    ///
+    /// Returns [`Status::unimplemented`] by default.
     async fn do_put_fallback(
         &self,
         _request: Request<PeekableFlightDataStream>,
@@ -446,7 +583,16 @@ pub trait FlightSqlService: Sync + Send + Sized + 'static {
 
     // do_action
 
-    /// Implementors may override to handle additional calls to do_action()
+    /// Handle [`FlightService::do_action`] requests whose [`Action`] `type` does not match
+    /// a built-in Flight SQL or Flight action handler.
+    ///
+    /// Unlike [`Self::get_flight_info_fallback`], [`Self::do_get_fallback`], and
+    /// [`Self::do_put_fallback`], [`FlightService::do_action`] dispatches on the [`Action`]'s
+    /// `type` field and passes unrecognized actions here without decoding [`Action::body`] as
+    /// [`Any`]. Override [`Self::list_custom_actions`] as well to advertise custom actions in
+    /// [`FlightService::list_actions`].
+    ///
+    /// Returns [`Status::invalid_argument`] by default.
     async fn do_action_fallback(
         &self,
         request: Request<Action>,
@@ -572,8 +718,13 @@ pub trait FlightSqlService: Sync + Send + Sized + 'static {
         ))
     }
 
-    /// do_exchange
-    /// Implementors may override to handle additional calls to do_exchange()
+    /// Handle [`FlightService::do_exchange`] requests.
+    ///
+    /// [`FlightSqlService`] defines no built-in `DoExchange` handlers, so
+    /// [`FlightService::do_exchange`] forwards all requests directly to this method.
+    /// Override it to support custom bidirectional streaming exchanges alongside Flight SQL.
+    ///
+    /// Returns [`Status::unimplemented`] by default.
     async fn do_exchange_fallback(
         &self,
         _request: Request<Streaming<FlightData>>,
