@@ -436,6 +436,7 @@ impl Buffer {
     /// 1. The buffer does not have the same [`Layout`] as the destination Vec
     /// 2. The buffer contains a non-zero offset
     /// 3. The buffer is shared
+    #[cfg_attr(not(feature = "pool"), expect(unused_mut))]
     pub fn into_vec<T: ArrowNativeType>(self) -> Result<Vec<T>, Self> {
         let layout = match self.data.deallocation() {
             Deallocation::Standard(l) => l,
@@ -457,7 +458,7 @@ impl Buffer {
         let v_len = self.length / std::mem::size_of::<T>();
 
         Arc::try_unwrap(self.data)
-            .map(|bytes| unsafe {
+            .map(|mut bytes| unsafe {
                 let ptr = bytes.ptr().as_ptr().cast();
                 #[cfg(feature = "pool")]
                 drop(bytes.reservation.take());

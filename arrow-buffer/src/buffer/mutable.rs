@@ -214,7 +214,8 @@ impl MutableBuffer {
     }
 
     /// Allocates a new [MutableBuffer] from given `Bytes`.
-    pub(crate) fn from_bytes(bytes: Bytes) -> Result<Self, Bytes> {
+    #[cfg_attr(not(feature = "pool"), expect(unused_mut))]
+    pub(crate) fn from_bytes(mut bytes: Bytes) -> Result<Self, Bytes> {
         let layout = match bytes.deallocation() {
             Deallocation::Standard(layout) => *layout,
             Deallocation::Custom(..) => return Err(bytes),
@@ -577,10 +578,14 @@ impl MutableBuffer {
     }
 
     #[inline]
-    pub(super) fn into_buffer(self) -> Buffer {
-        let bytes = unsafe { Bytes::new(self.data, self.len, Deallocation::Standard(self.layout)) };
+    #[cfg_attr(not(feature = "pool"), expect(unused_mut))]
+    pub(super) fn into_buffer(mut self) -> Buffer {
+        let mut bytes =
+            unsafe { Bytes::new(self.data, self.len, Deallocation::Standard(self.layout)) };
         #[cfg(feature = "pool")]
-        bytes.reservation.replace(self.reservation.take());
+        {
+            bytes.reservation = self.reservation.take();
+        }
         std::mem::forget(self);
         Buffer::from(bytes)
     }

@@ -175,28 +175,13 @@ impl TrackedReservation {
         }
     }
 
-    /// Takes ownership of the reservation and returns it in a new `TrackedReservation`
-    pub fn take(&self) -> Self {
-        let reservation = lock_reservation(&self.reservation).take();
-
-        Self {
-            reservation: Mutex::new(reservation),
-        }
-    }
-
-    /// Replaces the current tracked reservation with `other`, consuming it.
-    pub fn replace(&self, other: Self) {
-        // get the owned value out, preventing double lock
-        let reservation = other
-            .reservation
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-
-        let mut guard = lock_reservation(&self.reservation);
-
-        // drop the old reservation before installing the new one
-        drop(guard.take());
-        *guard = reservation;
+    /// Takes ownership of the reservation, leaving an empty one in its place
+    ///
+    /// This moves the [`Mutex`] instead of locking it. Locking can allocate on some
+    /// platforms (e.g. macOS), which would leak if the caller then [forgets](std::mem::forget)
+    /// the value that `self` is a part of.
+    pub fn take(&mut self) -> Self {
+        std::mem::take(self)
     }
 }
 
