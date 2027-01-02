@@ -46,7 +46,7 @@ impl MapArrayDecoder {
             }
         };
 
-        let keys = ctx.make_decoder(&key_value_fields[0], key_value_fields[0].is_nullable())?;
+        let keys = ctx.make_map_key_decoder(&key_value_fields[0])?;
         let values = ctx.make_decoder(&key_value_fields[1], key_value_fields[1].is_nullable())?;
 
         Ok(Self {
