@@ -8,8 +8,7 @@ use crate::ord::{DynComparator, make_comparator};
 use arrow_array::cast::*;
 use arrow_array::types::*;
 use arrow_array::*;
-use arrow_buffer::ArrowNativeType;
-use arrow_buffer::BooleanBufferBuilder;
+use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder};
 use arrow_data::{ArrayDataBuilder, ByteView, MAX_INLINE_VIEW_LEN};
 use arrow_schema::{ArrowError, DataType};
 use arrow_select::take::take;
@@ -1005,6 +1004,9 @@ pub fn lexsort_to_indices(
             }
         },
         _ => {
+            if let Some(indices) = try_lexsort_packed(columns, row_count, len) {
+                return Ok(indices);
+            }
             let mut value_indices = (0..row_count).collect::<Vec<usize>>();
 
             // Instantiate specialized versions of comparisons for small numbers
@@ -1033,6 +1035,299 @@ pub fn lexsort_to_indices(
             .map(|i| i as u32)
             .collect::<Vec<_>>(),
     ))
+}
+
+trait SortableType: ArrowPrimitiveType {
+    const BITS: u32;
+    fn encode(v: Self::Native) -> u64;
+}
+
+macro_rules! impl_sortable_type {
+    ($($bits:expr => |$v:ident| $body:expr => [$($t:ty),+ $(,)?]);+ $(;)?) => {
+        $($(impl SortableType for $t {
+            const BITS: u32 = $bits;
+            #[inline(always)]
+            fn encode($v: Self::Native) -> u64 { $body }
+        })+)+
+    };
+}
+
+impl_sortable_type!(
+    8 => |v| u64::from(v) => [UInt8Type];
+    16 => |v| u64::from(v) => [UInt16Type];
+    32 => |v| u64::from(v) => [UInt32Type];
+    64 => |v| v => [UInt64Type];
+    8 => |v| u64::from((v as u8) ^ 0x80) => [Int8Type];
+    16 => |v| u64::from((v as u16) ^ 0x8000) => [Int16Type];
+    32 => |v| u64::from((v as u32) ^ 0x8000_0000) => [
+        Int32Type, Date32Type, Time32SecondType, Time32MillisecondType,
+        IntervalYearMonthType, Decimal32Type,
+    ];
+    64 => |v| (v as u64) ^ (1u64 << 63) => [
+        Int64Type, Date64Type, Time64MicrosecondType, Time64NanosecondType,
+        TimestampSecondType, TimestampMillisecondType, TimestampMicrosecondType,
+        TimestampNanosecondType, DurationSecondType, DurationMillisecondType,
+        DurationMicrosecondType, DurationNanosecondType, Decimal64Type,
+    ];
+    16 => |v| { let b = v.to_bits(); u64::from(b ^ ((((b as i16) >> 15) as u16) | 0x8000)) } => [Float16Type];
+    32 => |v| { let b = v.to_bits(); u64::from(b ^ ((((b as i32) >> 31) as u32) | 0x8000_0000)) } => [Float32Type];
+    64 => |v| { let b = v.to_bits(); b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63)) } => [Float64Type];
+    64 => |v| (u64::from((v.days as u32) ^ 0x8000_0000) << 32)
+        | u64::from((v.milliseconds as u32) ^ 0x8000_0000) => [IntervalDayTimeType];
+    0 => |_v| 0 => [Decimal128Type, Decimal256Type, IntervalMonthDayNanoType];
+);
+
+trait PackedSlot:
+    Copy + Ord + From<u64> + std::ops::BitOrAssign + std::ops::Shl<u32, Output = Self>
+{
+    const TOTAL_BITS: u32;
+    fn index(self) -> u32;
+}
+
+macro_rules! impl_packed_slot {
+    ($($t:ty => $bits:expr),+) => {
+        $(impl PackedSlot for $t {
+            const TOTAL_BITS: u32 = $bits;
+            #[inline(always)]
+            fn index(self) -> u32 { self as u32 }
+        })+
+    };
+}
+
+impl_packed_slot!(u64 => 64, u128 => 128);
+
+fn packed_column_bits(array: &dyn Array) -> Option<u32> {
+    fn prim_bits<T: SortableType>(_: &PrimitiveArray<T>) -> Option<u32> {
+        (T::BITS != 0).then_some(T::BITS)
+    }
+    let val_bits = downcast_primitive_array! {
+        array => prim_bits(array)?,
+        DataType::Boolean => 1,
+        DataType::Null => return Some(0),
+        _ => return None,
+    };
+    let n = array.null_count();
+    Some(if n == array.len() {
+        0
+    } else {
+        val_bits + u32::from(n > 0)
+    })
+}
+
+#[inline(never)]
+fn try_lexsort_packed(columns: &[SortColumn], row_count: usize, len: usize) -> Option<UInt32Array> {
+    u32::try_from(row_count).ok()?;
+    let total_bits = columns.iter().try_fold(0u32, |acc, c| {
+        let next = acc + packed_column_bits(c.values.as_ref())?;
+        (next <= 96).then_some(next)
+    })?;
+    if total_bits == 0 || row_count <= 1 || is_packed_range_sorted(columns, 0, row_count) {
+        return Some(UInt32Array::from_iter_values(0..len as u32));
+    }
+    Some(match total_bits {
+        1..=32 => lexsort_packed::<u64>(columns, row_count, len),
+        _ => lexsort_packed::<u128>(columns, row_count, len),
+    })
+}
+
+fn is_prim_range_sorted<T: SortableType>(
+    array: &PrimitiveArray<T>,
+    opts: SortOptions,
+    start: usize,
+    end: usize,
+    tail: &[SortColumn],
+) -> bool {
+    let values = array.values().as_ref();
+    let flip = u64::from(opts.descending).wrapping_neg() >> (64 - T::BITS.max(1));
+    let Some(nulls) = array.nulls().filter(|n| n.null_count() > 0) else {
+        let mut prev = T::encode(values[start]) ^ flip;
+        let mut tie_start = start;
+        for (i, &v) in values.iter().enumerate().take(end).skip(start + 1) {
+            let cur = T::encode(v) ^ flip;
+            if prev > cur {
+                return false;
+            }
+            if cur > prev {
+                if !tail.is_empty()
+                    && i - tie_start > 1
+                    && !is_packed_range_sorted(tail, tie_start, i)
+                {
+                    return false;
+                }
+                tie_start = i;
+                prev = cur;
+            }
+        }
+        return tail.is_empty()
+            || end - tie_start <= 1
+            || is_packed_range_sorted(tail, tie_start, end);
+    };
+    let key = |i: usize| -> (u8, u64) {
+        if nulls.is_null(i) {
+            (u8::from(!opts.nulls_first), 0)
+        } else {
+            (u8::from(opts.nulls_first), T::encode(values[i]) ^ flip)
+        }
+    };
+    let mut prev = key(start);
+    let mut tie_start = start;
+    for i in (start + 1)..end {
+        let cur = key(i);
+        if prev > cur {
+            return false;
+        }
+        if cur > prev {
+            if !tail.is_empty() && i - tie_start > 1 && !is_packed_range_sorted(tail, tie_start, i)
+            {
+                return false;
+            }
+            tie_start = i;
+            prev = cur;
+        }
+    }
+    tail.is_empty() || end - tie_start <= 1 || is_packed_range_sorted(tail, tie_start, end)
+}
+
+fn is_packed_range_sorted(columns: &[SortColumn], start: usize, end: usize) -> bool {
+    if end - start <= 1 {
+        return true;
+    }
+    let Some((first_idx, first)) = columns
+        .iter()
+        .enumerate()
+        .find(|(_, c)| packed_column_bits(c.values.as_ref()).unwrap_or(0) > 0)
+    else {
+        return true;
+    };
+    let tail = &columns[first_idx + 1..];
+    let array = first.values.as_ref();
+    let opts = first.options.unwrap_or_default();
+    downcast_primitive_array! {
+        array => is_prim_range_sorted(array, opts, start, end, tail),
+        DataType::Boolean => {
+            let arr = array.as_boolean();
+            let key = |i: usize| -> (u8, bool) {
+                if arr.is_null(i) {
+                    (u8::from(!opts.nulls_first), false)
+                } else {
+                    (u8::from(opts.nulls_first), arr.value(i) ^ opts.descending)
+                }
+            };
+            let mut prev = key(start);
+            let mut tie_start = start;
+            for i in (start + 1)..end {
+                let cur = key(i);
+                if prev > cur {
+                    return false;
+                }
+                if cur > prev {
+                    if !tail.is_empty()
+                        && i - tie_start > 1
+                        && !is_packed_range_sorted(tail, tie_start, i)
+                    {
+                        return false;
+                    }
+                    tie_start = i;
+                    prev = cur;
+                }
+            }
+            tail.is_empty() || end - tie_start <= 1 || is_packed_range_sorted(tail, tie_start, end)
+        }
+        _ => true,
+    }
+}
+
+fn lexsort_packed<K: PackedSlot>(
+    columns: &[SortColumn],
+    row_count: usize,
+    len: usize,
+) -> UInt32Array {
+    // Low 32 bits store the row index; packed keys occupy bits 32..TOTAL_BITS.
+    let mut entries: Vec<K> = (0..row_count as u64).map(K::from).collect();
+    let mut bit_pos = K::TOTAL_BITS;
+    for col in columns {
+        let array = col.values.as_ref();
+        let width = packed_column_bits(array).unwrap_or(0);
+        if width == 0 {
+            continue;
+        }
+        bit_pos -= width;
+        let opts = col.options.unwrap_or_default();
+        downcast_primitive_array! {
+            array => pack_primitive_column(array, opts, bit_pos, &mut entries),
+            DataType::Boolean => pack_boolean_column(array.as_boolean(), opts, bit_pos, &mut entries),
+            _ => {}
+        }
+    }
+    if len == row_count {
+        entries.sort_unstable();
+    } else {
+        entries.select_nth_unstable(len - 1);
+        entries[..len].sort_unstable();
+    }
+    let out: Vec<u32> = entries[..len].iter().map(|&v| v.index()).collect();
+    UInt32Array::from(out)
+}
+
+fn pack_primitive_column<T: SortableType, K: PackedSlot>(
+    array: &PrimitiveArray<T>,
+    opts: SortOptions,
+    shift: u32,
+    keys: &mut [K],
+) {
+    if T::BITS == 0 {
+        return;
+    }
+    let values = array.values().as_ref();
+    let flip = u64::from(opts.descending).wrapping_neg() >> (64 - T::BITS.max(1));
+    let Some(nulls) = array.nulls().filter(|n| n.null_count() > 0) else {
+        for (slot, &v) in keys.iter_mut().zip(values) {
+            *slot |= K::from(T::encode(v) ^ flip) << shift;
+        }
+        return;
+    };
+    let null_flag = u64::from(!opts.nulls_first);
+    let words = nulls.inner().bit_chunks().iter_padded();
+    for ((word, ks), vs) in words.zip(keys.chunks_mut(64)).zip(values.chunks(64)) {
+        for (b, (slot, &v)) in ks.iter_mut().zip(vs).enumerate() {
+            let valid = (word >> b) & 1;
+            let encoded = (T::encode(v) ^ flip) & valid.wrapping_neg();
+            let null_bit = valid ^ null_flag;
+            if T::BITS < 64 {
+                *slot |= K::from(null_bit.wrapping_shl(T::BITS) | encoded) << shift;
+            } else {
+                *slot |= K::from(encoded) << shift;
+                *slot |= K::from(null_bit) << (shift + 64);
+            }
+        }
+    }
+}
+
+fn pack_boolean_column<K: PackedSlot>(
+    array: &BooleanArray,
+    opts: SortOptions,
+    shift: u32,
+    keys: &mut [K],
+) {
+    let v_flip = u64::from(opts.descending).wrapping_neg();
+    let val_words = array.values().bit_chunks().iter_padded();
+    let Some(nulls) = array.nulls().filter(|n| n.null_count() > 0) else {
+        for (word, ks) in val_words.zip(keys.chunks_mut(64)) {
+            let w = word ^ v_flip;
+            for (b, slot) in ks.iter_mut().enumerate() {
+                *slot |= K::from((w >> b) & 1) << shift;
+            }
+        }
+        return;
+    };
+    let n_flip = u64::from(!opts.nulls_first).wrapping_neg();
+    let null_words = nulls.inner().bit_chunks().iter_padded();
+    for ((v_word, n_word), ks) in val_words.zip(null_words).zip(keys.chunks_mut(64)) {
+        let (val_bits, null_bits) = ((v_word ^ v_flip) & n_word, n_word ^ n_flip);
+        for (b, slot) in ks.iter_mut().enumerate() {
+            *slot |= K::from((((null_bits >> b) & 1) << 1) | ((val_bits >> b) & 1)) << shift;
+        }
+    }
 }
 
 // Sort a fixed number of columns using FixedLexicographicalComparator
